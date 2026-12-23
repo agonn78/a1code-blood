@@ -36,10 +36,13 @@ un seul binaire, zéro dépendance runtime autre que le compilateur Blood.
 - **Journal de session** — chaque événement (prompts, demandes d'outils, approbations,
   résultats, compactions) est appendu dans `.a1code/session.jsonl` ; l'état se reconstruit
   par projection, la session reprend automatiquement au lancement suivant.
-- **Compaction v1** — au-delà de 24 000 caractères de contexte dans un tour, les anciens
-  messages sont tronqués et l'opération est journalisée (le transcript complet est conservé).
-- **Mémoire inter-tours** — l'historique question/réponse est reprojeté dans le contexte
-  envoyé au modèle d'un prompt à l'autre.
+- **Compaction** — au-delà de 24 000 caractères de contexte, le modèle résume
+  l'historique accumulé (repli troncature en cas d'échec) et l'événement est journalisé ;
+  le transcript complet est conservé.
+- **Mémoire inter-tours** — l'historique (questions, réponses et résultats d'outils)
+  est reprojeté dans le contexte envoyé au modèle d'un prompt à l'autre.
+- **Commandes de session (REPL)** — `/new` (archive + nouvelle session), `/model`,
+  `/rewind <seq>`, `/usage`, `/tools`, `/help`.
 - **Deux interfaces** — REPL texte (`run`) et TUI plein écran (`tui`, via `pkg/tui`) :
   conversation, approbations en modale, ligne de statut, même journal de session.
 
@@ -149,15 +152,15 @@ src/
 ## Développement
 
 ```sh
-blood test                 # 70 tests, aucun réseau requis (services doublés)
+blood test                 # 117 tests, aucun réseau requis (services doublés)
 blood check                # types, ownership, effets
-blood lint                 # signalements (exports en réserve, catch volontaires)
+blood lint                 # gate bloquant (warnings) ; les advice restent affichés
 blood build a1code.main -o a1code
 ```
 
 La CI (GitHub Actions, Ubuntu + Clang/lld + Blood 0.0.19 épinglé) exécute
-`pkg lock`, les tests, le check et un build+smoke à chaque push et pull request ;
-le lint y est informatif tant que ses avertissements connus n'ont pas été traités.
+`pkg lock`, les tests, le check, le lint (bloquant sur les warnings) et un
+build+smoke à chaque push et pull request.
 
 Performances mesurées en local (build `--release`) : tour agent scripté ≈ 6 µs et
 ~17 allocations ; `store.append` incrémental ≈ 200× plus rapide sur FS réel que la
@@ -172,11 +175,11 @@ reprise, compaction v1, mémoire inter-tours, REPL + TUI v1, CI verte.
 
 - pas d'affichage token-par-token en direct (les deltas sont journalisés et affichés
   coalescés à la fin du tour) ;
-- la compaction est une troncature, pas encore un résumé produit par le modèle ;
+- la compaction résume par un appel modèle supplémentaire (consommé dans le budget de tours) ;
 - les sous-processus `bash` héritent de l'environnement du parent (la clé API n'est pas
   filtrée de leur env) — évitez de lancer des commandes non approuvées ;
 - le transcript projeté reste entièrement en mémoire sur les très longues sessions ;
-- l'historique reproposé au modèle exclut les résultats d'outils des tours précédents ;
+- les résultats d'outils sont rejoués entre tours sans le message assistant `tool_calls` d'origine (choix v1) ;
 - la TUI rend les tours par batch (pas de token-par-token) et la sortie se fait entre deux tours.
 
 ## Licence

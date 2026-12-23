@@ -1,12 +1,13 @@
 namespace a1code.tui
 
 /// Message échangé entre le worker de tour et la boucle `tui.run` : demandes
-/// d'approbation, réponses aux boutons, résultats de tour. Le transcript
-/// n'est relu que sur `TurnDone`/`TurnFailed` (pas de deltas en direct en v1 :
-/// l'agent rend ses deltas par batch, comme dans la REPL).
+/// d'approbation, réponses aux boutons, deltas de texte en direct (affichés
+/// en croissance pendant le tour) et résultats de tour. Le transcript
+/// projeté n'est relu que sur `TurnDone`/`TurnFailed`, qui effacent le live.
 pub enum Msg {
     ApprovalAsked { call_id: str, tool: str, args_json: str }
     Answer { approved: bool }
+    Delta { text: str }
     TurnDone { session: a1code.events.State, emitted: Vec<a1code.events.Event> }
     TurnFailed { session: a1code.events.State, detail: str }
 }
@@ -20,8 +21,9 @@ pub struct TurnRequest {
 }
 
 /// État de l'écran TUI : la session projetée, la saisie courante, l'occupation,
-/// l'approbation en attente (répondue touche y/n ou par les boutons) et le
-/// recul de défilement (`scroll_back`, en lignes depuis la fin).
+/// l'approbation en attente (répondue touche y/n ou par les boutons), le texte
+/// live du tour en cours (`live`, deltas accumulés, effacé à la fin du tour)
+/// et le recul de défilement (`scroll_back`, en lignes depuis la fin).
 pub struct App {
     session: a1code.events.State
     input: tui.TextInputState
@@ -33,6 +35,7 @@ pub struct App {
     scroll_back: u64
     notice: str
     pending_echo: str
+    live: str
 }
 
 pub fn new_app(move session: a1code.events.State) -> App {
@@ -47,6 +50,7 @@ pub fn new_app(move session: a1code.events.State) -> App {
         scroll_back: 0u64,
         notice: "",
         pending_echo: "",
+        live: "",
     }
 }
 
@@ -96,12 +100,23 @@ priv layer TuiApprovals(req_sink: std.sync.Sink<a1code.tui.Msg>, reply_ch: std.s
     }
 }
 
+/// Deltas TUI : chaque chunk part dans l'inbox de l'UI (affiché en direct)
+/// avec réveil, en `try_send` non bloquant (un inbox plein dégrade le live,
+/// le transcript final prend le relais). Le sink reste la propriété de
+/// l'appelant (emprunté ici), comme dans `TuiApprovals`.
+priv layer TuiDeltaSink(sink: std.sync.Sink<a1code.tui.Msg>, waker: terminal.Waker): a1code.agent.DeltaSink needs { terminal.TermWakeSys } {
+    fn delta(text: str) {
+        let _ = sink.try_send(.Delta { text: text.clone() })
+        let _ = waker.wake()
+    }
+}
+
 /// Boucle du worker (tâche `fork`) : reçoit les demandes de tour, exécute
 /// `run_turn` avec le modèle et les approbations TUI fournis, rend le résultat
 /// par l'inbox de l'UI (avec réveil). Un échec du modèle rend la session de
 /// départ et le détail — l'UI reste utilisable. La boucle se termine quand
 /// le canal de demandes est fermé (sortie de la TUI).
-priv fn worker_loop(prompt_ch: std.sync.Channel<a1code.tui.TurnRequest>, done_sink: std.sync.Sink<a1code.tui.Msg>, waker: terminal.Waker) -> u8 needs { a1code.model.StreamingPull, a1code.agent.Approvals, std.sys.Fs, std.sys.Process, std.sys.Env, terminal.TermWakeSys } {
+priv fn worker_loop(prompt_ch: std.sync.Channel<a1code.tui.TurnRequest>, done_sink: std.sync.Sink<a1code.tui.Msg>, waker: terminal.Waker) -> u8 needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.DeltaSink, std.sys.Fs, std.sys.Process, std.sys.Env, terminal.TermWakeSys } {
     while true {
         let got: Result<a1code.tui.TurnRequest, str> = try { Result<a1code.tui.TurnRequest, str>.Ok(prompt_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => Result<a1code.tui.TurnRequest, str>.Err("closed") }
         match move got {
@@ -148,10 +163,15 @@ pub fn on_msg(mut app: a1code.tui.App, move msg: a1code.tui.Msg, answer_sink: st
             app.pending_args = ""
             tui.Action.Redraw
         }
+        .Delta { text } => {
+            app.live.push(text)
+            tui.Action.Redraw
+        }
         .TurnDone { session, emitted } => {
             app.session = session
             app.busy = false
             app.pending = false
+            app.live = ""
             app.pending_echo = ""
             app.scroll_back = 0u64
             let persist_failed = false
@@ -170,6 +190,7 @@ pub fn on_msg(mut app: a1code.tui.App, move msg: a1code.tui.Msg, answer_sink: st
             app.session = session
             app.busy = false
             app.pending = false
+            app.live = ""
             app.pending_echo = ""
             app.notice = "erreur modèle : ${detail}"
             tui.Action.Redraw
@@ -219,6 +240,7 @@ priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.Tu
     }
     app.busy = true
     app.pending_echo = text.clone()
+    app.live = ""
     app.scroll_back = 0u64
     app.notice = ""
     app.input.clear()
@@ -276,7 +298,11 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>) {
     let pending_rows: u64 = if app.pending { 4u64 } else { 0u64 }
     let reserved = 3u64 + notice_rows + pending_rows
     let avail = if rows > reserved { rows - reserved } else { 1u64 }
-    let lines = a1code.tui.visible_window(a1code.tui.display_lines(app.session, app.pending_echo), avail, app.scroll_back)
+    let all_lines = a1code.tui.display_lines(app.session, app.pending_echo)
+    if !app.live.is_empty() {
+        all_lines.push("assistant: ${app.live}")
+    }
+    let lines = a1code.tui.visible_window(all_lines, avail, app.scroll_back)
     let status = a1code.tui.status_line(app.session, app.busy)
     let notice = app.notice.clone()
     let pending = app.pending
@@ -320,7 +346,7 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
     std.sys.Fs.make_dir_all(".a1code")?
     let (session, _) = a1code.load_or_start(cfg.model.clone())?
     let config = tui.RunConfig { title: "a1code" }
-    provide { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks = std.tasks.PoolTasks, a1code.model_http.HttpModel(move cfg, move api_key) } {
+    provide { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks = std.tasks.PoolTasks, a1code.model_http.HttpModel(move cfg, api_key) } {
         let inbox: std.sync.Channel<a1code.tui.Msg> = std.sync.Channel.new<a1code.tui.Msg>(32u64)
         let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
         let approval_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
@@ -328,6 +354,7 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
         let waker: terminal.Waker = wch.waker()
         let worker_sink: std.sync.Sink<a1code.tui.Msg> = inbox.sink()
         let loop_sink: std.sync.Sink<a1code.tui.Msg> = inbox.sink()
+        let delta_sink: std.sync.Sink<a1code.tui.Msg> = inbox.sink()
         let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
         let answer_sink: std.sync.Sink<bool> = approval_ch.sink()
         let rt = tui.Runtime.new<a1code.tui.Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
@@ -335,7 +362,7 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
         let rc: i32 = 1i32
         scope {
             // Env n'est pas shareable à travers le fork : le worker reçoit un snapshot immuable.
-            let worker = fork { provide { std.sys.Env.Snapshot, a1code.tui.TuiApprovals(loop_sink, approval_ch, waker) } { a1code.tui.worker_loop(prompt_ch, worker_sink, waker) } }
+            let worker = fork { provide { std.sys.Env.Snapshot, a1code.tui.TuiApprovals(loop_sink, approval_ch, waker), a1code.tui.TuiDeltaSink(delta_sink, waker) } { a1code.tui.worker_loop(prompt_ch, worker_sink, waker) } }
             rc = tui.run(
                 mut rt, mut app, config, wch, inbox,
                 { mut s, mut v => a1code.tui.draw_app(mut s, mut v) },
@@ -347,6 +374,7 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
         }
         std.sync.Sink.release(move worker_sink)
         std.sync.Sink.release(move loop_sink)
+        std.sync.Sink.release(move delta_sink)
         std.sync.Sink.release(move prompt_sink)
         std.sync.Sink.release(move answer_sink)
         inbox.close()
@@ -525,7 +553,7 @@ test "tui: le worker exécute un tour scripté et rend TurnDone" {
     let req_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let _ = req_sink.send(a1code.tui.TurnRequest { prompt: "salut worker", session: sample_session() })
     prompt_ch.close()
-    let rc: u8 = provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    let rc: u8 = provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, a1code.agent.NullDeltaSink } {
         let wch: terminal.WakeChannel = terminal.WakeChannel.open()
         let waker: terminal.Waker = wch.waker()
         let req_sink: std.sync.Sink<a1code.tui.Msg> = inbox.sink()
@@ -566,4 +594,53 @@ test "tui: l'écran dessiné contient transcript et statut (TestApp)" {
     assert tui_app.contains("assistant: bonjour")
     assert tui_app.contains("modèle m-test")
     assert tui_app.contains("prêt")
+}
+
+test "tui: deux Delta accumulent le live, TurnDone l'efface" {
+    let answers: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+    let answer_sink: std.sync.Sink<bool> = answers.sink()
+    provide { std.sys.MemFs } {
+        let app = new_app(move sample_session())
+        let _ = on_msg(mut app, .Delta { text: "annonce " }, answer_sink)
+        assert app.live == "annonce "
+        let _ = on_msg(mut app, .Delta { text: "faite" }, answer_sink)
+        assert app.live == "annonce faite"
+        let _ = on_msg(mut app, .TurnDone { session: sample_session(), emitted: [] }, answer_sink)
+        assert app.live == ""
+        assert !app.busy
+    }
+    std.sync.Sink.release(move answer_sink)
+    let _ = std.sync.Channel.into_vec(move answers)
+}
+
+test "tui: le live en cours s'affiche comme ligne assistant (TestApp)" {
+    let app = new_app(move sample_session())
+    app.live = "annonce faite"
+    let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 10)
+    tui_app.draw { mut v => draw_app(mut app, mut v) }
+    assert tui_app.contains("assistant: annonce faite")
+}
+
+test "tui: le layer TuiDeltaSink émet un Msg.Delta dans l'inbox" {
+    let inbox: std.sync.Channel<a1code.tui.Msg> = std.sync.Channel.new<a1code.tui.Msg>(4u64)
+    let got_text: str = provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc } {
+        let wch: terminal.WakeChannel = terminal.WakeChannel.open()
+        let waker: terminal.Waker = wch.waker()
+        let sink: std.sync.Sink<a1code.tui.Msg> = inbox.sink()
+        provide { TuiDeltaSink(sink, waker) } {
+            a1code.agent.DeltaSink.delta("annonce ")
+        }
+        std.sync.Sink.release(move sink)
+        terminal.WakeChannel.close(move wch)
+        let got: Result<a1code.tui.Msg, str> = try { Result<a1code.tui.Msg, str>.Ok(inbox.recv()?) } catch { std.sync.ChannelClosed { .. } => Result<a1code.tui.Msg, str>.Err("closed") }
+        match move got {
+            .Ok(m) => match move m {
+                .Delta { text } => text,
+                _ => "autre",
+            },
+            .Err(_) => "fermé",
+        }
+    }
+    assert got_text == "annonce "
+    let _ = std.sync.Channel.into_vec(move inbox)
 }

@@ -26,6 +26,9 @@ pub struct Record {
 /// `last_delta` vaut vrai quand le dernier événement projeté était un
 /// `AssistantDelta` : le delta suivant se concatène alors à la dernière
 /// ligne du transcript au lieu d'en ouvrir une nouvelle.
+/// `history` est la mémoire inter-tours rejouée au modèle : messages
+/// user/assistant, résultats d'outils (`tool`, voir `ToolCompleted`) et,
+/// après une compaction, un message assistant portant le résumé.
 pub struct State {
     session_id: str
     model: str
@@ -57,8 +60,19 @@ pub fn initial() -> State {
 /// `rec` est emprunté : seuls les champs réellement stockés dans l'état
 /// (`session_id`, `model`, contenus de `history`) sont clonés ; les lignes
 /// de transcript sont des chaînes formatées neuves. `history` est la mémoire
-/// inter-tours projetée (user/assistant uniquement en v1 : les résultats
-/// d'outils n'y entrent pas), tronquée lors d'une compaction.
+/// inter-tours projetée : `UserPrompt`/`AssistantText`/`AssistantDelta`
+/// (coalescé) donnent des messages user/assistant, et `ToolCompleted` un
+/// message `{ role: "tool", content: summary }` (summary tel quel). Choix v1
+/// documenté : ce message tool est rejoué entre tours sans le message
+/// assistant `tool_calls` qui l'a précédé dans le tour d'origine — l'agent
+/// principal décidera ensuite de l'encadrement complet. Lors d'une
+/// compaction (`ContextCompacted`), `history` est tronquée à [premier
+/// message, message assistant portant le résumé (content = summary),
+/// 2 derniers messages] ; le résumé est donc stocké comme message assistant
+/// (l'agent principal le produira via un appel modèle puis émettra le même
+/// événement). Cas limites, sans trap ni doublon du premier message :
+/// history vide inchangée (vide), 1 message -> [premier, assistant(résumé)],
+/// 2 messages -> [premier, assistant(résumé), second].
 pub fn apply(move s: State, rec: Record) -> State {
     match rec.event {
         .SessionStarted { id, model, workspace } => {
@@ -113,13 +127,23 @@ pub fn apply(move s: State, rec: Record) -> State {
         .ToolCompleted { call_id, ok, summary } => {
             s.last_delta = false
             s.transcript.push("résultat ${call_id} ok=${ok}: ${summary}")
-            // v1 : aucun message tool dans `history` (résultats d'outils non rejoués au modèle entre tours).
+            // v1 : message tool rejoué entre tours sans le message assistant
+            // `tool_calls` précédent (voir doc sur `history` ci-dessus).
+            s.history.push(a1code.chat.ApiMessage { role: "tool", content: summary.clone() })
         }
         .ContextCompacted { summary, covered_up_to } => {
             s.compactions += 1
             s.last_delta = false
-            if s.history.len() > 3 {
-                s.history = [s.history[0].clone(), s.history[s.history.len() - 2].clone(), s.history[s.history.len() - 1].clone()]
+            // Tronque à [premier, assistant(résumé), 2 derniers], sans
+            // dupliquer le premier si history a moins de 3 messages, et
+            // sans rien fabriquer si elle est vide (indexation gardée par len).
+            if s.history.len() == 1 {
+                s.history = [s.history[0].clone(), a1code.chat.ApiMessage { role: "assistant", content: summary.clone() }]
+            } else if s.history.len() == 2 {
+                s.history = [s.history[0].clone(), a1code.chat.ApiMessage { role: "assistant", content: summary.clone() }, s.history[1].clone()]
+            } else if s.history.len() > 2 {
+                let n = s.history.len()
+                s.history = [s.history[0].clone(), a1code.chat.ApiMessage { role: "assistant", content: summary.clone() }, s.history[n - 2].clone(), s.history[n - 1].clone()]
             }
             s.transcript.push("compacté jusqu'à ${covered_up_to}: ${summary}")
         }
@@ -208,7 +232,7 @@ test "un delta après un événement non-delta ouvre une nouvelle ligne" {
     assert s.last_delta == true
 }
 
-test "history projetée : deltas coalescés, pas de tool, compaction = premier + 2 derniers" {
+test "history projetée : deltas coalescés, tool présent, compaction = premier + résumé + 2 derniers" {
     let records: Vec<Record> = [
         Record { seq: 1, event: .UserPrompt { text: "q1" } },
         Record { seq: 2, event: .AssistantDelta { text: "ré" } },
@@ -220,9 +244,11 @@ test "history projetée : deltas coalescés, pas de tool, compaction = premier +
         Record { seq: 8, event: .UserPrompt { text: "q3" } },
     ]
     let s = project(move records)
-    assert s.history.len() == 5
+    assert s.history.len() == 6
     assert s.history[1].role == "assistant"
     assert s.history[1].content == "réponse 1"
+    assert s.history[2].role == "tool"
+    assert s.history[2].content == "contenu"
     let with_compaction: Vec<Record> = [
         Record { seq: 1, event: .UserPrompt { text: "q1" } },
         Record { seq: 2, event: .AssistantText { text: "a1" } },
@@ -232,10 +258,63 @@ test "history projetée : deltas coalescés, pas de tool, compaction = premier +
         Record { seq: 6, event: .ContextCompacted { summary: "résumé", covered_up_to: 5 } },
     ]
     let truncated = project(move with_compaction)
-    assert truncated.history.len() == 3
+    assert truncated.history.len() == 4
     assert truncated.history[0].content == "q1"
-    assert truncated.history[1].content == "a2"
-    assert truncated.history[2].content == "q3"
+    assert truncated.history[1].role == "assistant"
+    assert truncated.history[1].content == "résumé"
+    assert truncated.history[2].content == "a2"
+    assert truncated.history[3].content == "q3"
+}
+
+test "history : UserPrompt + ToolRequested + ToolCompleted + AssistantText = user, tool, assistant" {
+    let records: Vec<Record> = [
+        Record { seq: 1, event: .UserPrompt { text: "lis le fichier" } },
+        Record { seq: 2, event: .ToolRequested { call_id: "c1", tool: "read_file", args_json: "{}" } },
+        Record { seq: 3, event: .ToolCompleted { call_id: "c1", ok: true, summary: "contenu du fichier" } },
+        Record { seq: 4, event: .AssistantText { text: "je l'ai lu" } },
+    ]
+    let until_tool = project_until(records, 3)
+    assert until_tool.last_delta == false
+    assert until_tool.history.len() == 2
+    assert until_tool.history[1].role == "tool"
+    let s = project(move records)
+    assert s.history.len() == 3
+    assert s.history[0].role == "user"
+    assert s.history[0].content == "lis le fichier"
+    assert s.history[1].role == "tool"
+    assert s.history[1].content == "contenu du fichier"
+    assert s.history[2].role == "assistant"
+    assert s.history[2].content == "je l'ai lu"
+}
+
+test "compaction : cas limites history vide, 1 et 2 messages, sans trap ni doublon" {
+    let empty: Vec<Record> = [
+        Record { seq: 1, event: .ContextCompacted { summary: "résumé vide", covered_up_to: 0 } },
+    ]
+    let s_empty = project(move empty)
+    assert s_empty.history.len() == 0
+    assert s_empty.compactions == 1
+    assert s_empty.transcript[0] == "compacté jusqu'à 0: résumé vide"
+    let one: Vec<Record> = [
+        Record { seq: 1, event: .UserPrompt { text: "unique" } },
+        Record { seq: 2, event: .ContextCompacted { summary: "résumé un", covered_up_to: 1 } },
+    ]
+    let s_one = project(move one)
+    assert s_one.history.len() == 2
+    assert s_one.history[0].content == "unique"
+    assert s_one.history[1].role == "assistant"
+    assert s_one.history[1].content == "résumé un"
+    let two: Vec<Record> = [
+        Record { seq: 1, event: .UserPrompt { text: "premier" } },
+        Record { seq: 2, event: .AssistantText { text: "second" } },
+        Record { seq: 3, event: .ContextCompacted { summary: "résumé deux", covered_up_to: 2 } },
+    ]
+    let s_two = project(move two)
+    assert s_two.history.len() == 3
+    assert s_two.history[0].content == "premier"
+    assert s_two.history[1].role == "assistant"
+    assert s_two.history[1].content == "résumé deux"
+    assert s_two.history[2].content == "second"
 }
 
 test "un Record survit à l'aller-retour JSON du journal" {
