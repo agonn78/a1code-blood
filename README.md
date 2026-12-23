@@ -1,6 +1,7 @@
 <div align="center">
 
-<img src="assets/logo.png" alt="a1code" width="460">
+<!-- Logo épinglé au commit qui l'a introduit (URL absolue : contourne le cache d'images de GitHub). À mettre à jour à chaque nouveau logo. -->
+<img src="https://raw.githubusercontent.com/agonn78/a1code-blood/5fecfa886b76eb1ddb56ec80e96b84d7b0bbb234/assets/logo.png" alt="a1code" width="460">
 
 # a1code
 
