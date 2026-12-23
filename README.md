@@ -1,20 +1,20 @@
 <div align="center">
 
-# ewancode-blood
+# a1code
 
 **Un harness d'agent de code en [Blood](https://github.com/anomalyco/blood), conçu from scratch.**
 
 Boucle agent en streaming, outils fichiers/shell sous permissions, journal de session événementiel —
 un seul binaire, zéro dépendance runtime autre que le compilateur Blood.
 
-[![CI](https://github.com/agonn78/ewancode-blood/actions/workflows/ci.yml/badge.svg)](https://github.com/agonn78/ewancode-blood/actions/workflows/ci.yml)
+[![CI](https://github.com/agonn78/a1code-blood/actions/workflows/ci.yml/badge.svg)](https://github.com/agonn78/a1code-blood/actions/workflows/ci.yml)
 ![Blood](https://img.shields.io/badge/Blood-0.0.19-8b0000)
 ![License](https://img.shields.io/badge/License-Apache--2.0-blue)
 
 </div>
 
 > ⚠️ Blood est en pré-alpha (0.x, sans compatibilité descendante avant 1.0) et son TLS
-> (`pkg/http`) est **non audité**. `ewancode` est un outil de développement personnel :
+> (`pkg/http`) est **non audité**. `a1code` est un outil de développement personnel :
 > ne l'utilisez pas en production, et ne transmettez une clé API qu'à un endpoint en `https://`.
 
 ## Fonctionnalités
@@ -31,7 +31,7 @@ un seul binaire, zéro dépendance runtime autre que le compilateur Blood.
 - **`bash` sans shell** — les commandes sont exécutées en `argv` (aucune interprétation shell,
   donc pas d'injection), avec capture des sorties tronquée à 32 Ko et timeout configurable.
 - **Journal de session** — chaque événement (prompts, demandes d'outils, approbations,
-  résultats, compactions) est appendu dans `.ewancode/session.jsonl` ; l'état se reconstruit
+  résultats, compactions) est appendu dans `.a1code/session.jsonl` ; l'état se reconstruit
   par projection, la session reprend automatiquement au lancement suivant.
 - **Compaction v1** — au-delà de 24 000 caractères de contexte dans un tour, les anciens
   messages sont tronqués et l'opération est journalisée (le transcript complet est conservé).
@@ -52,21 +52,21 @@ sh install.sh --version 0.0.19
 export PATH="$HOME/.blood/bin:$PATH"
 
 # Projet
-git clone https://github.com/agonn78/ewancode-blood ~/ewancode-blood
-cd ~/ewancode-blood
+git clone https://github.com/agonn78/a1code-blood ~/a1code-blood
+cd ~/a1code-blood
 blood pkg lock
-blood build ewancode.main -o ewancode
+blood build a1code.main -o a1code
 ```
 
 Configurez le fournisseur (tout endpoint compatible `POST /v1/chat/completions` convient) :
 
 ```sh
-export EWANCODE_MODEL="<identifiant-du-modèle>"
-export EWANCODE_API_KEY="<votre-clé>"        # peut rester vide pour un serveur local sans clé
-export EWANCODE_API_BASE="https://…/v1"      # défaut : http://localhost:11434/v1
+export A1CODE_MODEL="<identifiant-du-modèle>"
+export A1CODE_API_KEY="<votre-clé>"        # peut rester vide pour un serveur local sans clé
+export A1CODE_API_BASE="https://…/v1"      # défaut : http://localhost:11434/v1
 
-./ewancode chat "résume ce projet en trois phrases"
-./ewancode run                               # REPL interactive, session reprise automatiquement
+./a1code chat "résume ce projet en trois phrases"
+./a1code run                               # REPL interactive, session reprise automatiquement
 ```
 
 > Travaillez dans le système de fichiers Linux (`~/…`) : le store Blood ne se construit
@@ -76,18 +76,18 @@ export EWANCODE_API_BASE="https://…/v1"      # défaut : http://localhost:1143
 
 | Commande | Effet |
 |---|---|
-| `ewancode run` | REPL interactive (historique + approbations console) ; `/help`, `/exit` dans la REPL |
-| `ewancode chat <prompt…>` | Question unique, réponse affichée (sans outils) |
-| `ewancode read <fichier>` | Affiche un fichier via l'outil `read_file` |
-| `ewancode --help` / `--version` | Aide / version |
+| `a1code run` | REPL interactive (historique + approbations console) ; `/help`, `/exit` dans la REPL |
+| `a1code chat <prompt…>` | Question unique, réponse affichée (sans outils) |
+| `a1code read <fichier>` | Affiche un fichier via l'outil `read_file` |
+| `a1code --help` / `--version` | Aide / version |
 
 Variables d'environnement :
 
 | Variable | Défaut | Rôle |
 |---|---|---|
-| `EWANCODE_MODEL` | — (**obligatoire**) | modèle à utiliser ; aucun défaut lié à un fournisseur |
-| `EWANCODE_API_KEY` | — | clé du fournisseur (jamais écrite sur disque ni journalisée) |
-| `EWANCODE_API_BASE` | `http://localhost:11434/v1` | base de l'API (serveur local par défaut) |
+| `A1CODE_MODEL` | — (**obligatoire**) | modèle à utiliser ; aucun défaut lié à un fournisseur |
+| `A1CODE_API_KEY` | — | clé du fournisseur (jamais écrite sur disque ni journalisée) |
+| `A1CODE_API_BASE` | `http://localhost:11434/v1` | base de l'API (serveur local par défaut) |
 
 Le client HTTP est configuré pour servir d'abord les endpoints locaux de développement :
 les garde-fous « HTTP clair » et « adresses privées » sont relâchés pour la session.
@@ -144,7 +144,7 @@ src/
 blood test                 # 70 tests, aucun réseau requis (services doublés)
 blood check                # types, ownership, effets
 blood lint                 # signalements (exports en réserve, catch volontaires)
-blood build ewancode.main -o ewancode
+blood build a1code.main -o a1code
 ```
 
 La CI (GitHub Actions, Ubuntu + Clang/lld + Blood 0.0.19 épinglé) exécute
