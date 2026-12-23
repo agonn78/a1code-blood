@@ -30,9 +30,8 @@ namespace a1code.model_http
 //
 // `reply` bufferisé reste inchangé : l'agent continue de le consommer tel quel, et
 // `reply_streaming` est un chemin additionnel qui ne casse aucun appelant existant.
-// `list_models` (fonction libre, pas un membre du layer) liste les modèles du
-// fournisseur via [[models_url]] : GET bufferisé, Bearer seulement si une clé
-// est fournie, mêmes mappings d'erreurs (`Unavailable`/`BadResponse`).
+// Le catalogue des modèles est un registre local (`a1code.auth.model_catalog`,
+// rempli au compte-goutte) : plus aucun appel `GET /models` au fournisseur.
 
 /// Extrait tronqué à `max` caractères (frontière UTF-8 respectée).
 priv fn truncate(s: str, max: u64) -> str {
@@ -79,14 +78,11 @@ priv fn require_model(cfg: a1code.config.Config) -> () fails { a1code.model.Mode
     }
 }
 
-/// Un modèle du catalogue du fournisseur, tel que rendu par
-/// `GET {base}/models` ([[list_models]]) : `id` requis, `name` relu à défaut,
-/// `api_kind` = `recommended_api` du catalogue (`""` si absent — seuls les
-/// modèles `chat-completions` passent par cet adaptateur, les autres sont
-/// affichés mais non utilisables), `tools_supported` lu défensivement dans
-/// `capabilities.tools.supported` (absent ou non booléen => `false` : ne pas
-/// prétendre un modèle capable d'outils sans preuve coûte moins cher à l'UI
-/// qu'un faux positif qui ferait échouer un tour).
+/// Un modèle affichable par `/models` : projection du registre local
+/// ([[a1code.auth.ModelSpec]] via [[spec_to_info]]) — `id` requis, `name`
+/// relu à défaut, `api_kind` = protocole déclaré (`""` ou
+/// `chat-completions`, `responses` ; tout autre kind est affiché mais
+/// refusé à la sélection), `tools_supported` déclaré au registre.
 @derive(Eq, Show)
 pub struct ModelInfo {
     id: str
@@ -109,22 +105,6 @@ priv fn trim_trailing_slashes(s: str) -> str {
     }
 }
 
-/// URL de la liste des modèles pour une `api_base` donnée. Cas Zen :
-/// `https://opencode.ai/inference/openai/v1` → `https://opencode.ai/inference/v1/models`
-/// (le suffixe `/inference/openai/v1` est remplacé par `/inference/v1/models`).
-/// Sinon : `api_base` (slash final retiré) + `/models` (convention
-/// OpenAI-compatible : `{base}/models`). Pur et sans effet de bord.
-pub fn models_url(api_base: str) -> str {
-    let suffix: str = "/inference/openai/v1"
-    let base: str = trim_trailing_slashes(api_base)
-    if base.ends_with(suffix) {
-        let prefix: str = if base.len() == suffix.len() { "" } else { base[0..base.len() - suffix.len()].clone() }
-        "${prefix}/inference/v1/models"
-    } else {
-        "${base}/models"
-    }
-}
-
 /// Champ textuel optionnel d'un objet JSON : `None` si absent ou non textuel.
 priv fn opt_str(v: std.json.Value, key: str) -> Option<str> {
     match v.get_view(key) {
@@ -134,84 +114,6 @@ priv fn opt_str(v: std.json.Value, key: str) -> Option<str> {
         },
         .None => .None,
     }
-}
-
-/// `capabilities.tools.supported` lu défensivement : `false` dès qu'un
-/// maillon manque ou n'est pas un booléen (voir [[ModelInfo]]).
-priv fn tools_supported_of(v: std.json.Value) -> bool {
-    let .Some(caps) = v.get_view("capabilities") else { return false }
-    let .Some(tools) = caps.get_view("tools") else { return false }
-    let .Some(supported) = tools.get_view("supported") else { return false }
-    supported.as_bool() ?? false
-}
-
-/// Convertit le corps JSON d'une liste de modèles en `Vec<ModelInfo>` :
-/// entrée sans `id` textuel non vide ignorée, `name` absent/non textuel/vide
-/// relu sur l'`id`, `recommended_api` absent/non textuel => `""`. Sans
-/// tableau `data` exploitable (JSON invalide, champ absent ou non tableau)
-/// => `BadResponse`.
-priv fn models_from_text(text: str) -> Vec<ModelInfo> fails { a1code.model.ModelError } {
-    let root: std.json.Value = try { std.json.Value.parse(text)? } catch {
-        std.json.Bad { .. } => fail a1code.model.ModelError.BadResponse { detail: "corps de la liste des modèles JSON invalide" },
-    }
-    let .Some(data) = root.get_view("data") else {
-        fail a1code.model.ModelError.BadResponse { detail: "champ data absent de la liste des modèles" }
-    }
-    if !data.is_array() {
-        fail a1code.model.ModelError.BadResponse { detail: "champ data présent mais non tableau dans la liste des modèles" }
-    }
-    let out: Vec<ModelInfo> = []
-    for i in 0..data.len() {
-        let .Some(entry) = data.at_view(i) else {
-            continue
-        }
-        let id: str = match opt_str(entry.clone(), "id") {
-            .Some(v) => v,
-            .None => continue,
-        }
-        if id.is_empty() {
-            continue
-        }
-        let name: str = match opt_str(entry.clone(), "name") {
-            .Some(v) => if v.is_empty() { id.clone() } else { v },
-            .None => id.clone(),
-        }
-        let api_kind: str = opt_str(entry.clone(), "recommended_api") ?? ""
-        out.push(ModelInfo { id, name, api_kind, tools_supported: tools_supported_of(entry.clone()) })
-    }
-    out
-}
-
-/// Liste les modèles du fournisseur de `cfg` : `GET` [[models_url]] de
-/// `cfg.api_base`, avec l'en-tête Bearer seulement si `api_key` est non vide
-/// (le catalogue Zen répond sans authentification ; un jeton vide ne doit
-/// jamais être présenté — `with_bearer` échouerait en `InvalidHeader`).
-/// Aucun modèle n'est exigé dans `cfg` : la liste précède le choix du modèle.
-/// Statut non-2xx ou échec de transport => `Unavailable` (extrait borné,
-/// jamais la clé, même discipline que `reply`) ; corps inexploitable =>
-/// `BadResponse`.
-pub fn list_models(cfg: a1code.config.Config, api_key: str) -> Vec<ModelInfo> needs { http.Client } fails { a1code.model.ModelError } {
-    let url: str = models_url(cfg.api_base)
-    let req: http.ClientRequest = try {
-        let ua: str = "a1code/${a1code.VERSION}"
-        if api_key.is_empty() {
-            http.ClientRequest.get(url).with_header("User-Agent", ua)?.with_header("Accept", "*/*")?
-        } else {
-            http.ClientRequest.get(url).with_bearer(api_key)?.with_header("User-Agent", ua)?.with_header("Accept", "*/*")?
-        }
-    } catch {
-        e => fail a1code.model.ModelError.Unavailable { detail: invalid_header_detail(e) },
-    }
-    let resp: http.ClientResponse = try { http.Client.execute(req)? } catch {
-        e => fail a1code.model.ModelError.Unavailable { detail: client_error_detail(e) },
-    }
-    let ok_resp: http.ClientResponse = try { resp.filter_status_ok()? } catch {
-        e => fail a1code.model.ModelError.Unavailable { detail: client_error_detail(e) },
-    }
-    let text: str = try { ok_resp.text()? } catch {
-        http.ClientError.Request { .. } | http.ClientError.Response { .. } => fail a1code.model.ModelError.BadResponse { detail: "corps de la liste des modèles 2xx non décodable en UTF-8" },
-    }
-    models_from_text(text)?
 }
 
 /// POST Chat Completions prêt à partir : en-tête Bearer seulement si
@@ -246,6 +148,15 @@ priv fn tool_def(spec: a1code.tools.ToolSpec) -> str {
     def
 }
 
+/// Plafond `max_tokens`/`max_output_tokens` du modèle `model` depuis le
+/// registre local, 0 si inconnu (aucun plafond forcé dans la requête).
+priv fn spec_max_output(model: str) -> u64 {
+    match a1code.auth.spec_for(model) {
+        .Some(spec) => spec.max_output_tokens,
+        .None => 0u64,
+    }
+}
+
 /// Corps JSON de la requête : {model, stream:<flag>, messages, tools:[...]}.
 /// Chaque partie dynamique est encodée par `std.json.encode` (échappement correct) ;
 /// les schémas `parameters_json` des specs sont du JSON de confiance du harness.
@@ -253,6 +164,10 @@ priv fn request_body(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiMes
     let stream_flag: str = if stream { "true" } else { "false" }
     let body: str = "{\"model\":"
     body.push(std.json.encode(cfg.model))
+    let max_out_chat: u64 = spec_max_output(cfg.model.clone())
+    if max_out_chat > 0u64 {
+        body.push(",\"max_tokens\":${max_out_chat}")
+    }
     body.push(",\"stream\":${stream_flag},\"messages\":")
     body.push(std.json.encode(messages))
     body.push(",\"tools\":[")
@@ -336,6 +251,10 @@ priv fn responses_request_body(cfg: a1code.config.Config, messages: Vec<a1code.c
     let stream_flag: str = if stream { "true" } else { "false" }
     let body: str = "{\"model\":"
     body.push(std.json.encode(cfg.model))
+    let max_out_resp: u64 = spec_max_output(cfg.model.clone())
+    if max_out_resp > 0u64 {
+        body.push(",\"max_output_tokens\":${max_out_resp}")
+    }
     if !system_parts.is_empty() {
         body.push(",\"instructions\":")
         body.push(std.json.encode(std.text.join(system_parts, "\n\n")))
@@ -2399,92 +2318,6 @@ test "HttpModel sans modèle : open, reply et reply_streaming échouent Unavaila
     }
 }
 
-test "models_url : Zen dérive /inference/v1/models, générique ajoute /models, slash final toléré" {
-    assert a1code.model_http.models_url("https://opencode.ai/inference/openai/v1") == "https://opencode.ai/inference/v1/models"
-    assert a1code.model_http.models_url("https://opencode.ai/inference/openai/v1/") == "https://opencode.ai/inference/v1/models"
-    assert a1code.model_http.models_url("http://localhost:11434/v1") == "http://localhost:11434/v1/models"
-    assert a1code.model_http.models_url("http://localhost:11434/v1/") == "http://localhost:11434/v1/models"
-    assert a1code.model_http.models_url("http://localhost:11434/v1//") == "http://localhost:11434/v1/models"
-}
-
-test "list_models Zen : parsing multi-entrées, entrée sans id ignorée, tools absent vaut false" {
-    provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on_get(
-            "/inference/v1/models",
-            200,
-            "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\",\"name\":\"GLM 5\",\"type\":\"chat\",\"recommended_api\":\"chat-completions\",\"capabilities\":{\"tools\":{\"supported\":true}}},{\"id\":\"modele-x\",\"type\":\"chat\",\"recommended_api\":\"realtime\"},{\"name\":\"sans-id\",\"recommended_api\":\"chat-completions\"},{\"id\":\"m2\",\"name\":\"M2\",\"recommended_api\":\"responses\",\"capabilities\":{\"tools\":{\"supported\":false}}},{\"id\":\"m3\",\"recommended_api\":\"chat-completions\",\"capabilities\":{\"tools\":{\"supported\":\"oui\"}}}]}",
-        )
-        let cfg = a1code.config.Config { model: "", api_base: "https://opencode.ai/inference/openai/v1" }
-        let models = a1code.model_http.list_models(cfg, "test-key")?
-        assert models == [
-            a1code.model_http.ModelInfo { id: "glm-5", name: "GLM 5", api_kind: "chat-completions", tools_supported: true },
-            a1code.model_http.ModelInfo { id: "modele-x", name: "modele-x", api_kind: "realtime", tools_supported: false },
-            a1code.model_http.ModelInfo { id: "m2", name: "M2", api_kind: "responses", tools_supported: false },
-            a1code.model_http.ModelInfo { id: "m3", name: "m3", api_kind: "chat-completions", tools_supported: false },
-        ]
-    }
-}
-
-test "list_models générique : la route dérivée est {api_base}/models" {
-    provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on_get("/v1/models", 200, "{\"data\":[{\"id\":\"qwen3:8b\"}]}")
-        let cfg = a1code.config.Config { model: "qwen3:8b", api_base: "http://localhost:11434/v1/" }
-        let models = a1code.model_http.list_models(cfg, "")?
-        assert models == [a1code.model_http.ModelInfo { id: "qwen3:8b", name: "qwen3:8b", api_kind: "", tools_supported: false }]
-    }
-}
-
-test "list_models sans modèle ni clé : aucun Bearer présenté, la liste répond quand même" {
-    provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on_get("/inference/v1/models", 200, "{\"data\":[{\"id\":\"glm-5\",\"recommended_api\":\"chat-completions\",\"capabilities\":{\"tools\":{\"supported\":true}}}]}")
-        let cfg = a1code.config.Config { model: "", api_base: "https://opencode.ai/inference/openai/v1" }
-        let models = a1code.model_http.list_models(cfg, "")?
-        assert models == [a1code.model_http.ModelInfo { id: "glm-5", name: "glm-5", api_kind: "chat-completions", tools_supported: true }]
-    }
-}
-
-test "list_models échoue Unavailable sur un statut 500, sans fuiter la clé API" {
-    provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on_get("/inference/v1/models", 500, "{\"error\":\"boom\"}")
-        let cfg = a1code.config.Config { model: "", api_base: "https://opencode.ai/inference/openai/v1" }
-        let res: Result<Vec<a1code.model_http.ModelInfo>, a1code.model.ModelError> = try { .Ok(a1code.model_http.list_models(cfg, "test-key-secret")?) } catch { e => .Err(e) }
-        match res {
-            .Err(a1code.model.ModelError.Unavailable { detail }) => {
-                assert detail.contains("500")
-                assert !detail.contains("test-key-secret")
-            }
-            .Err(a1code.model.ModelError.BadResponse { detail }) => assert false,
-            .Ok(_) => assert false,
-        }
-    }
-}
-
-test "list_models échoue BadResponse sans tableau data exploitable" {
-    provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on_get("/inference/v1/models", 200, "{}")
-        let cfg = a1code.config.Config { model: "", api_base: "https://opencode.ai/inference/openai/v1" }
-        let res: Result<Vec<a1code.model_http.ModelInfo>, a1code.model.ModelError> = try { .Ok(a1code.model_http.list_models(cfg, "test-key")?) } catch { e => .Err(e) }
-        match res {
-            .Err(a1code.model.ModelError.BadResponse { detail }) => assert detail.contains("data"),
-            .Err(a1code.model.ModelError.Unavailable { detail }) => assert false,
-            .Ok(_) => assert false,
-        }
-    }
-}
-
-test "list_models Ollama : fixture réduite (id seuls) sur le preset local, sans clé" {
-    provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on_get("/v1/models", 200, "{\"object\":\"list\",\"data\":[{\"id\":\"qwen2.5-coder:7b\",\"object\":\"model\"},{\"id\":\"llama3.1:8b\"}]}")
-        let cfg = a1code.config.Config { model: "", api_base: "http://localhost:11434/v1" }
-        let models = a1code.model_http.list_models(cfg, "")?
-        assert models == [
-            a1code.model_http.ModelInfo { id: "qwen2.5-coder:7b", name: "qwen2.5-coder:7b", api_kind: "", tools_supported: false },
-            a1code.model_http.ModelInfo { id: "llama3.1:8b", name: "llama3.1:8b", api_kind: "", tools_supported: false },
-        ]
-        assert a1code.model_http.models_url("http://localhost:11434/v1") == "http://localhost:11434/v1/models"
-    }
-}
-
 test "HttpModel sans clé sur endpoint local : reply part sans en-tête Authorization" {
     provide { http.Client.Stub(.empty()), a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "qwen2.5-coder:7b", api_base: "http://localhost:11434/v1" }, "") } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"bonjour\"}}]}")
@@ -2694,6 +2527,18 @@ test "HttpModel pull : annulation pendant le backoff d'ouverture 429 — échec 
         }
         assert http.ClientStubCtrl.request_count() == 1u64
     }
+}
+
+test "max_tokens pilotés par le registre : GPT-6-Luna plafonné en chat et en responses" {
+    let cfg = a1code.config.Config { model: "GPT-6-Luna", api_base: "https://opencode.ai/inference/openai/v1" }
+    let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
+    let chat_body = request_body(cfg, messages.clone(), false)
+    assert chat_body.contains("\"max_tokens\":128000")
+    let resp_body = responses_request_body(cfg, messages, false)
+    assert resp_body.contains("\"max_output_tokens\":128000")
+    let cfg_unknown = a1code.config.Config { model: "modele-inconnu", api_base: "http://localhost:11434/v1" }
+    let plain_body = request_body(cfg_unknown, [a1code.chat.ApiMessage { role: "user", content: "salut" }], false)
+    assert !plain_body.contains("max_tokens")
 }
 
 test "HttpModel avec une clé non vide invalide : Unavailable sans fuiter la clé, comme avant" {

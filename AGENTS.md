@@ -105,7 +105,10 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, Stub 
 - **Protocole modèle** : deux adaptateurs derrière les mêmes ports — Chat
   Completions (Zen, Ollama, llama-server, tout endpoint compatible) et Responses
   (`api_kind == "responses"`, choisi par `/models` et persisté dans
-  `config.toml`). Les autres `api_kind` du catalogue sont listés mais refusés
+  `config.toml`). Le catalogue `/models` est un **registre local**
+  (`auth.model_catalog`, specs ajoutées une par une : fenêtre de contexte +
+  plafond de sortie, qui pilotent compaction/jauge/`max_tokens`) — aucun
+  appel `GET /models` au fournisseur. Les autres `api_kind` sont refusés
   à la sélection. Les 429/503 sont retentés avec backoff + `Retry-After` via
   `http.Client.Retry` au root `provide` de `main` (POST inclus). L'extracteur de tool-calls textuels
   (fence JSON, `<tool_call>`, `<tools>`, `<function/>`, JSON nu intégral) est un repli
