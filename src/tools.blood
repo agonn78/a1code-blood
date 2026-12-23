@@ -80,6 +80,140 @@ pub fn edit_file(path: str, old: str, new: str) -> u64 needs { std.sys.Fs } fail
 }
 
 
+/// Répertoire des checkpoints fichiers (avant-images des écritures/éditions).
+pub const CHECKPOINT_DIR: str = ".a1code/checkpoints"
+
+/// Sauvegarde l'avant-image d'un fichier avant écriture/édition, best-effort :
+/// rend le chemin du checkpoint, ou `None` si la sauvegarde échoue (jamais
+/// d'échec propagé : un checkpoint raté ne bloque pas l'édition).
+/// `before` distingue les trois états d'avant-image pour l'appelant :
+/// `.Some(contenu)` = le fichier existait (contenu lu, éventuellement vide),
+/// `.None` = le fichier n'existait pas (création à venir).
+/// Format minimal, robuste aux '/' dans les chemins cibles :
+/// - fichier existant : `<call_id>.bak` dont la première ligne est le chemin
+///   cible, suivie d'un `\n`, puis le contenu avant-image brut (vide compris) ;
+///   la restauration réécrit ce contenu dans la cible de la première ligne.
+/// - création : `<call_id>.created`, dont le contenu est exactement le chemin
+///   cible ; la restauration supprime la cible (elle n'existait pas avant).
+/// `call_id` vide ou contenant '/' ou '\\' est refusé (`None`) : il nomme le
+/// fichier du checkpoint. Limite v1 : un chemin cible contenant un saut de
+/// ligne casserait l'en-tête de la première ligne.
+pub fn save_checkpoint(path: str, before: Option<str>, call_id: str) -> Option<str> needs { std.sys.Fs } {
+    if call_id.is_empty() || call_id.contains("/") || call_id.contains("\\") {
+        return .None
+    }
+    let checkpoint: str = if before.is_some() {
+        "${CHECKPOINT_DIR}/${call_id}.bak"
+    } else {
+        "${CHECKPOINT_DIR}/${call_id}.created"
+    }
+    let payload: str = match before.clone() {
+        .Some(content) => "${path}\n${content}",
+        .None => path.clone(),
+    }
+    let outcome: Option<str> = try {
+        std.sys.Fs.make_dir_all(CHECKPOINT_DIR)?
+        std.sys.write_text(checkpoint, payload)?
+        .Some(checkpoint)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    outcome
+}
+
+/// Chemins triés des checkpoints présents dans `CHECKPOINT_DIR` (entrées
+/// `.bak` et `.created` uniquement) ; dossier absent ou illisible => liste vide.
+pub fn list_checkpoints() -> Vec<str> needs { std.sys.Fs } {
+    let outcome: Option<Vec<str>> = try {
+        let entries = std.sys.Fs.list(CHECKPOINT_DIR)?
+        let out: Vec<str> = []
+        for i in 0..entries.len() {
+            let name: str = entries[i].name.clone()
+            if name.ends_with(".bak") || name.ends_with(".created") {
+                out.push("${CHECKPOINT_DIR}/${name}")
+            }
+        }
+        out.sort()
+        .Some(out)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match move outcome {
+        .Some(v) => v,
+        .None => [],
+    }
+}
+
+/// Restaure un checkpoint sauvegardé par [[save_checkpoint]] ; rend `false`
+/// sans rien écrire si le checkpoint est illisible, mal formé ou si l'écriture/
+/// suppression échoue. Le checkpoint lui-même est conservé (restauration
+/// rejouable). `target` explicite prime quand il est non vide ; sinon la cible
+/// est relue depuis le checkpoint (première ligne du `.bak`, contenu du
+/// `.created`). Un `.bak` réécrit l'avant-image dans la cible (son dossier
+/// parent doit exister) ; un `.created` supprime la cible (déjà absente =
+/// succès, l'état visé est atteint).
+pub fn restore_checkpoint(checkpoint: str, target: str) -> bool needs { std.sys.Fs } {
+    if checkpoint.ends_with(".created") {
+        let wanted: str = if !target.is_empty() {
+            target.clone()
+        } else {
+            let outcome: Option<str> = try {
+                .Some(std.sys.Fs.read_text(checkpoint)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+                std.Malformed { .. } => .None,
+            }
+            match move outcome {
+                .Some(content) => content.trim().clone(),
+                .None => "",
+            }
+        }
+        if wanted.is_empty() {
+            return false
+        }
+        let removed: bool = try {
+            if std.sys.Fs.exists(wanted)? {
+                std.sys.Fs.remove(wanted)?
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        return removed
+    }
+    if !checkpoint.ends_with(".bak") {
+        return false
+    }
+    let parsed: Option<(str, str)> = try {
+        let text = std.sys.Fs.read_text(checkpoint)?
+        let idx = text.find("\n")?
+        .Some((text[0..idx].clone(), text[idx + 1u64..text.len()].clone()))
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.NotFound { .. } => .None,
+    }
+    let .Some(pair) = parsed else {
+        return false
+    }
+    let (header_target, content) = pair
+    let dest: str = if !target.is_empty() {
+        target.clone()
+    } else {
+        header_target.clone()
+    }
+    if dest.is_empty() {
+        return false
+    }
+    let written: bool = try {
+        std.sys.write_text(dest, content)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    written
+}
+
 /// Borne du diff unifié v1 : au plus 60 lignes affichées au total
 /// (2 en-têtes + corps + résumé de troncature éventuel).
 pub const DIFF_MAX_LINES: u64 = 60
@@ -642,4 +776,63 @@ test "unified_diff fichier énorme : borné à 60 lignes au total avec résumé"
     assert shown[0] == "--- gros.txt"
     assert shown[1] == "+++ gros.txt"
     assert shown[59].contains("diff tronqué : 200 lignes supprimées, 200 ajoutées")
+}
+
+test "checkpoint : save puis restore round-trip, contenu relu identique (cible relue de l'en-tête puis explicite)" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt", "avant\nlignes\n")?
+        assert save_checkpoint("a.txt", .Some("avant\nlignes\n"), "c1") == .Some(".a1code/checkpoints/c1.bak")
+        std.sys.write_text("a.txt", "après")?
+        assert restore_checkpoint(".a1code/checkpoints/c1.bak", "")
+        assert std.sys.Fs.read_text("a.txt")? == "avant\nlignes\n"
+        std.sys.write_text("a.txt", "autre chose")?
+        assert restore_checkpoint(".a1code/checkpoints/c1.bak", "copie.txt")
+        assert std.sys.Fs.read_text("copie.txt")? == "avant\nlignes\n"
+        assert std.sys.Fs.read_text("a.txt")? == "autre chose"
+    }
+}
+
+test "checkpoint : création restaurée via .created supprime le fichier créé" {
+    provide { std.sys.MemFs } {
+        assert save_checkpoint("neuf.txt", .None, "c2") == .Some(".a1code/checkpoints/c2.created")
+        std.sys.write_text("neuf.txt", "contenu créé")?
+        assert restore_checkpoint(".a1code/checkpoints/c2.created", "")
+        assert !std.sys.Fs.exists("neuf.txt")?
+    }
+}
+
+test "checkpoint : fichier vide existant restauré en fichier vide, pas supprimé" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("vide.txt", "")?
+        assert save_checkpoint("vide.txt", .Some(""), "c3") == .Some(".a1code/checkpoints/c3.bak")
+        std.sys.write_text("vide.txt", "rempli")?
+        assert restore_checkpoint(".a1code/checkpoints/c3.bak", "")
+        assert std.sys.Fs.exists("vide.txt")?
+        assert std.sys.Fs.read_text("vide.txt")? == ""
+    }
+}
+
+test "list_checkpoints : .bak et .created triés, dossier absent => vide, autres fichiers ignorés" {
+    provide { std.sys.MemFs } {
+        assert list_checkpoints().is_empty()
+        assert save_checkpoint("z.txt", .None, "b2") == .Some(".a1code/checkpoints/b2.created")
+        assert save_checkpoint("a.txt", .Some("x"), "a1") == .Some(".a1code/checkpoints/a1.bak")
+        assert save_checkpoint("m.txt", .Some("y"), "m3") == .Some(".a1code/checkpoints/m3.bak")
+        std.sys.write_text(".a1code/checkpoints/readme.txt", "pas un checkpoint")?
+        assert list_checkpoints() == [
+            ".a1code/checkpoints/a1.bak",
+            ".a1code/checkpoints/b2.created",
+            ".a1code/checkpoints/m3.bak",
+        ]
+    }
+}
+
+test "save_checkpoint : call_id invalide refusé sans échec, restore d'un checkpoint absent/extérieur rend false" {
+    provide { std.sys.MemFs } {
+        assert save_checkpoint("a.txt", .Some("x"), "a/b").is_none()
+        assert save_checkpoint("a.txt", .Some("x"), "").is_none()
+        assert save_checkpoint("a.txt", .None, "a\\b").is_none()
+        assert !restore_checkpoint(".a1code/checkpoints/absent.bak", "")
+        assert !restore_checkpoint("quelconque.txt", "")
+    }
 }

@@ -32,7 +32,18 @@ pub struct TurnRequest {
 /// État de l'écran TUI : la session projetée, la saisie courante, l'occupation,
 /// l'approbation en attente (répondue touche y/n ou par les boutons), le texte
 /// live du tour en cours (`live`, deltas accumulés, effacé à la fin du tour),
-/// le recul de défilement (`scroll_back`, en lignes depuis la fin) et la
+/// le prompt tapé pendant un tour et mis en file d'attente (`queued`, vide =
+/// rien en attente ; une seule place : un second Entrée pendant le tour
+/// remplace la file, puis elle est soumise automatiquement à la fin du tour
+/// par [[on_msg]] via le chemin complet de [[submit]]),
+/// les sorties d'outils dépliées (`expanded`, call_ids des entrées
+/// `résultat …` longues affichées en entier — mémoire de session UI
+/// uniquement, jamais journalisés ; repliées, elles tiennent en une
+/// ligne cliquable) et la carte de clic transcript mémorisée au rendu
+/// (`click_top`/`click_ids` : rangée écran de la première rangée visible
+/// et call_id — ou "" — par rangée visible, écrits par [[draw_app]] à
+/// chaque dessin, lus par le clic dans `handle_key`),
+/// le recul de défilement (`scroll_back`, en rangées physiques depuis la fin) et la
 /// configuration courante du modèle (`model`/`api_base`/`api_key`, initialisée
 /// depuis la config de lancement — possiblement vide — puis mise à jour par
 /// les slash-commands `/model`, `/key`, `/base` saisies dans l'écran).
@@ -52,6 +63,12 @@ pub struct App {
     notice: str
     pending_echo: str
     live: str
+    queued: str
+    expanded: Vec<str>
+    click_top: u64
+    click_ids: Vec<str>
+    thought_this_turn: bool
+    jump_chip: bool
     model: str
     api_base: str
     api_key: str
@@ -83,6 +100,12 @@ pub fn new_app(move session: a1code.events.State, model: str, api_base: str, api
         notice: "",
         pending_echo: "",
         live: "",
+        queued: "",
+        expanded: [],
+        click_top: 0u64,
+        click_ids: [],
+        thought_this_turn: false,
+        jump_chip: false,
         model: model.clone(),
         api_base: api_base.clone(),
         api_key: api_key.clone(),
@@ -177,52 +200,486 @@ pub fn approval_diff_lines(diff_preview: str, max_lines: u64) -> Vec<str> {
     kept
 }
 
+/// Une ligne logique du panneau Conversation : son texte (une ligne
+/// physique de transcript, ou la ligne unique d'une entrée repliée) et
+/// le `call_id` de l'entrée `résultat …` repliable dont elle vient
+/// ("" si aucune) — propagé à toutes les rangées wrappées de la ligne
+/// pour le clic de dépliage/repliage ([[draw_app]] mémorise la carte
+/// rangée → call_id, `handle_key` bascule `expanded`).
+priv struct LogicalLine {
+    text: str
+    call_id: str
+    own_fold: bool
+}
+
 /// Lignes affichées : le transcript projeté, plus la ligne du prompt en cours
 /// (`pending_echo`, vide hors tour) pour un retour immédiat à l'envoi.
 /// Les en-têtes des blocs d'édition (`✎ <tool> — <path>`, relus du
 /// transcript par `a1code.agent.transcript_edit_headers` puis corrélés par
 /// parse du préfixe `résultat <id> ok=true: …`) sont injectés AVANT les
-/// lignes physiques de leur entrée, donc comptés par [[visible_window]]
-/// comme n'importe quelle ligne du panneau Conversation.
-pub fn display_lines(session: a1code.events.State, pending_echo: str) -> Vec<str> {
+/// lignes physiques de leur entrée, donc comptés comme n'importe quelle
+/// ligne du panneau Conversation.
+/// Filtres d'affichage (le journal et `State` restent intacts) :
+/// - les entrées « tour terminé … » (texte trimé commençant par
+///   « tour terminé », projection de `TurnFinished`) ne s'affichent
+///   jamais et ne comptent pas dans la hauteur ;
+/// - les sorties d'outils longues repliables (voir [[display_logical]])
+///   tiennent en une ligne quand leur call_id n'est pas dans `expanded`.
+/// Successeur de l'ancien `display_lines` (sans dépliage) : `expanded`
+/// est la liste des clés dépliées (`App.expanded`, mémoire UI
+/// uniquement — clés par call_id et clés `tool-group:<premier_id>`),
+/// `[]` = tout replié. Appelé par `draw_app` pour les textes du
+/// panneau et par les tests.
+pub fn display_lines_expanded(session: a1code.events.State, pending_echo: str, expanded: Vec<str>) -> Vec<str> {
+    logical_texts(display_logical(session, pending_echo, expanded, ""))
+}
+
+/// Textes des lignes logiques, dans l'ordre.
+priv fn logical_texts(lines: Vec<LogicalLine>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..lines.len() {
+        out.push(lines[i].text.clone())
+    }
+    out
+}
+
+/// Cœur de [[display_lines_expanded]] : produit les lignes logiques du
+/// transcript. Une entrée `résultat <id> ok=true: …` de plus de
+/// [[a1code.tui_style.FOLD_MAX_LINES]] lignes physiques qui n'est pas une
+/// écriture/édition (`a1code.tui_style.folded_first_line`, corrélation
+/// par `a1code.agent.result_call_id`) donne, si son id n'est pas dans
+/// `expanded`, une seule ligne repliée (première ligne tronquée +
+/// « … (+N lignes — cliquer pour déplier) ») ; dépliée, toutes ses
+/// lignes physiques comme avant. Toutes les lignes d'une telle entrée
+/// portent son call_id (clic pour basculer, voir [[toggle_expanded]]).
+/// Les entrées « tour terminé … » sont filtrées ici (affichage seul :
+/// l'événement reste journalisé et compté dans `State.turns`), avant
+/// tout comptage de hauteur — et ferment le groupe d'outils en cours.
+/// Groupes d'outils (inspiré du grouping Vibe, réimplémenté) : une suite
+/// consécutive d'appels (requête `tool …`, `approbation …` et
+/// `résultat …` intermédiaires, en-têtes d'édition inclus) d'au moins
+/// 2 appels forme UN bloc repliable de clé `tool-group:<premier_id>`
+/// dans le même `expanded` : replié, une seule ligne d'en-tête résumant
+/// les kinds comptés par verbe (« 2 lectures, 1 commande ») plus le
+/// segment reasoning éventuel ; déplié, les entrées comme avant (avec
+/// le repli par sortie longue à l'intérieur). Un appel seul n'est pas
+/// groupé : il garde sa clé par call_id. `trailing_reasoning`
+/// (« thinking »/« thought »/"", état App du tour en cours uniquement —
+/// jamais journalisé) ne s'applique qu'au groupe final encore ouvert.
+/// `pending_echo` et la ligne live (ajoutée par `draw_app`) ne sont pas
+/// concernés par ces filtres.
+priv fn display_logical(session: a1code.events.State, pending_echo: str, expanded: Vec<str>, trailing_reasoning: str) -> Vec<LogicalLine> {
     let headers: Vec<a1code.agent.EditHeader> = a1code.agent.transcript_edit_headers(session.transcript)
-    let lines: Vec<str> = []
+    let lines: Vec<LogicalLine> = []
+    let buf: Vec<LogicalLine> = []
+    let tools: Vec<str> = []
+    let first_id: str = ""
     for i in 0..session.transcript.len() {
         let entry: str = session.transcript[i].clone()
+        if entry.trim().starts_with("tour terminé") {
+            flush_tool_group(mut lines, mut buf, mut tools, first_id, expanded, "")
+            first_id = ""
+            continue
+        }
+        let call = tool_request_call(entry)
+        if call.is_some() {
+            let (tname, tid) = match call {
+                .Some(pair) => pair,
+                .None => ("", ""),
+            }
+            if tools.is_empty() {
+                first_id = tid.clone()
+            }
+            tools.push(tname)
+            push_logical_entry(mut buf, entry, expanded)
+            continue
+        }
+        let is_result: bool = result_call_id_any(entry).is_some()
+        if !tools.is_empty() && (is_result || entry.starts_with("approbation ")) {
+            match a1code.agent.edit_header_for_entry(headers, entry) {
+                .Some(header) => buf.push(LogicalLine { text: header, call_id: "", own_fold: false }),
+                .None => {}
+            }
+            push_logical_entry(mut buf, entry, expanded)
+            continue
+        }
+        flush_tool_group(mut lines, mut buf, mut tools, first_id, expanded, "")
+        first_id = ""
         match a1code.agent.edit_header_for_entry(headers, entry) {
-            .Some(header) => lines.push(header),
+            .Some(header) => lines.push(LogicalLine { text: header, call_id: "", own_fold: false }),
             .None => {}
         }
-        push_physical_lines(mut lines, entry)
+        push_logical_entry(mut lines, entry, expanded)
     }
+    flush_tool_group(mut lines, mut buf, mut tools, first_id, expanded, trailing_reasoning)
     if !pending_echo.is_empty() {
-        push_physical_lines(mut lines, "user: ${pending_echo}")
+        push_physical_logical(mut lines, "user: ${pending_echo}", "")
     }
     lines
 }
 
-/// Étale une ligne de transcript pouvant contenir des `\n` (résumés d'outils
-/// avec diff) en lignes physiques, pour que `visible_window` compte et que
-/// `draw_app` rende exactement les lignes vues ; une ligne vide reste une ligne.
-priv fn push_physical_lines(mut lines: Vec<str>, line: str) {
-    if line.is_empty() {
-        lines.push("")
+/// Étale une entrée de transcript en lignes logiques (voir
+/// [[display_logical]] pour le repli) ; une entrée vide reste une ligne.
+priv fn push_logical_entry(mut lines: Vec<LogicalLine>, entry: str, expanded: Vec<str>) {
+    let call_opt = result_call_id_any(entry)
+    let folded = a1code.tui_style.folded_first_line(entry)
+    if call_opt.is_some() && folded.is_some() {
+        let id: str = match call_opt {
+            .Some(v) => v,
+            .None => "",
+        }
+        if !expanded_contains(expanded, id) {
+            let (first, extra) = match folded {
+                .Some(pair) => pair,
+                .None => ("", 0u64),
+            }
+            lines.push(LogicalLine { text: "${first} … (+${extra} lignes — cliquer pour déplier)", call_id: id, own_fold: true })
+            return
+        }
+        push_physical_logical(mut lines, entry, id)
         return
     }
-    for part in line.lines() {
-        lines.push(part.clone())
+    push_physical_logical(mut lines, entry, "")
+}
+
+/// Vrai si `key` est dans la liste des clés dépliées.
+priv fn expanded_contains(expanded: Vec<str>, key: str) -> bool {
+    for i in 0..expanded.len() {
+        if expanded[i] == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Call_id d'une entrée `résultat <id> ok=<bool>: …` quel que soit le
+/// statut (extension regroupement : `a1code.agent.result_call_id` ne
+/// parse que `ok=true`, suffisant pour les en-têtes d'édition).
+/// Pur.
+priv fn result_call_id_any(entry: str) -> Option<str> {
+    if !entry.starts_with("résultat ") {
+        return .None
+    }
+    let rest: str = entry["résultat ".len()..entry.len()].clone()
+    let n: u64 = 0u64
+    while n < rest.len() && rest.byte(n) != ' ' {
+        n += 1u64
+    }
+    if n == 0u64 || n >= rest.len() {
+        return .None
+    }
+    if !rest[n..rest.len()].starts_with(" ok=") {
+        return .None
+    }
+    .Some(rest[0..n].clone())
+}
+
+/// (nom d'outil, call_id) d'une entrée `tool <nom> (<id>): …`, ou `None`.
+/// Pur.
+priv fn tool_request_call(entry: str) -> Option<(str, str)> {
+    if !entry.starts_with("tool ") {
+        return .None
+    }
+    let (name, rest): (str, str) = tool_head_parts(entry)
+    if !rest.starts_with(" (") {
+        return .None
+    }
+    let after: str = rest[2..rest.len()].clone()
+    let m: u64 = 0u64
+    while m < after.len() && after.byte(m) != ')' {
+        m += 1u64
+    }
+    if m == 0u64 || m >= after.len() {
+        return .None
+    }
+    .Some((name, after[0..m].clone()))
+}
+
+/// Catégorie d'affichage d'un outil pour les résumés de groupe
+/// (verbe-nom FR compté, ordre de première apparition conservé).
+priv fn tool_category(tool: str) -> str {
+    if tool == "read_file" || tool == "list_dir" {
+        "lecture"
+    } else if tool == "grep" {
+        "recherche"
+    } else if tool == "bash" || tool == "shell" {
+        "commande"
+    } else if tool == "write_file" {
+        "écriture"
+    } else if tool == "edit" {
+        "modification"
+    } else {
+        "appel"
     }
 }
 
-/// Fenêtre visible du transcript : les `height` dernières lignes, reculées de
-/// `scroll_back` lignes (défilement PgUp/PgDn, borné aux deux extrémités).
-pub fn visible_window(lines: Vec<str>, height: u64, scroll_back: u64) -> Vec<str> {
-    let h = if height == 0 { 1u64 } else { height }
-    let total = lines.len()
-    let back = if scroll_back > total { total } else { scroll_back }
+/// Nom compté (singulier/pluriel) d'une catégorie de [[tool_category]].
+priv fn category_noun(cat: str, count: u64) -> str {
+    if count == 1u64 {
+        return cat.clone()
+    }
+    if cat == "lecture" {
+        "lectures"
+    } else if cat == "recherche" {
+        "recherches"
+    } else if cat == "commande" {
+        "commandes"
+    } else if cat == "écriture" {
+        "écritures"
+    } else if cat == "modification" {
+        "modifications"
+    } else {
+        "appels"
+    }
+}
+
+/// En-tête replié d'un groupe d'outils : kinds comptés par catégorie en
+/// ordre de première apparition (« 2 lectures, 1 commande »), segment
+/// reasoning éventuel, puis l'invitation au clic avec le nombre de
+/// lignes logiques masquées. Pur.
+priv fn group_summary(tools: Vec<str>, extra_lines: u64, reasoning: str) -> str {
+    let cats: Vec<str> = []
+    for i in 0..tools.len() {
+        let cat = tool_category(tools[i].clone())
+        let seen: bool = false
+        for ci in 0..cats.len() {
+            if cats[ci] == cat {
+                seen = true
+            }
+        }
+        if !seen {
+            cats.push(cat)
+        }
+    }
+    let summary: str = ""
+    for ci in 0..cats.len() {
+        let count: u64 = 0u64
+        for i in 0..tools.len() {
+            if tool_category(tools[i].clone()) == cats[ci] {
+                count += 1u64
+            }
+        }
+        if !summary.is_empty() {
+            summary.push(", ")
+        }
+        summary.push("${count} ${category_noun(cats[ci].clone(), count)}")
+    }
+    if !reasoning.is_empty() {
+        summary.push(", ${reasoning}")
+    }
+    "${summary} … (+${extra_lines} lignes — cliquer pour déplier)"
+}
+
+/// Émet le groupe d'outils tamponné dans `lines` puis vide `buf`/`tools`
+/// (voir [[display_logical]]) : à 1 appel, les lignes telles quelles ;
+/// à 2+, soit l'en-tête replié (clé `tool-group:<premier_id>`, avec le
+/// segment `reasoning` fourni), soit — déplié — les lignes tamponnées
+/// dont les lignes non repliées proprement (`own_fold` faux) sont
+/// rattachées à la clé du groupe pour replier au clic, les replis par
+/// entrée conservant leur propre call_id.
+priv fn flush_tool_group(mut lines: Vec<LogicalLine>, mut buf: Vec<LogicalLine>, mut tools: Vec<str>, first_id: str, expanded: Vec<str>, reasoning: str) {
+    if tools.is_empty() {
+        return
+    }
+    if tools.len() >= 2u64 {
+        let key: str = "tool-group:${first_id}"
+        if expanded_contains(expanded, key.clone()) {
+            for i in 0..buf.len() {
+                let entry_line = buf[i].clone()
+                if !entry_line.own_fold {
+                    entry_line.call_id = key.clone()
+                }
+                lines.push(entry_line)
+            }
+        } else {
+            lines.push(LogicalLine { text: group_summary(tools, buf.len(), reasoning), call_id: key, own_fold: false })
+        }
+    } else {
+        for i in 0..buf.len() {
+            lines.push(buf[i].clone())
+        }
+    }
+    buf.clear()
+    tools.clear()
+}
+
+/// Étale une ligne pouvant contenir des `\n` (résumés d'outils avec diff)
+/// en lignes logiques, toutes rattachées à `call_id` ; une ligne vide
+/// reste une ligne. La fenêtre/l'hauteur comptent ces lignes/rangées.
+priv fn push_physical_logical(mut lines: Vec<LogicalLine>, line: str, call_id: str) {
+    if line.is_empty() {
+        lines.push(LogicalLine { text: "", call_id: call_id.clone(), own_fold: false })
+        return
+    }
+    for part in line.lines() {
+        lines.push(LogicalLine { text: part.clone(), call_id: call_id.clone(), own_fold: false })
+    }
+}
+
+/// Bascule l'état déplié d'un call_id dans la liste `App.expanded`
+/// (présent → retiré/replié, absent → ajouté/déplié). Pur.
+pub fn toggle_expanded(expanded: Vec<str>, call_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let found: bool = false
+    for i in 0..expanded.len() {
+        if expanded[i] == call_id {
+            found = true
+        } else {
+            out.push(expanded[i].clone())
+        }
+    }
+    if !found {
+        out.push(call_id.clone())
+    }
+    out
+}
+
+/// Call_id cliqué à une rangée écran, selon la carte mémorisée au dernier
+/// [[draw_app]] (`click_top`/`click_ids`) : `None` hors zone transcript,
+/// sur une rangée sans entrée repliable, ou carte jamais remplie. Pur.
+pub fn click_call_id(app: a1code.tui.App, screen_row: u64) -> Option<str> {
+    if screen_row < app.click_top {
+        return .None
+    }
+    let idx = screen_row - app.click_top
+    if idx >= app.click_ids.len() {
+        return .None
+    }
+    let id = app.click_ids[idx].clone()
+    if id.is_empty() {
+        return .None
+    }
+    .Some(id)
+}
+
+/// Recul de défilement effectif : `scroll_back` borné à
+/// `max(0, total - height)`. Au-delà du haut on reste sur les premières
+/// lignes/rangées : jamais de fenêtre vide alors qu'il y a du contenu.
+/// Pur (testé directement et via [[visible_window]]).
+pub fn bounded_scroll_back(total: u64, height: u64, scroll_back: u64) -> u64 {
+    let h = if height == 0u64 { 1u64 } else { height }
+    let max_back = if total > h { total - h } else { 0u64 }
+    if scroll_back > max_back { max_back } else { scroll_back }
+}
+
+/// Intervalle `[start, upto)` de la fenêtre visible : les `height`
+/// dernières entrées reculées du recul borné ([[bounded_scroll_back]]).
+priv fn window_range(total: u64, height: u64, scroll_back: u64) -> (u64, u64) {
+    let h = if height == 0u64 { 1u64 } else { height }
+    let back = bounded_scroll_back(total, h, scroll_back)
     let upto = total - back
     let start = if upto > h { upto - h } else { 0u64 }
+    (start, upto)
+}
+
+/// Fenêtre visible du transcript : les `height` dernières lignes, reculées de
+/// `scroll_back` lignes (défilement PgUp/PgDn). Le recul est borné par
+/// [[bounded_scroll_back]] : un `scroll_back` énorme donne les PREMIÈRES
+/// lignes, jamais une fenêtre vide (sauf transcript vide).
+pub fn visible_window(lines: Vec<str>, height: u64, scroll_back: u64) -> Vec<str> {
+    let (start, upto) = window_range(lines.len(), height, scroll_back)
     lines.slice(start, upto)
+}
+
+/// Une rangée physique du transcript : les spans stylés d'un fragment de
+/// ligne logique wrappée à la largeur du panneau ([[display_rows]]),
+/// son texte plein, sa nature ([[line_kind]] de la ligne logique),
+/// `live` (rangée de la ligne live du tour en cours) et `first`
+/// (première rangée physique de sa ligne logique : porte seule le
+/// préfixe « ❯ »/« ▸ » au rendu) et `call_id` (entrée repliable source
+/// de la rangée, "" si aucune — carte de clic du repliage).
+priv struct DisplayRow {
+    spans: Vec<a1code.tui_style.Span>
+    text: str
+    kind: a1code.tui.LineKind
+    live: bool
+    first: bool
+    call_id: str
+}
+
+/// Texte plein concaténé de spans stylés.
+priv fn spans_text(spans: Vec<a1code.tui_style.Span>) -> str {
+    let out: str = ""
+    for i in 0..spans.len() {
+        out.push(spans[i].text.clone())
+    }
+    out
+}
+
+/// Largeur du préfixe ajouté au rendu avant le texte de la ligne
+/// (« ❯ » utilisateur, « ▸ » assistant live) : comptée dans le wrap
+/// pour que préfixe + première rangée tiennent dans le panneau.
+priv fn line_prefix_width(kind: a1code.tui.LineKind, live: bool) -> u64 {
+    if kind == .User {
+        2u64
+    } else if kind == .Assistant && live {
+        2u64
+    } else {
+        0u64
+    }
+}
+
+/// Lignes logiques → rangées physiques stylées : chaque ligne passe par
+/// `styled_line` puis `a1code.tui_style.wrap_spans` à `width` points de
+/// code (moins le préfixe de rendu sur la première rangée des lignes
+/// utilisateur/live), de sorte que le rendu `wrap: false` de chaque
+/// rangée tienne exactement dans la hauteur `.fixed(avail)` du panneau.
+/// `live_last` : la dernière ligne logique est la ligne live du tour en
+/// cours (construite ainsi par `draw_app`).
+priv fn display_rows(lines: Vec<LogicalLine>, width: u64, live_last: bool) -> Vec<DisplayRow> {
+    let rows: Vec<DisplayRow> = []
+    for i in 0..lines.len() {
+        let line = lines[i].text.clone()
+        let call_id = lines[i].call_id.clone()
+        let kind = line_kind(line)
+        let is_live_line: bool = live_last && i + 1u64 == lines.len()
+        let prefix_w = line_prefix_width(kind, is_live_line)
+        let eff: u64 = if width > prefix_w { width - prefix_w } else { 1u64 }
+        let wrapped = a1code.tui_style.wrap_spans(a1code.tui_style.styled_line(line), eff)
+        for r in 0..wrapped.len() {
+            let row_spans = wrapped[r].clone()
+            let row_text = spans_text(row_spans)
+            rows.push(DisplayRow { spans: row_spans, text: row_text, kind, live: is_live_line, first: r == 0u64, call_id: call_id.clone() })
+        }
+    }
+    rows
+}
+
+/// Lignes pleines sans corrélation (diff de modale) en lignes logiques.
+priv fn plain_logical(lines: Vec<str>) -> Vec<LogicalLine> {
+    let out: Vec<LogicalLine> = []
+    for i in 0..lines.len() {
+        out.push(LogicalLine { text: lines[i].clone(), call_id: "", own_fold: false })
+    }
+    out
+}
+
+/// Fenêtre visible sur les RANGÉES physiques (plus les lignes logiques),
+/// bornée comme [[visible_window]] via [[window_range]].
+priv fn visible_rows(rows: Vec<DisplayRow>, height: u64, scroll_back: u64) -> Vec<DisplayRow> {
+    let (start, upto) = window_range(rows.len(), height, scroll_back)
+    rows.slice(start, upto)
+}
+
+/// Rangée de troncature partagée par [[bound_display_rows]].
+priv fn truncation_row() -> DisplayRow {
+    DisplayRow { spans: a1code.tui_style.styled_line("… (diff tronqué)"), text: "… (diff tronqué)", kind: .Other, live: false, first: true, call_id: "" }
+}
+
+/// Borne un bouquet de rangées physiques à `max_rows` (modale
+/// d'approbation : même budget de hauteur qu'avant le wrap, les
+/// lignes longues ne peuvent plus faire déborder la boîte) : les
+/// `max_rows - 1` premières rangées plus une rangée de troncature.
+priv fn bound_display_rows(rows: Vec<DisplayRow>, max_rows: u64) -> Vec<DisplayRow> {
+    if max_rows == 0u64 || rows.len() <= max_rows {
+        return rows.clone()
+    }
+    if max_rows == 1u64 {
+        return [truncation_row()]
+    }
+    let kept: Vec<DisplayRow> = rows.slice(0u64, max_rows - 1u64)
+    kept.push(truncation_row())
+    kept
 }
 
 /// Premier mot d'une ligne trimée (jusqu'à la première espace) : identifie la
@@ -310,6 +767,34 @@ pub fn mask_key_text(s: str) -> str {
     out
 }
 
+/// Aperçu tronqué (en points de code) du prompt en file, pour la mention
+/// « en file : … » du panneau de saisie : les sauts de ligne deviennent
+/// des espaces (mention sur une ligne), et si le texte dépasse `width`
+/// points de code, on garde `width - 1` points plus « … ».
+/// `width == 0` dégénère en 1 point (« … » si le texte est non vide).
+/// Pur.
+pub fn queued_preview(text: str, width: u64) -> str {
+    let max: u64 = if width == 0u64 { 1u64 } else { width }
+    let total: u64 = count_chars(text)
+    let limit: u64 = if total > max { max - 1u64 } else { max }
+    let out: str = ""
+    let n: u64 = 0u64
+    for cp in text.chars() {
+        if n < limit {
+            if cp == 10u32 || cp == 13u32 {
+                out.push(" ")
+            } else {
+                out.push(std.text.from_scalar(cp))
+            }
+            n += 1u64
+        }
+    }
+    if total > max {
+        out.push("…")
+    }
+    out
+}
+
 /// Commande de session saisie dans l'écran TUI : les trois
 /// commandes de configuration historiques (`/model`, `/key`, `/base`) et les
 /// commandes de session alignées sur la REPL (`/new`, `/rewind`, `/usage`,
@@ -320,6 +805,7 @@ pub enum ConfigCmd {
     Base { url: str }
     Connect { arg: Option<str> }
     Disconnect
+    Restore { arg: Option<str> }
     Models
     New
     Rewind { seq: u64 }
@@ -362,6 +848,9 @@ pub fn parse_config_cmd(trimmed: str) -> Option<a1code.tui.ConfigCmd> {
     }
     if cmd == "/disconnect" {
         return .Some(.Disconnect)
+    }
+    if cmd == "/restore" {
+        return .Some(.Restore { arg: slash_arg(trimmed, "/restore") })
     }
     if cmd == "/models" {
         return .Some(.Models)
@@ -479,9 +968,28 @@ priv fn worker_loop(prompt_ch: std.sync.Channel<a1code.tui.TurnRequest>, done_si
     0u8
 }
 
+/// Soumet le prompt en file d'attente (`app.queued`, tapé pendant le tour)
+/// comme un nouveau tour, par le chemin complet de [[submit]] : le texte
+/// repasse dans la saisie puis [[submit]] le traite (prompts envoyés au
+/// worker via l'extraction [[submit_text]], slash-commands locales
+/// exécutées à ce moment-là — jamais pendant le tour). La file est vidée
+/// AVANT l'envoi (une seule place, pas de double emploi si l'envoi échoue :
+/// [[submit_text]] restaure alors l'état « prêt » avec sa notice).
+priv fn drain_queued(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client } {
+    let queued_text = app.queued.clone()
+    app.queued = ""
+    app.input = a1code.tui_input.clear(move app.input)
+    app.input = a1code.tui_input.set_text(move app.input, queued_text)
+    submit(mut app, prompt_sink)
+}
+
 /// Applique un message du worker ou d'un bouton à l'état de l'écran.
 /// `TurnDone` persiste les événements émis dans le même journal que la REPL.
-pub fn on_msg(mut app: a1code.tui.App, move msg: a1code.tui.Msg, answer_sink: std.sync.Sink<u8>) -> tui.Action needs { std.sys.Fs } {
+/// Sur `TurnDone` comme sur `TurnFailed`, un prompt en file d'attente
+/// (`queued`, tapé pendant le tour) est soumis automatiquement par
+/// [[drain_queued]] dès le tour terminé : l'écran repasse en occupation
+/// sur le nouveau tour sans intervention de l'utilisateur.
+pub fn on_msg(mut app: a1code.tui.App, move msg: a1code.tui.Msg, answer_sink: std.sync.Sink<u8>, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client } {
     match move msg {
         .ApprovalAsked { call_id, tool, args_json, diff_preview } => {
             app.pending = true
@@ -508,6 +1016,7 @@ pub fn on_msg(mut app: a1code.tui.App, move msg: a1code.tui.Msg, answer_sink: st
         }
         .Thinking => {
             app.thinking = true
+            app.thought_this_turn = true
             tui.Action.Redraw
         }
         .TurnDone { session, emitted } => {
@@ -515,6 +1024,7 @@ pub fn on_msg(mut app: a1code.tui.App, move msg: a1code.tui.Msg, answer_sink: st
             app.session = session
             app.busy = false
             app.thinking = false
+            app.thought_this_turn = false
             app.pending = false
             app.live = ""
             app.pending_echo = ""
@@ -531,17 +1041,26 @@ pub fn on_msg(mut app: a1code.tui.App, move msg: a1code.tui.Msg, answer_sink: st
             } else if !modified.is_empty() {
                 app.notice = "✎ modifiés : ${std.text.join(modified, ", ")}"
             }
-            tui.Action.Redraw
+            if !app.queued.is_empty() {
+                drain_queued(mut app, prompt_sink)
+            } else {
+                tui.Action.Redraw
+            }
         }
         .TurnFailed { session, detail } => {
             app.session = session
             app.busy = false
             app.thinking = false
+            app.thought_this_turn = false
             app.pending = false
             app.live = ""
             app.pending_echo = ""
             app.notice = "erreur modèle : ${detail}"
-            tui.Action.Redraw
+            if !app.queued.is_empty() {
+                drain_queued(mut app, prompt_sink)
+            } else {
+                tui.Action.Redraw
+            }
         }
     }
 }
@@ -827,6 +1346,63 @@ priv fn models_key(mut app: a1code.tui.App, code: u32, mods: u8) -> tui.Action n
     tui.Action.None
 }
 
+/// Envoi d'un prompt texte au worker : passe l'écran en occupation
+/// (écho immédiat `pending_echo`, historique de saisie, saisie effacée,
+/// retour en haut du transcript), envoie la demande avec la configuration
+/// courante ; si le canal est fermé (worker parti), l'état est restauré
+/// avec une notice d'erreur. Factorisé depuis la fin de [[submit]] pour
+/// être le chemin commun du prompt tapé au repos et du prompt en file
+/// soumis par [[drain_queued]] via [[submit]].
+priv fn submit_text(mut app: a1code.tui.App, move text: str, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>) -> tui.Action {
+    app.busy = true
+    app.thinking = false
+    app.thought_this_turn = false
+    app.pending_echo = text.clone()
+    app.live = ""
+    app.scroll_back = 0u64
+    app.notice = ""
+    app.input = a1code.tui_input.push_history(move app.input, text.clone())
+    app.input = a1code.tui_input.clear(move app.input)
+    let req = a1code.tui.TurnRequest { prompt: text, session: app.session.clone(), model: app.model.clone(), api_base: app.api_base.clone(), api_key: app.api_key.clone() }
+    match prompt_sink.send(req) {
+        .Ok(_) => tui.Action.Redraw,
+        .Err(_) => {
+            app.busy = false
+            app.pending_echo = ""
+            app.notice = "erreur : worker indisponible"
+            tui.Action.Redraw
+        }
+    }
+}
+
+/// Entrée pendant un tour (`busy`, routée par `handle_key` à la place de
+/// [[submit]]) : `/new` et `/rewind` gardent leur refus existant (notice
+/// « tour en cours », saisie effacée, rien en file) ; tout autre texte non
+/// vide part en file d'attente (`app.queued`, saisie effacée, notice
+/// « en file — envoyé après la réponse »), soumise automatiquement à la
+/// fin du tour par [[on_msg]]/[[drain_queued]]. Une seule place en file :
+/// un second Entrée pendant le même tour REMPLACE le prompt en attente
+/// (choix documenté, la notice le redit). Les autres slash-commands
+/// tapées pendant le tour sont mises en file telles quelles et exécutées
+/// localement par [[submit]] au moment du drain, jamais pendant le tour.
+priv fn queue_prompt(mut app: a1code.tui.App) -> tui.Action {
+    let text = a1code.tui_input.text(app.input)
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return tui.Action.Redraw
+    }
+    let cmd_name = slash_name(trimmed)
+    if cmd_name == "/new" || cmd_name == "/rewind" {
+        app.input = a1code.tui_input.clear(move app.input)
+        app.notice = "tour en cours : ${cmd_name} refusé"
+        return tui.Action.Redraw
+    }
+    app.queued = text.clone()
+    app.input = a1code.tui_input.clear(move app.input)
+    app.notice = "en file — envoyé après la réponse"
+    tui.Action.Redraw
+}
+
 /// Envoi du prompt saisi : vide ignoré, `/exit` quitte, puis les
 /// slash-commands de session alignées sur la REPL sont traitées localement
 /// (saisie effacée, notice, aucun tour lancé) : `/help` affiche [[help_text]],
@@ -841,8 +1417,9 @@ priv fn models_key(mut app: a1code.tui.App, code: u32, mods: u8) -> tui.Action n
 /// `/tools` les noms d'outils joints ; syntaxe invalide = notice d'erreur
 /// d'usage ; une commande '/' inconnue = notice d'erreur, jamais envoyée au
 /// modèle. Pendant un tour (`busy`), `/new` et `/rewind` sont refusés avec la
-/// notice « tour en cours » (garde-fou ultime ici ; `handle_key` avale en
-/// outre les touches pendant un tour). Un échec du journal (Fs) donne une
+/// notice « tour en cours » (garde-fou ultime ici ; pendant un tour,
+/// `handle_key` route Entrée vers [[queue_prompt]] qui applique le même
+/// refus sans rien mettre en file). Un échec du journal (Fs) donne une
 /// notice d'erreur et laisse l'état de l'écran inchangé. Sinon la demande
 /// part au worker avec la configuration courante et l'écran passe en
 /// occupation ; si le canal est fermé (worker parti), l'état est restauré.
@@ -923,6 +1500,12 @@ priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.Tu
             } else {
                 app.notice = "attention : clé non effacée"
             }
+            return tui.Action.Redraw
+        }
+        .Some(.Restore { arg }) => {
+            app.input = a1code.tui_input.clear(move app.input)
+            let (ok_r, msg_r) = a1code.restore_outcome(arg)
+            app.notice = if ok_r { msg_r } else { "erreur : ${msg_r}" }
             return tui.Action.Redraw
         }
         .Some(.Models) => {
@@ -1036,23 +1619,7 @@ priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.Tu
             }
         }
     }
-    app.busy = true
-    app.pending_echo = text.clone()
-    app.live = ""
-    app.scroll_back = 0u64
-    app.notice = ""
-    app.input = a1code.tui_input.push_history(move app.input, text.clone())
-    app.input = a1code.tui_input.clear(move app.input)
-    let req = a1code.tui.TurnRequest { prompt: text, session: app.session.clone(), model: app.model.clone(), api_base: app.api_base.clone(), api_key: app.api_key.clone() }
-    match prompt_sink.send(req) {
-        .Ok(_) => tui.Action.Redraw,
-        .Err(_) => {
-            app.busy = false
-            app.pending_echo = ""
-            app.notice = "erreur : worker indisponible"
-            tui.Action.Redraw
-        }
-    }
+    submit_text(mut app, move text, prompt_sink)
 }
 
 /// Commandes proposées par la palette (Ctrl+P) : les slash-commands de session,
@@ -1166,11 +1733,15 @@ priv fn map_key(code: u32, mods: u8) -> Option<a1code.tui_input.Key> {
     .None
 }
 
-/// Routage d'une touche : approbation en attente d'abord, défilement ensuite,
-/// occupation (toutes les touches sont avalées pendant un tour : la sortie
-/// se fait entre deux tours en v1 ; exception : Entrée sur un `/new` ou
-/// `/rewind` déjà saisi est refusée avec la notice « tour en cours », comme le
-/// garde-fou de `submit`), enfin la saisie du prompt. `needs { std.sys.Fs }` :
+/// Routage d'une touche : approbation en attente d'abord (priorité
+/// absolue, inchangée pendant un tour), défilement PgUp/PgDn ensuite,
+/// occupation : pendant un tour la saisie reste éditable (même
+/// machinerie qu'au repos), Entrée met le prompt en file d'attente
+/// ([[queue_prompt]] : `/new`/`/rewind` refusés avec notice comme le
+/// garde-fou de `submit`, le reste part quand le tour se termine) et
+/// Quitter (Échap/Ctrl-C) est avalé — la sortie se fait entre deux
+/// tours ; la molette reste active aussi. Enfin la saisie du prompt.
+/// `needs { std.sys.Fs }` :
 /// `submit` journalise `/model` et exécute `/new`/`/rewind` sur le journal.
 pub fn handle_key(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>, answer_sink: std.sync.Sink<u8>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client } {
     if ev is terminal.Event.Key { code, mods, kind, key: _, us_key: _ } {
@@ -1188,16 +1759,14 @@ pub fn handle_key(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std.
             app.scroll_back = if app.scroll_back >= 5u64 { app.scroll_back - 5u64 } else { 0u64 }
             return tui.Action.Redraw
         }
-        if app.busy {
-            if code == terminal.KEY_ENTER {
-                let pending_name = slash_name(a1code.tui_input.text(app.input).trim())
-                if pending_name == "/new" || pending_name == "/rewind" {
-                    app.input = a1code.tui_input.clear(move app.input)
-                    app.notice = "tour en cours : ${pending_name} refusé"
-                }
-            }
-            return tui.Action.Redraw
-        }
+        // Pendant un tour (`busy`), plus rien n'est avalé en bloc : la
+        // saisie reste éditable par la machinerie normale ci-dessous
+        // (caractères, Backspace, navigation, historique, panneaux).
+        // Deux déviations seulement, au dispatch des chords plus bas :
+        // Entrée met le prompt en file ([[queue_prompt]]) au lieu de le
+        // soumettre, et la commande Quitter (Échap/Ctrl-C) est avalée
+        // (Redraw, la sortie se fait entre deux tours). L'approbation
+        // en attente ci-dessus et PgUp/PgDn gardent la priorité.
         if app.connect_open {
             return connect_key(mut app, code, mods)
         }
@@ -1209,8 +1778,8 @@ pub fn handle_key(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std.
         }
         let chord: str = a1code.tui_input.chord_name(code, (mods & terminal.MOD_CTRL) != 0u8, (mods & terminal.MOD_SHIFT) != 0u8, (mods & terminal.MOD_ALT) != 0u8)
         match a1code.tui_input.command_for(a1code.tui_input.default_bindings(), chord) {
-            .Some(.Submit) => submit(mut app, prompt_sink),
-            .Some(.Quit) => tui.Action.Quit,
+            .Some(.Submit) => if app.busy { queue_prompt(mut app) } else { submit(mut app, prompt_sink) },
+            .Some(.Quit) => if app.busy { tui.Action.Redraw } else { tui.Action.Quit },
             .Some(.Newline) => {
                 app.input = a1code.tui_input.apply_key(move app.input, .Enter)
                 tui.Action.Redraw
@@ -1232,13 +1801,28 @@ pub fn handle_key(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std.
                 .None => tui.Action.None,
             },
         }
-    } else if ev is terminal.Event.Mouse { kind, button: _, col: _, row: _, mods: _, sub_x: _, sub_y: _ } {
+    } else if ev is terminal.Event.Mouse { kind, button, col: _, row, mods: _, sub_x: _, sub_y: _ } {
         if kind == terminal.MOUSE_SCROLL_UP {
             app.scroll_back += 3u64
             tui.Action.Redraw
         } else if kind == terminal.MOUSE_SCROLL_DOWN {
             app.scroll_back = if app.scroll_back >= 3u64 { app.scroll_back - 3u64 } else { 0u64 }
             tui.Action.Redraw
+        } else if kind == terminal.MOUSE_PRESS && button == 0u8 {
+            if app.pending {
+                tui.Action.None
+            } else if app.jump_chip && row.to_u64() == app.click_top + app.click_ids.len() {
+                app.scroll_back = 0u64
+                tui.Action.Redraw
+            } else {
+                match click_call_id(app, row.to_u64()) {
+                    .Some(cid) => {
+                        app.expanded = toggle_expanded(app.expanded.clone(), cid)
+                        tui.Action.Redraw
+                    }
+                    .None => tui.Action.None,
+                }
+            }
         } else {
             tui.Action.None
         }
@@ -1299,7 +1883,7 @@ pub fn model_label(model: str) -> str {
 /// estimé ([[history_chars]]) et état. Le modèle est rendu en regard
 /// (accent rouge quand configuré) par `draw_app`.
 pub fn status_stats(session: a1code.events.State, busy: bool, thinking: bool) -> str {
-    let etat = if thinking { "Thinking…" } else if busy { "occupation" } else { "prêt" }
+    let etat = if thinking { "Thinking…" } else if busy { "occupation…" } else { "prêt" }
     let contexte: u64 = history_chars(session)
     "tours ${session.turns} · compactions ${session.compactions} · contexte ≈${contexte} · ${etat}"
 }
@@ -1401,10 +1985,28 @@ priv fn tone_style(tone: a1code.tui_style.Tone, pal: tui.Theme) -> tui.Style {
 /// devant, la concaténation des cellules contient toujours la ligne).
 priv fn draw_styled_line_kind(mut v: tui.View<a1code.tui.Msg>, line: str, pal: tui.Theme, kind: a1code.tui.LineKind, live: bool) {
     let spans: Vec<a1code.tui_style.Span> = a1code.tui_style.styled_line(line)
+    draw_styled_spans_kind(mut v, spans, line, pal, kind, live, true)
+}
+
+/// Rend UNE rangée physique déjà wrappée (par [[display_rows]] pour le
+/// transcript, bornée par [[bound_display_rows]] pour la modale) : aucun
+/// `wrap: true` ici, la rangée tient dans la largeur du panneau par
+/// construction — c'est ce qui supprime les chevauchements du wrap du
+/// kit non compté en hauteur. `plain` est le texte plein de la rangée
+/// (concaténation de ses spans) ; seules les rangées `first` portent le
+/// préfixe de leur ligne (« ❯ » utilisateur, « ▸ » assistant live) ou,
+/// pour un en-tête d'outil en première rangée, le découpage nom/reste
+/// ([[tool_head_parts]] sur le texte de la rangée, donc un préfixe de
+/// ligne si la coupure tombe dans le nom — les rangées suivantes sont
+/// rendues dim pleines). Le texte affiché par rangée reste exactement
+/// `plain` (les préfixes sont des spans ajoutés devant).
+priv fn draw_styled_spans_kind(mut v: tui.View<a1code.tui.Msg>, spans: Vec<a1code.tui_style.Span>, plain: str, pal: tui.Theme, kind: a1code.tui.LineKind, live: bool, first: bool) {
     match kind {
         .User => {
-            v.rich(.{ wrap: true, width: .Fill }) { v =>
-                v.span("❯ ", tui.Style { foreground: pal.danger.foreground, bold: true })
+            v.rich(.{ wrap: false, width: .Fill }) { v =>
+                if first {
+                    v.span("❯ ", tui.Style { foreground: pal.danger.foreground, bold: true })
+                }
                 for span in spans {
                     let st: tui.Style = if span.tone == .Plain {
                         tui.Style { foreground: pal.text.foreground, bold: true }
@@ -1416,8 +2018,8 @@ priv fn draw_styled_line_kind(mut v: tui.View<a1code.tui.Msg>, line: str, pal: t
             }
         }
         .Assistant => {
-            v.rich(.{ wrap: true, width: .Fill }) { v =>
-                if live {
+            v.rich(.{ wrap: false, width: .Fill }) { v =>
+                if live && first {
                     v.span("▸ ", tui.Style { foreground: pal.danger.foreground, italic: true })
                 }
                 for span in spans {
@@ -1436,31 +2038,35 @@ priv fn draw_styled_line_kind(mut v: tui.View<a1code.tui.Msg>, line: str, pal: t
             }
         }
         .ToolHead => {
-            let (name, rest): (str, str) = tool_head_parts(line)
-            v.rich(.{ wrap: true, width: .Fill }) { v =>
-                v.span("tool ", tui.Style { foreground: pal.quiet.foreground })
-                v.span(name, tui.Style { foreground: pal.title.foreground, background: pal.sunken, bold: true })
-                v.span(rest, tui.Style { foreground: pal.quiet.foreground })
+            if first {
+                let (name, rest): (str, str) = tool_head_parts(plain)
+                v.rich(.{ wrap: false, width: .Fill }) { v =>
+                    v.span("tool ", tui.Style { foreground: pal.quiet.foreground })
+                    v.span(name, tui.Style { foreground: pal.title.foreground, background: pal.sunken, bold: true })
+                    v.span(rest, tui.Style { foreground: pal.quiet.foreground })
+                }
+            } else {
+                v.text_untrusted(plain, .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
             }
         }
         .EditHead => {
-            v.text_untrusted(line, .{ foreground: pal.danger.foreground, background: pal.sunken, bold: true, wrap: true, width: .Fill })
+            v.text_untrusted(plain, .{ foreground: pal.danger.foreground, background: pal.sunken, bold: true, wrap: false, width: .Fill })
         }
         .ToolResult => {
-            v.text_untrusted(line, .{ foreground: pal.quiet.foreground, wrap: true, width: .Fill })
+            v.text_untrusted(plain, .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
         }
         .ToolError => {
-            v.text_untrusted(line, .{ foreground: pal.danger.foreground, background: tui.Color.hex(0x1F070B), bold: true, wrap: true, width: .Fill })
+            v.text_untrusted(plain, .{ foreground: pal.danger.foreground, background: tui.Color.hex(0x1F070B), bold: true, wrap: false, width: .Fill })
         }
         .Other => {
             if spans.len() <= 1 {
                 let single_plain: bool = if spans.is_empty() { true } else { spans[0].tone == .Plain }
                 if single_plain {
-                    v.text_untrusted(line, .{ wrap: true, width: .Fill })
+                    v.text_untrusted(plain, .{ wrap: false, width: .Fill })
                     return
                 }
             }
-            v.rich(.{ wrap: true, width: .Fill }) { v =>
+            v.rich(.{ wrap: false, width: .Fill }) { v =>
                 for span in spans {
                     v.span(span.text, tone_style(span.tone, pal))
                 }
@@ -1739,8 +2345,10 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
     let now_ns: u64 = v.now()
     // La modale d'approbation est un overlay (hors flux) : elle ne
     // réserve aucune hauteur dans la colonne.
-    // Réserve hors conversation : statut (1) + aide (1) + saisie + palette.
-    let base_reserved = 2u64 + input_panel_h + notice_rows + palette_panel_h + connect_panel_h + models_panel_h
+    // Réserve hors conversation : statut (1) + aide (1) + saisie + palette
+    // + rangée de chargement (1 quand un tour tourne, voir ci-dessous).
+    let loading_rows: u64 = if app.busy { 1u64 } else { 0u64 }
+    let base_reserved = 2u64 + input_panel_h + notice_rows + palette_panel_h + connect_panel_h + models_panel_h + loading_rows
     // Frais du panneau de conversation : bordure haut/bas (2) + titre
     // « Conversation » et divider dessinés dans le corps du panneau (2).
     // Au moins une ligne de contenu, même sur un écran minuscule
@@ -1754,12 +2362,34 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
     let avail: u64 = conv_panel_h - conv_overhead
     let (cur_row, cur_col): (u64, u64) = clamped_cursor(app.input, input_width, input_rows)
     let live_line: str = if app.live.is_empty() { "" } else { "assistant: ${app.live}" }
-    let all_lines = a1code.tui.display_lines(app.session, app.pending_echo)
+    let trailing_reasoning: str = if app.thinking { "thinking" } else if app.thought_this_turn { "thought" } else { "" }
+    let logical = display_logical(app.session, app.pending_echo, app.expanded.clone(), trailing_reasoning)
     if !app.live.is_empty() {
-        all_lines.push(live_line.clone())
+        logical.push(LogicalLine { text: live_line.clone(), call_id: "", own_fold: false })
     }
-    let show_home: bool = a1code.tui.is_home_lines(all_lines) && !app.busy
-    let lines = a1code.tui.visible_window(all_lines, avail, app.scroll_back)
+    let all_texts = display_lines_expanded(app.session, app.pending_echo, app.expanded.clone())
+    if !app.live.is_empty() {
+        all_texts.push(live_line.clone())
+    }
+    let show_home: bool = a1code.tui.is_home_lines(all_texts) && !app.busy
+    // Rangées physiques wrappées à la largeur utile du panneau
+    // (bordure 2 + padding x du kit.panel 2) : la fenêtre et le rendu
+    // comptent des rangées, jamais des lignes logiques — plus aucun
+    // débordement du wrap du kit dans la hauteur fixe du panneau.
+    let content_w: u64 = if term_w > 4u64 { term_w - 4u64 } else { 1u64 }
+    let all_rows = display_rows(logical, content_w, !app.live.is_empty())
+    // Chip « ↓ bas de page » : visible quand le recul effectif est > 0,
+    // sa rangée est réservée dans la hauteur (avail réduit d'1) — le
+    // recul est alors reborné sur la hauteur réduite.
+    let bounded_first = bounded_scroll_back(all_rows.len(), avail, app.scroll_back)
+    let jump_chip: bool = bounded_first > 0u64 && avail > 1u64
+    let avail_rows: u64 = if jump_chip { avail - 1u64 } else { avail }
+    app.scroll_back = bounded_scroll_back(all_rows.len(), avail_rows, app.scroll_back)
+    let visible = visible_rows(all_rows, avail_rows, app.scroll_back)
+    // Accueil de repli quand la fenêtre bornée sur les lignes logiques
+    // est vide (transcript réellement vide, le recul borné garantit le
+    // reste) — même fenêtre que les rangées, spécialisée texte.
+    let welcome_needed: bool = visible_window(all_texts, avail_rows, app.scroll_back).is_empty()
     // Panneau minuscule en variante wordmark : le titre du panneau est
     // sacrifié pour que le wordmark reste le premier contenu visible.
     let home_tiny_wordmark: bool = show_home && a1code.tui_logo.effective_home_variant(term_w, rows, avail) == .Wordmark && avail < 3u64
@@ -1772,6 +2402,25 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
     let pending = app.pending
     let pend_tool: str = app.pending_tool.clone()
     let pend_args: str = app.pending_args.clone()
+    let is_busy: bool = app.busy
+    let loading_text: str = if app.thinking { "Thinking…" } else { "Travaille…" }
+    let queued_preview_w: u64 = if content_w > 24u64 { content_w - 24u64 } else { 1u64 }
+    let queued_line: str = if app.queued.is_empty() { "" } else { "en file : ${queued_preview(app.queued, queued_preview_w)}" }
+    let modal_inner_w: u64 = if modal_w > 4u64 { modal_w - 4u64 } else { 1u64 }
+    let diff_rows = bound_display_rows(display_rows(plain_logical(diff_lines), modal_inner_w, false), 10u64)
+    // Carte de clic du repliage : rangée écran de la première rangée
+    // visible (statut 1 + bordure panneau 1 + titre/divider 2, ou 0 en
+    // wordmark minuscule) et call_id par rangée visible — relus par le
+    // clic souris de `handle_key` (la rangée du chip fait suite).
+    app.jump_chip = jump_chip && !show_home
+    app.click_top = if home_tiny_wordmark { 2u64 } else { 4u64 }
+    app.click_ids = []
+    if !show_home {
+        for i in 0..visible.len() {
+            let .Some(vrow) = visible.get_view(i) else { continue }
+            app.click_ids.push(vrow.call_id.clone())
+        }
+    }
     v.with_theme(pal.clone(), { v =>
         v.col(width: .Fill, height: .Fill) { v =>
             // Barre de statut fine : même gabarit que kit.status_bar
@@ -1804,13 +2453,19 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                 if show_home {
                     draw_home(mut v, term_w, rows, avail, no_model, pal)
                 } else {
-                    if lines.is_empty() {
+                    if welcome_needed {
                         v.text(a1code.tui.welcome_text(), .{ foreground: pal.quiet.foreground, wrap: true, width: .Fill })
                     }
-                    for i in 0..lines.len() {
-                        let .Some(line) = lines.get_view(i) else { continue }
-                        let is_live: bool = !live_line.is_empty() && i + 1u64 == lines.len() && line == live_line
-                        draw_styled_line_kind(mut v, line, pal, line_kind(line), is_live)
+                    for i in 0..visible.len() {
+                        let .Some(vrow) = visible.get_view(i) else { continue }
+                        draw_styled_spans_kind(mut v, vrow.spans, vrow.text, pal, vrow.kind, vrow.live, vrow.first)
+                    }
+                    if jump_chip {
+                        v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { v =>
+                            v.spacer(.Fill, .fixed(1))
+                            v.text_untrusted(" ↓ bas de page ", .{ foreground: pal.title.foreground, background: pal.selected, bold: true, wrap: false })
+                            v.spacer(.Fill, .fixed(1))
+                        }
                     }
                 }
             }
@@ -1842,9 +2497,9 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                         v.span(pend_args, tui.Style { foreground: pal.quiet.foreground, italic: true })
                         v.span(" — approuver ? [y/N/a=toujours]", tui.Style { foreground: pal.quiet.foreground })
                     }
-                    for i in 0..diff_lines.len() {
-                        let .Some(dline) = diff_lines.get_view(i) else { continue }
-                        draw_styled_line(mut v, dline, pal)
+                    for i in 0..diff_rows.len() {
+                        let .Some(drow) = diff_rows.get_view(i) else { continue }
+                        draw_styled_spans_kind(mut v, drow.spans, drow.text, pal, .Other, false, drow.first)
                     }
                     v.row(gap: 1) { v =>
                         v.button("oui", "Oui (y)", .Answer { choice: 1u8 }, .{ foreground: tui.Color.hex(0xFFFFFF), background: pal.danger.foreground, bold: true, emphasis: .Primary, border: .Single, border_color: pal.danger.foreground })
@@ -1901,6 +2556,20 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                     }
                 }
             }
+            if is_busy {
+                v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { v =>
+                    v.rich(.{ wrap: false }) { v =>
+                        v.span(busy_glyph_text, tui.Style { foreground: pal.danger.foreground, bold: true })
+                        v.span(" ${loading_text}", tui.Style { foreground: pal.quiet.foreground, italic: true })
+                    }
+                    v.spacer(.Fill, .fixed(1))
+                    if !queued_line.is_empty() {
+                        v.rich(.{ wrap: false }) { v =>
+                            v.span(queued_line, tui.Style { foreground: pal.quiet.foreground, italic: true })
+                        }
+                    }
+                }
+            }
             v.col_keyed("saisie", width: .Fill, height: .fixed(input_panel_h.to_u16()), padding: .x(1), border: .Single, border_color: pal.border, background: pal.sunken, clip: true) { v =>
                 if input_rows.is_empty() {
                     v.text("❯", .{ foreground: pal.danger.foreground, bold: true })
@@ -1918,6 +2587,8 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                         if input_empty && i == 0 {
                             if app.key_mode {
                                 v.span(" clé API (Entrée valider · Échap revenir)", tui.Style { foreground: pal.quiet.foreground, italic: true })
+                            } else if is_busy {
+                                v.span(" le modèle travaille… (tapez pour préparer le prochain prompt)", tui.Style { foreground: pal.quiet.foreground, italic: true })
                             } else {
                                 v.span(" Tapez votre instruction… (/help)", tui.Style { foreground: pal.quiet.foreground, italic: true })
                             }
@@ -1977,6 +2648,7 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str, provider: str
         let loop_sink: std.sync.Sink<a1code.tui.Msg> = inbox.sink()
         let delta_sink: std.sync.Sink<a1code.tui.Msg> = inbox.sink()
         let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+        let msg_prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
         let answer_sink: std.sync.Sink<u8> = approval_ch.sink()
         let rt = tui.Runtime.new<a1code.tui.Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
         let app = a1code.tui.new_app(move session, launch_model, launch_base, launch_key, launch_provider)
@@ -1987,7 +2659,7 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str, provider: str
             rc = tui.run(
                 mut rt, mut app, config, wch, inbox,
                 { mut s, mut v => a1code.tui.draw_app(mut s, mut v, a1code.tui.theme_palette()) },
-                { mut s, move msg => a1code.tui.on_msg(mut s, move msg, answer_sink) },
+                { mut s, move msg => a1code.tui.on_msg(mut s, move msg, answer_sink, msg_prompt_sink) },
                 { mut s, ev, _rx => a1code.tui.handle_key(mut s, ev, prompt_sink, answer_sink) },
             )
             prompt_ch.close()
@@ -1997,6 +2669,7 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str, provider: str
         std.sync.Sink.release(move loop_sink)
         std.sync.Sink.release(move delta_sink)
         std.sync.Sink.release(move prompt_sink)
+        std.sync.Sink.release(move msg_prompt_sink)
         std.sync.Sink.release(move answer_sink)
         inbox.close()
         let _ = std.sync.Channel.into_vec(move inbox)
@@ -2010,6 +2683,10 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str, provider: str
 
 priv fn key_ev(code: u32) -> terminal.Event {
     terminal.Event.Key { code, mods: 0u8, kind: terminal.KEY_PRESS }
+}
+
+priv fn mouse_press_ev(row: u64) -> terminal.Event {
+    terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: 0u32, row: row.to_u32(), mods: 0u8 }
 }
 
 priv fn sample_session() -> a1code.events.State {
@@ -2027,7 +2704,7 @@ priv fn sample_session() -> a1code.events.State {
 test "tui: status_line nomme modèle, tours, compactions, contexte et état" {
     let s = sample_session()
     assert status_line(s.clone(), false, false, "m-test") == "modèle m-test · tours 1 · compactions 0 · contexte ≈0 · prêt"
-    assert status_line(s.clone(), true, false, "m-test") == "modèle m-test · tours 1 · compactions 0 · contexte ≈0 · occupation"
+    assert status_line(s.clone(), true, false, "m-test") == "modèle m-test · tours 1 · compactions 0 · contexte ≈0 · occupation…"
     assert status_line(s, true, true, "m-test") == "modèle m-test · tours 1 · compactions 0 · contexte ≈0 · Thinking…"
 }
 
@@ -2113,7 +2790,7 @@ test "tui: notice_kind erreur, accent ✎ et info" {
 test "tui: status_stats et model_label (segments de la barre de statut)" {
     let s = sample_session()
     assert status_stats(s.clone(), false, false) == "tours 1 · compactions 0 · contexte ≈0 · prêt"
-    assert status_stats(s.clone(), true, false) == "tours 1 · compactions 0 · contexte ≈0 · occupation"
+    assert status_stats(s.clone(), true, false) == "tours 1 · compactions 0 · contexte ≈0 · occupation…"
     assert status_stats(s, true, true) == "tours 1 · compactions 0 · contexte ≈0 · Thinking…"
     assert model_label("m-test") == "m-test"
     assert model_label("") == "aucun modèle (/model <nom>)"
@@ -2210,14 +2887,14 @@ test "tui: visible_window suit la fin et recule par scroll_back" {
     assert visible_window(lines.clone(), 2u64, 0u64) == ["c", "d"]
     assert visible_window(lines.clone(), 2u64, 1u64) == ["b", "c"]
     assert visible_window(lines.clone(), 10u64, 0u64) == ["a", "b", "c", "d"]
-    assert visible_window(lines.clone(), 2u64, 99u64).is_empty()
+    assert visible_window(lines.clone(), 2u64, 99u64) == ["a", "b"]
     assert visible_window(lines, 0u64, 0u64) == ["d"]
 }
 
 test "tui: display_lines ajoute l'écho du prompt en cours" {
     let s = sample_session()
-    assert display_lines(s.clone(), "") == ["user: salut", "assistant: bonjour"]
-    assert display_lines(s, "et ensuite ?") == ["user: salut", "assistant: bonjour", "user: et ensuite ?"]
+    assert display_lines_expanded(s.clone(), "", []) == ["user: salut", "assistant: bonjour"]
+    assert display_lines_expanded(s, "et ensuite ?", []) == ["user: salut", "assistant: bonjour", "user: et ensuite ?"]
 }
 
 test "tui: Entrée envoie le prompt au worker et passe en occupation" {
@@ -2689,18 +3366,22 @@ test "tui: écrans minuscules sans panic (TestApp)" {
 test "tui: deux Delta accumulent le live, TurnDone l'efface" {
     let answers: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let answer_sink: std.sync.Sink<u8> = answers.sink()
+    let prompts: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompts.sink()
     provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
-        let _ = on_msg(mut app, .Delta { text: "annonce " }, answer_sink)
+        let _ = on_msg(mut app, .Delta { text: "annonce " }, answer_sink, prompt_sink)
         assert app.live == "annonce "
-        let _ = on_msg(mut app, .Delta { text: "faite" }, answer_sink)
+        let _ = on_msg(mut app, .Delta { text: "faite" }, answer_sink, prompt_sink)
         assert app.live == "annonce faite"
-        let _ = on_msg(mut app, .TurnDone { session: sample_session(), emitted: [] }, answer_sink)
+        let _ = on_msg(mut app, .TurnDone { session: sample_session(), emitted: [] }, answer_sink, prompt_sink)
         assert app.live == ""
         assert !app.busy
     }
     std.sync.Sink.release(move answer_sink)
+    std.sync.Sink.release(move prompt_sink)
     let _ = std.sync.Channel.into_vec(move answers)
+    let _ = std.sync.Channel.into_vec(move prompts)
 }
 
 test "tui: le live en cours s'affiche comme ligne assistant (TestApp)" {
@@ -2762,27 +3443,35 @@ test "tui: le layer TuiDeltaSink émet un Msg.Thinking dans l'inbox" {
 test "tui: Msg.Thinking lève l'indicateur, Delta/TurnDone/TurnFailed l'effacent" {
     let answers: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let answer_sink: std.sync.Sink<u8> = answers.sink()
+    let prompts: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompts.sink()
     provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
         app.busy = true
-        let _ = on_msg(mut app, .Thinking, answer_sink)
+        let _ = on_msg(mut app, .Thinking, answer_sink, prompt_sink)
         assert app.thinking
+        assert app.thought_this_turn
         assert status_stats(app.session, app.busy, app.thinking) == "tours 1 · compactions 0 · contexte ≈0 · Thinking…"
-        let _ = on_msg(mut app, .Delta { text: "bonjour" }, answer_sink)
+        let _ = on_msg(mut app, .Delta { text: "bonjour" }, answer_sink, prompt_sink)
         assert !app.thinking
-        let _ = on_msg(mut app, .Thinking, answer_sink)
+        assert app.thought_this_turn
+        let _ = on_msg(mut app, .Thinking, answer_sink, prompt_sink)
         assert app.thinking
-        let _ = on_msg(mut app, .TurnDone { session: sample_session(), emitted: [] }, answer_sink)
+        let _ = on_msg(mut app, .TurnDone { session: sample_session(), emitted: [] }, answer_sink, prompt_sink)
         assert !app.thinking
-        let _ = on_msg(mut app, .Thinking, answer_sink)
+        assert !app.thought_this_turn
+        let _ = on_msg(mut app, .Thinking, answer_sink, prompt_sink)
         assert app.thinking
-        let _ = on_msg(mut app, .TurnFailed { session: sample_session(), detail: "boom" }, answer_sink)
+        let _ = on_msg(mut app, .TurnFailed { session: sample_session(), detail: "boom" }, answer_sink, prompt_sink)
         assert !app.thinking
+        assert !app.thought_this_turn
     }
     std.sync.Sink.release(move answer_sink)
+    std.sync.Sink.release(move prompt_sink)
     let _ = std.sync.Channel.into_vec(move answers)
+    let _ = std.sync.Channel.into_vec(move prompts)
 }
 
 test "tui: en-tête de bloc d'édition ✎ présent pour un edit réussi, absent pour read_file et échec (TestApp)" {
@@ -2805,10 +3494,15 @@ test "tui: en-tête de bloc d'édition ✎ présent pour un edit réussi, absent
         history: [],
     }
     assert line_kind("✎ edit — a.txt") == .EditHead
-    let shown: Vec<str> = display_lines(sess, "")
-    assert shown[2] == "✎ edit — a.txt"
-    assert shown[3] == "résultat e1 ok=true: édité: a.txt"
+    // Les trois appels consécutifs forment un groupe replié par défaut ;
+    // l'en-tête ✎ et le diff réapparaissent groupe déplié.
+    let shown: Vec<str> = display_lines_expanded(sess.clone(), "", [])
+    assert shown[1].starts_with("1 modification, 1 lecture, 1 écriture")
+    let shown_open: Vec<str> = display_lines_expanded(sess.clone(), "", ["tool-group:e1"])
+    assert shown_open[2] == "✎ edit — a.txt"
+    assert shown_open[3] == "résultat e1 ok=true: édité: a.txt"
     let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "")
+    app.expanded = ["tool-group:e1"]
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 24)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert tui_app.contains("✎ edit — a.txt")
@@ -3211,7 +3905,7 @@ test "tui: display_lines étale les lignes multilignes (diff) et visible_window 
         last_delta: false,
         history: [],
     }
-    let shown = display_lines(s, "")
+    let shown = display_lines_expanded(s, "", [])
     assert shown == ["user: salut", "résultat e1 ok=true: édité: a.txt", "--- a.txt", "- ancien", "+ nouveau", ""]
     assert visible_window(shown.clone(), 2u64, 0u64) == ["+ nouveau", ""]
     assert visible_window(shown, 3u64, 1u64) == ["--- a.txt", "- ancien", "+ nouveau"]
@@ -3234,7 +3928,7 @@ test "tui: TurnDone avec écritures met la notice ✎ modifiés dédupliquée, e
             .ToolRequested { call_id: "r1", tool: "read_file", args_json: "{\"path\":\"b.txt\"}" },
             .ToolCompleted { call_id: "r1", ok: true, summary: "contenu" },
         ]
-        let act = on_msg(mut app, .TurnDone { session: sample_session(), emitted }, answer_sink)
+        let act = on_msg(mut app, .TurnDone { session: sample_session(), emitted }, answer_sink, prompt_sink)
         assert act == tui.Action.Redraw
         assert app.notice == "✎ modifiés : a.txt"
         assert !app.busy
@@ -3498,4 +4192,543 @@ test "tui: /models en erreur du Stub donne une notice erreur modèle sans ouvrir
     std.sync.Sink.release(move answer_sink)
     let _ = std.sync.Channel.into_vec(move prompt_ch)
     let _ = std.sync.Channel.into_vec(move answer_ch)
+}
+
+test "tui: bounded_scroll_back et visible_window bornées en haut" {
+    assert bounded_scroll_back(30u64, 10u64, 9999u64) == 20u64
+    assert bounded_scroll_back(30u64, 10u64, 5u64) == 5u64
+    assert bounded_scroll_back(30u64, 10u64, 20u64) == 20u64
+    assert bounded_scroll_back(4u64, 10u64, 99u64) == 0u64
+    assert bounded_scroll_back(0u64, 10u64, 99u64) == 0u64
+    let lines: Vec<str> = []
+    let i: u64 = 0u64
+    while i < 30u64 {
+        lines.push("ligne${i}")
+        i += 1u64
+    }
+    let top = visible_window(lines.clone(), 10u64, 9999u64)
+    assert top.len() == 10u64
+    assert top[0] == "ligne0"
+    assert top[9] == "ligne9"
+    let mid = visible_window(lines.clone(), 10u64, 5u64)
+    assert mid.len() == 10u64
+    assert mid[0] == "ligne15"
+    assert mid[9] == "ligne24"
+    assert visible_window(["a", "b"], 10u64, 99u64) == ["a", "b"]
+    assert visible_window(lines, 10u64, 0u64)[9] == "ligne29"
+}
+
+test "tui: une longue réponse wrappée apparaît sur plusieurs rangées sans perte ni chevauchement (TestApp)" {
+    let long_text: str = ""
+    let i: u64 = 0u64
+    while i < 40u64 {
+        long_text.push("abcdefghij ")
+        i += 1u64
+    }
+    let sess = a1code.events.State {
+        session_id: "local",
+        model: "m-test",
+        transcript: ["user: question", "assistant: ${long_text.clone()}", "assistant: FINMARQUEUR"],
+        turns: 1u64,
+        compactions: 0u64,
+        last_delta: false,
+        history: [],
+    }
+    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "")
+    let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 24)
+    tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+    assert tui_app.contains("assistant: abcdefghij abcdefghij abcdefghij abcdefghij abcdefghij")
+    assert tui_app.contains("FINMARQUEUR")
+    let screen_lines = tui_app.text().lines()
+    let first_idx: u64 = 0u64
+    let fin_idx: u64 = 0u64
+    for li in 0..screen_lines.len() {
+        if screen_lines[li].contains("abcdefghij") && first_idx == 0u64 {
+            first_idx = li + 1u64
+        }
+        if screen_lines[li].contains("FINMARQUEUR") {
+            fin_idx = li + 1u64
+        }
+    }
+    assert first_idx > 0u64 && fin_idx > first_idx + 2u64
+}
+
+test "tui: PgUp répétés au-delà du haut gardent la première ligne (TestApp)" {
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
+    let transcript: Vec<str> = ["user: PREMIERE-LIGNE-UNIQUE"]
+    let i: u64 = 0u64
+    while i < 30u64 {
+        transcript.push("assistant: réponse ${i}")
+        i += 1u64
+    }
+    let sess = a1code.events.State {
+        session_id: "local",
+        model: "m-test",
+        transcript,
+        turns: 1u64,
+        compactions: 0u64,
+        last_delta: false,
+        history: [],
+    }
+    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "")
+    provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let k: u64 = 0u64
+        while k < 8u64 {
+            let _ = handle_key(mut app, key_ev(terminal.KEY_PAGE_UP), prompt_sink, answer_sink)
+            k += 1u64
+        }
+        assert app.scroll_back == 40u64
+        let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 18)
+        tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+        assert tui_app.contains("PREMIERE-LIGNE-UNIQUE")
+        assert app.scroll_back < 40u64
+        assert app.scroll_back > 0u64
+    }
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
+}
+
+test "tui: saisie pendant busy accumule dans le textarea sans lancer de tour" {
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
+    provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+        app.busy = true
+        let _ = handle_key(mut app, key_ev('b'), prompt_sink, answer_sink)
+        let _ = handle_key(mut app, key_ev('o'), prompt_sink, answer_sink)
+        let _ = handle_key(mut app, key_ev('n'), prompt_sink, answer_sink)
+        let _ = handle_key(mut app, key_ev('x'), prompt_sink, answer_sink)
+        let _ = handle_key(mut app, key_ev(terminal.KEY_BACKSPACE), prompt_sink, answer_sink)
+        assert a1code.tui_input.text(app.input) == "bon"
+        assert app.busy
+        assert app.queued == ""
+        assert app.pending_echo == ""
+        let _ = handle_key(mut app, key_ev(terminal.KEY_LEFT), prompt_sink, answer_sink)
+        let _ = handle_key(mut app, key_ev('!'), prompt_sink, answer_sink)
+        assert a1code.tui_input.text(app.input) == "bo!n"
+    }
+    prompt_ch.close()
+    let got_busy: Result<a1code.tui.TurnRequest, str> = try { Result<a1code.tui.TurnRequest, str>.Ok(prompt_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => Result<a1code.tui.TurnRequest, str>.Err("closed") }
+    match got_busy {
+        .Err(_) => assert true,
+        .Ok(_) => assert false,
+    }
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
+}
+
+test "tui: Entrée pendant busy met en file (remplace), /new refusé, Échap avalé" {
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
+    provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+        app.busy = true
+        app.input = a1code.tui_input.set_text(move app.input, "premier prompt en file")
+        let act = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert act == tui.Action.Redraw
+        assert app.busy
+        assert app.queued == "premier prompt en file"
+        assert a1code.tui_input.is_empty(app.input)
+        assert app.notice == "en file — envoyé après la réponse"
+        app.input = a1code.tui_input.set_text(move app.input, "second prompt")
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert app.queued == "second prompt"
+        app.input = a1code.tui_input.set_text(move app.input, "/new")
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert app.queued == "second prompt"
+        assert app.notice == "tour en cours : /new refusé"
+        assert a1code.tui_input.is_empty(app.input)
+        let act_esc = handle_key(mut app, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink)
+        assert act_esc == tui.Action.Redraw
+        assert app.busy
+    }
+    prompt_ch.close()
+    let got_queued: Result<a1code.tui.TurnRequest, str> = try { Result<a1code.tui.TurnRequest, str>.Ok(prompt_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => Result<a1code.tui.TurnRequest, str>.Err("closed") }
+    match got_queued {
+        .Err(_) => assert true,
+        .Ok(_) => assert false,
+    }
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
+}
+
+test "tui: TurnDone et TurnFailed soumettent le prompt en file automatiquement" {
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
+    provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+        app.busy = true
+        app.queued = "prompt en attente"
+        let act = on_msg(mut app, .TurnDone { session: sample_session(), emitted: [] }, answer_sink, prompt_sink)
+        assert act == tui.Action.Redraw
+        assert app.busy
+        assert app.queued == ""
+        assert app.pending_echo == "prompt en attente"
+        let got: Result<a1code.tui.TurnRequest, str> = try { Result<a1code.tui.TurnRequest, str>.Ok(prompt_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => Result<a1code.tui.TurnRequest, str>.Err("closed") }
+        match got {
+            .Ok(req) => assert req.prompt == "prompt en attente",
+            .Err(_) => assert false,
+        }
+        let app2 = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+        app2.busy = true
+        app2.queued = "second essai"
+        let _ = on_msg(mut app2, .TurnFailed { session: sample_session(), detail: "boom" }, answer_sink, prompt_sink)
+        assert app2.busy
+        assert app2.queued == ""
+        assert app2.pending_echo == "second essai"
+        let got2: Result<a1code.tui.TurnRequest, str> = try { Result<a1code.tui.TurnRequest, str>.Ok(prompt_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => Result<a1code.tui.TurnRequest, str>.Err("closed") }
+        match got2 {
+            .Ok(req2) => assert req2.prompt == "second essai",
+            .Err(_) => assert false,
+        }
+    }
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
+}
+
+test "tui: indicateurs busy visibles (rangée de chargement, placeholder, en file) (TestApp)" {
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    let idle_app = tui.TestApp.new<a1code.tui.Msg>(80, 14)
+    idle_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+    assert !idle_app.contains("Travaille…")
+    assert !idle_app.contains("en file :")
+    assert idle_app.contains("Tapez votre instruction")
+    let app2 = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    app2.busy = true
+    app2.thinking = true
+    app2.queued = "prompt suivant"
+    let thinking_app = tui.TestApp.new<a1code.tui.Msg>(80, 14)
+    thinking_app.draw { mut v => draw_app(mut app2, mut v, a1code.tui.theme_palette()) }
+    assert thinking_app.contains("Thinking…")
+    assert thinking_app.contains("le modèle travaille…")
+    assert thinking_app.contains("en file : prompt suivant")
+    let app3 = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    app3.busy = true
+    app3.thinking = false
+    let working_app = tui.TestApp.new<a1code.tui.Msg>(80, 14)
+    working_app.draw { mut v => draw_app(mut app3, mut v, a1code.tui.theme_palette()) }
+    assert working_app.contains("Travaille…")
+    assert working_app.contains("occupation…")
+}
+
+test "tui: repli par entrée d'une longue sortie, écritures jamais repliées (display_lines)" {
+    let s = a1code.events.State {
+        session_id: "local",
+        model: "m-test",
+        transcript: [
+            "user: liste",
+            "tool list_dir (c1): {}",
+            "résultat c1 ok=true: nom1\nnom2\nnom3\nnom4\nnom5\nnom6\nnom7\nnom8\nnom9",
+            "assistant: fini",
+        ],
+        turns: 1u64,
+        compactions: 0u64,
+        last_delta: false,
+        history: [],
+    }
+    assert display_lines_expanded(s.clone(), "", []) == ["user: liste", "tool list_dir (c1): {}", "résultat c1 ok=true: nom1 … (+8 lignes — cliquer pour déplier)", "assistant: fini"]
+    let expanded_lines = display_lines_expanded(s.clone(), "", ["c1"])
+    assert expanded_lines.len() == 12u64
+    assert expanded_lines[2] == "résultat c1 ok=true: nom1"
+    assert expanded_lines[10] == "nom9"
+    assert expanded_lines[11] == "assistant: fini"
+    let s_edit = a1code.events.State {
+        session_id: "local",
+        model: "m-test",
+        transcript: [
+            "tool edit (e1): {\"path\":\"a.txt\",\"old\":\"x\",\"new\":\"y\"}",
+            "résultat e1 ok=true: édité: a.txt\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9",
+        ],
+        turns: 1u64,
+        compactions: 0u64,
+        last_delta: false,
+        history: [],
+    }
+    let edit_lines = display_lines_expanded(s_edit, "", [])
+    let has_l9: bool = false
+    for i in 0..edit_lines.len() {
+        if edit_lines[i] == "l9" {
+            has_l9 = true
+        }
+    }
+    assert has_l9
+    assert edit_lines.len() == 11u64
+}
+
+test "tui: groupe d'outils consécutifs replié en un en-tête compté, déplié sinon" {
+    let s = a1code.events.State {
+        session_id: "local",
+        model: "m-test",
+        transcript: [
+            "user: lis",
+            "tool read_file (a1): {\"path\":\"1\"}",
+            "résultat a1 ok=true: contenu1",
+            "tool read_file (a2): {\"path\":\"2\"}",
+            "résultat a2 ok=true: contenu2",
+            "tool bash (b1): {\"command\":\"ls\"}",
+            "résultat b1 ok=true: sortie",
+            "assistant: voilà",
+        ],
+        turns: 1u64,
+        compactions: 0u64,
+        last_delta: false,
+        history: [],
+    }
+    assert display_lines_expanded(s.clone(), "", []) == ["user: lis", "2 lectures, 1 commande … (+6 lignes — cliquer pour déplier)", "assistant: voilà"]
+    let unfolded = display_lines_expanded(s.clone(), "", ["tool-group:a1"])
+    assert unfolded.len() == 8u64
+    assert unfolded[1] == "tool read_file (a1): {\"path\":\"2\"}".replace("2", "1")
+    assert unfolded[6] == "résultat b1 ok=true: sortie"
+    let s_live = a1code.events.State {
+        session_id: "local",
+        model: "m-test",
+        transcript: [
+            "user: lis",
+            "tool read_file (a1): {\"path\":\"1\"}",
+            "résultat a1 ok=true: contenu1",
+            "tool read_file (a2): {\"path\":\"2\"}",
+            "résultat a2 ok=true: contenu2",
+            "tool bash (b1): {\"command\":\"ls\"}",
+            "résultat b1 ok=true: sortie",
+        ],
+        turns: 1u64,
+        compactions: 0u64,
+        last_delta: false,
+        history: [],
+    }
+    let thought_lines = display_logical(s_live, "", [], "thought")
+    let thought_texts = logical_texts(thought_lines)
+    assert thought_texts[1] == "2 lectures, 1 commande, thought … (+6 lignes — cliquer pour déplier)"
+    let two_turns = a1code.events.State {
+        session_id: "local",
+        model: "m-test",
+        transcript: [
+            "tool read_file (a1): {}",
+            "résultat a1 ok=true: c1",
+            "tool read_file (a2): {}",
+            "résultat a2 ok=true: c2",
+            "tour terminé (stop)",
+            "tool bash (b1): {}",
+            "résultat b1 ok=true: s1",
+            "tool bash (b2): {}",
+            "résultat b2 ok=true: s2",
+        ],
+        turns: 2u64,
+        compactions: 0u64,
+        last_delta: false,
+        history: [],
+    }
+    let two_texts = display_lines_expanded(two_turns, "", [])
+    assert two_texts.len() == 2u64
+    assert two_texts[0].starts_with("2 lectures")
+    assert two_texts[1].starts_with("2 commandes")
+}
+
+test "tui: clic sur une sortie repliée la déplie, second clic la replie (handle_key + TestApp)" {
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
+    let sess = a1code.events.State {
+        session_id: "local",
+        model: "m-test",
+        transcript: [
+            "user: liste",
+            "tool list_dir (c1): {}",
+            "résultat c1 ok=true: nom1\nnom2\nnom3\nnom4\nnom5\nnom6\nnom7\nnom8\nnom9",
+            "assistant: fini",
+        ],
+        turns: 1u64,
+        compactions: 0u64,
+        last_delta: false,
+        history: [],
+    }
+    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "")
+    let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 24)
+    provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+        assert tui_app.contains("cliquer pour déplier")
+        assert !tui_app.contains("nom9")
+        app.pending = true
+        let idx0: u64 = 0u64
+        for i in 0..app.click_ids.len() {
+            if app.click_ids[i] == "c1" && idx0 == 0u64 {
+                idx0 = i + 1u64
+            }
+        }
+        assert idx0 > 0u64
+        let act_pending = handle_key(mut app, mouse_press_ev(app.click_top + idx0 - 1u64), prompt_sink, answer_sink)
+        assert act_pending == tui.Action.None
+        assert app.expanded.is_empty()
+        app.pending = false
+        let act1 = handle_key(mut app, mouse_press_ev(app.click_top + idx0 - 1u64), prompt_sink, answer_sink)
+        assert act1 == tui.Action.Redraw
+        assert app.expanded == ["c1"]
+        tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+        assert tui_app.contains("nom9")
+        assert !tui_app.contains("cliquer pour déplier")
+        let idx1: u64 = 0u64
+        for i in 0..app.click_ids.len() {
+            if app.click_ids[i] == "c1" && idx1 == 0u64 {
+                idx1 = i + 1u64
+            }
+        }
+        assert idx1 > 0u64
+        let act2 = handle_key(mut app, mouse_press_ev(app.click_top + idx1 - 1u64), prompt_sink, answer_sink)
+        assert act2 == tui.Action.Redraw
+        assert app.expanded.is_empty()
+        tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+        assert tui_app.contains("cliquer pour déplier")
+    }
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
+}
+
+test "tui: clic sur l'en-tête d'un groupe replié le déplie (handle_key + TestApp)" {
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
+    let sess = a1code.events.State {
+        session_id: "local",
+        model: "m-test",
+        transcript: [
+            "user: lis",
+            "tool read_file (a1): {\"path\":\"1\"}",
+            "résultat a1 ok=true: contenu1",
+            "tool read_file (a2): {\"path\":\"2\"}",
+            "résultat a2 ok=true: contenu2",
+            "tool bash (b1): {\"command\":\"ls\"}",
+            "résultat b1 ok=true: sortie",
+            "assistant: voilà",
+        ],
+        turns: 1u64,
+        compactions: 0u64,
+        last_delta: false,
+        history: [],
+    }
+    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "")
+    let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 24)
+    provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+        assert tui_app.contains("2 lectures, 1 commande")
+        let idx: u64 = 0u64
+        for i in 0..app.click_ids.len() {
+            if app.click_ids[i] == "tool-group:a1" && idx == 0u64 {
+                idx = i + 1u64
+            }
+        }
+        assert idx > 0u64
+        let act = handle_key(mut app, mouse_press_ev(app.click_top + idx - 1u64), prompt_sink, answer_sink)
+        assert act == tui.Action.Redraw
+        assert app.expanded == ["tool-group:a1"]
+        tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+        assert tui_app.contains("résultat b1 ok=true: sortie")
+        assert !tui_app.contains("2 lectures, 1 commande")
+    }
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
+}
+
+test "tui: chip bas de page présent remonté, clic revient en bas (TestApp + handle_key)" {
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
+    let transcript: Vec<str> = []
+    let i: u64 = 0u64
+    while i < 30u64 {
+        transcript.push("assistant: réponse ${i}")
+        i += 1u64
+    }
+    let sess = a1code.events.State {
+        session_id: "local",
+        model: "m-test",
+        transcript,
+        turns: 1u64,
+        compactions: 0u64,
+        last_delta: false,
+        history: [],
+    }
+    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "")
+    let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 18)
+    provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+        assert !tui_app.contains("bas de page")
+        app.scroll_back = 10u64
+        tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+        assert tui_app.contains("↓ bas de page")
+        assert app.jump_chip
+        let chip_row = app.click_top + app.click_ids.len()
+        let act = handle_key(mut app, mouse_press_ev(chip_row), prompt_sink, answer_sink)
+        assert act == tui.Action.Redraw
+        assert app.scroll_back == 0u64
+        tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+        assert !tui_app.contains("bas de page")
+        assert tui_app.contains("réponse 29")
+    }
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
+}
+
+test "tui: les lignes « tour terminé » ne s'affichent jamais (display_lines + TestApp)" {
+    let s = a1code.events.State {
+        session_id: "local",
+        model: "m-test",
+        transcript: ["user: salut", "tour terminé (stop)", "assistant: bonjour", "  tour terminé (boucle)"],
+        turns: 2u64,
+        compactions: 0u64,
+        last_delta: false,
+        history: [],
+    }
+    assert display_lines_expanded(s.clone(), "", []) == ["user: salut", "assistant: bonjour"]
+    assert display_lines_expanded(s.clone(), "tour terminé ?", []) == ["user: salut", "assistant: bonjour", "user: tour terminé ?"]
+    let app = new_app(move s, "m-test", "http://localhost:11434/v1", "test-key", "")
+    let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 14)
+    tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+    assert !tui_app.contains("tour terminé")
+    assert tui_app.contains("assistant: bonjour")
+}
+
+test "tui: la modale wrappe un diff très long sans perdre les boutons (TestApp)" {
+    let long_word: str = ""
+    let i: u64 = 0u64
+    while i < 150u64 {
+        long_word.push("a")
+        i += 1u64
+    }
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    app.pending = true
+    app.pending_tool = "edit"
+    app.pending_args = "{\"path\":\"a.txt\"}"
+    app.pending_diff = "- ancien\n+ ${long_word.clone()}\n+ nouveau"
+    let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 24)
+    tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+    assert tui_app.contains("Approbation requise")
+    assert tui_app.contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert tui_app.contains("Oui (y)")
+    assert tui_app.contains("Non (n)")
 }

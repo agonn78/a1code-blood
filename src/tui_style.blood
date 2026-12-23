@@ -284,6 +284,163 @@ pub fn styled_line(line: str) -> Vec<Span> {
     highlight_code(line)
 }
 
+/// Un point de code aplati avec son ton et l'indice du span source :
+/// la segmentation d'origine est préservée dans les rangées (deux spans
+/// voisins de même ton ne sont pas fusionnés).
+priv struct WrapChar {
+    text: str
+    tone: Tone
+    src: u64
+}
+
+/// Aplatit des spans en points de code (un élément par point de code,
+/// reconstruits par `std.text.from_scalar` : l'UTF-8 est intact).
+priv fn flatten_spans(spans: Vec<Span>) -> Vec<WrapChar> {
+    let out: Vec<WrapChar> = []
+    for i in 0..spans.len() {
+        let tone = spans[i].tone
+        let text = spans[i].text.clone()
+        for cp in text.chars() {
+            out.push(WrapChar { text: std.text.from_scalar(cp), tone, src: i })
+        }
+    }
+    out
+}
+
+/// Trancher `[from, to)` des points aplatis en spans, en regroupant les
+/// points contigus d'un même span source (même ton, même span).
+priv fn spans_range(flat: Vec<WrapChar>, from: u64, to: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let i: u64 = from
+    while i < to {
+        let tone = flat[i].tone
+        let src = flat[i].src
+        let text: str = flat[i].text.clone()
+        i += 1u64
+        while i < to && flat[i].tone == tone && flat[i].src == src {
+            text.push(flat[i].text.clone())
+            i += 1u64
+        }
+        out.push(Span { text, tone })
+    }
+    out
+}
+
+/// Découpe une ligne stylée en rangées physiques de `width` points de
+/// code au plus (largeur comptée en points de code, pas en cellules :
+/// un CJK ou un emoji = 1 point de code ici, limite documentée).
+/// Règle de coupure, simple et sans perte :
+/// - si la coupe dure tombe au milieu d'un mot (les points de code de
+///   part et d'autre de la frontière sont différents d'une espace) et
+///   qu'une espace existe dans la fenêtre courante après le premier
+///   point de la rangée, on coupe juste après la DERNIÈRE espace de la
+///   fenêtre (l'espace de coupure est conservée en fin de rangée) ;
+///   sinon coupe dure à `width` points de code.
+/// - `width == 0` : dégénéré documenté, la ligne entière en 1 rangée.
+/// - `width == 1` : 1 point de code par rangée (même règle, jamais de
+///   rangée vide ni de progression nulle).
+/// - ligne vide (`[]` ou spans vides) : exactement 1 rangée vide `[[]]`,
+///   pour que l'appelant affiche une ligne physique.
+/// Invariant central, testé : la concaténation des `plain_concat` des
+/// rangées redonne exactement `plain_concat(spans)` — aucun caractère
+/// perdu, dupliqué ni réordonné, espaces de coupure conservées en fin
+/// de rangée quand la coupure se fait sur une espace dans la fenêtre
+/// (si la frontière tombe juste avant une espace, celle-ci commence la
+/// rangée suivante, toujours conservée). Les tons suivent les morceaux :
+/// un span traversant une frontière est scindé, chaque morceau garde
+/// son ton et son span source.
+pub fn wrap_spans(spans: Vec<Span>, width: u64) -> Vec<Vec<Span>> {
+    let flat: Vec<WrapChar> = flatten_spans(spans)
+    let total: u64 = flat.len()
+    let rows: Vec<Vec<Span>> = []
+    if total == 0u64 {
+        rows.push([])
+        return rows
+    }
+    let w: u64 = if width == 0u64 { total } else { width }
+    let start: u64 = 0u64
+    while start < total {
+        let remaining: u64 = total - start
+        let end: u64 = if remaining <= w { total } else { start + w }
+        if remaining > w && flat[end - 1u64].text != " " && flat[end].text != " " {
+            let j: u64 = end - 1u64
+            let bp: u64 = end
+            let found: bool = false
+            while j > start {
+                if flat[j].text == " " {
+                    bp = j + 1u64
+                    found = true
+                    break
+                }
+                j -= 1u64
+            }
+            if found {
+                end = bp
+            }
+        }
+        rows.push(spans_range(flat, start, end))
+        start = end
+    }
+    rows
+}
+
+/// Nombre maximal de lignes physiques d'une entrée de transcript avant
+/// repli (TUI dépliable au clic, REPL journal-complet), partagé TUI/REPL.
+pub const FOLD_MAX_LINES: u64 = 6u64
+
+/// Longueur maximale (points de code) de la première ligne conservée
+/// d'une entrée repliée.
+pub const FOLD_FIRST_LINE_MAX: u64 = 100u64
+
+/// Vrai si une entrée de transcript est le résumé d'une écriture/édition
+/// réussie (marqueurs `édité: ` / `écrit: ` produits par
+/// `a1code.agent.execute_tool`, sous le préfixe `résultat <id> ok=true: `) :
+/// ces entrées — et leurs diffs — ne sont JAMAIS repliées.
+pub fn is_edit_result(entry: str) -> bool {
+    entry.contains("édité: ") || entry.contains("écrit: ")
+}
+
+/// Tronque une chaîne à `max` points de code (sans ellipse).
+priv fn truncate_codepoints(s: str, max: u64) -> str {
+    let out: str = ""
+    let n: u64 = 0u64
+    for cp in s.chars() {
+        if n < max {
+            out.push(std.text.from_scalar(cp))
+            n += 1u64
+        }
+    }
+    out
+}
+
+/// Première ligne repliée d'une entrée longue : `Some((première ligne
+/// tronquée à FOLD_FIRST_LINE_MAX points de code, lignes suppr.))` si
+/// l'entrée dépasse [[FOLD_MAX_LINES]] lignes physiques et n'est pas une
+/// écriture/édition ([[is_edit_result]]), `None` sinon. Ne vérifie PAS
+/// le préfixe `résultat <id> ok=true:` : l'appelant combine avec
+/// `a1code.agent.result_call_id` (corrélation entrée ↔ call_id), puis
+/// ajoute son suffixe — TUI : « … (+N lignes — cliquer pour déplier) »,
+/// REPL : « … (+N lignes, sortie complète dans le journal) ». Pur.
+pub fn folded_first_line(entry: str) -> Option<(str, u64)> {
+    if is_edit_result(entry) {
+        return .None
+    }
+    let lines = entry.lines()
+    if lines.len() <= FOLD_MAX_LINES {
+        return .None
+    }
+    .Some((truncate_codepoints(lines[0].clone(), FOLD_FIRST_LINE_MAX), lines.len() - 1u64))
+}
+
+/// Textes pleins des rangées de `wrap_spans`, pour les tests.
+priv fn rows_plain(rows: Vec<Vec<Span>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        out.push(plain_concat(rows[i].clone()))
+    }
+    out
+}
+
 /// Vérifie l'invariant central sur une ligne : ni `highlight_code` ni
 /// `styled_line` ne perdent ni n'inventent le moindre octet.
 priv fn check_concat(line: str) {
@@ -404,4 +561,117 @@ test "tui_style: styled_line compromis diff+code tranché" {
 test "tui_style: plain_concat recolle les spans" {
     assert plain_concat([]) == ""
     assert plain_concat([Span { text: "ab", tone: .Plain }, Span { text: "cd", tone: .Keyword }]) == "abcd"
+}
+
+test "tui_style: wrap_spans court et exact à la largeur = 1 rangée inchangée" {
+    assert wrap_spans([], 5u64) == [[]]
+    assert wrap_spans([], 0u64) == [[]]
+    assert wrap_spans(styled_line(""), 5u64) == [[]]
+    let short = styled_line("fn x")
+    assert wrap_spans(short.clone(), 80u64) == [short.clone()]
+    assert wrap_spans(short.clone(), 4u64) == [short]
+    assert rows_plain(wrap_spans(styled_line("abcd"), 4u64)) == ["abcd"]
+}
+
+test "tui_style: wrap_spans coupe dure un mot long et aux espaces" {
+    assert rows_plain(wrap_spans(styled_line("abcdefghij"), 3u64)) == ["abc", "def", "ghi", "j"]
+    assert rows_plain(wrap_spans(styled_line("hello world foo"), 6u64)) == ["hello ", "world ", "foo"]
+    assert rows_plain(wrap_spans(styled_line("aa bbbb"), 4u64)) == ["aa ", "bbbb"]
+    assert rows_plain(wrap_spans(styled_line("a  bbbbb"), 4u64)) == ["a  ", "bbbb", "b"]
+}
+
+test "tui_style: wrap_spans tons et segmentation suivent les morceaux" {
+    let crossed = wrap_spans([Span { text: "abcd", tone: .Plain }, Span { text: "XYZ", tone: .Str }], 3u64)
+    assert crossed == [[Span { text: "abc", tone: .Plain }], [Span { text: "d", tone: .Plain }, Span { text: "XY", tone: .Str }], [Span { text: "Z", tone: .Str }]]
+    let kw = wrap_spans([Span { text: "fn ", tone: .Keyword }, Span { text: "42 abc", tone: .Number }], 3u64)
+    assert kw == [[Span { text: "fn ", tone: .Keyword }], [Span { text: "42 ", tone: .Number }], [Span { text: "abc", tone: .Number }]]
+}
+
+test "tui_style: wrap_spans width 0 et 1 dégénérés sans piège" {
+    let line = styled_line("fn abc")
+    assert wrap_spans(line.clone(), 0u64) == [line]
+    assert rows_plain(wrap_spans(styled_line("ab c"), 1u64)) == ["a", "b", " ", "c"]
+    assert rows_plain(wrap_spans(styled_line(""), 1u64)) == [""]
+}
+
+test "tui_style: wrap_spans compte les points de code (unicode)" {
+    assert rows_plain(wrap_spans(styled_line("café 🦀x"), 3u64)) == ["caf", "é ", "🦀x"]
+}
+
+test "tui_style: wrap_spans invariant concat exact sur corpus et largeurs" {
+    let corpus = ["", "a", "hello world foo bar", "abcdefghij", "aa  bb   cccc", "   vezet", "mot ", "fn main() { return 42 } // commentaire long", "café 🦀 résumé très long avec des espaces", "+ let s = \"une chaîne\" // note", "--- un-chemin-tres-long-avec-beaucoup-de-caracteres.txt", "x"]
+    let widths = [0u64, 1u64, 2u64, 3u64, 5u64, 6u64, 80u64]
+    for li in 0..corpus.len() {
+        let line_text = corpus[li].clone()
+        let spans = styled_line(line_text.clone())
+        for wi in 0..widths.len() {
+            let rows = wrap_spans(spans, widths[wi])
+            let joined: str = ""
+            for ri in 0..rows.len() {
+                let row_text = plain_concat(rows[ri].clone())
+                if widths[wi] > 0u64 {
+                    let cps: u64 = 0u64
+                    for _cp in row_text.chars() {
+                        cps += 1u64
+                    }
+                    assert cps <= widths[wi]
+                }
+                joined.push(row_text)
+            }
+            assert joined == line_text
+            assert !rows.is_empty()
+        }
+    }
+}
+
+test "tui_style: folded_first_line replie une longue sortie, jamais les écritures" {
+    let long_read = "résultat c1 ok=true: ligne1\nligne2\nligne3\nligne4\nligne5\nligne6\nligne7\nligne8\nligne9"
+    let folded_read = folded_first_line(long_read)
+    assert folded_read.is_some()
+    let (first, extra) = match folded_read {
+        .Some(pair) => pair,
+        .None => ("", 0u64),
+    }
+    assert first == "résultat c1 ok=true: ligne1"
+    assert extra == 8u64
+    let long_edit = "résultat e1 ok=true: édité: a.txt\nl2\nl3\nl4\nl5\nl6\nl7\nl8"
+    assert folded_first_line(long_edit).is_none()
+    let long_write = "résultat w1 ok=true: écrit: b.txt (12 octets)\nl2\nl3\nl4\nl5\nl6\nl7"
+    assert folded_first_line(long_write).is_none()
+    assert is_edit_result(long_edit)
+    assert is_edit_result(long_write)
+    assert !is_edit_result(long_read)
+}
+
+test "tui_style: folded_first_line seuil à 6 lignes et troncature à 100 points" {
+    assert folded_first_line("").is_none()
+    assert folded_first_line("résultat c1 ok=true: a\nb\nc\nd\ne\nf").is_none()
+    let seven = folded_first_line("résultat c1 ok=true: a\nb\nc\nd\ne\nf\ng")
+    assert seven.is_some()
+    let (f7, e7) = match seven {
+        .Some(pair) => pair,
+        .None => ("", 0u64),
+    }
+    assert f7 == "résultat c1 ok=true: a"
+    assert e7 == 6u64
+    let long_first: str = ""
+    let i: u64 = 0u64
+    while i < 150u64 {
+        long_first.push("é")
+        i += 1u64
+    }
+    long_first.push("\nl2\nl3\nl4\nl5\nl6\nl7")
+    let folded_long = folded_first_line(long_first.clone())
+    assert folded_long.is_some()
+    let (trunc, extra2) = match folded_long {
+        .Some(pair) => pair,
+        .None => ("", 0u64),
+    }
+    assert extra2 == 6u64
+    let cps: u64 = 0u64
+    for _cp in trunc.chars() {
+        cps += 1u64
+    }
+    assert cps == 100u64
+    assert trunc.starts_with("ééé")
 }

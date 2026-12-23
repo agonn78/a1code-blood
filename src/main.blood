@@ -24,6 +24,7 @@ commandes de session (REPL) :
   /tools           liste les noms des outils du harness
   /help            cette aide
   /exit            quitte la REPL
+  !<commande>      exécute une commande shell directe sans passer par le modèle (approbation sauf lecture seule)
 
 variables d'environnement :
   A1CODE_API_KEY    clé du fournisseur (obligatoire pour chat distant)
@@ -82,19 +83,42 @@ priv fn live_printed(emitted: Vec<a1code.events.Event>) -> bool {
     false
 }
 
+/// Repli REPL d'une entrée fraîche : une sortie d'outil longue
+/// (`résultat <id> ok=true: …` de plus de
+/// `a1code.tui_style.FOLD_MAX_LINES` lignes physiques, hors
+/// écritures/éditions — même règle que la TUI, corrélation par
+/// `a1code.agent.result_call_id`) devient sa première ligne tronquée
+/// plus « … (+N lignes, sortie complète dans le journal) » ; les
+/// écritures/éditions et les entrées courtes restent intégrales.
+/// Pur.
+priv fn fold_printable_line(line: str) -> str {
+    if a1code.agent.result_call_id(line).is_none() {
+        return line.clone()
+    }
+    let folded = a1code.tui_style.folded_first_line(line)
+    let (first, extra) = match folded {
+        .Some(pair) => pair,
+        .None => return line.clone(),
+    }
+    "${first} … (+${extra} lignes, sortie complète dans le journal)"
+}
+
 /// Lignes de transcript à imprimer après le tour : si des deltas ont déjà été
 /// affichés en direct, la ligne `assistant: …` coalescée dupliquera le flux
 /// live et est sautée ; sinon (réponse bufferisée) tout est imprimé.
+/// Les sorties d'outils longues sont repliées ([[fold_printable_line]]),
+/// dans les deux cas.
 priv fn printable_lines(fresh: Vec<str>, live: bool) -> Vec<str> {
-    if !live {
-        return fresh.clone()
-    }
     let kept: Vec<str> = []
     for i in 0..fresh.len() {
         let line = fresh[i].clone()
-        if !line.starts_with("assistant: ") {
-            kept.push(line)
+        if line.trim().starts_with("tour terminé") {
+            continue
         }
+        if live && line.starts_with("assistant: ") {
+            continue
+        }
+        kept.push(fold_printable_line(line))
     }
     kept
 }
@@ -138,6 +162,150 @@ priv fn is_yes(line: str) -> bool {
 priv fn is_always(line: str) -> bool {
     let normalized = std.text.lower(line.trim())
     normalized == "a" || normalized == "toujours"
+}
+
+/// La ligne (après trim) est-elle une commande shell directe `!cmd` de la REPL ?
+/// Pur : `!` seul compte (il rendra l'usage), `!!…` est exclu et repart au
+/// modèle comme prompt ordinaire ; une ligne `/…` n'est jamais un `!cmd`.
+pub fn is_bang_command(line: str) -> bool {
+    let t = line.trim()
+    t.starts_with("!") && !t.starts_with("!!")
+}
+
+/// Découpe shell-words v1 d'une commande `!cmd` : les espaces et tabulations
+/// séparent les mots ; les quotes simples et doubles regroupent (le quote,
+/// sur place, ne produit rien mais démarre un mot, même vide : `""` donne un
+/// mot vide) et peuvent jouxter un mot (`a"b c"d` -> `ab cd`). Aucun
+/// échappement élaboré en v1 : `\` est un caractère ordinaire, et il n'y a ni
+/// expansion de variables ni opérateurs shell (`|`, `>`, `;` restent des
+/// arguments pour le programme, jamais interprétés ici).
+/// Guillemet non fermé : comportement documenté et testé — le reste de la
+/// ligne est pris tel quel comme contenu du mot en cours, aucun échec.
+/// Pur.
+priv fn shell_split(line: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let in_token: bool = false
+    let quote: u8 = 0
+    for i in 0..line.len() {
+        let b: u8 = line.byte(i)
+        if quote == '\'' {
+            if b == '\'' {
+                quote = 0
+            } else {
+                cur.push_byte(b)
+            }
+        } else if quote == '"' {
+            if b == '"' {
+                quote = 0
+            } else {
+                cur.push_byte(b)
+            }
+        } else if b == ' ' || b == '\t' {
+            if in_token {
+                let tok: str = std.text.from_utf8_lossy(cur.view_of())
+                tokens.push(tok)
+                cur.clear()
+                in_token = false
+            }
+        } else if b == '\'' {
+            quote = '\''
+            in_token = true
+        } else if b == '"' {
+            quote = '"'
+            in_token = true
+        } else {
+            cur.push_byte(b)
+            in_token = true
+        }
+    }
+    if in_token {
+        let tok: str = std.text.from_utf8_lossy(cur.view_of())
+        tokens.push(tok)
+    }
+    tokens
+}
+
+/// Écriture stdout qui ne fait jamais échouer l'appelant (même convention que
+/// `ConsoleDeltaSink`) : un pipe fermé ne doit pas tuer la boucle REPL.
+priv fn bang_write(text: str) needs { std.sys.Stdio } {
+    let _written: bool = try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// `args_json` synthétique d'un appel `bash` direct (clé du grant de session :
+/// `bash` + ce JSON exact, jamais un `argv` différent).
+priv fn bang_args_json(argv: Vec<str>) -> str {
+    "{\"argv\":${std.json.encode(argv)}}"
+}
+
+/// Exécute une commande `!cmd` directe de l'utilisateur (corps après le `!`,
+/// déjà dépouillé) SANS passer par le modèle ni journaliser d'événement :
+/// commande utilisateur immédiate, pas un tour — la séquence des événements
+/// du journal reste celle des tours du modèle. La REPL est séquentielle
+/// (aucune saisie pendant `run_turn`), donc aucun gate « busy » à gérer ici.
+/// Découpe [[shell_split]] ; `argv` vide => usage sur stderr. Décision
+/// `a1code.policy.decide_in(.Exec, "", ".")` d'abord (path "" pour bash),
+/// puis approbation via le service `a1code.agent.Approvals` fourni par
+/// l'appelant (`ConsoleApprovals`, grants mémoire réutilisés sur la clé
+/// `bash` + argv exact) — une seule demande, même pour `echo` ; l'allowlist
+/// lecture-seule [[a1code.agent.bash_readonly_argv]] (même logique que
+/// l'agent, factorisée) dispense du prompt. Exécution par
+/// `a1code.tools.bash(argv, ".", 60)` ; en-tête `$ <commande>` puis stdout
+/// tel quel puis stderr tel quel (si non vide) sur stdout.
+/// Rend `true` ssi la commande a tourné et exit 0 ; refus, usage, échec
+/// d'exécution et exit non-zéro rendent `false` avec une ligne stderr
+/// explicite, et la boucle REPL continue.
+priv fn run_bang_command(body: str) -> bool needs { a1code.agent.Approvals, std.sys.Stdio, std.sys.Process, std.sys.Env } {
+    let argv = shell_split(body)
+    if argv.is_empty() {
+        std.sys.Stdio.eprintln("usage : !<commande> (ex. !ls -la)")
+        return false
+    }
+    match a1code.policy.decide_in(a1code.policy.Effect.Exec, "", ".") {
+        .Deny { reason } => {
+            std.sys.Stdio.eprintln("commande refusée par la politique : ${reason}")
+            return false
+        }
+        _ => {}
+    }
+    let approved: bool = if a1code.agent.bash_readonly_argv(argv) {
+        true
+    } else {
+        a1code.agent.Approvals.approve("bang", "bash", "", bang_args_json(argv), "")
+    }
+    if !approved {
+        std.sys.Stdio.eprintln("approbation refusée : !${body}")
+        return false
+    }
+    let outcome: Result<a1code.tools.BashResult, std.sys.IoError> = try {
+        Result<a1code.tools.BashResult, std.sys.IoError>.Ok(a1code.tools.bash(argv, ".", 60)?)
+    } catch {
+        e => Result<a1code.tools.BashResult, std.sys.IoError>.Err(e),
+    }
+    match move outcome {
+        .Err(_) => {
+            std.sys.Stdio.eprintln("échec d'exécution : !${body}")
+            false
+        }
+        .Ok(result) => {
+            bang_write("$ ${body}\n")
+            if !result.stdout.is_empty() {
+                bang_write(result.stdout.clone())
+            }
+            if !result.stderr.is_empty() {
+                bang_write(result.stderr.clone())
+            }
+            if !result.ok {
+                std.sys.Stdio.eprintln("commande en échec : !${body}")
+            }
+            result.ok
+        }
+    }
 }
 
 /// Les lignes de transcript apparues depuis l'indice `start` (extraction pure, pour la REPL).
@@ -359,6 +527,36 @@ pub fn rewind_session(path: str, seq: u64) -> a1code.events.State needs { std.sy
     a1code.events.project_until(all, seq)
 }
 
+/// Restaure un checkpoint de fichier (commande `/restore`, REPL et TUI) :
+/// sans argument, le plus récent ; avec un argument, le premier checkpoint
+/// dont le chemin le contient. Rend `(succès, message)` — jamais d'échec levé.
+pub fn restore_outcome(arg: Option<str>) -> (bool, str) needs { std.sys.Fs } {
+    let all: Vec<str> = a1code.tools.list_checkpoints()
+    if all.is_empty() {
+        return (false, "aucun checkpoint à restaurer")
+    }
+    let chosen: str = match arg {
+        .Some(prefix) => {
+            let mut_found: Option<str> = .None
+            for cp in all.clone() {
+                if cp.contains(prefix) {
+                    mut_found = .Some(cp.clone())
+                }
+            }
+            match mut_found {
+                .Some(f) => f,
+                .None => return (false, "aucun checkpoint ne correspond à : ${prefix}"),
+            }
+        }
+        .None => all[all.len() - 1u64].clone(),
+    }
+    if a1code.tools.restore_checkpoint(chosen.clone(), "") {
+        (true, "checkpoint restauré : ${chosen}")
+    } else {
+        (false, "échec de la restauration : ${chosen}")
+    }
+}
+
 /// Détail textuel d'un `ModelError` (même format que la notice TUI
 /// « erreur modèle : … ») : ni la clé API ni le corps réseau ne sont inclus.
 priv fn model_error_detail(move err: a1code.model.ModelError) -> str {
@@ -477,6 +675,9 @@ pub fn model_by_choice(arg: str, items: Vec<a1code.model_http.ModelInfo>) -> Opt
 /// à chaque tour autour du seul `run_turn`, avec un `Config` construit depuis
 /// le modèle courant (variable locale, `/model` peut la changer) : c'est ce
 /// qui permet à `/model` de prendre effet au tour suivant.
+/// Une ligne `!cmd` ([[is_bang_command]]) exécute la commande directement via
+/// l'outil bash avec approbation, sans appel modèle ni journalisation, même
+/// sans modèle choisi (voir [[run_bang_command]]).
 /// Démarrage sans modèle/clé (`config_file.resolve`) : tant qu'aucun modèle n'est
 /// choisi, un prompt libre rappelle `/model` sur stderr sans appel réseau ;
 /// un échec `ModelError` d'un tour est rattrapé par tour (état restauré depuis
@@ -534,6 +735,15 @@ priv fn repl_loop(model: str, api_key: str, api_base: str, provider: str) -> u8 
                     std.sys.Stdio.write_out("déconnecté de ${current_provider} (clé stockée effacée)\n")?
                 } else {
                     std.sys.Stdio.eprintln("attention : clé non effacée")
+                }
+                continue
+            }
+            if cmd == "/restore" {
+                let (ok, msg) = restore_outcome(slash_arg(trimmed, "/restore"))
+                if ok {
+                    std.sys.Stdio.write_out("${msg}\n")?
+                } else {
+                    std.sys.Stdio.eprintln(msg)
                 }
                 continue
             }
@@ -735,6 +945,15 @@ priv fn repl_loop(model: str, api_key: str, api_base: str, provider: str) -> u8 
                 continue
             }
             std.sys.Stdio.eprintln("commande inconnue : ${cmd} — tapez /help")
+            continue
+        }
+        if is_bang_command(trimmed) {
+            // `!cmd` direct : aucun appel modèle, aucun événement journalisé
+            // (voir `run_bang_command`). Disponible même sans modèle choisi.
+            let body: str = trimmed[1u64..trimmed.len()].trim().clone()
+            let _bang_ok: bool = provide { ConsoleApprovals(grants) } {
+                run_bang_command(body)
+            }
             continue
         }
         if current_model.is_empty() {
@@ -1034,9 +1253,9 @@ test "live_printed détecte un AssistantDelta parmi les événements émis" {
 
 test "printable_lines saute la ligne assistant coalescée seulement si le live a été imprimé" {
     let fresh: Vec<str> = ["user: salut", "assistant: annonce faite", "tour terminé (stop)"]
-    assert printable_lines(fresh, true) == ["user: salut", "tour terminé (stop)"]
-    assert printable_lines(fresh, false) == ["user: salut", "assistant: annonce faite", "tour terminé (stop)"]
-    assert printable_lines(fresh, true).len() == 2u64
+    assert printable_lines(fresh, true) == ["user: salut"]
+    assert printable_lines(fresh, false) == ["user: salut", "assistant: annonce faite"]
+    assert printable_lines(fresh, true).len() == 1u64
 }
 
 test "ConsoleDeltaSink écrit les chunks tels quels sur stdout" {
@@ -1167,6 +1386,16 @@ test "printable_lines préserve les résumés multilignes (diff) tels quels en R
     assert all == ["résultat x ok=true: a\nb"]
 }
 
+test "printable_lines replie les sorties longues, jamais les écritures" {
+    let long_read = "résultat r1 ok=true: ligne1\nligne2\nligne3\nligne4\nligne5\nligne6\nligne7\nligne8"
+    assert printable_lines([long_read.clone()], false) == ["résultat r1 ok=true: ligne1 … (+7 lignes, sortie complète dans le journal)"]
+    assert printable_lines([long_read.clone()], true) == ["résultat r1 ok=true: ligne1 … (+7 lignes, sortie complète dans le journal)"]
+    let long_edit = "résultat e1 ok=true: édité: a.txt\nl2\nl3\nl4\nl5\nl6\nl7\nl8"
+    assert printable_lines([long_edit.clone()], false) == [long_edit]
+    let short = "résultat r2 ok=true: a\nb\nc"
+    assert printable_lines([short.clone()], false) == [short]
+}
+
 test "modified_files repéré depuis les events d'un tour (helper REPL)" {
     let emitted: Vec<a1code.events.Event> = [
         .ToolRequested { call_id: "w1", tool: "write_file", args_json: "{\"path\":\"x.txt\",\"content\":\"1\"}" },
@@ -1253,4 +1482,92 @@ test "provider_by_choice et model_by_choice : numéro, id exact (et nom pour les
     assert !is_local_base("http://localhost.evil.example/v1")
     assert USAGE.contains("/connect")
     assert USAGE.contains("/models")
+}
+
+test "is_bang_command : préfixe ! seul (trimé), !! et le reste exclus" {
+    assert is_bang_command("!ls -la")
+    assert is_bang_command("  !echo bonjour  ")
+    assert is_bang_command("!")
+    assert is_bang_command("! echo bonjour")
+    assert !is_bang_command("!!ls")
+    assert !is_bang_command("!!")
+    assert !is_bang_command("/exit")
+    assert !is_bang_command("bonjour")
+    assert !is_bang_command("")
+    assert !is_bang_command("   ")
+    assert USAGE.contains("!<commande>")
+}
+
+test "shell_split : mots, espaces multiples, quotes simples/doubles, mot vide quoté, juxtaposition" {
+    assert shell_split("echo bonjour") == ["echo", "bonjour"]
+    assert shell_split("  ls   -la\t/src  ") == ["ls", "-la", "/src"]
+    assert shell_split("echo 'a b' c") == ["echo", "a b", "c"]
+    assert shell_split("echo \"a b\" c") == ["echo", "a b", "c"]
+    assert shell_split("echo '' \"\"") == ["echo", "", ""]
+    assert shell_split("echo a\"b c\"d") == ["echo", "ab cd"]
+    assert shell_split("echo 'il dit \"salut\"'") == ["echo", "il dit \"salut\""]
+    assert shell_split("") == []
+    assert shell_split("   ") == []
+    // Pas d'opérateurs shell v1 : `|` et `>` sont des arguments ordinaires.
+    assert shell_split("echo a | grep a") == ["echo", "a", "|", "grep", "a"]
+}
+
+test "shell_split : guillemet non fermé prend le reste de la ligne tel quel (documenté)" {
+    assert shell_split("echo \"abc") == ["echo", "abc"]
+    assert shell_split("echo 'abc def") == ["echo", "abc def"]
+}
+
+test "!bash direct : echo (lecture seule) s'exécute sans approbation malgré AlwaysDeny, en-tête $ puis stdout" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env_map), std.sys.SystemProcess, a1code.agent.AlwaysDeny } {
+        assert run_bang_command("echo bonjour-direct")
+        assert std.sys.Stdio.Capture.stdout_text()? == "$ echo bonjour-direct\nbonjour-direct\n"
+    }
+}
+
+test "!bash direct : commande non lecture seule refusée à l'approbation, rien n'est exécuté" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env_map), std.sys.SystemProcess, a1code.agent.AlwaysDeny } {
+        assert !run_bang_command("touch sentinel-bang.txt")
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("approbation refusée : !touch sentinel-bang.txt")
+    }
+}
+
+test "!bash direct : ! seul rend l'usage sur stderr sans exécuter" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env_map), std.sys.SystemProcess, a1code.agent.AlwaysApprove } {
+        assert !run_bang_command("")
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("usage : !<commande>")
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "restore_outcome : restaure le dernier checkpoint, refuse un argument sans correspondance" {
+    provide { std.sys.MemFs } {
+        assert restore_outcome(.None) == (false, "aucun checkpoint à restaurer")
+        std.sys.write_text("f.txt", "avant")?
+        let cp: Option<str> = a1code.tools.save_checkpoint("f.txt", .Some("avant"), "cR1")
+        assert cp.is_some()
+        std.sys.write_text("f.txt", "après")?
+        let (ok, msg) = restore_outcome(.None)
+        assert ok
+        assert msg.contains("checkpoint restauré")
+        assert std.sys.Fs.read_text("f.txt")? == "avant"
+        let (ok2, msg2) = restore_outcome(.Some("inexistant"))
+        assert !ok2
+        assert msg2.contains("aucun checkpoint ne correspond")
+    }
+}
+
+test "!bash direct : exit non-zéro affiche l'en-tête et une ligne stderr d'échec explicite" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env_map), std.sys.SystemProcess, a1code.agent.AlwaysApprove } {
+        assert !run_bang_command("false")
+        assert std.sys.Stdio.Capture.stdout_text()? == "$ false\n"
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("commande en échec : !false")
+    }
 }

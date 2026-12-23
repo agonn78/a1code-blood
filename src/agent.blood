@@ -145,21 +145,38 @@ priv fn emit(move s: a1code.events.State, move event: a1code.events.Event, mut e
 }
 
 
-/// Avant-image d'un fichier pour le diff d'un résumé d'outil : `Some("")`
-/// si le fichier est absent (création), `Some(contenu)` s'il est lisible,
-/// `None` s'il est illisible — le résumé reste alors court, jamais d'échec du tour pour le diff.
-priv fn before_image(path: str) -> Option<str> needs { std.sys.Fs } {
-    let outcome: Option<str> = try {
+/// État d'avant-image d'un fichier, en trois états distincts (le checkpoint
+/// a besoin de distinguer création et fichier vide existant) :
+/// `.Some(.Some(contenu))` = le fichier existait et a été lu (contenu
+/// éventuellement vide) ; `.Some(.None)` = le fichier n'existait pas
+/// (création) ; `.None` = illisible (I/O ou UTF-8 invalide) — aucun
+/// checkpoint ne doit alors être pris, restaurer une création supposée
+/// supprimerait un fichier existant que l'on n'a pas pu lire.
+priv fn before_state(path: str) -> Option<Option<str>> needs { std.sys.Fs } {
+    let outcome: Option<Option<str>> = try {
         if std.sys.Fs.exists(path)? {
-            .Some(std.sys.Fs.read_text(path)?)
+            .Some(.Some(std.sys.Fs.read_text(path)?))
         } else {
-            .Some("")
+            .Some(.None)
         }
     } catch {
         std.sys.IoError { .. } => .None,
         std.Malformed { .. } => .None,
     }
     outcome
+}
+
+/// Avant-image d'un fichier pour le diff d'un résumé d'outil : `Some("")`
+/// si le fichier est absent (création), `Some(contenu)` s'il est lisible,
+/// `None` s'il est illisible — le résumé reste alors court, jamais d'échec du tour pour le diff.
+priv fn before_image(path: str) -> Option<str> needs { std.sys.Fs } {
+    match before_state(path) {
+        .Some(state) => match move state {
+            .Some(content) => .Some(content),
+            .None => .Some(""),
+        },
+        .None => .None,
+    }
 }
 
 /// Contenu d'un fichier déjà écrit, relu pour le diff après coup :
@@ -175,7 +192,15 @@ priv fn read_image_opt(path: str) -> Option<str> needs { std.sys.Fs } {
 /// Exécute un outil approuvé et rend `(ok, résumé)`.
 /// Tout échec (arguments invalides, I/O, UTF-8, outil inconnu) devient un texte d'erreur :
 /// un échec d'outil ne fait jamais échouer le tour.
-priv fn execute_tool(name: str, args_json: str, move before_hint: Option<str>) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+/// `call_id` nomme le checkpoint d'avant-image pris (best-effort, jamais
+/// bloquant) avant chaque `write_file`/`edit` réussi dans son principe —
+/// sauvegardé AVANT l'exécution, cité en suffixe de première ligne du résumé
+/// seulement quand l'exécution réussit ; si l'écriture échoue ensuite, le
+/// checkpoint reste sur disque (sa restauration répare une écriture partielle).
+/// `before_hint` est l'état d'avant-image relu à l'aperçu d'approbation
+/// (`.Some(.Some(contenu))` existant, `.Some(.None)` création) ; `.None` =
+/// pas d'aperçu disponible ou illisible alors, l'état est relu ici avant exécution.
+priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: Option<Option<str>>) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if name != "read_file" && name != "write_file" && name != "edit" && name != "list_dir" && name != "grep" && name != "bash" {
         return (false, "outil inconnu: ${name}")
     }
@@ -185,22 +210,55 @@ priv fn execute_tool(name: str, args_json: str, move before_hint: Option<str>) -
             Result<str, str>.Ok(a1code.tools.read_file(args.path, 1, a1code.tools.DEFAULT_LINE_LIMIT)?)
         } else if name == "write_file" {
             let args = std.json.decode<WriteFileArgs>(args_json)?
-            let before: Option<str> = match move before_hint {
-                .Some(hint) => .Some(hint),
-                .None => before_image(args.path),
+            let state: Option<Option<str>> = match move before_hint {
+                .Some(hint_state) => .Some(hint_state),
+                .None => before_state(args.path),
+            }
+            let checkpoint: Option<str> = match state.clone() {
+                .Some(inner) => a1code.tools.save_checkpoint(args.path, inner, call_id),
+                .None => .None,
+            }
+            let suffix: str = match move checkpoint {
+                .Some(cp) => " · checkpoint ${cp}",
+                .None => "",
+            }
+            let diff_old: Option<str> = match state.clone() {
+                .Some(inner) => match move inner {
+                    .Some(content) => .Some(content),
+                    .None => .Some(""),
+                },
+                .None => .None,
             }
             let n = a1code.tools.write_file(args.path, args.content)?
-            let text: str = match move before {
-                .Some(old) => "écrit: ${args.path} (${n} octets)\n${a1code.tools.unified_diff(old, args.content, args.path)}",
-                .None => "écrit: ${n} octets",
+            let text: str = match move diff_old {
+                .Some(old) => "écrit: ${args.path} (${n} octets)${suffix}\n${a1code.tools.unified_diff(old, args.content, args.path)}",
+                .None => "écrit: ${n} octets${suffix}",
             }
             Result<str, str>.Ok(text)
         } else if name == "edit" {
             let args = std.json.decode<EditFileArgs>(args_json)?
-            let before = before_image(args.path)
+            let state: Option<Option<str>> = match move before_hint {
+                .Some(hint_state) => .Some(hint_state),
+                .None => before_state(args.path),
+            }
+            let checkpoint: Option<str> = match state.clone() {
+                .Some(inner) => a1code.tools.save_checkpoint(args.path, inner, call_id),
+                .None => .None,
+            }
+            let suffix: str = match move checkpoint {
+                .Some(cp) => " · checkpoint ${cp}",
+                .None => "",
+            }
+            let diff_old: Option<str> = match state.clone() {
+                .Some(inner) => match move inner {
+                    .Some(content) => .Some(content),
+                    .None => .Some(""),
+                },
+                .None => .None,
+            }
             let n = a1code.tools.edit_file(args.path, args.old, args.new)?
             let after = read_image_opt(args.path)
-            let both: Option<(str, str)> = match move before {
+            let both: Option<(str, str)> = match move diff_old {
                 .Some(old) => match move after {
                     .Some(new_text) => .Some((old, new_text)),
                     .None => .None,
@@ -208,8 +266,8 @@ priv fn execute_tool(name: str, args_json: str, move before_hint: Option<str>) -
                 .None => .None,
             }
             let text: str = match move both {
-                .Some(pair) => "édité: ${args.path} (${n} octets de nouveau texte)\n${a1code.tools.unified_diff(pair.0, pair.1, args.path)}",
-                .None => "édité: ${n} octets de nouveau texte",
+                .Some(pair) => "édité: ${args.path} (${n} octets de nouveau texte)${suffix}\n${a1code.tools.unified_diff(pair.0, pair.1, args.path)}",
+                .None => "édité: ${n} octets de nouveau texte${suffix}",
             }
             Result<str, str>.Ok(text)
         } else if name == "list_dir" {
@@ -255,24 +313,31 @@ priv fn tool_effect(name: str) -> a1code.policy.Effect {
     .Read
 }
 
-/// Une commande `bash` de l'allowlist lecture-seule (`tools.is_readonly_command`)
+/// Un `argv` bash de l'allowlist lecture-seule (`tools.is_readonly_command`)
 /// n'a pas besoin d'approbation : argv sans shell + programme en lecture = sûr par
 /// construction — à condition que ses arguments-chemins restent dans le workspace.
+/// `pub` : partagé par la boucle agent (arguments JSON du modèle) et la REPL
+/// pour les commandes `!cmd` directes de l'utilisateur (`argv` déjà découpé).
+pub fn bash_readonly_argv(argv: Vec<str>) -> bool {
+    if !a1code.tools.is_readonly_command(argv.clone()) {
+        return false
+    }
+    for arg in argv {
+        if arg.contains("/") && !a1code.policy.is_inside_workspace(arg, ".") {
+            return false
+        }
+    }
+    true
+}
+
+/// Une commande `bash` de l'allowlist lecture-seule n'a pas besoin d'approbation
+/// (voir [[bash_readonly_argv]], forme arguments JSON du modèle).
 priv fn bash_readonly(name: str, args_json: str) -> bool {
     if name != "bash" {
         return false
     }
     try {
-        let argv = std.json.decode<BashArgs>(args_json)?.argv
-        if !a1code.tools.is_readonly_command(argv.clone()) {
-            return false
-        }
-        for arg in argv {
-            if arg.contains("/") && !a1code.policy.is_inside_workspace(arg, ".") {
-                return false
-            }
-        }
-        true
+        bash_readonly_argv(std.json.decode<BashArgs>(args_json)?.argv)
     } catch {
         std.json.Bad { .. } => false,
     }
@@ -358,17 +423,21 @@ priv fn replace_first(text: str, needle: str, replacement: str) -> str {
 /// aperçu vide) et `args.content` ; pour `edit`, diff entre l'avant-image
 /// et celle-ci avec `old -> new` appliqué une fois à la première
 /// occurrence, ou ligne explicative si `old` est introuvable. Aperçu
-/// tronqué à ~3000 caractères. Le second élément rend l'avant-image
-/// relue pour un `write_file` (réutilisée par `execute_tool`, évitant une
-/// double lecture) ; `.None` pour `edit` (l'exécution relit déjà, la
-/// cohérence prime) et les autres outils.
-priv fn approval_diff_preview(name: str, args_json: str) -> (str, Option<str>) needs { std.sys.Fs } {
+/// tronqué à ~3000 caractères. Le second élément rend l'état d'avant-image
+/// relu pour un `write_file` (voir `before_state` : `.Some(.Some(contenu))`
+/// existant, `.Some(.None)` création — réutilisé par `execute_tool` pour le
+/// checkpoint et le diff, évitant une double lecture) ; `.None` pour `edit`
+/// (l'exécution relit déjà, la cohérence prime) et les autres outils.
+priv fn approval_diff_preview(name: str, args_json: str) -> (str, Option<Option<str>>) needs { std.sys.Fs } {
     if name == "write_file" {
-        let outcome: Option<(str, Option<str>)> = try {
+        let outcome: Option<(str, Option<Option<str>>)> = try {
             let args = std.json.decode<WriteFileArgs>(args_json)?
-            let before = before_image(args.path)
+            let before = before_state(args.path)
             let preview: str = match before.clone() {
-                .Some(old) => truncate_chars(a1code.tools.unified_diff(old, args.content, args.path), 3000),
+                .Some(inner) => match move inner {
+                    .Some(old) => truncate_chars(a1code.tools.unified_diff(old, args.content, args.path), 3000),
+                    .None => truncate_chars(a1code.tools.unified_diff("", args.content, args.path), 3000),
+                },
                 .None => "",
             }
             .Some((preview, before))
@@ -768,7 +837,7 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                             let grant_path: str = if tpath == "." { "" } else { tpath.clone() }
                             let approved: bool = if bash_readonly(call.name, call.args_json) { true } else { a1code.agent.Approvals.approve(call.id, call.name, grant_path, call.args_json, diff_preview) }
                             state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved }, mut emitted)
-                            let (ok, result): (bool, str) = if approved { execute_tool(call.name, call.args_json, before_hint) } else { (false, "approbation refusée") }
+                            let (ok, result): (bool, str) = if approved { execute_tool(call.name, call.args_json, call.id, before_hint) } else { (false, "approbation refusée") }
                             state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok, summary: result.clone() }, mut emitted)
                             messages.push(a1code.chat.tool_result(call.id, result))
                             let (next_key, next_count) = fail_streak(fail_key, fail_count, ok, "${call.name}\n${call.args_json}\n${result}")
@@ -1389,4 +1458,60 @@ test "agent: un tour avec une compétence projet détecte l'index sans échouer"
         assert s.turns == 1
         assert transcript_has(s, "assistant: vu")
     }
+}
+
+test "agent: before_state distingue existant (vide compris), création et illisible ; before_image inchangé" {
+    provide { std.sys.MemFs } {
+        assert before_state("absent.txt") == .Some(.None)
+        assert before_image("absent.txt") == .Some("")
+        std.sys.write_text("present.txt", "contenu")?
+        assert before_state("present.txt") == .Some(.Some("contenu"))
+        assert before_image("present.txt") == .Some("contenu")
+        std.sys.write_text("vide.txt", "")?
+        assert before_state("vide.txt") == .Some(.Some(""))
+        let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+        raw.push_byte(255)
+        std.sys.Fs.write("illisible.txt", std.bytes.Bytes.into_vec(move raw))?
+        // UTF-8 invalide : état illisible, proprement `.None` des deux côtés.
+        assert before_state("illisible.txt").is_none()
+        assert before_image("illisible.txt").is_none()
+    }
+}
+
+test "agent: un edit approuvé mentionne son checkpoint dans le résumé et l'avant-image est restaurable" {
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "e1", name: "edit", args_json: "{\"path\":\"a.txt\",\"old\":\"ancien\",\"new\":\"nouveau\"}" }] },
+        .Text { text: "terminé" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        std.sys.write_text("a.txt", "début\nancien\nfin")?
+        let (s, _) = run_turn(move a1code.events.initial(), "remplace ancien par nouveau", default_limits())?
+        assert transcript_has(s, "édité: a.txt (7 octets de nouveau texte) · checkpoint .a1code/checkpoints/e1.bak")
+        assert transcript_has(s, "- ancien")
+        assert transcript_has(s, "+ nouveau")
+        assert std.sys.Fs.exists(".a1code/checkpoints/e1.bak")?
+        assert a1code.tools.restore_checkpoint(".a1code/checkpoints/e1.bak", "")
+        assert a1code.tools.read_file("a.txt", 1, 10)? == "début\nancien\nfin"
+    }
+}
+
+test "agent: un write_file de création mentionne le marqueur .created et sa restauration supprime le fichier" {
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"neuf.txt\",\"content\":\"bonjour\\nmonde\"}" }] },
+        .Text { text: "fait" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let (s, _) = run_turn(move a1code.events.initial(), "crée neuf.txt", default_limits())?
+        assert transcript_has(s, "écrit: neuf.txt (13 octets) · checkpoint .a1code/checkpoints/w1.created")
+        assert transcript_has(s, "+ bonjour")
+        assert a1code.tools.restore_checkpoint(".a1code/checkpoints/w1.created", "")
+        assert !std.sys.Fs.exists("neuf.txt")?
+    }
+}
+
+test "agent: bash_readonly_argv partage l'allowlist lecture-seule (arguments-chemins dans le workspace)" {
+    assert bash_readonly_argv(["echo", "bonjour"])
+    assert bash_readonly_argv(["ls", "-la"])
+    assert bash_readonly_argv(["cat", "src/main.blood"])
+    assert !bash_readonly_argv(["cat", "../secret.txt"])
+    assert !bash_readonly_argv(["touch", "sentinel.txt"])
+    assert !bash_readonly_argv([])
 }
