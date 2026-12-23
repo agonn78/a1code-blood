@@ -2315,6 +2315,56 @@ priv fn map_key(code: u32, mods: u8) -> Option<a1code.tui_input.Key> {
     .None
 }
 
+
+/// Collage terminal (événement `Paste` du kit, séquence bracketed-paste) :
+/// insère le texte dans la saisie courante — requête de recherche si elle
+/// est ouverte, sinon le textarea (mode clé masqué inclus, le masquage est
+/// au rendu). `\n` devient un saut de ligne du textarea, `\r` est ignoré,
+/// les scalaires non saisissables sont filtrés par `is_insertable` borne
+/// par borne. Pendant une approbation, le collage est ignoré (jamais de
+/// réponse y/a/n accidentelle par un texte collé).
+priv fn handle_paste(mut app: a1code.tui.App, text: str) -> tui.Action {
+    if app.pending || text.is_empty() {
+        return tui.Action.None
+    }
+    if app.search_open {
+        for cp in text.chars() {
+            if cp != 10u32 && cp != 13u32 && a1code.tui_input.is_insertable(cp) {
+                app.search_query.push(std.text.from_scalar(cp))
+            }
+        }
+        refresh_search(mut app)
+        return tui.Action.Redraw
+    }
+    for cp in text.chars() {
+        if cp == 10u32 {
+            app.input = a1code.tui_input.apply_key(move app.input, .Enter)
+        } else if cp != 13u32 && a1code.tui_input.is_insertable(cp) {
+            app.input = a1code.tui_input.apply_key(move app.input, .Char(cp))
+        }
+    }
+    tui.Action.Redraw
+}
+
+/// Routage d'un événement terminal complet : `Paste` est matérialisé depuis
+/// le tampon d'entrée du runtime (`buf`, 3e paramètre de la closure
+/// `on_event` de `tui.run` — le `Span` y indexe les octets collés) puis
+/// inséré par [[handle_paste]] ; tout le reste suit [[handle_key_cancellable]].
+priv fn handle_event(mut app: a1code.tui.App, ev: terminal.Event, buf: [u8], prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client } {
+    if ev is terminal.Event.Paste { span } {
+        let start: u64 = span.off.to_u64()
+        let end: u64 = start + span.len.to_u64()
+        if end > buf.len() {
+            return tui.Action.None
+        }
+        let text: str = try { std.text.from_utf8_slice(buf[start..end])? } catch {
+            std.Malformed { .. } => return tui.Action.None,
+        }
+        return handle_paste(mut app, text)
+    }
+    handle_key_cancellable(mut app, ev, prompt_sink, answer_sink, cancel_cell)
+}
+
 /// Routage d'une touche : approbation en attente d'abord (priorité
 /// absolue, inchangée pendant un tour), défilement PgUp/PgDn ensuite,
 /// occupation : pendant un tour la saisie reste éditable (même
@@ -3452,7 +3502,7 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str, provider: str
                 mut rt, mut app, config, wch, inbox,
                 { mut s, mut v => a1code.tui.draw_app(mut s, mut v, a1code.tui.theme_palette()) },
                 { mut s, move msg => a1code.tui.on_msg(mut s, move msg, answer_sink, msg_prompt_sink) },
-                { mut s, ev, _rx => a1code.tui.handle_key_cancellable(mut s, ev, prompt_sink, answer_sink, cancel_cell) },
+                { mut s, ev, buf => a1code.tui.handle_event(mut s, ev, buf, prompt_sink, answer_sink, cancel_cell) },
             )
             prompt_ch.close()
             let _ = std.tasks.Task.join(move worker)
@@ -5403,6 +5453,40 @@ test "tui: Échap pendant une approbation refuse l'outil et annule le tour (gén
             .Ok(choice) => assert choice == 0u8,
             .Err(_) => assert false,
         }
+    }
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
+}
+
+test "tui: collage terminal (Paste) — saisie, recherche, ignoré pendant une approbation" {
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
+    let cancel_cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex(move cancel_cell)
+    provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
+        app.input = a1code.tui_input.set_text(move app.input, "x")
+        let buf: Vec<u8> = std.bytes.of_str("hello\nworld")
+        let paste_ev = terminal.Event.Paste { span: std.bytes.Span { off: 0u32, len: 11u32 } }
+        let act = handle_event(mut app, paste_ev, buf.view_of(), prompt_sink, answer_sink, cancel_cell)
+        assert act == tui.Action.Redraw
+        assert a1code.tui_input.text(app.input) == "xhello\nworld"
+        app.search_open = true
+        let buf2: Vec<u8> = std.bytes.of_str("salut")
+        let paste2 = terminal.Event.Paste { span: std.bytes.Span { off: 0u32, len: 5u32 } }
+        let _ = handle_event(mut app, paste2, buf2.view_of(), prompt_sink, answer_sink, cancel_cell)
+        assert app.search_query == "salut"
+        assert a1code.tui_input.text(app.input) == "xhello\nworld"
+        app.search_open = false
+        app.pending = true
+        let before_paste: str = a1code.tui_input.text(app.input)
+        let act_pending = handle_event(mut app, paste2, buf2.view_of(), prompt_sink, answer_sink, cancel_cell)
+        assert act_pending == tui.Action.None
+        assert a1code.tui_input.text(app.input) == before_paste
     }
     std.sync.Sink.release(move prompt_sink)
     std.sync.Sink.release(move answer_sink)
