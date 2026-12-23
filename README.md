@@ -105,6 +105,12 @@ Variables d'environnement :
 | `A1CODE_API_KEY` | vide (choix via `/key` dans l'interface) | clé du fournisseur (jamais écrite sur disque ni journalisée) |
 | `A1CODE_API_BASE` | `http://localhost:11434/v1` | base de l'API (serveur local par défaut) |
 
+Le modèle et la base peuvent aussi être persistés dans un fichier TOML
+(`$A1CODE_CONFIG`, sinon `$XDG_CONFIG_HOME/a1code/config.toml`, sinon
+`~/.config/a1code/config.toml`) : les commandes `/model` et `/base` y écrivent,
+les variables d'environnement restent prioritaires, et la clé API n'y est
+jamais stockée (environnement ou `/key` en session uniquement).
+
 Le client HTTP est configuré pour servir d'abord les endpoints locaux de développement :
 les garde-fous « HTTP clair » et « adresses privées » sont relâchés pour la session.
 Un endpoint distant doit rester en `https://` — une clé envoyée en clair y serait exposée.
@@ -175,7 +181,9 @@ réécriture complète initiale. En REPL réelle, la latence reste dominée par 
 ## État et limites connues
 
 **Fait** : boucle agent streaming, 6 outils sous permissions, journal persistant avec
-reprise, compaction v1, mémoire inter-tours, REPL + TUI v1, CI verte.
+reprise, compaction par résumé modèle, mémoire inter-tours complète (outils inclus),
+REPL + TUI avec parité des commandes de session, configuration persistante, CI verte
+et release binaire à chaque tag `v*`.
 
 **Limites assumées** :
 

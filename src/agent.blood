@@ -251,10 +251,14 @@ priv fn tool_path(args_json: str) -> str {
 /// comme message de rôle `tool`. Un refus d'approbation ne lance pas l'outil.
 /// Mémoire inter-tours : après le `UserPrompt` courant, les messages du tour
 /// sont initialisés depuis `state.history` (projection des tours précédents,
-/// prompt courant inclus). Les résultats d'outils sont projetés dans
-/// `history` comme messages `tool` (voir `events.apply`) et sont donc
-/// rejoués aux tours suivants, sans le message assistant `tool_calls`
-/// qui les a précédés dans le tour d'origine (choix v1 documenté côté events).
+/// prompt courant inclus), en forme complète : à la réception d'un
+/// `Reply.ToolCalls`, UN message assistant groupé portant tous les
+/// `tool_calls` du reply (content `""`) est poussé dans les `messages` du
+/// tour AVANT l'exécution des appels, puis chaque résultat suit comme
+/// message `tool` corrélé par `tool_call_id` — les messages assistant
+/// portant les tool-calls précèdent donc toujours les messages tool, dans
+/// le tour courant comme dans `history` projetée (`ToolRequested`/
+/// `ToolCompleted`, voir `events.apply`) rejouée aux tours suivants.
 /// Compaction : au début de chaque itération, si le contexte de ce tour
 /// dépasse `CONTEXT_CHAR_LIMIT` caractères (et compte plus de 3 messages), le
 /// modèle résume l'historique accumulé (repli troncature si échec) ; un
@@ -317,6 +321,13 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                 return (state, emitted)
             }
             .ToolCalls { calls } => {
+                // Encadrement complet : avant toute exécution, un seul message
+                // assistant groupé portant tous les tool_calls du reply.
+                let pending_calls: Vec<a1code.chat.ToolCall> = []
+                for i in 0..calls.len() {
+                    pending_calls.push(a1code.chat.tool_call(calls[i].id, calls[i].name, calls[i].args_json))
+                }
+                messages.push(a1code.chat.assistant_tool_calls(pending_calls))
                 for call in move calls {
                     state = emit(move state, .ToolRequested { call_id: call.id.clone(), tool: call.name.clone(), args_json: call.args_json.clone() }, mut emitted)
                     let decision = a1code.policy.decide_in(tool_effect(call.name), tool_path(call.args_json), ".")
@@ -324,14 +335,14 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                         .Deny { reason } => {
                             state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved: false }, mut emitted)
                             state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok: false, summary: reason.clone() }, mut emitted)
-                            messages.push(a1code.chat.ApiMessage { role: "tool", content: reason })
+                            messages.push(a1code.chat.tool_result(call.id, reason))
                         }
                         _ => {
                             let approved: bool = if bash_readonly(call.name, call.args_json) { true } else { a1code.agent.Approvals.approve(call.id, call.name, call.args_json) }
                             state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved }, mut emitted)
                             let (ok, result): (bool, str) = if approved { execute_tool(call.name, call.args_json) } else { (false, "approbation refusée") }
                             state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok, summary: result.clone() }, mut emitted)
-                            messages.push(a1code.chat.ApiMessage { role: "tool", content: result })
+                            messages.push(a1code.chat.tool_result(call.id, result))
                         }
                     }
                 }
@@ -548,7 +559,7 @@ test "agent: mémoire inter-tours, deux tours cumulent user/assistant dans histo
     }
 }
 
-test "agent: le résultat d'outil du tour 1 entre dans history au tour 2 (tool rejoué)" {
+test "agent: le résultat d'outil du tour 1 entre dans history au tour 2 (assistant tool_calls puis tool corrélé rejoués)" {
     provide { a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] },
         .Text { text: "fichier lu" },
@@ -557,17 +568,30 @@ test "agent: le résultat d'outil du tour 1 entre dans history au tour 2 (tool r
         std.sys.write_text("data.txt", "CONTENU\n")?
         let (s1, _) = run_turn(move a1code.events.initial(), "lis data.txt", default_limits())?
         let (s2, _) = run_turn(move s1, "et ensuite ?", default_limits())?
-        assert s2.history.len() == 5
+        assert s2.history.len() == 6
         assert s2.history[0].role == "user"
         assert s2.history[0].content == "lis data.txt"
-        assert s2.history[1].role == "tool"
-        assert s2.history[1].content.contains("CONTENU")
-        assert s2.history[2].role == "assistant"
-        assert s2.history[2].content == "fichier lu"
-        assert s2.history[3].role == "user"
-        assert s2.history[3].content == "et ensuite ?"
-        assert s2.history[4].role == "assistant"
-        assert s2.history[4].content == "deuxième réponse"
+        assert s2.history[1].role == "assistant"
+        assert s2.history[1].content == ""
+        match s2.history[1].tool_calls.clone() {
+            .Some(calls) => {
+                assert calls.len() == 1u64
+                assert calls[0].id == "c1"
+                assert calls[0].type_ == "function"
+                assert calls[0].function.name == "read_file"
+                assert calls[0].function.arguments == "{\"path\":\"data.txt\"}"
+            }
+            .None => assert false,
+        }
+        assert s2.history[2].role == "tool"
+        assert s2.history[2].tool_call_id == Option.Some("c1")
+        assert s2.history[2].content.contains("CONTENU")
+        assert s2.history[3].role == "assistant"
+        assert s2.history[3].content == "fichier lu"
+        assert s2.history[4].role == "user"
+        assert s2.history[4].content == "et ensuite ?"
+        assert s2.history[5].role == "assistant"
+        assert s2.history[5].content == "deuxième réponse"
         let has_tool: bool = false
         for i in 0..s2.history.len() {
             if s2.history[i].role == "tool" {
