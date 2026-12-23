@@ -102,9 +102,12 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, Stub 
 - **Anti-boucle** : 3 échecs d'outils identiques consécutifs arrêtent le tour
   (`TurnFinished{boucle}`) ; les deltas ne sont journalisés que pour une réponse texte
   finale (les pseudo-tool-calls textuels ne polluent plus le transcript).
-- **Protocole modèle** : un seul adaptateur Chat Completions aujourd'hui (Zen, Ollama,
-  llama-server, tout endpoint compatible). Les modèles d'un autre `api_kind`
-  (ex. `responses`) du catalogue sont listés mais refusés à la sélection. L'extracteur de tool-calls textuels
+- **Protocole modèle** : deux adaptateurs derrière les mêmes ports — Chat
+  Completions (Zen, Ollama, llama-server, tout endpoint compatible) et Responses
+  (`api_kind == "responses"`, choisi par `/models` et persisté dans
+  `config.toml`). Les autres `api_kind` du catalogue sont listés mais refusés
+  à la sélection. Les 429/503 sont retentés avec backoff + `Retry-After` via
+  `http.Client.Retry` au root `provide` de `main` (POST inclus). L'extracteur de tool-calls textuels
   (fence JSON, `<tool_call>`, `<tools>`, `<function/>`, JSON nu intégral) est un repli
   gardé par les noms de `tool_specs()` — ne pas l'élargir sans garde-fou équivalent.
 - **TUI** : `pkg/tui` uniquement (widgets kit, spans, flex natif) — pas de framework
