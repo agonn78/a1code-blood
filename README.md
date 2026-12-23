@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/logo.png" alt="a1code" width="360">
+<img src="assets/logo.png" alt="a1code" width="460">
 
 # a1code
 
