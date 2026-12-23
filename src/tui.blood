@@ -75,17 +75,64 @@ pub fn new_app(move session: a1code.events.State, model: str, api_base: str, api
     }
 }
 
-/// Ligne de statut : modèle courant (`model`, celui de l'écran — vide =
-/// lancement sans modèle choisi), tours, compactions et occupation.
-pub fn status_line(session: a1code.events.State, busy: bool, model: str) -> str {
-    let etat = if busy { "occupation" } else { "prêt" }
-    let modele = if model.is_empty() { "aucun modèle (/model <nom>)" } else { model.clone() }
-    "modèle ${modele} · tours ${session.turns} · compactions ${session.compactions} · ${etat}"
+/// Estimation de la taille du contexte rejoué au modèle : somme des
+/// `len` (octets) des `content` de `history`. Même calcul que
+/// `a1code.usage_line` (dans `main`, non modifiable depuis ce lot) —
+/// factorisé ici en helper pur pour la barre de statut et les tests.
+pub fn history_chars(session: a1code.events.State) -> u64 {
+    let chars: u64 = 0u64
+    for i in 0..session.history.len() {
+        chars += session.history[i].content.len()
+    }
+    chars
 }
 
-/// Texte de la demande d'approbation affichée à l'écran.
-pub fn approval_text(tool: str, args_json: str) -> str {
-    "outil ${tool} args=${args_json} — approuver ? [y/N]"
+/// Ligne de statut : modèle courant (`model`, celui de l'écran — vide =
+/// lancement sans modèle choisi), tours, compactions, estimation de
+/// contexte ([[history_chars]]) et occupation. Le format de base
+/// « modèle … · tours … · compactions … · état » est conservé, le
+/// segment contexte est inséré avant l'état.
+priv fn status_line(session: a1code.events.State, busy: bool, model: str) -> str {
+    "modèle ${model_label(model)} · ${status_stats(session, busy)}"
+}
+
+/// Glyph d'activité pendant un tour (spinner Braille du kit), sinon "".
+/// L'animation est propre : `run_loop` arme `tick_ms` (redessin
+/// périodique du runtime) et le cadre vient de l'horloge de la vue
+/// (`View.now`), pas d'un timer local. Le texte « occupation » de
+/// [[status_line]] reste affiché en plus du glyph.
+pub fn busy_glyph(now_ns: u64, busy: bool) -> str {
+    if !busy {
+        return ""
+    }
+    tui.kit.spinner_glyph(now_ns / 100000000u64)
+}
+
+/// Vrai si une ligne de notice est une erreur (« erreur … »), rendue
+/// avec le ton danger du thème dans [[draw_app]]. Pur.
+pub fn is_error_notice(line: str) -> bool {
+    line.starts_with("erreur")
+}
+
+/// Vrai si les lignes affichées ne sont encore que le démarrage :
+/// aucune ligne, ou la seule ligne « session … » qu'un lancement frais
+/// projette (`SessionStarted` de `load_or_start`). C'est l'état réel
+/// d'un écran neuf — le logo d'accueil doit donc s'y afficher, et
+/// disparaître dès la première vraie ligne (écho, réponse, outil…).
+pub fn is_home_lines(lines: Vec<str>) -> bool {
+    if lines.is_empty() {
+        return true
+    }
+    if lines.len() == 1u64 {
+        return lines[0].starts_with("session ")
+    }
+    false
+}
+
+/// Message d'accueil quand le transcript est vide (à la place de
+/// « (aucune ligne…) »). Pur.
+pub fn welcome_text() -> str {
+    "Tapez votre première instruction — /help pour les commandes, /model pour choisir un modèle"
 }
 
 /// Lignes de l'aperçu de diff à montrer dans la boîte d'approbation,
@@ -653,6 +700,13 @@ priv fn palette_key(mut app: a1code.tui.App, code: u32, mods: u8) -> tui.Action 
 
 /// Traduit un événement terminal en touche abstraite du textarea.
 /// Entrée/Échap retournent `None` : ils sont routés par le keymap avant cet appel.
+/// Défense en profondeur anti-PUA Kitty : un code n'est `Char` que si
+/// `a1code.tui_input.is_insertable` l'accepte (scalaire saisissable :
+/// >= 32 hors DEL, <= U+10FFFF, hors surrogates et hors zone privée
+/// U+E000..U+F8FF où vivent Shift seul = 57447 = U+E05F, les F1.. et
+/// les modificateurs seuls) — `apply_key` refiltre en aval. Le caractère
+/// inséré est `code`, le scalaire déjà résolu par le terminal pour la
+/// disposition active (AZERTY inclus) : `us_key` n'est jamais consulté.
 priv fn map_key(code: u32, mods: u8) -> Option<a1code.tui_input.Key> {
     if code == terminal.KEY_BACKSPACE {
         return .Some(.Backspace)
@@ -696,7 +750,7 @@ priv fn map_key(code: u32, mods: u8) -> Option<a1code.tui_input.Key> {
         }
         return .None
     }
-    if code >= 32u32 && code != 127u32 {
+    if a1code.tui_input.is_insertable(code) {
         return .Some(.Char(code))
     }
     .None
@@ -774,40 +828,225 @@ pub fn handle_key(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std.
     }
 }
 
-/// Palette de thème sombre utilisée pour les spans colorés du transcript.
+/// Palette a1code : noir profond, rouge sang, gris — construite une
+/// fois ici en surchargeant le thème sombre résolu (`Theme.from` Dark)
+/// champ par champ (les champs du `Theme` sont publics et les pens
+/// `InkPen` sont des valeurs `Copy` : la surcharge par littéral +
+/// `..base` est le mécanisme propre, sans patch du runtime). Les fonds
+/// et accents diffs sont des `Color.hex` packed directs, jamais de
+/// séquences ANSI à la main. `draw_app` installe cette palette comme
+/// thème actif de la vue (`View.with_theme`) pour que les widgets du
+/// kit (barre de statut, titres de panneaux, modale) la voient aussi ;
+/// les options explicites passées à ces widgets reprennent les mêmes
+/// couleurs depuis `pal`.
 pub fn theme_palette() -> tui.Theme {
-    tui.Theme.from(ui.tokens.Theme.Dark, terminal.ColorDepth.Truecolor)
+    let base = tui.Theme.from(ui.tokens.Theme.Dark, terminal.ColorDepth.Truecolor)
+    let attr_text: u16 = base.text.attributes
+    let attr_title: u16 = base.title.attributes
+    let attr_quiet: u16 = base.quiet.attributes
+    let attr_faint: u16 = base.faint.attributes
+    let attr_accent: u16 = base.accent.attributes
+    let attr_danger: u16 = base.danger.attributes
+    let sang: tui.Color = tui.Color.hex(0xE11D2E)
+    tui.Theme {
+        sunken: tui.Color.hex(0x050506),
+        base: tui.Color.hex(0x000000),
+        raised: tui.Color.hex(0x0B0B0D),
+        overlay: tui.Color.hex(0x0A0A0C),
+        selected: tui.Color.hex(0x2A0D12),
+        text: tui.InkPen { foreground: tui.Color.hex(0xEDEDED), attributes: attr_text },
+        title: tui.InkPen { foreground: tui.Color.hex(0xF5F5F5), attributes: attr_title },
+        quiet: tui.InkPen { foreground: tui.Color.hex(0x9A9AA0), attributes: attr_quiet },
+        faint: tui.InkPen { foreground: tui.Color.hex(0x55555C), attributes: attr_faint },
+        accent: tui.InkPen { foreground: sang, attributes: attr_accent },
+        link: tui.InkPen { foreground: sang, attributes: attr_accent },
+        danger: tui.InkPen { foreground: sang, attributes: attr_danger },
+        border: tui.Color.hex(0x26262B),
+        border_focus: sang,
+        ..base
+    }
 }
 
-/// Style d'un ton de coloration (cf. `a1code.tui_style`).
+/// Nom lisible du modèle pour la barre de statut (vide = invite /model).
+pub fn model_label(model: str) -> str {
+    if model.is_empty() {
+        "aucun modèle (/model <nom>)"
+    } else {
+        model.clone()
+    }
+}
+
+/// Segment droit de la barre de statut : tours, compactions, contexte
+/// estimé ([[history_chars]]) et état. Le modèle est rendu en regard
+/// (accent rouge quand configuré) par `draw_app`.
+pub fn status_stats(session: a1code.events.State, busy: bool) -> str {
+    let etat = if busy { "occupation" } else { "prêt" }
+    let contexte: u64 = history_chars(session)
+    "tours ${session.turns} · compactions ${session.compactions} · contexte ≈${contexte} · ${etat}"
+}
+
+/// Nature d'une ligne de transcript pour la hiérarchie visuelle.
+@derive(Copy, Eq, Show)
+pub enum LineKind {
+    User
+    Assistant
+    ToolHead
+    ToolResult
+    ToolError
+    Other
+}
+
+/// Classe une ligne projetée par son préfixe réel (formats du journal :
+/// `user: …`, `assistant: …`, `tool <nom> (…): …`,
+/// `résultat <id> ok=<bool>: …`). Pur.
+pub fn line_kind(line: str) -> a1code.tui.LineKind {
+    if line.starts_with("user:") {
+        return .User
+    }
+    if line.starts_with("assistant:") {
+        return .Assistant
+    }
+    if line.starts_with("tool ") {
+        return .ToolHead
+    }
+    if line.starts_with("résultat ") {
+        if line.contains("ok=false") {
+            return .ToolError
+        }
+        return .ToolResult
+    }
+    .Other
+}
+
+/// Découpe une ligne d'appel d'outil `tool <nom> (<id>): <args>` en
+/// (nom d'outil, reste à partir de «<nom>»). Sans « (<id>) » explicite,
+/// le nom court jusqu'à la prochaine espace (ou la fin). Pur.
+pub fn tool_head_parts(line: str) -> (str, str) {
+    let after: str = if line.starts_with("tool ") { line[5..line.len()].clone() } else { line.clone() }
+    let n: u64 = 0u64
+    while n < after.len() && after.byte(n) != ' ' {
+        n += 1u64
+    }
+    (after[0..n].clone(), after[n..after.len()].clone())
+}
+
+/// Nature d'une notice pour son ton de rendu.
+@derive(Copy, Eq, Show)
+pub enum NoticeKind {
+    Error
+    Accent
+    Info
+}
+
+/// Classe une ligne de notice : erreur (« erreur… ») = danger,
+/// confirmation de modification (« ✎… ») = accent, reste = info/dim. Pur.
+pub fn notice_kind(line: str) -> a1code.tui.NoticeKind {
+    if is_error_notice(line) {
+        return .Error
+    }
+    if line.starts_with("✎") {
+        return .Accent
+    }
+    .Info
+}
+
+/// Style d'un ton de coloration (cf. `a1code.tui_style`) dans la palette
+/// a1code : texte plein sur fond noir, diffs sur fonds teintés (vert
+/// très foncé / rouge sang très foncé), code en accent rouge sang.
 priv fn tone_style(tone: a1code.tui_style.Tone, pal: tui.Theme) -> tui.Style {
     match tone {
-        .Plain => tui.Style {},
-        .DiffAdd => tui.Style { foreground: pal.ok.foreground },
-        .DiffDel => tui.Style { foreground: pal.danger.foreground },
-        .DiffHeader => tui.Style { bold: true },
-        .Dim => tui.Style { dim: true },
-        .Keyword => tui.Style { bold: true },
-        .Str => tui.Style { italic: true },
-        .Comment => tui.Style { dim: true, italic: true },
-        .Number => tui.Style { bold: true },
-        .TypeName => tui.Style { bold: true, underline: true },
+        .Plain => tui.Style { foreground: pal.text.foreground },
+        .DiffAdd => tui.Style { foreground: tui.Color.hex(0xDCF2D2), background: tui.Color.hex(0x0E2A12) },
+        .DiffDel => tui.Style { foreground: tui.Color.hex(0xF2DCDD), background: tui.Color.hex(0x2E0D12) },
+        .DiffHeader => tui.Style { foreground: pal.quiet.foreground, bold: true },
+        .Dim => tui.Style { foreground: pal.quiet.foreground },
+        .Keyword => tui.Style { foreground: pal.danger.foreground, bold: true },
+        .Str => tui.Style { foreground: pal.text.foreground, italic: true },
+        .Comment => tui.Style { foreground: pal.faint.foreground, italic: true },
+        .Number => tui.Style { foreground: pal.title.foreground, bold: true },
+        .TypeName => tui.Style { foreground: pal.title.foreground, bold: true, underline: true },
     }
 }
 
-/// Rend une ligne du transcript avec ses spans colorés (repli texte plein
-/// quand la ligne est d'un seul ton neutre).
-priv fn draw_styled_line(mut v: tui.View<a1code.tui.Msg>, line: str, pal: tui.Theme) {
+/// Rend une ligne du transcript avec ses spans colorés et la hiérarchie
+/// visuelle de [[line_kind]] : utilisateur préfixé « ❯ » rouge et texte
+/// gras, assistant en pleine luminosité (live en italique atténué
+/// préfixé « ▸ »), en-tête d'outil (nom gras sur fond sombre, reste dim),
+/// résultat en dim, erreur d'outil en rouge danger sur fond teinté
+/// sombre, diffs via [[tone_style]] (fonds vert/rouge foncés). Le texte
+/// affiché reste exactement `line` (les préfixes sont des spans ajoutés
+/// devant, la concaténation des cellules contient toujours la ligne).
+priv fn draw_styled_line_kind(mut v: tui.View<a1code.tui.Msg>, line: str, pal: tui.Theme, kind: a1code.tui.LineKind, live: bool) {
     let spans: Vec<a1code.tui_style.Span> = a1code.tui_style.styled_line(line)
-    if spans.len() <= 1 {
-        v.text_untrusted(line, .{ wrap: true, width: .Fill })
-        return
-    }
-    v.rich(.{ wrap: true, width: .Fill }) { v =>
-        for span in spans {
-            v.span(span.text, tone_style(span.tone, pal))
+    match kind {
+        .User => {
+            v.rich(.{ wrap: true, width: .Fill }) { v =>
+                v.span("❯ ", tui.Style { foreground: pal.danger.foreground, bold: true })
+                for span in spans {
+                    let st: tui.Style = if span.tone == .Plain {
+                        tui.Style { foreground: pal.text.foreground, bold: true }
+                    } else {
+                        tone_style(span.tone, pal)
+                    }
+                    v.span(span.text, st)
+                }
+            }
+        }
+        .Assistant => {
+            v.rich(.{ wrap: true, width: .Fill }) { v =>
+                if live {
+                    v.span("▸ ", tui.Style { foreground: pal.danger.foreground, italic: true })
+                }
+                for span in spans {
+                    let st: tui.Style = if live {
+                        if span.tone == .Plain {
+                            tui.Style { foreground: pal.quiet.foreground, italic: true }
+                        } else {
+                            let base: tui.Style = tone_style(span.tone, pal)
+                            tui.Style { italic: true, ..base }
+                        }
+                    } else {
+                        tone_style(span.tone, pal)
+                    }
+                    v.span(span.text, st)
+                }
+            }
+        }
+        .ToolHead => {
+            let (name, rest): (str, str) = tool_head_parts(line)
+            v.rich(.{ wrap: true, width: .Fill }) { v =>
+                v.span("tool ", tui.Style { foreground: pal.quiet.foreground })
+                v.span(name, tui.Style { foreground: pal.title.foreground, background: pal.sunken, bold: true })
+                v.span(rest, tui.Style { foreground: pal.quiet.foreground })
+            }
+        }
+        .ToolResult => {
+            v.text_untrusted(line, .{ foreground: pal.quiet.foreground, wrap: true, width: .Fill })
+        }
+        .ToolError => {
+            v.text_untrusted(line, .{ foreground: pal.danger.foreground, background: tui.Color.hex(0x1F070B), bold: true, wrap: true, width: .Fill })
+        }
+        .Other => {
+            if spans.len() <= 1 {
+                let single_plain: bool = if spans.is_empty() { true } else { spans[0].tone == .Plain }
+                if single_plain {
+                    v.text_untrusted(line, .{ wrap: true, width: .Fill })
+                    return
+                }
+            }
+            v.rich(.{ wrap: true, width: .Fill }) { v =>
+                for span in spans {
+                    v.span(span.text, tone_style(span.tone, pal))
+                }
+            }
         }
     }
+}
+
+/// Rend une ligne de type autre (diff de la modale d'approbation) avec
+/// ses spans colorés (repli texte plein quand la ligne est d'un seul ton neutre).
+priv fn draw_styled_line(mut v: tui.View<a1code.tui.Msg>, line: str, pal: tui.Theme) {
+    draw_styled_line_kind(mut v, line, pal, .Other, false)
 }
 
 /// Nombre de points de code d'une chaîne.
@@ -832,6 +1071,23 @@ priv fn cursor_visual(area: a1code.tui_input.TextArea, width: u64) -> (u64, u64)
     (vrow + area.col / w, area.col % w)
 }
 
+/// Curseur visuel borné aux lignes visuelles réellement rendues :
+/// quand le curseur est en fin d'une dernière ligne logique pleine
+/// (colonne == largeur), [[cursor_visual]] désigne la rangée suivante
+/// (inexistante) ; on le ramène alors en fin de dernière rangée pour
+/// que `▏` reste toujours visible (textarea vide inclus : rangée 0).
+priv fn clamped_cursor(area: a1code.tui_input.TextArea, width: u64, rows: Vec<str>) -> (u64, u64) {
+    if rows.is_empty() {
+        return (0u64, 0u64)
+    }
+    let (vrow, vcol): (u64, u64) = cursor_visual(area, width)
+    if vrow < rows.len() {
+        return (vrow, vcol)
+    }
+    let last: u64 = rows.len() - 1u64
+    (last, count_chars(rows[last].clone()))
+}
+
 /// Insère le marqueur de curseur `▏` à la colonne (points de code) donnée.
 priv fn with_cursor(row: str, col: u64) -> str {
     let out: str = ""
@@ -852,93 +1108,382 @@ priv fn with_cursor(row: str, col: u64) -> str {
     out
 }
 
-/// Dessin d'un écran (répétable, sans allocation latérale) : statut, fenêtre
-/// du transcript, notice éventuelle (multiligne : une ligne rendue par ligne
-/// de `notice`), demande d'approbation éventuelle, saisie et aide courte.
+/// Scorpion a1code dessiné en code (aucun asset, aucun PNG) : variante
+/// complète 28×10, de profil vers la gauche — pinces vers l'avant,
+/// queue recourbée au-dessus du corps avec dard pendant à l'avant de la
+/// boucle, corps segmenté (encoches en haut du dos), quatre pattes, et
+/// motif « </> » centré sous le corps entre les pattes centrales.
+/// Graisse = bordures supérieures en `▄`, corps en `█`, pattes en
+/// `▙`/`▀`. Les lignes sont sans espaces finales (alignement centré).
+pub const LOGO_FULL: [str; 10] = [
+    "                    ▄█████",
+    "                   ██   ███",
+    "                   █     ██",
+    "   ███                  ██",
+    "  ████                 ███",
+    " █   ██▄▄▄▄▄ ▄▄▄▄ ▄▄▄▄ ▄▄",
+    "███   ████████████████████",
+    " ███ ████████████████████",
+    "█ ██     ▙  ▙     ▙  ▙",
+    " █      ▀  ▀ </> ▀  ▀",
+]
+
+/// Variante compacte du scorpion (22×5, environ moitié de hauteur) :
+/// boucle de queue avec dard, corps, pinces réduites à gauche, pattes
+/// et motif « </> » sur la dernière ligne.
+pub const LOGO_COMPACT: [str; 5] = [
+    "            ▄█████",
+    "           ██    ██",
+    "  ██ ▄▄▄▄▄▄▄▄ ▄▄▄█",
+    "███ ███████████████",
+    "▀     ▀  ▀ </> ▀  ▀",
+]
+
+/// Zone de dégradé rouge d'un segment du logo.
+@derive(Copy, Eq, Show)
+pub enum LogoZone {
+    Bright
+    Blood
+    Dark
+}
+
+/// Style d'une zone du logo : dard/pointe de queue en rouge vif au-dessus
+/// du rouge sang du thème, corps en rouge sang, ombres/pattes en rouge
+/// sombre chaud. Couleurs packed `tui.Color.hex`, jamais d'ANSI à la main.
+pub fn logo_zone_style(zone: a1code.tui.LogoZone, pal: tui.Theme) -> tui.Style {
+    match zone {
+        .Bright => tui.Style { foreground: tui.Color.hex(0xFF2E3F), bold: true },
+        .Blood => tui.Style { foreground: pal.danger.foreground, bold: true },
+        .Dark => tui.Style { foreground: tui.Color.hex(0x71101B), bold: true },
+    }
+}
+
+/// Zone d'une rangée du logo selon sa hauteur totale : haut de la
+/// boucle de queue vif, corps sang, bas/pattes sombre. Pur.
+pub fn logo_row_zone(row: u64, rows_total: u64) -> a1code.tui.LogoZone {
+    if rows_total >= 10u64 {
+        if row < 2u64 {
+            return .Bright
+        }
+        if row < 7u64 {
+            return .Blood
+        }
+        return .Dark
+    }
+    if row < 2u64 {
+        return .Bright
+    }
+    if row < 4u64 {
+        return .Blood
+    }
+    .Dark
+}
+
+/// Variante de l'écran d'accueil selon la taille du terminal :
+/// complète si large et haut, compacte en taille moyenne, wordmark
+/// texte seul en petit terminal. Pur (testé aux seuils).
+@derive(Copy, Eq, Show)
+pub enum HomeVariant {
+    Full
+    Compact
+    Wordmark
+}
+
+/// Variante d'accueil pour un terminal `cols`×`rows` (dimensions du View).
+pub fn home_variant(cols: u64, rows: u64) -> a1code.tui.HomeVariant {
+    if cols >= 60u64 && rows >= 18u64 {
+        return .Full
+    }
+    if cols >= 40u64 && rows >= 10u64 {
+        return .Compact
+    }
+    .Wordmark
+}
+
+/// Hauteur nécessaire (rangées du panneau) à chaque variante, aide
+/// wrappée incluse (conservateur aux petites largeurs). Pur.
+pub fn home_needed_rows(variant: a1code.tui.HomeVariant) -> u64 {
+    match variant {
+        .Full => 13u64,
+        .Compact => 9u64,
+        .Wordmark => 4u64,
+    }
+}
+
+/// Variante effectivement dessinable dans `avail` rangées : dégrade la
+/// variante de [[home_variant]] tant qu'elle ne tient pas dans la
+/// hauteur utile du panneau (saturation propre, jamais de débordement
+/// forcé d'une grande variante dans un petit panneau). Pur.
+pub fn effective_home_variant(cols: u64, rows: u64, avail: u64) -> a1code.tui.HomeVariant {
+    let v: a1code.tui.HomeVariant = home_variant(cols, rows)
+    if v == .Full && avail < home_needed_rows(.Full) {
+        let v2: a1code.tui.HomeVariant = .Compact
+        if avail < home_needed_rows(v2) {
+            return .Wordmark
+        }
+        return v2
+    }
+    if v == .Compact && avail < home_needed_rows(.Compact) {
+        return .Wordmark
+    }
+    v
+}
+
+/// Aide de l'écran d'accueil : ligne sobre, complétée par la mention
+/// modèle ([[welcome_text]]) seulement si aucun modèle n'est configuré.
+pub fn home_help_text(no_model: bool) -> str {
+    if no_model {
+        welcome_text()
+    } else {
+        "Tapez votre première instruction — /help pour les commandes"
+    }
+}
+
+/// Rend une rangée du logo en spans riches centrés, le motif « </> »
+/// (s'il est dans la rangée) en rouge vif par-dessus la zone de la rangée.
+priv fn draw_logo_line(mut v: tui.View<a1code.tui.Msg>, line: str, pal: tui.Theme, zone: a1code.tui.LogoZone) {
+    let st: tui.Style = logo_zone_style(zone, pal)
+    let bright: tui.Style = logo_zone_style(.Bright, pal)
+    let at: u64 = try { line.find("</>")? } catch { NotFound { .. } => 999999u64 }
+    v.rich(.{ wrap: false, width: .Fill, align: .Center }) { v =>
+        if at + 3u64 <= line.len() {
+            v.span(line[0..at].clone(), st)
+            v.span("</>", bright)
+            v.span(line[at + 3u64..line.len()].clone(), st)
+        } else {
+            v.span(line, st)
+        }
+    }
+}
+
+/// Écran d'accueil (transcript vide, au repos) : logo scorpion centré
+/// selon la variante effective pour la taille réelle ([[effective_home_variant]]),
+/// wordmark « a1code » (a1 clair, code rouge sang), puis l'aide sobre
+/// ([[home_help_text]]). Dès la première ligne de transcript, `draw_app`
+/// ne l'appelle plus.
+priv fn draw_home(mut v: tui.View<a1code.tui.Msg>, cols: u64, rows: u64, avail: u64, no_model: bool, pal: tui.Theme) {
+    let variant: a1code.tui.HomeVariant = effective_home_variant(cols, rows, avail)
+    match variant {
+        .Full => {
+            for i in 0..10u64 {
+                draw_logo_line(mut v, LOGO_FULL[i], pal, logo_row_zone(i, 10u64))
+            }
+        }
+        .Compact => {
+            for i in 0..5u64 {
+                draw_logo_line(mut v, LOGO_COMPACT[i], pal, logo_row_zone(i, 5u64))
+            }
+        }
+        .Wordmark => {}
+    }
+    v.rich(.{ wrap: false, width: .Fill, align: .Center }) { v =>
+        v.span("a1", tui.Style { foreground: pal.text.foreground, bold: true })
+        v.span("code", tui.Style { foreground: pal.danger.foreground, bold: true })
+    }
+    // En variante wordmark sur un panneau minuscule (avail < 3), le
+    // wordmark seul : l'aide wrappée prendrait sa place au squeeze.
+    if variant == .Full || variant == .Compact || avail >= 3u64 {
+        v.text(home_help_text(no_model), .{ foreground: pal.quiet.foreground, align: .Center, wrap: true, width: .Fill })
+    }
+}
+
+/// Dessin d'un écran (répétable, sans allocation latérale), identité
+/// a1code (noir profond, rouge sang, gris ; palette [[theme_palette]]
+/// installée comme thème actif de la vue pour les widgets du kit) :
+/// barre de statut fine (modèle en accent quand configuré, stats en dim
+/// à droite, spinner du kit en occupation via horloge de vue + tick),
+/// panneau de conversation bordé discret titré « Conversation » en dim
+/// (clippé à la hauteur utile ; écran d'accueil logo/scorpion quand le
+/// transcript est vide et au repos, cf. [[draw_home]]), notices
+/// ([[notice_kind]] : erreur danger, « ✎ » accent, info dim), modale
+/// d'approbation en overlay centré bordé rouge (diff prévisualisé borné,
+/// boutons Oui rouge plein / Non contour, hints y/n), palette Ctrl+P en
+/// panneau bordé juste au-dessus de la saisie (voir le repli documenté
+/// dans le corps : pas d'ancre basse dans `tui.Anchor`), saisie encadrée
+/// à prompt « ❯ » rouge avec placeholder dim à vide (curseur `▏`
+/// toujours visible, cf. [[clamped_cursor]]) et pied de hints dim.
+/// Hauteurs saturées aux écrans minuscules : aucun calcul ne passe sous
+/// zéro, le contenu déborde/clippe au lieu de paniquer.
 pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: tui.Theme) {
     let rows = v.height().to_u64()
     // Notice multiligne (ex. `/help`) : une ligne réservée par ligne de la
     // notice, rendue ligne par ligne ci-dessous (adaptation minimale du rendu).
     let notice_lines: Vec<str> = if app.notice.is_empty() { [] } else { app.notice.lines() }
     let notice_rows: u64 = notice_lines.len()
-    let diff_lines: Vec<str> = if app.pending { a1code.tui.approval_diff_lines(app.pending_diff.clone(), 10u64) } else { [] }
-    let pending_rows: u64 = if app.pending { 6u64 + diff_lines.len() } else { 0u64 }
+    let diff_lines: Vec<str> = if app.pending { a1code.tui.approval_diff_lines(app.pending_diff, 10u64) } else { [] }
     let term_w: u64 = v.width().to_u64()
-    let input_width: u64 = if term_w > 4u64 { term_w - 4u64 } else { 1u64 }
+    // Chrome de la saisie encadrée : bordure (2) + padding x (2) +
+    // préfixe « ❯ »/continuation (2) + curseur (1) = 7 cellules ;
+    // largeur utile saturée à 1 sur les terminaux minuscules.
+    let input_width: u64 = if term_w > 7u64 { term_w - 7u64 } else { 1u64 }
     let input_rows: Vec<str> = a1code.tui_input.visual_rows(app.input, input_width)
+    let input_visual: u64 = if input_rows.is_empty() { 1u64 } else { input_rows.len() }
+    let input_panel_h: u64 = input_visual + 2u64
+    let input_empty: bool = a1code.tui_input.is_empty(app.input)
     let palette_filtered_items: Vec<str> = if app.palette_open { palette_filtered(app) } else { [] }
-    let palette_rows: u64 = if app.palette_open {
+    let palette_lines: u64 = if app.palette_open {
         if palette_filtered_items.len() > 6u64 { 6u64 } else { palette_filtered_items.len() }
     } else {
         0u64
     }
-    let reserved = 2u64 + input_rows.len() + notice_rows + pending_rows + palette_rows
-    let (cur_row, cur_col): (u64, u64) = cursor_visual(app.input, input_width)
-    let avail = if rows > reserved { rows - reserved } else { 1u64 }
+    // Panneau palette bordé : lignes + bordure haut/bas (padding x seul).
+    let palette_panel_h: u64 = if app.palette_open { palette_lines + 2u64 } else { 0u64 }
+    let now_ns: u64 = v.now()
+    // La modale d'approbation est un overlay (hors flux) : elle ne
+    // réserve aucune hauteur dans la colonne.
+    // Réserve hors conversation : statut (1) + aide (1) + saisie + palette.
+    let base_reserved = 2u64 + input_panel_h + notice_rows + palette_panel_h
+    // Frais du panneau de conversation : bordure haut/bas (2) + titre
+    // « Conversation » et divider dessinés dans le corps du panneau (2).
+    // Au moins une ligne de contenu, même sur un écran minuscule
+    // (le surplus clippe, sans panic ni cycle).
+    let conv_overhead: u64 = 4u64
+    let conv_panel_h: u64 = if rows > base_reserved + conv_overhead {
+        rows - base_reserved
+    } else {
+        conv_overhead + 1u64
+    }
+    let avail: u64 = conv_panel_h - conv_overhead
+    let (cur_row, cur_col): (u64, u64) = clamped_cursor(app.input, input_width, input_rows)
+    let live_line: str = if app.live.is_empty() { "" } else { "assistant: ${app.live}" }
     let all_lines = a1code.tui.display_lines(app.session, app.pending_echo)
     if !app.live.is_empty() {
-        all_lines.push("assistant: ${app.live}")
+        all_lines.push(live_line.clone())
     }
+    let show_home: bool = a1code.tui.is_home_lines(all_lines) && !app.busy
     let lines = a1code.tui.visible_window(all_lines, avail, app.scroll_back)
-    let status = a1code.tui.status_line(app.session, app.busy, app.model.clone())
+    // Panneau minuscule en variante wordmark : le titre du panneau est
+    // sacrifié pour que le wordmark reste le premier contenu visible.
+    let home_tiny_wordmark: bool = show_home && effective_home_variant(term_w, rows, avail) == .Wordmark && avail < 3u64
+    let no_model: bool = app.model.is_empty()
+    let model_text: str = model_label(app.model)
+    let stats_text: str = a1code.tui.status_stats(app.session, app.busy)
+    let busy_glyph_text: str = a1code.tui.busy_glyph(now_ns, app.busy)
+    let modal_w_raw: u64 = if term_w > 4u64 { term_w - 4u64 } else { 1u64 }
+    let modal_w: u64 = if modal_w_raw > 76u64 { 76u64 } else { modal_w_raw }
     let pending = app.pending
-    let pending_text = a1code.tui.approval_text(app.pending_tool.clone(), app.pending_args.clone())
-    v.col(width: .Fill, height: .Fill) { v =>
-        tui.kit.status_bar(mut v, "status", status, "a1code tui")
-        v.col_keyed("conv", width: .Fill, height: .fixed(avail.to_u16()), clip: true) { v =>
-            if lines.is_empty() {
-                v.text("(aucune ligne pour le moment)", .{ dim: true })
-            }
-            for i in 0..lines.len() {
-                let .Some(line) = lines.get_view(i) else { continue }
-                draw_styled_line(mut v, line, pal)
-            }
-        }
-        for i in 0..notice_lines.len() {
-            let .Some(nline) = notice_lines.get_view(i) else { continue }
-            v.text_untrusted(nline, .{ wrap: false, width: .Fill })
-        }
-        if pending {
-            v.col_keyed("approbation", width: .Fill, padding: .all(1), border: .Single, clip: true) { v =>
-                v.text_untrusted(pending_text.clone(), .{ bold: true, wrap: true, width: .Fill })
-                for i in 0..diff_lines.len() {
-                    let .Some(dline) = diff_lines.get_view(i) else { continue }
-                    draw_styled_line(mut v, dline, pal)
-                }
-                v.row(gap: 1) { v =>
-                    v.button("oui", "Oui (y)", .Answer { approved: true })
-                    v.button("non", "Non (n)", .Answer { approved: false })
-                }
-            }
-        }
-        if app.palette_open {
-            v.col_keyed("palette", width: .Fill, height: .fixed(palette_rows.to_u16()), clip: true) { v =>
-                for i in 0..palette_rows {
-                    let .Some(item) = palette_filtered_items.get_view(i) else { continue }
-                    if i == app.palette_sel {
-                        v.text("▸ ${item}", .{ bold: true })
+    let pend_tool: str = app.pending_tool.clone()
+    let pend_args: str = app.pending_args.clone()
+    v.with_theme(pal.clone(), { v =>
+        v.col(width: .Fill, height: .Fill) { v =>
+            // Barre de statut fine : même gabarit que kit.status_bar
+            // (fond raised, padding x, hauteur 1) mais en spans riches,
+            // car status_bar ne colore pas ses segments (modèle en
+            // accent rouge quand configuré, stats en dim à droite).
+            v.row_keyed("status", width: .Fill, height: .fixed(1), gap: 1, background: pal.raised, padding: .x(1)) { v =>
+                v.rich(.{ wrap: false }) { v =>
+                    v.span("modèle ", tui.Style { foreground: pal.quiet.foreground })
+                    if no_model {
+                        v.span(model_text, tui.Style { foreground: pal.quiet.foreground })
                     } else {
-                        v.text_untrusted("  ${item}", .{ wrap: false, width: .Fill })
+                        v.span(model_text, tui.Style { foreground: pal.danger.foreground, bold: true })
+                    }
+                }
+                v.spacer(.Fill, .fixed(1))
+                v.rich(.{ wrap: false }) { v =>
+                    if app.busy {
+                        v.span(busy_glyph_text, tui.Style { foreground: pal.danger.foreground, bold: true })
+                        v.span(" ", tui.Style {})
+                    }
+                    v.span(stats_text, tui.Style { foreground: pal.quiet.foreground })
+                }
+            }
+            tui.kit.panel(mut v, "conv", "", tui.Box { background: pal.base, border_color: pal.border, border: .Single, width: .Fill, height: .fixed(conv_panel_h.to_u16()), clip: true }) { v =>
+                if !home_tiny_wordmark {
+                    v.text("Conversation", .{ foreground: pal.quiet.foreground, bold: true, wrap: false, width: .Fill })
+                    v.divider(foreground: pal.border, border: .Single)
+                }
+                if show_home {
+                    draw_home(mut v, term_w, rows, avail, no_model, pal)
+                } else {
+                    if lines.is_empty() {
+                        v.text(a1code.tui.welcome_text(), .{ foreground: pal.quiet.foreground, wrap: true, width: .Fill })
+                    }
+                    for i in 0..lines.len() {
+                        let .Some(line) = lines.get_view(i) else { continue }
+                        let is_live: bool = !live_line.is_empty() && i + 1u64 == lines.len() && line == live_line
+                        draw_styled_line_kind(mut v, line, pal, line_kind(line), is_live)
                     }
                 }
             }
-        }
-        v.col_keyed("saisie", width: .Fill, height: .fixed(input_rows.len().to_u16()), padding: .x(1)) { v =>
-            if input_rows.is_empty() {
-                v.text(">", .{ bold: true })
-            }
-            for i in 0..input_rows.len() {
-                let .Some(row) = input_rows.get_view(i) else { continue }
-                let shown: str = if i == cur_row { with_cursor(row, cur_col) } else { row.to_owned() }
-                if i == 0 {
-                    v.text_untrusted("> ${shown}", .{ wrap: false, width: .Fill })
-                } else {
-                    v.text_untrusted("  ${shown}", .{ wrap: false, width: .Fill })
+            for i in 0..notice_lines.len() {
+                let .Some(nline) = notice_lines.get_view(i) else { continue }
+                match notice_kind(nline) {
+                    .Error => {
+                        v.text_untrusted(nline, .{ foreground: pal.danger.foreground, background: tui.Color.hex(0x1F070B), bold: true, wrap: false, width: .Fill })
+                    }
+                    .Accent => {
+                        v.text_untrusted(nline, .{ foreground: pal.accent.foreground, bold: true, wrap: false, width: .Fill })
+                    }
+                    .Info => {
+                        v.text_untrusted(nline, .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                    }
                 }
             }
+            if pending {
+                // Modale centrée du kit (overlay, bordure accent rouge).
+                // trap_focus désactivé : le routage clavier existant
+                // (y approuve, n/Échap refuse, géré par handle_key avant
+                // le keymap) reste exactement inchangé ; les boutons
+                // restent activables au clic/Entrée du runtime.
+                tui.kit.modal(mut v, "approbation", "Approbation requise", tui.Overlay { width: .fixed(modal_w.to_u16()), background: pal.overlay, border_color: pal.danger.foreground, border: .Single, padding: .all(1), backdrop: true, trap_focus: false }) { v =>
+                    v.rich(.{ wrap: true, width: .Fill }) { v =>
+                        v.span("outil ", tui.Style { foreground: pal.quiet.foreground })
+                        v.span(pend_tool, tui.Style { foreground: pal.title.foreground, bold: true })
+                        v.span(" args=", tui.Style { foreground: pal.quiet.foreground })
+                        v.span(pend_args, tui.Style { foreground: pal.quiet.foreground, italic: true })
+                        v.span(" — approuver ? [y/N]", tui.Style { foreground: pal.quiet.foreground })
+                    }
+                    for i in 0..diff_lines.len() {
+                        let .Some(dline) = diff_lines.get_view(i) else { continue }
+                        draw_styled_line(mut v, dline, pal)
+                    }
+                    v.row(gap: 1) { v =>
+                        v.button("oui", "Oui (y)", .Answer { approved: true }, .{ foreground: tui.Color.hex(0xFFFFFF), background: pal.danger.foreground, bold: true, emphasis: .Primary, border: .Single, border_color: pal.danger.foreground })
+                        v.button("non", "Non (n)", .Answer { approved: false }, .{ foreground: pal.text.foreground, background: pal.base, border: .Single, border_color: pal.border })
+                    }
+                    v.text("y approuver · n / Échap refuser", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                }
+            }
+            if app.palette_open {
+                // Repli documenté : `tui.Anchor` n'a pas d'ancre basse
+                // (Center/TopCenter/TopRight/Right/Absolute) ; un panneau
+                // bordé dans le flux, collé juste au-dessus de la saisie,
+                // donne le même rendu sans offset absolu fragile.
+                v.col_keyed("palette", width: .Fill, height: .fixed(palette_panel_h.to_u16()), padding: .x(1), border: .Single, border_color: pal.border, background: pal.overlay, clip: true) { v =>
+                    for i in 0..palette_lines {
+                        let .Some(item) = palette_filtered_items.get_view(i) else { continue }
+                        if i == app.palette_sel {
+                            v.text_untrusted("▸ ${item}", .{ foreground: pal.title.foreground, background: pal.selected, bold: true, wrap: false, width: .Fill })
+                        } else {
+                            v.text_untrusted("  ${item}", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                        }
+                    }
+                }
+            }
+            v.col_keyed("saisie", width: .Fill, height: .fixed(input_panel_h.to_u16()), padding: .x(1), border: .Single, border_color: pal.border, background: pal.sunken, clip: true) { v =>
+                if input_rows.is_empty() {
+                    v.text("❯", .{ foreground: pal.danger.foreground, bold: true })
+                }
+                for i in 0..input_rows.len() {
+                    let .Some(row) = input_rows.get_view(i) else { continue }
+                    let shown: str = if i == cur_row { with_cursor(row, cur_col) } else { row.to_owned() }
+                    v.rich(.{ wrap: false, width: .Fill, background: pal.sunken }) { v =>
+                        if i == 0 {
+                            v.span("❯ ", tui.Style { foreground: pal.danger.foreground, bold: true })
+                        } else {
+                            v.span("  ", tui.Style { foreground: pal.quiet.foreground })
+                        }
+                        v.span(shown, tui.Style { foreground: pal.text.foreground })
+                        if input_empty && i == 0 {
+                            v.span(" Tapez votre instruction… (/help)", tui.Style { foreground: pal.quiet.foreground, italic: true })
+                        }
+                    }
+                }
+            }
+            v.text("Entrée envoyer · Shift+Entrée nouvelle ligne · Ctrl+P commandes · PgUp/PgDn défiler · Esc quitter", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
         }
-        v.text("Entrée envoyer · Shift+Entrée nouvelle ligne · Ctrl+P commandes · PgUp/PgDn défiler · Esc quitter", .{ dim: true })
-    }
+    })
 }
 
 /// Boucle TUI complète : charge la session persistée (même journal que la
@@ -954,7 +1499,9 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
     let launch_model: str = cfg.model.clone()
     let launch_base: str = cfg.api_base.clone()
     let launch_key: str = api_key
-    let config = tui.RunConfig { title: "a1code" }
+    // tick_ms : redessin périodique du runtime pour animer le spinner
+    // d'activité ([[busy_glyph]], horloge `View.now`) pendant un tour.
+    let config = tui.RunConfig { title: "a1code", tick_ms: 120u64 }
     provide { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks = std.tasks.PoolTasks } {
         let inbox: std.sync.Channel<a1code.tui.Msg> = std.sync.Channel.new<a1code.tui.Msg>(32u64)
         let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
@@ -1011,15 +1558,183 @@ priv fn sample_session() -> a1code.events.State {
     }
 }
 
-test "tui: status_line nomme modèle, tours, compactions et état" {
+test "tui: status_line nomme modèle, tours, compactions, contexte et état" {
     let s = sample_session()
-    assert status_line(s.clone(), false, "m-test") == "modèle m-test · tours 1 · compactions 0 · prêt"
-    assert status_line(s, true, "m-test") == "modèle m-test · tours 1 · compactions 0 · occupation"
+    assert status_line(s.clone(), false, "m-test") == "modèle m-test · tours 1 · compactions 0 · contexte ≈0 · prêt"
+    assert status_line(s, true, "m-test") == "modèle m-test · tours 1 · compactions 0 · contexte ≈0 · occupation"
 }
 
 test "tui: status_line sans modèle affiche l'invite /model" {
     let s = sample_session()
-    assert status_line(s, false, "") == "modèle aucun modèle (/model <nom>) · tours 1 · compactions 0 · prêt"
+    assert status_line(s, false, "") == "modèle aucun modèle (/model <nom>) · tours 1 · compactions 0 · contexte ≈0 · prêt"
+}
+
+test "tui: history_chars somme les content de l'historique (miroir /usage)" {
+    let s = a1code.events.State {
+        session_id: "local",
+        model: "m-test",
+        transcript: [],
+        turns: 2u64,
+        compactions: 1u64,
+        last_delta: false,
+        history: [a1code.chat.ApiMessage { role: "user", content: "salut" }, a1code.chat.ApiMessage { role: "assistant", content: "bonjour monde" }],
+    }
+    assert history_chars(s.clone()) == 18u64
+    assert status_line(s, false, "m-test") == "modèle m-test · tours 2 · compactions 1 · contexte ≈18 · prêt"
+    assert history_chars(sample_session()) == 0u64
+}
+
+test "tui: busy_glyph anime le spinner en occupation, vide au repos" {
+    assert busy_glyph(0u64, true) == "⠋"
+    assert busy_glyph(100000000u64, true) == "⠙"
+    assert busy_glyph(1000000000u64, true) == "⠋"
+    assert busy_glyph(0u64, false) == ""
+    assert busy_glyph(100000000u64, false) == ""
+}
+
+test "tui: theme_palette surcharge noir profond, rouge sang et gris" {
+    let pal = theme_palette()
+    assert pal.base == tui.Color.hex(0x000000)
+    assert pal.sunken == tui.Color.hex(0x050506)
+    assert pal.raised == tui.Color.hex(0x0B0B0D)
+    assert pal.border == tui.Color.hex(0x26262B)
+    assert pal.border_focus == tui.Color.hex(0xE11D2E)
+    assert pal.danger.foreground == tui.Color.hex(0xE11D2E)
+    assert pal.accent.foreground == tui.Color.hex(0xE11D2E)
+    assert pal.text.foreground == tui.Color.hex(0xEDEDED)
+    assert pal.quiet.foreground == tui.Color.hex(0x9A9AA0)
+    assert pal.selected == tui.Color.hex(0x2A0D12)
+}
+
+test "tui: tone_style fonds diff et accents de la palette" {
+    let pal = theme_palette()
+    assert tone_style(.Plain, pal).foreground == pal.text.foreground
+    assert tone_style(.DiffAdd, pal).background == tui.Color.hex(0x0E2A12)
+    assert tone_style(.DiffAdd, pal).foreground == tui.Color.hex(0xDCF2D2)
+    assert tone_style(.DiffDel, pal).background == tui.Color.hex(0x2E0D12)
+    assert tone_style(.Keyword, pal).foreground == pal.danger.foreground
+    assert tone_style(.Keyword, pal).bold
+    assert tone_style(.Dim, pal).foreground == pal.quiet.foreground
+    assert tone_style(.Comment, pal).italic
+    assert tone_style(.TypeName, pal).underline
+}
+
+test "tui: line_kind et tool_head_parts sur les formats réels du journal" {
+    assert line_kind("user: salut") == .User
+    assert line_kind("assistant: bonjour") == .Assistant
+    assert line_kind("tool read_file (c1): {}") == .ToolHead
+    assert line_kind("résultat c1 ok=true: contenu") == .ToolResult
+    assert line_kind("résultat c2 ok=false: boum") == .ToolError
+    assert line_kind("session local dans .") == .Other
+    assert line_kind("- ancien") == .Other
+    let (name, rest): (str, str) = tool_head_parts("tool read_file (c1): {\"x\":1}")
+    assert name == "read_file"
+    assert rest == " (c1): {\"x\":1}"
+    let (name2, rest2): (str, str) = tool_head_parts("tool bash")
+    assert name2 == "bash"
+    assert rest2 == ""
+}
+
+test "tui: notice_kind erreur, accent ✎ et info" {
+    assert notice_kind("erreur modèle : x") == .Error
+    assert notice_kind("✎ modifiés : a.txt") == .Accent
+    assert notice_kind("modèle : m-test") == .Info
+    assert notice_kind("usage : /model <nom>") == .Info
+    assert notice_kind("") == .Info
+}
+
+test "tui: status_stats et model_label (segments de la barre de statut)" {
+    let s = sample_session()
+    assert status_stats(s.clone(), false) == "tours 1 · compactions 0 · contexte ≈0 · prêt"
+    assert status_stats(s, true) == "tours 1 · compactions 0 · contexte ≈0 · occupation"
+    assert model_label("m-test") == "m-test"
+    assert model_label("") == "aucun modèle (/model <nom>)"
+}
+
+test "tui: hiérarchie transcript ❯/outils/erreurs à l'écran (TestApp)" {
+    let sess = a1code.events.State {
+        session_id: "local",
+        model: "m-test",
+        transcript: ["user: salut", "tool read_file (c1): {}", "résultat c1 ok=true: contenu", "résultat c2 ok=false: boum"],
+        turns: 1u64,
+        compactions: 0u64,
+        last_delta: false,
+        history: [],
+    }
+    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key")
+    let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 14)
+    tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+    assert tui_app.contains("❯ user: salut")
+    assert tui_app.contains("tool read_file (c1): {}")
+    assert tui_app.contains("résultat c1 ok=true: contenu")
+    assert tui_app.contains("résultat c2 ok=false: boum")
+}
+
+test "tui: palette Ctrl+P en panneau bordé avec sélection (TestApp)" {
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+    app.palette_open = true
+    let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 16)
+    tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+    assert tui_app.contains("▸ /new")
+    assert tui_app.contains("/usage")
+    assert tui_app.contains("/model")
+}
+
+test "tui: is_error_notice et welcome_text (helpers purs du rendu)" {
+    assert is_error_notice("erreur modèle : détail")
+    assert is_error_notice("erreur : journal non persisté")
+    assert is_error_notice("erreur")
+    assert !is_error_notice("modèle : m-test")
+    assert !is_error_notice("")
+    assert welcome_text() == "Tapez votre première instruction — /help pour les commandes, /model pour choisir un modèle"
+}
+
+test "tui: map_key filtre la PUA Kitty et insère le scalaire tapé (AZERTY inclus)" {
+    assert map_key(57447u32, 0u8) is .None
+    assert map_key(57447u32, terminal.MOD_SHIFT) is .None
+    assert map_key(terminal.KEY_F1, 0u8) is .None
+    assert map_key(0u32, 0u8) is .None
+    assert map_key(128512u32, 0u8) is .Some(.Char(128512u32))
+    assert map_key('a', 0u8) is .Some(.Char('a'))
+    assert map_key('A', terminal.MOD_SHIFT) is .Some(.Char('A'))
+    assert map_key(233u32, 0u8) is .Some(.Char(233u32))
+    assert map_key('q', 0u8) is .Some(.Char('q'))
+}
+
+test "tui: Shift Kitty seul n'insère rien, puis les lettres tapées arrivent via code" {
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
+    let app = new_app(sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+    let shift_ev = terminal.Event.Key { code: 57447u32, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS, key: 57447u32, us_key: Option.None }
+    let act_shift = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app, shift_ev, prompt_sink, answer_sink) }
+    assert act_shift == tui.Action.None
+    assert a1code.tui_input.is_empty(app.input)
+    let _ = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app, key_ev('s'), prompt_sink, answer_sink) }
+    let _ = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app, key_ev('a'), prompt_sink, answer_sink) }
+    assert a1code.tui_input.text(app.input) == "sa"
+    let maj_ev = terminal.Event.Key { code: 'S', mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS, key: 's', us_key: Option.Some('S') }
+    let _ = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app, maj_ev, prompt_sink, answer_sink) }
+    assert a1code.tui_input.text(app.input) == "saS"
+    let _ = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app, key_ev(233u32), prompt_sink, answer_sink) }
+    assert a1code.tui_input.text(app.input) == "saSé"
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
+}
+
+test "tui: clamped_cursor garde le curseur visible en fin de ligne pleine et à vide" {
+    let app = new_app(sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+    let (vr0, vc0): (u64, u64) = clamped_cursor(app.input, 5u64, a1code.tui_input.visual_rows(app.input, 5u64))
+    assert vr0 == 0u64 && vc0 == 0u64
+    assert with_cursor("", vc0) == "▏"
+    let a_in = a1code.tui_input.set_text(move app.input, "abcde")
+    let rows5: Vec<str> = a1code.tui_input.visual_rows(a_in, 5u64)
+    let (vr, vc): (u64, u64) = clamped_cursor(a_in, 5u64, rows5)
+    assert vr == 0u64 && vc == 5u64
+    assert with_cursor("abcde", vc) == "abcde▏"
 }
 
 test "tui: visible_window suit la fin et recule par scroll_back" {
@@ -1035,13 +1750,6 @@ test "tui: display_lines ajoute l'écho du prompt en cours" {
     let s = sample_session()
     assert display_lines(s.clone(), "") == ["user: salut", "assistant: bonjour"]
     assert display_lines(s, "et ensuite ?") == ["user: salut", "assistant: bonjour", "user: et ensuite ?"]
-}
-
-test "tui: approval_text affiche outil, args et choix y/N" {
-    let t = approval_text("read_file", "{\"path\":\"a.txt\"}")
-    assert t.contains("read_file")
-    assert t.contains("a.txt")
-    assert t.contains("[y/N]")
 }
 
 test "tui: Entrée envoie le prompt au worker et passe en occupation" {
@@ -1223,6 +1931,170 @@ test "tui: l'écran dessiné contient transcript et statut (TestApp)" {
     assert tui_app.contains("assistant: bonjour")
     assert tui_app.contains("modèle m-test")
     assert tui_app.contains("prêt")
+    assert tui_app.contains("contexte ≈0")
+    assert tui_app.contains("Conversation")
+}
+
+test "tui: transcript vide affiche l'accueil dans le panneau (TestApp)" {
+    let empty = a1code.events.State {
+        session_id: "local",
+        model: "m-test",
+        transcript: [],
+        turns: 0u64,
+        compactions: 0u64,
+        last_delta: false,
+        history: [],
+    }
+    let app = new_app(move empty, "m-test", "http://localhost:11434/v1", "test-key")
+    let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 12)
+    tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+    assert tui_app.contains("Conversation")
+    assert tui_app.contains("Tapez votre première instruction")
+    assert tui_app.contains("/help pour les commandes")
+    assert tui_app.contains("a1code")
+    assert !tui_app.contains("(aucune ligne")
+    assert tui_app.contains("▏")
+}
+
+test "tui: logo scorpion constantes, zones et dégradé (helpers purs)" {
+    assert LOGO_FULL.len() == 10u64
+    assert LOGO_COMPACT.len() == 5u64
+    for i in 0..LOGO_FULL.len() {
+        assert count_chars(LOGO_FULL[i].clone()) <= 28u64
+        assert count_chars(LOGO_FULL[i].clone()) > 0u64
+    }
+    for i in 0..LOGO_COMPACT.len() {
+        assert count_chars(LOGO_COMPACT[i].clone()) <= 22u64
+    }
+    assert logo_row_zone(0u64, 10u64) == .Bright
+    assert logo_row_zone(4u64, 10u64) == .Blood
+    assert logo_row_zone(9u64, 10u64) == .Dark
+    assert logo_row_zone(0u64, 5u64) == .Bright
+    assert logo_row_zone(2u64, 5u64) == .Blood
+    assert logo_row_zone(4u64, 5u64) == .Dark
+    let pal = theme_palette()
+    assert logo_zone_style(.Bright, pal).foreground == tui.Color.hex(0xFF2E3F)
+    assert logo_zone_style(.Blood, pal).foreground == pal.danger.foreground
+    assert logo_zone_style(.Dark, pal).foreground == tui.Color.hex(0x71101B)
+    assert home_help_text(false) == "Tapez votre première instruction — /help pour les commandes"
+    assert home_help_text(true) == welcome_text()
+}
+
+test "tui: home_variant seuils et dégradation selon la hauteur utile" {
+    assert home_variant(60u64, 18u64) == .Full
+    assert home_variant(80u64, 24u64) == .Full
+    assert home_variant(59u64, 24u64) == .Compact
+    assert home_variant(80u64, 17u64) == .Compact
+    assert home_variant(40u64, 10u64) == .Compact
+    assert home_variant(39u64, 24u64) == .Wordmark
+    assert home_variant(80u64, 9u64) == .Wordmark
+    assert home_variant(0u64, 0u64) == .Wordmark
+    assert home_variant(1u64, 1u64) == .Wordmark
+    assert effective_home_variant(80u64, 24u64, 15u64) == .Full
+    assert effective_home_variant(60u64, 18u64, 9u64) == .Compact
+    assert effective_home_variant(80u64, 24u64, 5u64) == .Wordmark
+    assert effective_home_variant(0u64, 0u64, 0u64) == .Wordmark
+}
+
+test "tui: écran d'accueil grand affiche le logo complet (TestApp)" {
+    let empty = a1code.events.State {
+        session_id: "local",
+        model: "m-test",
+        transcript: [],
+        turns: 0u64,
+        compactions: 0u64,
+        last_delta: false,
+        history: [],
+    }
+    let app = new_app(move empty, "m-test", "http://localhost:11434/v1", "test-key")
+    let tui_app = tui.TestApp.new<a1code.tui.Msg>(90, 28)
+    tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+    assert tui_app.contains("█")
+    assert tui_app.contains("</>")
+    assert tui_app.contains("a1code")
+    assert tui_app.contains("Tapez votre première instruction")
+}
+
+test "tui: écran d'accueil petit affiche le wordmark seul (TestApp)" {
+    let empty = a1code.events.State {
+        session_id: "local",
+        model: "m-test",
+        transcript: [],
+        turns: 0u64,
+        compactions: 0u64,
+        last_delta: false,
+        history: [],
+    }
+    let app = new_app(move empty, "", "http://localhost:11434/v1", "")
+    let tui_app = tui.TestApp.new<a1code.tui.Msg>(20, 5)
+    tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+    assert tui_app.contains("a1code")
+    assert !tui_app.contains("█")
+    assert !tui_app.contains("</>")
+}
+
+test "tui: is_home_lines démarrage réel (session seule) et vraie conversation" {
+    assert is_home_lines([])
+    assert is_home_lines(["session local dans ."])
+    assert !is_home_lines(["session local dans .", "user: salut"])
+    assert !is_home_lines(["user: salut"])
+    assert !is_home_lines(["session"])
+}
+
+test "tui: session seule (lancement frais) affiche le logo (TestApp)" {
+    let sess = a1code.events.State {
+        session_id: "local",
+        model: "m-test",
+        transcript: ["session local dans ."],
+        turns: 0u64,
+        compactions: 0u64,
+        last_delta: false,
+        history: [],
+    }
+    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key")
+    let tui_app = tui.TestApp.new<a1code.tui.Msg>(90, 28)
+    tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+    assert tui_app.contains("</>")
+    assert tui_app.contains("a1code")
+}
+
+test "tui: transcript non vide masque le logo d'accueil (TestApp)" {
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+    let tui_app = tui.TestApp.new<a1code.tui.Msg>(90, 28)
+    tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+    assert tui_app.contains("assistant: bonjour")
+    assert !tui_app.contains("</>")
+}
+
+test "tui: notice erreur rendue dans l'écran (TestApp)" {
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+    app.notice = "erreur modèle : détail visible"
+    let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 12)
+    tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+    assert tui_app.contains("erreur modèle : détail visible")
+}
+
+test "tui: spinner d'activité visible pendant un tour (TestApp + tick)" {
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+    app.busy = true
+    let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 10)
+    tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+    assert tui_app.contains("occupation")
+    assert tui_app.contains("⠋")
+    tui_app.tick(100000000u64)
+    tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+    assert tui_app.contains("⠙")
+}
+
+test "tui: écrans minuscules sans panic (TestApp)" {
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+    app.notice = "erreur : minuscule"
+    let sizes: Vec<(u16, u16)> = [(80u16, 24u16), (20u16, 6u16), (10u16, 4u16), (4u16, 2u16), (2u16, 1u16)]
+    for i in 0..sizes.len() {
+        let tui_app = tui.TestApp.new<a1code.tui.Msg>(sizes[i].0, sizes[i].1)
+        tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+    }
+    assert true
 }
 
 test "tui: deux Delta accumulent le live, TurnDone l'efface" {
@@ -1715,6 +2587,11 @@ test "tui: la modale d'approbation affiche le diff (TestApp)" {
     assert tui_app.contains("- ancien")
     assert tui_app.contains("+ nouveau")
     assert tui_app.contains("Oui (y)")
+    assert tui_app.contains("Approbation requise")
+    assert tui_app.contains("Non (n)")
+    assert tui_app.contains("y approuver")
+    assert tui_app.contains("outil edit")
+    assert tui_app.contains("[y/N]")
 }
 
 test "tui: approval_diff_lines borne l'aperçu et marque la troncature" {
