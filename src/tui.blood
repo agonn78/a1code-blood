@@ -4,9 +4,11 @@ namespace a1code.tui
 /// d'approbation, réponses aux boutons, deltas de texte en direct (affichés
 /// en croissance pendant le tour) et résultats de tour. Le transcript
 /// projeté n'est relu que sur `TurnDone`/`TurnFailed`, qui effacent le live.
+/// `Answer.choice` : 0 = refus, 1 = approuver une fois, 2 = toujours
+/// (grant de session, mémorisé côté worker dans `TuiApprovals`).
 pub enum Msg {
     ApprovalAsked { call_id: str, tool: str, args_json: str, diff_preview: str }
-    Answer { approved: bool }
+    Answer { choice: u8 }
     Delta { text: str }
     TurnDone { session: a1code.events.State, emitted: Vec<a1code.events.Event> }
     TurnFailed { session: a1code.events.State, detail: str }
@@ -376,16 +378,30 @@ pub fn parse_config_cmd(trimmed: str) -> Option<a1code.tui.ConfigCmd> {
 }
 
 /// Approbations TUI : la demande part dans l'inbox de l'UI (affichée à
-/// l'écran, réponse y/n ou boutons), le worker bloque sur le canal de réponse
-/// jusqu'à la décision. Canal fermé = refus. Les canaux restent la propriété
-/// de l'appelant (empruntés ici, libérés par lui) : un layer ne peut pas
-/// consommer d'état linéaire.
-priv layer TuiApprovals(req_sink: std.sync.Sink<a1code.tui.Msg>, reply_ch: std.sync.Channel<bool>, waker: terminal.Waker): a1code.agent.Approvals needs { terminal.TermWakeSys } {
-    fn approve(call_id: str, tool: str, args_json: str, diff_preview: str) -> bool {
+/// l'écran, réponse y/a/n, Échap ou boutons Oui/Toujours/Non), le worker
+/// bloque sur le canal de réponse jusqu'à la décision (u8 : 0 = refus,
+/// 1 = une fois, 2 = toujours). Canal fermé = refus. Un grant de session
+/// déjà mémorisé (`grant_key(tool, path, args_json)` dans le
+/// `Shared<Mutex<Vec<str>>>` passé en paramètre — un `view Mutex` ne peut
+/// pas traverser le `fork` du worker, d'où le `Shared` — créé une fois par
+/// `run_loop` avant le fork et partagé au worker) approuve immédiatement,
+/// sans `ApprovalAsked` ; une réponse 2 y ajoute la clé. Les canaux restent
+/// la propriété de l'appelant (empruntés ici, libérés par lui) : un layer
+/// ne peut pas consommer d'état linéaire.
+priv layer TuiApprovals(req_sink: std.sync.Sink<a1code.tui.Msg>, reply_ch: std.sync.Channel<u8>, waker: terminal.Waker, grants: std.sync.Shared<std.sync.Mutex<Vec<str>>>): a1code.agent.Approvals needs { terminal.TermWakeSys } {
+    fn approve(call_id: str, tool: str, path: str, args_json: str, diff_preview: str) -> bool {
+        let key: str = a1code.agent.grant_key(tool, path, args_json)
+        let known: bool = std.sync.Shared.with_mutex<Vec<str>, bool>(grants, |mut v: Vec<str>| -> bool { v.contains(key.clone()) })
+        if known {
+            return true
+        }
         let _ = req_sink.send(.ApprovalAsked { call_id: call_id.clone(), tool: tool.clone(), args_json: args_json.clone(), diff_preview: diff_preview.clone() })
         let _ = waker.wake()
-        let ans: bool = try { reply_ch.recv()? } catch { std.sync.ChannelClosed { .. } => false }
-        ans
+        let ans: u8 = try { reply_ch.recv()? } catch { std.sync.ChannelClosed { .. } => 0u8 }
+        if ans == 2u8 {
+            std.sync.Shared.with_mutex<Vec<str>, ()>(grants, |mut v: Vec<str>| -> () { v.push(key.clone()) })
+        }
+        ans == 1u8 || ans == 2u8
     }
 }
 
@@ -447,7 +463,7 @@ priv fn worker_loop(prompt_ch: std.sync.Channel<a1code.tui.TurnRequest>, done_si
 
 /// Applique un message du worker ou d'un bouton à l'état de l'écran.
 /// `TurnDone` persiste les événements émis dans le même journal que la REPL.
-pub fn on_msg(mut app: a1code.tui.App, move msg: a1code.tui.Msg, answer_sink: std.sync.Sink<bool>) -> tui.Action needs { std.sys.Fs } {
+pub fn on_msg(mut app: a1code.tui.App, move msg: a1code.tui.Msg, answer_sink: std.sync.Sink<u8>) -> tui.Action needs { std.sys.Fs } {
     match move msg {
         .ApprovalAsked { call_id, tool, args_json, diff_preview } => {
             app.pending = true
@@ -458,8 +474,8 @@ pub fn on_msg(mut app: a1code.tui.App, move msg: a1code.tui.Msg, answer_sink: st
             app.notice = ""
             tui.Action.Redraw
         }
-        .Answer { approved } => {
-            let _ = answer_sink.send(approved)
+        .Answer { choice } => {
+            let _ = answer_sink.send(choice)
             app.pending = false
             app.pending_call_id = ""
             app.pending_tool = ""
@@ -505,25 +521,33 @@ pub fn on_msg(mut app: a1code.tui.App, move msg: a1code.tui.Msg, answer_sink: st
     }
 }
 
-/// Touche écran pendant une approbation : y/Y approuve, n/N et Échap refusent,
-/// Ctrl-C refuse puis laisse le runtime quitter proprement (le worker débloqué
-/// termine son tour et l'inbox fermée met fin à sa boucle).
-priv fn approval_key(mut app: a1code.tui.App, code: u32, mods: u8, answer_sink: std.sync.Sink<bool>) -> tui.Action {
+/// Touche écran pendant une approbation : y/Y approuve une fois, a/A
+/// approuve toujours (grant de session), n/N et Échap refusent, Ctrl-C
+/// refuse puis laisse le runtime quitter proprement (le worker débloqué
+/// termine son tour et l'inbox fermée met fin à sa boucle). Réponses u8 :
+/// 0 = refus, 1 = une fois, 2 = toujours.
+priv fn approval_key(mut app: a1code.tui.App, code: u32, mods: u8, answer_sink: std.sync.Sink<u8>) -> tui.Action {
     if code == 'y' || code == 'Y' {
-        let _ = answer_sink.send(true)
+        let _ = answer_sink.send(1u8)
+        app.pending = false
+        app.pending_diff = ""
+        return tui.Action.Redraw
+    }
+    if code == 'a' || code == 'A' {
+        let _ = answer_sink.send(2u8)
         app.pending = false
         app.pending_diff = ""
         return tui.Action.Redraw
     }
     if code == 'n' || code == 'N' || code == terminal.KEY_ESCAPE {
-        let _ = answer_sink.send(false)
+        let _ = answer_sink.send(0u8)
         app.pending = false
         app.pending_diff = ""
         return tui.Action.Redraw
     }
     let ctrl_c = (mods & terminal.MOD_CTRL) != 0u8 && (code == 'c' || code == 'C' || code == 3u32)
     if ctrl_c || code == 3u32 {
-        let _ = answer_sink.send(false)
+        let _ = answer_sink.send(0u8)
         app.pending = false
         app.pending_diff = ""
         return tui.Action.None
@@ -1123,7 +1147,7 @@ priv fn map_key(code: u32, mods: u8) -> Option<a1code.tui_input.Key> {
 /// `/rewind` déjà saisi est refusée avec la notice « tour en cours », comme le
 /// garde-fou de `submit`), enfin la saisie du prompt. `needs { std.sys.Fs }` :
 /// `submit` journalise `/model` et exécute `/new`/`/rewind` sur le journal.
-pub fn handle_key(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>, answer_sink: std.sync.Sink<bool>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client } {
+pub fn handle_key(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>, answer_sink: std.sync.Sink<u8>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client } {
     if ev is terminal.Event.Key { code, mods, kind, key: _, us_key: _ } {
         if kind == terminal.KEY_RELEASE {
             return tui.Action.None
@@ -1775,7 +1799,7 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
             if pending {
                 // Modale centrée du kit (overlay, bordure accent rouge).
                 // trap_focus désactivé : le routage clavier existant
-                // (y approuve, n/Échap refuse, géré par handle_key avant
+                // (y approuve, a toujours, n/Échap refuse, géré par handle_key avant
                 // le keymap) reste exactement inchangé ; les boutons
                 // restent activables au clic/Entrée du runtime.
                 tui.kit.modal(mut v, "approbation", "Approbation requise", tui.Overlay { width: .fixed(modal_w.to_u16()), background: pal.overlay, border_color: pal.danger.foreground, border: .Single, padding: .all(1), backdrop: true, trap_focus: false }) { v =>
@@ -1784,17 +1808,18 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                         v.span(pend_tool, tui.Style { foreground: pal.title.foreground, bold: true })
                         v.span(" args=", tui.Style { foreground: pal.quiet.foreground })
                         v.span(pend_args, tui.Style { foreground: pal.quiet.foreground, italic: true })
-                        v.span(" — approuver ? [y/N]", tui.Style { foreground: pal.quiet.foreground })
+                        v.span(" — approuver ? [y/N/a=toujours]", tui.Style { foreground: pal.quiet.foreground })
                     }
                     for i in 0..diff_lines.len() {
                         let .Some(dline) = diff_lines.get_view(i) else { continue }
                         draw_styled_line(mut v, dline, pal)
                     }
                     v.row(gap: 1) { v =>
-                        v.button("oui", "Oui (y)", .Answer { approved: true }, .{ foreground: tui.Color.hex(0xFFFFFF), background: pal.danger.foreground, bold: true, emphasis: .Primary, border: .Single, border_color: pal.danger.foreground })
-                        v.button("non", "Non (n)", .Answer { approved: false }, .{ foreground: pal.text.foreground, background: pal.base, border: .Single, border_color: pal.border })
+                        v.button("oui", "Oui (y)", .Answer { choice: 1u8 }, .{ foreground: tui.Color.hex(0xFFFFFF), background: pal.danger.foreground, bold: true, emphasis: .Primary, border: .Single, border_color: pal.danger.foreground })
+                        v.button("toujours", "Toujours (a)", .Answer { choice: 2u8 }, .{ foreground: pal.text.foreground, background: pal.base, border: .Single, border_color: pal.border })
+                        v.button("non", "Non (n)", .Answer { choice: 0u8 }, .{ foreground: pal.text.foreground, background: pal.base, border: .Single, border_color: pal.border })
                     }
-                    v.text("y approuver · n / Échap refuser", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                    v.text("y approuver · a toujours · n / Échap refuser", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
                 }
             }
             if app.palette_open {
@@ -1907,20 +1932,26 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str, provider: str
     provide { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks = std.tasks.PoolTasks } {
         let inbox: std.sync.Channel<a1code.tui.Msg> = std.sync.Channel.new<a1code.tui.Msg>(32u64)
         let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
-        let approval_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+        let approval_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+        // Grants de session (« toujours ») : créés ici, avant le fork, et
+        // passés au `TuiApprovals` du worker en `Shared<Mutex<…>>` (un
+        // `view Mutex` ne traverse pas le fork) : la mémoire survit donc
+        // entre les tours de la session TUI. Le `scope` ci-dessous
+        // (fork + join) garde le `Shared` en vie pendant le tour.
+        let grants: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
         let wch: terminal.WakeChannel = terminal.WakeChannel.open()
         let waker: terminal.Waker = wch.waker()
         let worker_sink: std.sync.Sink<a1code.tui.Msg> = inbox.sink()
         let loop_sink: std.sync.Sink<a1code.tui.Msg> = inbox.sink()
         let delta_sink: std.sync.Sink<a1code.tui.Msg> = inbox.sink()
         let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
-        let answer_sink: std.sync.Sink<bool> = approval_ch.sink()
+        let answer_sink: std.sync.Sink<u8> = approval_ch.sink()
         let rt = tui.Runtime.new<a1code.tui.Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
         let app = a1code.tui.new_app(move session, launch_model, launch_base, launch_key, launch_provider)
         let rc: i32 = 1i32
         scope {
             // Env n'est pas shareable à travers le fork : le worker reçoit un snapshot immuable.
-            let worker = fork { provide { std.sys.Env.Snapshot, a1code.tui.TuiApprovals(loop_sink, approval_ch, waker), a1code.tui.TuiDeltaSink(delta_sink, waker) } { a1code.tui.worker_loop(prompt_ch, worker_sink, waker) } }
+            let worker = fork { provide { std.sys.Env.Snapshot, a1code.tui.TuiApprovals(loop_sink, approval_ch, waker, grants), a1code.tui.TuiDeltaSink(delta_sink, waker) } { a1code.tui.worker_loop(prompt_ch, worker_sink, waker) } }
             rc = tui.run(
                 mut rt, mut app, config, wch, inbox,
                 { mut s, mut v => a1code.tui.draw_app(mut s, mut v, a1code.tui.theme_palette()) },
@@ -1940,6 +1971,7 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str, provider: str
         let _ = std.sync.Channel.into_vec(move prompt_ch)
         let _ = std.sync.Channel.into_vec(move approval_ch)
         terminal.WakeChannel.close(move wch)
+        std.sync.Shared.release_mutex<Vec<str>>(move grants)
         if rc == 0 { 0u8 } else { 1u8 }
     }
 }
@@ -2105,9 +2137,9 @@ test "tui: map_key filtre la PUA Kitty et insère le scalaire tapé (AZERTY incl
 
 test "tui: Shift Kitty seul n'insère rien, puis les lettres tapées arrivent via code" {
     let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
-    let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
-    let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     let app = new_app(sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
     let shift_ev = terminal.Event.Key { code: 57447u32, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS, key: 57447u32, us_key: Option.None }
     let act_shift = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, shift_ev, prompt_sink, answer_sink) }
@@ -2156,9 +2188,9 @@ test "tui: display_lines ajoute l'écho du prompt en cours" {
 
 test "tui: Entrée envoie le prompt au worker et passe en occupation" {
     let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
-    let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
-    let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
     app.input = a1code.tui_input.set_text(move app.input, "question test")
     let act = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
@@ -2184,9 +2216,9 @@ test "tui: Entrée envoie le prompt au worker et passe en occupation" {
 
 test "tui: /exit quitte, Échap quitte au repos mais est avalé en occupation" {
     let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
-    let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
-    let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
     app.input = a1code.tui_input.set_text(move app.input, "/exit")
     let act_exit = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
@@ -2203,25 +2235,31 @@ test "tui: /exit quitte, Échap quitte au repos mais est avalé en occupation" {
     let _ = std.sync.Channel.into_vec(move answer_ch)
 }
 
-test "tui: y approuve et n refuse pendant une approbation en attente" {
+test "tui: y approuve, a approuve toujours et n refuse pendant une approbation en attente" {
     let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
-    let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
-    let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
     app.pending = true
     app.pending_tool = "read_file"
     let act_y = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('y'), prompt_sink, answer_sink) }
     assert act_y == tui.Action.Redraw
     assert !app.pending
-    let ans_yes: bool = try { answer_ch.recv()? } catch { std.sync.ChannelClosed { .. } => false }
-    assert ans_yes == true
+    let ans_yes: u8 = try { answer_ch.recv()? } catch { std.sync.ChannelClosed { .. } => 0u8 }
+    assert ans_yes == 1u8
+    app.pending = true
+    let act_a = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('a'), prompt_sink, answer_sink) }
+    assert act_a == tui.Action.Redraw
+    assert !app.pending
+    let ans_always: u8 = try { answer_ch.recv()? } catch { std.sync.ChannelClosed { .. } => 0u8 }
+    assert ans_always == 2u8
     app.pending = true
     let act_n = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('n'), prompt_sink, answer_sink) }
     assert act_n == tui.Action.Redraw
     assert !app.pending
-    let ans_no: bool = try { answer_ch.recv()? } catch { std.sync.ChannelClosed { .. } => true }
-    assert ans_no == false
+    let ans_no: u8 = try { answer_ch.recv()? } catch { std.sync.ChannelClosed { .. } => 1u8 }
+    assert ans_no == 0u8
     std.sync.Sink.release(move prompt_sink)
     std.sync.Sink.release(move answer_sink)
     let _ = std.sync.Channel.into_vec(move prompt_ch)
@@ -2230,9 +2268,9 @@ test "tui: y approuve et n refuse pendant une approbation en attente" {
 
 test "tui: PgUp/PgDn ajustent le recul de défilement sans saturation négative" {
     let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
-    let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
-    let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
     let _ = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_PAGE_UP), prompt_sink, answer_sink) }
     assert app.scroll_back == 5u64
@@ -2248,16 +2286,18 @@ test "tui: PgUp/PgDn ajustent le recul de défilement sans saturation négative"
 
 test "tui: le layer TuiApprovals demande à l'UI et bloque jusqu'à la réponse" {
     let inbox: std.sync.Channel<a1code.tui.Msg> = std.sync.Channel.new<a1code.tui.Msg>(4u64)
-    let answers: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
-    let ans_sink: std.sync.Sink<bool> = answers.sink()
-    let _ = ans_sink.send(true)
+    let answers: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let ans_sink: std.sync.Sink<u8> = answers.sink()
+    let _ = ans_sink.send(1u8)
     std.sync.Sink.release(move ans_sink)
+    let grants: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move grants)
     let kind: str = provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc } {
         let wch: terminal.WakeChannel = terminal.WakeChannel.open()
         let waker: terminal.Waker = wch.waker()
         let req_sink: std.sync.Sink<a1code.tui.Msg> = inbox.sink()
-        let approved: bool = provide { TuiApprovals(req_sink, answers, waker) } {
-            a1code.agent.Approvals.approve("c1", "read_file", "{}", "- ancien\n+ nouveau")
+        let approved: bool = provide { TuiApprovals(req_sink, answers, waker, grants) } {
+            a1code.agent.Approvals.approve("c1", "read_file", "", "{}", "- ancien\n+ nouveau")
         }
         std.sync.Sink.release(move req_sink)
         let _ = std.sync.Channel.into_vec(move answers)
@@ -2268,7 +2308,7 @@ test "tui: le layer TuiApprovals demande à l'UI et bloque jusqu'à la réponse"
     let got_asked: Result<a1code.tui.Msg, str> = try { Result<a1code.tui.Msg, str>.Ok(inbox.recv()?) } catch { std.sync.ChannelClosed { .. } => Result<a1code.tui.Msg, str>.Err("closed") }
     let asked = match move got_asked {
         .Ok(m) => m,
-        .Err(_) => a1code.tui.Msg.Answer { approved: false },
+        .Err(_) => a1code.tui.Msg.Answer { choice: 0u8 },
     }
     let asked_tool: str = match move asked.clone() {
         .ApprovalAsked { tool, .. } => tool,
@@ -2282,12 +2322,112 @@ test "tui: le layer TuiApprovals demande à l'UI et bloque jusqu'à la réponse"
     assert asked_diff.contains("- ancien")
     assert asked_diff.contains("+ nouveau")
     let _ = std.sync.Channel.into_vec(move inbox)
+    let keys: Vec<str> = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(grants, |mut v: Vec<str>| -> Vec<str> { v.clone() })
+    assert keys.is_empty()
+}
+
+test "tui: réponse une fois (1) ne mémorise pas le grant" {
+    let inbox: std.sync.Channel<a1code.tui.Msg> = std.sync.Channel.new<a1code.tui.Msg>(4u64)
+    let answers: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let ans_sink: std.sync.Sink<u8> = answers.sink()
+    // Une réponse « une fois » en réserve par appel : si un appel devait
+    // passer par l'UI, il la consommerait (pas de blocage) mais laisserait
+    // un second `ApprovalAsked` dans l'inbox, que les asserts rejettent.
+    let _ = ans_sink.send(1u8)
+    let _ = ans_sink.send(1u8)
+    std.sync.Sink.release(move ans_sink)
+    let grants: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move grants)
+    let both: (bool, bool) = provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc } {
+        let wch: terminal.WakeChannel = terminal.WakeChannel.open()
+        let waker: terminal.Waker = wch.waker()
+        let req_sink: std.sync.Sink<a1code.tui.Msg> = inbox.sink()
+        let pair: (bool, bool) = provide { TuiApprovals(req_sink, answers, waker, grants) } {
+            let first: bool = a1code.agent.Approvals.approve("c1", "edit", "a.txt", "{\"path\":\"a.txt\"}", "")
+            let second: bool = a1code.agent.Approvals.approve("c2", "edit", "a.txt", "{\"path\":\"a.txt\",\"old\":\"autre\"}", "")
+            (first, second)
+        }
+        std.sync.Sink.release(move req_sink)
+        let _ = std.sync.Channel.into_vec(move answers)
+        terminal.WakeChannel.close(move wch)
+        pair
+    }
+    assert both.0
+    assert both.1
+    // Réponse 1 = une fois : le second appel repasse par l'UI (2 demandes),
+    // et la mémoire reste vide.
+    let asked_msgs: Vec<a1code.tui.Msg> = std.sync.Channel.into_vec(move inbox)
+    assert asked_msgs.len() == 2u64
+    let keys: Vec<str> = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(grants, |mut v: Vec<str>| -> Vec<str> { v.clone() })
+    assert keys.is_empty()
+}
+
+test "tui: grant pré-chargé approuve sans ApprovalAsked" {
+    let inbox: std.sync.Channel<a1code.tui.Msg> = std.sync.Channel.new<a1code.tui.Msg>(4u64)
+    let answers: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let ans_sink: std.sync.Sink<u8> = answers.sink()
+    // Réponse en réserve : si l'appel passait par l'UI, il la consommerait
+    // (pas de blocage) mais laisserait un `ApprovalAsked` dans l'inbox.
+    let _ = ans_sink.send(1u8)
+    std.sync.Sink.release(move ans_sink)
+    let grants: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(["edit\na.txt"])
+    defer std.sync.Shared.release_mutex(move grants)
+    let preloaded: bool = provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc } {
+        let wch: terminal.WakeChannel = terminal.WakeChannel.open()
+        let waker: terminal.Waker = wch.waker()
+        let req_sink: std.sync.Sink<a1code.tui.Msg> = inbox.sink()
+        let ok_pre: bool = provide { TuiApprovals(req_sink, answers, waker, grants) } {
+            a1code.agent.Approvals.approve("c0", "edit", "a.txt", "{\"path\":\"a.txt\"}", "")
+        }
+        std.sync.Sink.release(move req_sink)
+        let _ = std.sync.Channel.into_vec(move answers)
+        terminal.WakeChannel.close(move wch)
+        ok_pre
+    }
+    assert preloaded
+    let asked_msgs: Vec<a1code.tui.Msg> = std.sync.Channel.into_vec(move inbox)
+    assert asked_msgs.is_empty()
+    let keys: Vec<str> = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(grants, |mut v: Vec<str>| -> Vec<str> { v.clone() })
+    assert keys == ["edit\na.txt"]
+}
+
+test "tui: réponse toujours (2) mémorisée, second appel même clé sans ApprovalAsked" {
+    let inbox: std.sync.Channel<a1code.tui.Msg> = std.sync.Channel.new<a1code.tui.Msg>(4u64)
+    let answers: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let ans_sink: std.sync.Sink<u8> = answers.sink()
+    let _ = ans_sink.send(2u8)
+    let _ = ans_sink.send(1u8)
+    std.sync.Sink.release(move ans_sink)
+    let grants: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move grants)
+    let both: (bool, bool) = provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc } {
+        let wch: terminal.WakeChannel = terminal.WakeChannel.open()
+        let waker: terminal.Waker = wch.waker()
+        let req_sink: std.sync.Sink<a1code.tui.Msg> = inbox.sink()
+        let pair: (bool, bool) = provide { TuiApprovals(req_sink, answers, waker, grants) } {
+            let first: bool = a1code.agent.Approvals.approve("c1", "bash", "", "{\"argv\":[\"ls\"]}", "")
+            let second: bool = a1code.agent.Approvals.approve("c2", "bash", "", "{\"argv\":[\"ls\"]}", "")
+            (first, second)
+        }
+        std.sync.Sink.release(move req_sink)
+        let _ = std.sync.Channel.into_vec(move answers)
+        terminal.WakeChannel.close(move wch)
+        pair
+    }
+    assert both.0
+    assert both.1
+    let asked_msgs: Vec<a1code.tui.Msg> = std.sync.Channel.into_vec(move inbox)
+    assert asked_msgs.len() == 1u64
+    let keys: Vec<str> = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(grants, |mut v: Vec<str>| -> Vec<str> { v.clone() })
+    assert keys == ["bash\n{\"argv\":[\"ls\"]}"]
 }
 
 test "tui: le worker exécute un tour via HttpModel par tour (Stub) et rend TurnDone" {
     let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
     let inbox: std.sync.Channel<a1code.tui.Msg> = std.sync.Channel.new<a1code.tui.Msg>(4u64)
-    let answers: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+    let answers: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let grants: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move grants)
     let req_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let _ = req_sink.send(a1code.tui.TurnRequest { prompt: "salut worker", session: sample_session(), model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key" })
     prompt_ch.close()
@@ -2297,7 +2437,7 @@ test "tui: le worker exécute un tour via HttpModel par tour (Stub) et rend Turn
         let waker: terminal.Waker = wch.waker()
         let req_sink: std.sync.Sink<a1code.tui.Msg> = inbox.sink()
         let done_sink: std.sync.Sink<a1code.tui.Msg> = inbox.sink()
-        let r: u8 = provide { TuiApprovals(req_sink, answers, waker) } {
+        let r: u8 = provide { TuiApprovals(req_sink, answers, waker, grants) } {
             worker_loop(prompt_ch, done_sink, waker)
         }
         std.sync.Sink.release(move req_sink)
@@ -2324,6 +2464,8 @@ test "tui: le worker exécute un tour via HttpModel par tour (Stub) et rend Turn
     std.sync.Sink.release(move req_sink)
     let _ = std.sync.Channel.into_vec(move prompt_ch)
     let _ = std.sync.Channel.into_vec(move inbox)
+    let keys: Vec<str> = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(grants, |mut v: Vec<str>| -> Vec<str> { v.clone() })
+    assert keys.is_empty()
 }
 
 test "tui: l'écran dessiné contient transcript et statut (TestApp)" {
@@ -2511,8 +2653,8 @@ test "tui: écrans minuscules sans panic (TestApp)" {
 }
 
 test "tui: deux Delta accumulent le live, TurnDone l'efface" {
-    let answers: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
-    let answer_sink: std.sync.Sink<bool> = answers.sink()
+    let answers: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let answer_sink: std.sync.Sink<u8> = answers.sink()
     provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
         let _ = on_msg(mut app, .Delta { text: "annonce " }, answer_sink)
@@ -2630,9 +2772,9 @@ test "tui: help_text liste les commandes de session de la TUI en plusieurs ligne
 
 test "tui: /model, /key, /base et commande invalide mettent à jour l'écran sans tour" {
     let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
-    let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
-    let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     let app = new_app(sample_session(), "", "http://localhost:11434/v1", "", "")
     app.input = a1code.tui_input.set_text(move app.input, "/model test-model")
     let act_model = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
@@ -2691,9 +2833,9 @@ test "tui: /model, /key, /base et commande invalide mettent à jour l'écran san
 
 test "tui: /new archive le journal, remplace la session et ne sollicite pas le worker" {
     let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
-    let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
-    let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
@@ -2735,9 +2877,9 @@ test "tui: /new archive le journal, remplace la session et ne sollicite pas le w
 
 test "tui: /new sans journal existant démarre une session vierge sans archive" {
     let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
-    let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
-    let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
@@ -2768,9 +2910,9 @@ test "tui: /new sans journal existant démarre une session vierge sans archive" 
 
 test "tui: /rewind <seq> remplace la session et tronque le journal, sans tour" {
     let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
-    let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
-    let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
@@ -2806,9 +2948,9 @@ test "tui: /rewind <seq> remplace la session et tronque le journal, sans tour" {
 
 test "tui: /rewind sans seq valide est une notice d'erreur, session et journal inchangés" {
     let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
-    let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
-    let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
@@ -2847,9 +2989,9 @@ test "tui: /rewind sans seq valide est une notice d'erreur, session et journal i
 
 test "tui: /usage, /tools, /help et commande '/' inconnue donnent des notices sans tour" {
     let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
-    let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
-    let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
     app.input = a1code.tui_input.set_text(move app.input, "/usage")
     let act_usage = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
@@ -2889,9 +3031,9 @@ test "tui: /usage, /tools, /help et commande '/' inconnue donnent des notices sa
 
 test "tui: /new et /rewind sont refusés pendant un tour (notice tour en cours)" {
     let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
-    let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
-    let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
@@ -2960,9 +3102,9 @@ test "tui: display_lines étale les lignes multilignes (diff) et visible_window 
 
 test "tui: TurnDone avec écritures met la notice ✎ modifiés dédupliquée, effacée au prochain prompt" {
     let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
-    let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
-    let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
@@ -3006,7 +3148,8 @@ test "tui: la modale d'approbation affiche le diff (TestApp)" {
     assert tui_app.contains("Non (n)")
     assert tui_app.contains("y approuver")
     assert tui_app.contains("outil edit")
-    assert tui_app.contains("[y/N]")
+    assert tui_app.contains("a=toujours")
+    assert tui_app.contains("Toujours (a)")
 }
 
 test "tui: approval_diff_lines borne l'aperçu et marque la troncature" {
@@ -3046,9 +3189,9 @@ test "tui: visible_range, mask_key_text et parse_config_cmd /connect + /models (
 test "tui: submit /connect ouvre le panneau avec les statuts, Échap le ferme" {
     let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
     let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
-    let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
-    let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), http.Client.Stub(.empty()) } {
         let app = new_app(sample_session(), "m-test", "https://opencode.ai/inference/openai/v1", "", "")
         app.input = a1code.tui_input.set_text(move app.input, "/connect")
@@ -3094,9 +3237,9 @@ test "tui: submit /connect ouvre le panneau avec les statuts, Échap le ferme" {
 test "tui: key_mode masque la clé au rendu, la persiste dans auth.toml et connecte sans la fuiter" {
     let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
     let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
-    let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
-    let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
@@ -3156,9 +3299,9 @@ test "tui: key_mode masque la clé au rendu, la persiste dans auth.toml et conne
 
 test "tui: /models liste via le Stub, kind non supporté refusé (panneau ouvert), sélection journalisée avec provider" {
     let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
-    let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
-    let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_get("/v1/models", 200, "{\"data\":[{\"id\":\"m1\",\"name\":\"Modele Un\",\"recommended_api\":\"chat-completions\",\"capabilities\":{\"tools\":{\"supported\":true}}},{\"id\":\"img\",\"name\":\"Image\",\"recommended_api\":\"images\"}]}")
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
@@ -3214,9 +3357,9 @@ test "tui: /models liste via le Stub, kind non supporté refusé (panneau ouvert
 
 test "tui: /models en erreur du Stub donne une notice erreur modèle sans ouvrir le panneau" {
     let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
-    let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
-    let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_get("/v1/models", 500, "{\"error\":\"boom\"}")
         let app = new_app(sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")

@@ -111,6 +111,13 @@ priv fn is_yes(line: str) -> bool {
     normalized == "y" || normalized == "yes"
 }
 
+/// La réponse d'approbation vaut-elle « toujours » ? (trim + minuscules :
+/// "a" ou "toujours" — approuve et mémorise un grant de session).
+priv fn is_always(line: str) -> bool {
+    let normalized = std.text.lower(line.trim())
+    normalized == "a" || normalized == "toujours"
+}
+
 /// Les lignes de transcript apparues depuis l'indice `start` (extraction pure, pour la REPL).
 priv fn new_lines(state: a1code.events.State, start: u64) -> Vec<str> {
     let fresh: Vec<str> = []
@@ -123,16 +130,25 @@ priv fn new_lines(state: a1code.events.State, start: u64) -> Vec<str> {
 
 /// Approbations console : affiche la demande d'outil sur stderr, lit une ligne
 /// sur stdin, approuve seulement sur "y"/"yes" (trim, minuscules) ; EOF ou
-/// erreur de lecture = refus.
+/// erreur de lecture = refus. "a"/"toujours" approuve et mémorise la clé du
+/// grant (`a1code.agent.grant_key`) dans le `Mutex` emprunté passé en
+/// paramètre : un appel dont la clé y figure est approuvé sans prompt ni
+/// lecture. La mémoire vit le temps de la session REPL (créée une fois par
+/// `repl_loop`, passée en vue à chaque tour).
 /// Le compilateur accepte `needs { std.sys.Stdio }` sur l'en-tête du layer
 /// (les `needs` sur les ops d'un layer sont refusés, d'où la forme ci-dessous).
-priv layer ConsoleApprovals: a1code.agent.Approvals needs { std.sys.Stdio } {
-    fn approve(_call_id: str, tool: str, args_json: str, diff_preview: str) -> bool {
+priv layer ConsoleApprovals(grants: view std.sync.Mutex<Vec<str>>): a1code.agent.Approvals needs { std.sys.Stdio } {
+    fn approve(_call_id: str, tool: str, path: str, args_json: str, diff_preview: str) -> bool {
+        let key: str = a1code.agent.grant_key(tool, path, args_json)
+        let known: bool = grants.with(|mut v: Vec<str>| -> bool { v.contains(key.clone()) })
+        if known {
+            return true
+        }
         std.sys.Stdio.eprintln("outil ${tool} args=${args_json}")
         if !diff_preview.is_empty() {
             std.sys.Stdio.eprintln(diff_preview)
         }
-        std.sys.Stdio.eprintln("approuver ? [y/N]")
+        std.sys.Stdio.eprintln("approuver ? [y/N/a=toujours]")
         let outcome: Result<Option<str>, str> = try {
             Result<Option<str>, str>.Ok(read_line()?)
         } catch {
@@ -140,7 +156,14 @@ priv layer ConsoleApprovals: a1code.agent.Approvals needs { std.sys.Stdio } {
             std.Malformed { .. } => Result<Option<str>, str>.Err("entrée stdin illisible"),
         }
         match outcome {
-            .Ok(.Some(line)) => is_yes(line),
+            .Ok(.Some(line)) => {
+                if is_always(line) {
+                    grants.with(|mut v: Vec<str>| -> () { v.push(key.clone()) })
+                    true
+                } else {
+                    is_yes(line)
+                }
+            }
             _ => false,
         }
     }
@@ -423,7 +446,7 @@ pub fn model_by_choice(arg: str, items: Vec<a1code.model_http.ModelInfo>) -> Opt
 /// ligne vide ignorée.
 /// La session est persistée dans `.a1code/session.jsonl` : reprise au
 /// démarrage (`load_or_start`), append de chaque événement émis par `run_turn`.
-/// Le `provide` { HttpModel, ConsoleApprovals, ConsoleDeltaSink } est refait
+/// Le `provide` { HttpModel, ConsoleApprovals(grants), ConsoleDeltaSink } est refait
 /// à chaque tour autour du seul `run_turn`, avec un `Config` construit depuis
 /// le modèle courant (variable locale, `/model` peut la changer) : c'est ce
 /// qui permet à `/model` de prendre effet au tour suivant.
@@ -441,6 +464,11 @@ priv fn repl_loop(model: str, api_key: str, api_base: str, provider: str) -> u8 
     if loaded_count > 0 {
         std.sys.Stdio.write_out("session reprise : ${SESSION_PATH} (${loaded_count} événements)\n")?
     }
+    // Grants de session (« toujours ») : créés une fois, la mémoire survit
+    // entre les tours de la même session REPL (vue passée à chaque
+    // `ConsoleApprovals` par tour).
+    let grants: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move grants) }
     while true {
         std.sys.Stdio.write_out("a1code> ")?
         let .Some(line) = read_line()? else { return 0 }
@@ -690,7 +718,7 @@ priv fn repl_loop(model: str, api_key: str, api_base: str, provider: str) -> u8 
         let backup = state.clone()
         let cfg = a1code.config.Config { model: current_model.clone(), api_base: current_base.clone() }
         let outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = try {
-            Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(provide { a1code.model_http.HttpModel(move cfg, current_key), ConsoleApprovals, ConsoleDeltaSink } {
+            Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(provide { a1code.model_http.HttpModel(move cfg, current_key), ConsoleApprovals(grants), ConsoleDeltaSink } {
                 a1code.agent.run_turn(move state, line, a1code.agent.default_limits())?
             })
         } catch { e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e) }
@@ -857,14 +885,60 @@ test "is_yes accepte y/yes (trim, minuscules) et refuse le reste" {
     assert !is_yes("yes please")
 }
 
+test "is_always accepte a/toujours (trim, minuscules) et refuse le reste" {
+    assert is_always("a")
+    assert is_always(" TOUJOURS ")
+    assert is_always("Toujours")
+    assert !is_always("y")
+    assert !is_always("toujours svp")
+    assert !is_always("")
+}
+
 test "approbations console : oui sur y, refus sinon et sur EOF" {
-    provide { std.sys.Stdio.Capture, ConsoleApprovals } {
+    let grants: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    provide { std.sys.Stdio.Capture, ConsoleApprovals(grants) } {
         std.sys.Stdio.Capture.feed_text("y\n")
-        assert a1code.agent.Approvals.approve("c1", "read_file", "{}", "") == true
+        assert a1code.agent.Approvals.approve("c1", "read_file", "", "{}", "") == true
         std.sys.Stdio.Capture.feed_text("\n")
-        assert a1code.agent.Approvals.approve("c1", "read_file", "{}", "") == false
-        assert a1code.agent.Approvals.approve("c1", "read_file", "{}", "") == false
+        assert a1code.agent.Approvals.approve("c1", "read_file", "", "{}", "") == false
+        assert a1code.agent.Approvals.approve("c1", "read_file", "", "{}", "") == false
     }
+    let keys: Vec<str> = std.sync.Mutex.into_inner(move grants)
+    assert keys.is_empty()
+}
+
+test "approbations console : grant pré-chargé approuve sans lecture stdin" {
+    let grants: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>(["edit\na.txt"])
+    provide { std.sys.Stdio.Capture, ConsoleApprovals(grants) } {
+        // Capture vide : un prompt lirait EOF et refuserait — true prouve
+        // que la clé en mémoire a court-circuité la demande.
+        assert a1code.agent.Approvals.approve("c1", "edit", "a.txt", "{\"path\":\"a.txt\",\"old\":\"x\",\"new\":\"y\"}", "") == true
+        let keys: Vec<str> = std.sync.Mutex.into_inner(move grants)
+        assert keys == ["edit\na.txt"]
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert !err.contains("approuver ?")
+    }
+}
+
+test "approbations console : a mémorise la clé, autre path reprompt" {
+    let grants: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move grants) }
+    provide { std.sys.Stdio.Capture, ConsoleApprovals(grants) } {
+        std.sys.Stdio.Capture.feed_text("a\n")
+        assert a1code.agent.Approvals.approve("c1", "edit", "a.txt", "{\"path\":\"a.txt\"}", "") == true
+        // Même clé (même tool+path, args différents) : approuvé sans prompt
+        // (plus rien à lire dans Capture : un prompt donnerait EOF/refus).
+        assert a1code.agent.Approvals.approve("c2", "edit", "a.txt", "{\"path\":\"a.txt\",\"old\":\"autre\"}", "") == true
+        let err1 = std.sys.Stdio.Capture.stderr_text()?
+        assert err1.contains("[y/N/a=toujours]")
+        // Autre path : clé différente, prompt à nouveau.
+        std.sys.Stdio.Capture.feed_text("y\n")
+        assert a1code.agent.Approvals.approve("c3", "edit", "b.txt", "{\"path\":\"b.txt\"}", "") == true
+        let err2 = std.sys.Stdio.Capture.stderr_text()?
+        assert err2.contains("args={\"path\":\"b.txt\"}")
+    }
+    let keys: Vec<str> = grants.with(|mut v: Vec<str>| -> Vec<str> { v.clone() })
+    assert keys == ["edit\na.txt"]
 }
 
 test "read_line en pipe : lignes successives puis EOF" {
@@ -1041,9 +1115,11 @@ test "modified_files repéré depuis les events d'un tour (helper REPL)" {
 }
 
 test "approbations console : le diff s'affiche sur stderr avant la question y/N" {
-    provide { std.sys.Stdio.Capture, ConsoleApprovals } {
+    let grants: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move grants) }
+    provide { std.sys.Stdio.Capture, ConsoleApprovals(grants) } {
         std.sys.Stdio.Capture.feed_text("y\n")
-        assert a1code.agent.Approvals.approve("c1", "edit", "{\"path\":\"a.txt\"}", "- ancien\n+ nouveau") == true
+        assert a1code.agent.Approvals.approve("c1", "edit", "a.txt", "{\"path\":\"a.txt\"}", "- ancien\n+ nouveau") == true
         let err = std.sys.Stdio.Capture.stderr_text()?
         assert err.contains("- ancien")
         assert err.contains("+ nouveau")
@@ -1051,6 +1127,8 @@ test "approbations console : le diff s'affiche sur stderr avant la question y/N"
         let idx_question = err.find("approuver ?")?
         assert idx_diff < idx_question
     }
+    let keys: Vec<str> = grants.with(|mut v: Vec<str>| -> Vec<str> { v.clone() })
+    assert keys.is_empty()
 }
 
 test "format_connect_line : numéro 1-based, statut connecté ou non configuré" {

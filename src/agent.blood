@@ -1,8 +1,23 @@
 namespace a1code.agent
 
 /// Décision d'approbation préalable à l'exécution d'un outil demandé par le modèle.
+/// `path` est le chemin ciblé par l'appel, déjà calculé par l'agent pour la
+/// policy ("" si l'appel n'en a pas : un `bash`, par exemple, n'a pas de path —
+/// son grant de session ne couvre alors que son `args_json` exact).
 pub service Approvals {
-    fn approve(call_id: str, tool: str, args_json: str, diff_preview: str) -> bool;
+    fn approve(call_id: str, tool: str, path: str, args_json: str, diff_preview: str) -> bool;
+}
+
+/// Clé d'un grant de session (« toujours ») : `tool` + "\n" + le `path` quand
+/// il est non vide, sinon l'`args_json` exact — un `bash` approuvé en
+/// « toujours » ne couvre donc que ce argv exact, jamais un autre appel.
+/// Pure : partagée par les layers interactifs (console et TUI).
+pub fn grant_key(tool: str, path: str, args_json: str) -> str {
+    if path.is_empty() {
+        "${tool}\n${args_json}"
+    } else {
+        "${tool}\n${path}"
+    }
 }
 
 /// Réception des deltas de texte en direct d'un tour (affichage live) :
@@ -27,12 +42,12 @@ pub layer RecordingDeltaSink(recorded: view std.sync.Mutex<Vec<str>>): DeltaSink
 
 /// Approuve systématiquement tout appel d'outil (tests, sessions de confiance explicite).
 pub layer AlwaysApprove: Approvals {
-    fn approve(_call_id: str, _tool: str, _args_json: str, _diff_preview: str) -> bool { true }
+    fn approve(_call_id: str, _tool: str, _path: str, _args_json: str, _diff_preview: str) -> bool { true }
 }
 
 /// Refuse systématiquement tout appel d'outil. L'outil n'est jamais exécuté.
 pub layer AlwaysDeny: Approvals {
-    fn approve(_call_id: str, _tool: str, _args_json: str, _diff_preview: str) -> bool { false }
+    fn approve(_call_id: str, _tool: str, _path: str, _args_json: str, _diff_preview: str) -> bool { false }
 }
 
 /// Approbations de test (miroir de `RecordingDeltaSink`) : chaque
@@ -40,7 +55,7 @@ pub layer AlwaysDeny: Approvals {
 /// (emprunté), que le test relit après le tour pour vérifier exactement
 /// l'aperçu de diff vu avant l'exécution. Approuve toujours.
 pub layer RecordingApprovals(recorded: view std.sync.Mutex<Vec<str>>): Approvals {
-    fn approve(_call_id: str, _tool: str, _args_json: str, diff_preview: str) -> bool {
+    fn approve(_call_id: str, _tool: str, _path: str, _args_json: str, diff_preview: str) -> bool {
         recorded.with(|mut v: Vec<str>| -> () { v.push(diff_preview.clone()) })
         true
     }
@@ -61,11 +76,16 @@ pub fn default_limits() -> Limits {
 /// de la taille du contexte du tour courant (somme des longueurs des contenus).
 pub const CONTEXT_CHAR_LIMIT: u64 = 24_000
 
-/// Taille estimée du contexte : somme de `.len()` des contenus des messages.
+/// Taille estimée du contexte : somme de `.len()` des contenus des messages,
+/// HORS message système (prompt système = surcharge fixe régénérée à chaque
+/// tour, pas de la croissance de conversation : l'exclure garde le seuil
+/// stable quel que soit le prompt de base).
 priv fn context_chars(messages: Vec<a1code.chat.ApiMessage>) -> u64 {
     let total: u64 = 0
     for i in 0..messages.len() {
-        total += messages[i].content.len()
+        if messages[i].role != "system" {
+            total += messages[i].content.len()
+        }
     }
     total
 }
@@ -430,9 +450,31 @@ pub fn modified_files(emitted: Vec<a1code.events.Event>) -> Vec<str> {
     out
 }
 
+/// Coupe-circuit anti-boucle : met à jour la série d'échecs consécutifs
+/// identiques (`key` = tool + args_json + summary du `ToolCompleted`).
+/// Un succès remet la série à zéro ; un échec de clé différente repart à 1 ;
+/// un échec de même clé que le précédent incrémente. À 3, `run_turn` arrête
+/// le tour (`TurnFinished { reason: "boucle" }`). Pur.
+priv fn fail_streak(prev_key: str, prev_count: u64, ok: bool, key: str) -> (str, u64) {
+    if ok {
+        return ("", 0u64)
+    }
+    if prev_count > 0u64 && prev_key == key {
+        return (key.clone(), prev_count + 1u64)
+    }
+    (key.clone(), 1u64)
+}
+
 /// Exécute un tour complet de la machine à états de l'agent :
 /// journalise `UserPrompt`, puis boucle modèle/outils jusqu'à la réponse texte
-/// (`TurnFinished{stop}`) ou l'épuisement du budget (`TurnFinished{budget}`).
+/// (`TurnFinished{stop}`), l'épuisement du budget (`TurnFinished{budget}`) ou
+/// le coupe-circuit anti-boucle (`TurnFinished{boucle}` : 3 échecs d'outil
+/// consécutifs identiques, voir `fail_streak`).
+/// Deltas différés : les chunks sont envoyés au `DeltaSink` en direct
+/// (affichage live inchangé) mais bufferisés localement ; les `AssistantDelta`
+/// ne sont émis qu'après `finish`, et seulement si la réponse finale est un
+/// texte — pour des tool-calls (natif ou extraits du texte), le JSON brut
+/// n'est jamais journalisé en double dans le transcript.
 /// Chaque appel d'outil suit le cycle `ToolRequested` -> approbation (`ApprovalDecided`)
 /// -> exécution ou refus -> `ToolCompleted`, et son résultat est renvoyé au modèle
 /// comme message de rôle `tool`. Un refus d'approbation ne lance pas l'outil.
@@ -458,7 +500,7 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
     let emitted: Vec<a1code.events.Event> = []
     state = emit(move state, .UserPrompt { text: prompt.clone() }, mut emitted)
     let messages: Vec<a1code.chat.ApiMessage> = state.history.clone()
-    let skills_text: str = a1code.skills.skills_prompt(a1code.skills.load_skills())
+    let skills_text: str = a1code.prompt.system_prompt()
     if !skills_text.is_empty() {
         let shifted: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "system", content: skills_text }]
         for m in move messages {
@@ -467,6 +509,8 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
         messages = shifted
     }
     let turn: u64 = 0
+    let fail_key: str = ""
+    let fail_count: u64 = 0
     while turn < limits.max_turns {
         turn += 1
         let pending_reply: Option<a1code.model.Reply> = .None
@@ -487,30 +531,39 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                 }
             }
         }
-        // Streaming pull : chaque delta est journalisé dès sa réception
-        // (coalescé en une ligne par la projection), avant même la réponse
-        // finale — c'est ce qui rend l'affichage live possible côté appelant.
-        let (reply, saw_chunk): (a1code.model.Reply, bool) = match pending_reply {
-            .Some(r) => (r, false),
+        // Streaming pull : chaque chunk part au `DeltaSink` en direct
+        // (affichage live inchangé) mais n'est PAS journalisé pendant la
+        // réception : il est bufferisé et ne deviendra un `AssistantDelta`
+        // qu'après `finish`, seulement si la réponse finale est un texte
+        // (branche `.Text` ci-dessous). Pour des tool-calls, le buffer est
+        // abandonné : le JSON brut des pseudo-tool-calls textuels ne double
+        // plus le transcript.
+        let (reply, buffered): (a1code.model.Reply, Vec<str>) = match pending_reply {
+            .Some(r) => (r, []),
             .None => {
                 let stream_id: u64 = a1code.model.StreamingPull.open(messages)?
-                let saw: bool = false
+                let chunks: Vec<str> = []
                 loop {
                     let .Some(chunk) = a1code.model.StreamingPull.next_chunk(stream_id)? else { break }
-                    saw = true
                     a1code.agent.DeltaSink.delta(chunk)
-                    state = emit(move state, .AssistantDelta { text: chunk }, mut emitted)
+                    chunks.push(chunk)
                 }
-                (a1code.model.StreamingPull.finish(stream_id)?, saw)
+                (a1code.model.StreamingPull.finish(stream_id)?, chunks)
             }
         }
         match move reply {
             .Text { text } => {
-                // Aucun AssistantText en plus des deltas déjà journalisés,
-                // sinon la réponse apparaîtrait en double. Sans aucun chunk
-                // (réponse purement bufferisée), repli sur AssistantText.
-                if !saw_chunk {
+                // Deltas bufferisés émis maintenant, dans l'ordre, avant le
+                // `TurnFinished` : aucun `AssistantText` en plus, sinon la
+                // réponse apparaîtrait en double. Sans aucun chunk (réponse
+                // purement bufferisée ou reply de compaction), repli
+                // `AssistantText`.
+                if buffered.is_empty() {
                     state = emit(move state, .AssistantText { text }, mut emitted)
+                } else {
+                    for chunk in move buffered {
+                        state = emit(move state, .AssistantDelta { text: chunk }, mut emitted)
+                    }
                 }
                 state = emit(move state, .TurnFinished { reason: "stop" }, mut emitted)
                 return (state, emitted)
@@ -525,20 +578,39 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                 messages.push(a1code.chat.assistant_tool_calls(pending_calls))
                 for call in move calls {
                     state = emit(move state, .ToolRequested { call_id: call.id.clone(), tool: call.name.clone(), args_json: call.args_json.clone() }, mut emitted)
-                    let decision = a1code.policy.decide_in(tool_effect(call.name), tool_path(call.args_json), ".")
+                    let tpath: str = tool_path(call.args_json)
+                    let decision = a1code.policy.decide_in(tool_effect(call.name), tpath, ".")
                     match decision {
                         .Deny { reason } => {
                             state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved: false }, mut emitted)
                             state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok: false, summary: reason.clone() }, mut emitted)
                             messages.push(a1code.chat.tool_result(call.id, reason))
+                            let (next_key, next_count) = fail_streak(fail_key, fail_count, false, "${call.name}\n${call.args_json}\n${reason}")
+                            fail_key = next_key
+                            fail_count = next_count
+                            if fail_count >= 3u64 {
+                                state = emit(move state, .TurnFinished { reason: "boucle" }, mut emitted)
+                                return (state, emitted)
+                            }
                         }
                         _ => {
                             let (diff_preview, before_hint) = approval_diff_preview(call.name, call.args_json)
-                            let approved: bool = if bash_readonly(call.name, call.args_json) { true } else { a1code.agent.Approvals.approve(call.id, call.name, call.args_json, diff_preview) }
+                            // Path du grant : celui de la policy, "" si aucun
+                            // ("." = illisible ou racine : le grant retombe
+                            // alors sur l'`args_json` exact, jamais plus large).
+                            let grant_path: str = if tpath == "." { "" } else { tpath.clone() }
+                            let approved: bool = if bash_readonly(call.name, call.args_json) { true } else { a1code.agent.Approvals.approve(call.id, call.name, grant_path, call.args_json, diff_preview) }
                             state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved }, mut emitted)
                             let (ok, result): (bool, str) = if approved { execute_tool(call.name, call.args_json, before_hint) } else { (false, "approbation refusée") }
                             state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok, summary: result.clone() }, mut emitted)
                             messages.push(a1code.chat.tool_result(call.id, result))
+                            let (next_key, next_count) = fail_streak(fail_key, fail_count, ok, "${call.name}\n${call.args_json}\n${result}")
+                            fail_key = next_key
+                            fail_count = next_count
+                            if fail_count >= 3u64 {
+                                state = emit(move state, .TurnFinished { reason: "boucle" }, mut emitted)
+                                return (state, emitted)
+                            }
                         }
                     }
                 }
@@ -557,6 +629,94 @@ priv fn transcript_has(s: a1code.events.State, needle: str) -> bool {
         }
     }
     false
+}
+
+/// Flux pull de test à chunks explicites (miroir de `a1code.model.Scripted`,
+/// qui ne produit aucun chunk pour des `ToolCalls`) : chaque `open` consomme
+/// l'entrée suivante — une liste de chunks rendus par `next_chunk` dans
+/// l'ordre, puis la réponse finale du `finish`. Sert à prouver que des chunks
+/// reçus avant un `finish` en ToolCalls (pseudo-tool-call textuel d'Ollama)
+/// sont bien affichés en direct mais jamais journalisés en `AssistantDelta`.
+priv struct ChunkedStream {
+    priv chunks: Vec<str>
+    priv next_chunk_idx: u64
+    priv reply: a1code.model.Reply
+}
+
+priv struct ChunkedState {
+    priv chunk_lists: Vec<Vec<str>>
+    priv replies: Vec<a1code.model.Reply>
+    priv next: u64
+    priv pulls: Map<u64, ChunkedStream>
+    priv next_pull_id: u64
+}
+
+priv fn chunked_pull_new(move chunk_lists: Vec<Vec<str>>, move replies: Vec<a1code.model.Reply>) -> std.sync.Mutex<ChunkedState> {
+    std.sync.Mutex.new<ChunkedState>(ChunkedState { chunk_lists, replies, next: 0u64, pulls: Map.new(), next_pull_id: 0u64 })
+}
+
+priv fn chunked_pull_open(mut st: ChunkedState) -> Result<u64, a1code.model.ModelError> {
+    if st.next >= st.replies.len() {
+        return .Err(a1code.model.ModelError.Unavailable { detail: "script chunké épuisé : plus aucune réponse scriptée" })
+    }
+    let idx: u64 = st.next
+    st.next = idx + 1u64
+    let chunks: Vec<str> = st.chunk_lists[idx].clone()
+    let reply: a1code.model.Reply = st.replies[idx].clone()
+    let id: u64 = st.next_pull_id + 1u64
+    st.next_pull_id = id
+    st.pulls.insert(id, ChunkedStream { chunks, next_chunk_idx: 0u64, reply })
+    .Ok(id)
+}
+
+priv fn chunked_pull_next(mut st: ChunkedState, id: u64) -> Result<Option<str>, a1code.model.ModelError> {
+    let .Some(pull) = st.pulls.remove(id) else {
+        return .Err(a1code.model.ModelError.BadResponse { detail: "stream pull inconnu ou fermé : ${id}" })
+    }
+    let chunk: Option<str> = if pull.next_chunk_idx < pull.chunks.len() {
+        let text: str = pull.chunks[pull.next_chunk_idx].clone()
+        pull.next_chunk_idx = pull.next_chunk_idx + 1u64
+        .Some(text)
+    } else {
+        .None
+    }
+    st.pulls.insert(id, move pull)
+    .Ok(chunk)
+}
+
+priv fn chunked_pull_finish(mut st: ChunkedState, id: u64) -> Result<a1code.model.Reply, a1code.model.ModelError> {
+    match st.pulls.remove(id) {
+        .Some(pull) => .Ok(pull.reply),
+        .None => .Err(a1code.model.ModelError.BadResponse { detail: "stream pull inconnu ou fermé : ${id}" }),
+    }
+}
+
+priv layer ChunkedPull(move chunk_lists: Vec<Vec<str>>, move replies: Vec<a1code.model.Reply>): a1code.model.StreamingPull {
+    let state: std.sync.Mutex<ChunkedState> = chunked_pull_new(move chunk_lists, move replies)
+
+    fn open(_messages: Vec<a1code.chat.ApiMessage>) -> u64 fails { a1code.model.ModelError } {
+        let resp = state.with(|mut st: ChunkedState| -> Result<u64, a1code.model.ModelError> { chunked_pull_open(mut st) })
+        match resp {
+            .Ok(id) => id,
+            .Err(error) => fail error,
+        }
+    }
+
+    fn next_chunk(id: u64) -> Option<str> fails { a1code.model.ModelError } {
+        let resp = state.with(|mut st: ChunkedState| -> Result<Option<str>, a1code.model.ModelError> { chunked_pull_next(mut st, id) })
+        match resp {
+            .Ok(chunk) => chunk,
+            .Err(error) => fail error,
+        }
+    }
+
+    fn finish(id: u64) -> a1code.model.Reply fails { a1code.model.ModelError } {
+        let resp = state.with(|mut st: ChunkedState| -> Result<a1code.model.Reply, a1code.model.ModelError> { chunked_pull_finish(mut st, id) })
+        match resp {
+            .Ok(value) => value,
+            .Err(error) => fail error,
+        }
+    }
 }
 
 test "agent: réponse texte directe, un seul tour" {
@@ -579,18 +739,63 @@ test "agent: les deltas ne doublent pas la réponse finale en AssistantText" {
             }
         }
         assert count == 1
-        let has_text: bool = false
-        let deltas: u64 = 0
+        let kinds: Vec<str> = []
         for ev in move emitted {
-            match move ev {
-                .AssistantText { .. } => has_text = true,
-                .AssistantDelta { .. } => deltas += 1,
-                _ => {}
+            let kind: str = match move ev {
+                .AssistantText { .. } => "AssistantText",
+                .AssistantDelta { .. } => "AssistantDelta",
+                .TurnFinished { .. } => "TurnFinished",
+                _ => "autre",
             }
+            kinds.push(kind)
         }
-        assert !has_text
-        assert deltas == 1
+        // Deltas différés : émis après `finish`, avant le `TurnFinished`,
+        // et aucun `AssistantText` en plus.
+        assert kinds == ["autre", "AssistantDelta", "TurnFinished"]
     }
+}
+
+test "agent: chunks avant un finish ToolCalls jamais journalisés, deltas du texte final avant TurnFinished" {
+    let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move recorded) }
+    // Ouverture 1 : deux chunks de texte brut (le JSON d'un pseudo-tool-call
+    // textuel) puis `finish` en ToolCalls. Ouverture 2 : un chunk « fini »
+    // puis `finish` en Text.
+    provide { ChunkedPull([
+        ["{\"name\": \"read_file\", ", "\"arguments\": {\"path\": \"data.txt\"}}"],
+        ["fini"],
+    ], [
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] },
+        .Text { text: "fini" },
+    ]), a1code.agent.AlwaysApprove, RecordingDeltaSink(recorded), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        std.sys.write_text("data.txt", "CONTENU\n")?
+        let (s, emitted) = run_turn(move a1code.events.initial(), "lis data.txt", default_limits())?
+        assert transcript_has(s, "ok=true")
+        assert transcript_has(s, "assistant: fini")
+        // Le JSON brut du pseudo-appel ne doit pas apparaître comme texte
+        // assistant journalisé (seul l'`args_json` du ToolRequested subsiste).
+        assert !transcript_has(s, "\"name\"")
+        let kinds: Vec<str> = []
+        for ev in move emitted {
+            let kind: str = match move ev {
+                .UserPrompt { .. } => "UserPrompt",
+                .AssistantText { .. } => "AssistantText",
+                .AssistantDelta { .. } => "AssistantDelta",
+                .ToolRequested { .. } => "ToolRequested",
+                .ApprovalDecided { .. } => "ApprovalDecided",
+                .ToolCompleted { .. } => "ToolCompleted",
+                .TurnFinished { .. } => "TurnFinished",
+                _ => "autre",
+            }
+            kinds.push(kind)
+        }
+        // Un seul delta journalisé : celui du texte final, avant TurnFinished.
+        // Les deux chunks de l'itération ToolCalls sont abandonnés (buffer).
+        assert kinds == ["UserPrompt", "ToolRequested", "ApprovalDecided", "ToolCompleted", "AssistantDelta", "TurnFinished"]
+    }
+    // Le sink live, lui, a bien reçu les trois chunks en direct (inchangé).
+    let chunks: Vec<str> = recorded.with(|mut v: Vec<str>| -> Vec<str> { v.clone() })
+    assert chunks == ["{\"name\": \"read_file\", ", "\"arguments\": {\"path\": \"data.txt\"}}", "fini"]
 }
 
 test "agent: read_file approuvé exécuté puis réponse finale" {
@@ -619,7 +824,47 @@ test "agent: read_file approuvé exécuté puis réponse finale" {
             }
             kinds.push(kind)
         }
+        // Un seul `AssistantDelta` : celui de la réponse texte finale.
+        // Aucun delta parasite pendant l'itération tool-call (son buffer
+        // de chunks est abandonné, jamais émis).
         assert kinds == ["UserPrompt", "ToolRequested", "ApprovalDecided", "ToolCompleted", "AssistantDelta", "TurnFinished"]
+    }
+}
+
+test "agent: coupe-circuit après 3 échecs identiques consécutifs (boucle)" {
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"absent.txt\"}" }] },
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c2", name: "read_file", args_json: "{\"path\":\"absent.txt\"}" }] },
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c3", name: "read_file", args_json: "{\"path\":\"absent.txt\"}" }] },
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c4", name: "read_file", args_json: "{\"path\":\"absent.txt\"}" }] },
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c5", name: "read_file", args_json: "{\"path\":\"absent.txt\"}" }] },
+        .Text { text: "jamais atteint" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let (s, emitted) = run_turn(move a1code.events.initial(), "lis absent.txt", default_limits())?
+        assert s.turns == 1
+        assert transcript_has(s, "tour terminé (boucle)")
+        assert !transcript_has(s, "jamais atteint")
+        let completed: u64 = 0
+        let boucles: u64 = 0
+        let texts: u64 = 0
+        for ev in move emitted {
+            match move ev {
+                .ToolCompleted { .. } => completed += 1,
+                .TurnFinished { reason } => {
+                    if reason == "boucle" {
+                        boucles += 1
+                    }
+                }
+                .AssistantText { .. } => texts += 1,
+                .AssistantDelta { .. } => texts += 1,
+                _ => {}
+            }
+        }
+        // Le tour s'arrête après le 3e échec identique : les entrées 4 et 5
+        // (et le texte) du script ne sont jamais consommées.
+        assert completed == 3u64
+        assert boucles == 1u64
+        assert texts == 0u64
     }
 }
 
