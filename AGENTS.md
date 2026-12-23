@@ -103,8 +103,8 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, Stub 
   (`TurnFinished{boucle}`) ; les deltas ne sont journalisés que pour une réponse texte
   finale (les pseudo-tool-calls textuels ne polluent plus le transcript).
 - **Protocole modèle** : un seul adaptateur Chat Completions aujourd'hui (Zen, Ollama,
-  llama-server, tout endpoint compatible). Les modèles `messages`/`responses` du
-  catalogue sont listés mais refusés à la sélection. L'extracteur de tool-calls textuels
+  llama-server, tout endpoint compatible). Les modèles d'un autre `api_kind`
+  (ex. `responses`) du catalogue sont listés mais refusés à la sélection. L'extracteur de tool-calls textuels
   (fence JSON, `<tool_call>`, `<tools>`, `<function/>`, JSON nu intégral) est un repli
   gardé par les noms de `tool_specs()` — ne pas l'élargir sans garde-fou équivalent.
 - **TUI** : `pkg/tui` uniquement (widgets kit, spans, flex natif) — pas de framework
@@ -126,8 +126,7 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, Stub 
 
 ## Reste à faire (ordre indicatif)
 
-1. Annulation de tour par Échap en TUI (token consulté entre chunks du pull).
-2. File de prompts multiple éditable (aujourd'hui : un slot), `/cd`, titres de session.
-3. Adaptateur Anthropic Messages pour les modèles `messages` du catalogue Zen.
-4. Jauge de contexte (%), recherche transcript (Ctrl+F), mentions `@fichier`.
-5. Nettoyage des advice lint restants (clones superflus).
+1. Nettoyage des advice lint restants (clones superflus).
+2. Adaptateur Responses pour les modèles `responses` du catalogue Zen.
+3. Annulation couvrant aussi l'attente d'approbation et un `read_body` bloqué.
+4. Jauge/compaction sur budget tokens réel (aujourd'hui estimation en caractères).
