@@ -715,15 +715,19 @@ priv struct ToolCallAcc {
 
 /// État d'assemblage d'un flux SSE Chat Completions : deltas de texte dans l'ordre
 /// d'arrivée (`chunks`, concaténés dans `text`) et fragments de tool_calls par index.
+/// `pending_thinking` : un delta de raisonnement a été vu et pas encore signalé
+/// à l'appelant du pull — seul ce booléen survit, jamais le contenu du
+/// raisonnement (il n'entre ni dans `text`/`chunks`, ni dans les tool-calls).
 priv struct DeltaAcc {
     priv chunks: Vec<str>
     priv text: str
     priv calls: Vec<ToolCallAcc>
     priv seen_delta: bool
+    priv pending_thinking: bool
 }
 
 priv fn delta_acc_new() -> DeltaAcc {
-    DeltaAcc { chunks: [], text: "", calls: [], seen_delta: false }
+    DeltaAcc { chunks: [], text: "", calls: [], seen_delta: false, pending_thinking: false }
 }
 
 /// Emplacement (position dans `calls`) du fragment d'`index` donné, créé si absent.
@@ -805,6 +809,16 @@ priv fn delta_acc_apply_value(mut acc: DeltaAcc, chunk: std.json.Value) fails { 
         fail a1code.model.ModelError.BadResponse { detail: "delta présent mais non objet dans le flux" }
     }
     acc.seen_delta = true
+    // Signal Thinking : tranche retenue = champ de raisonnement présent et
+    // non-null (`reasoning_content`/`reasoning`/`thinking` selon les
+    // fournisseurs), même vide — le signal d'activité suffit. Le contenu
+    // n'est jamais lu au-delà de ce test : il n'entre dans aucun champ.
+    for field in ["reasoning_content", "reasoning", "thinking"] {
+        match delta.get_view(field) {
+            .Some(raw) if !raw.is_null() => acc.pending_thinking = true,
+            _ => {}
+        }
+    }
     // `content: null` (premier chunk de llama.cpp : {"role":"assistant","content":null})
     // est un delta vide légitime ; seul un autre type présent reste un BadResponse.
     match delta.get_view("content") {
@@ -875,7 +889,7 @@ priv fn delta_acc_apply_line(mut acc: DeltaAcc, line: str) -> bool fails { a1cod
 /// sans appel d'outil, la réponse est le texte concaténé des deltas. Un flux sans
 /// aucun delta exploitable est un `BadResponse`.
 priv fn delta_acc_finish(move acc: DeltaAcc) -> (Vec<str>, a1code.model.Reply) fails { a1code.model.ModelError } {
-    let DeltaAcc { chunks, text, calls, seen_delta } = move acc
+    let DeltaAcc { chunks, text, calls, seen_delta, pending_thinking: _ } = move acc
     if !calls.is_empty() {
         let sorted: Vec<ToolCallAcc> = calls
         let n: u64 = sorted.len()
@@ -1003,22 +1017,30 @@ priv fn pull_http_process_lines(move acc: DeltaAcc, move pending: Vec<u8>, body_
     .Ok((acc, pending, false))
 }
 
-/// Lit (hors tout verrou) jusqu'au prochain chunk de texte du flux, rendant
+/// Lit (hors tout verrou) jusqu'au prochain chunk du flux, rendant
 /// `(flux, chunk)` : les fragments de tool_call sont accumulés en coulisse dans
-/// l'accumulateur et ne sont jamais rendus comme chunks texte ; `None` quand
-/// le flux est terminé sans nouveau texte (le flux reste ouvert pour `finish`).
+/// l'accumulateur et ne sont jamais rendus comme chunks texte. Un delta de
+/// raisonnement lu pendant la recherche lève `pending_thinking` dans
+/// l'accumulateur : `.Thinking` est alors rendu une fois (flag effacé) AVANT
+/// tout texte déjà accumulé du même burst, qui reste en attente (`handed`
+/// inchangé) pour l'appel suivant ; `.Done` quand le flux est terminé sans
+/// nouveau texte ni signal en attente (le flux reste ouvert pour `finish`).
 /// Sur erreur de transport ou de parsing, le handle est fermé avant l'échec
 /// (`Unavailable`/`BadResponse`, mêmes mappings que `reply_streaming`) et le
 /// flux est perdu (l'appelant l'a déjà retiré de l'état partagé).
-priv fn pull_http_next_one(move stream: PullHttpStream) -> (PullHttpStream, Option<str>) needs { http.Client } fails { a1code.model.ModelError } {
+priv fn pull_http_next_one(move stream: PullHttpStream) -> (PullHttpStream, a1code.model.PullChunk) needs { http.Client } fails { a1code.model.ModelError } {
     let PullHttpStream { id, handle, acc, pending, done, handed } = move stream
     loop {
+        if acc.pending_thinking {
+            acc.pending_thinking = false
+            return (PullHttpStream { id, handle, acc, pending, done, handed }, .Thinking)
+        }
         if handed < acc.chunks.len() {
             let text: str = acc.chunks[handed].clone()
-            return (PullHttpStream { id, handle, acc, pending, done, handed: handed + 1u64 }, .Some(text))
+            return (PullHttpStream { id, handle, acc, pending, done, handed: handed + 1u64 }, .Text { text })
         }
         if done {
-            return (PullHttpStream { id, handle, acc, pending, done, handed }, .None)
+            return (PullHttpStream { id, handle, acc, pending, done, handed }, .Done)
         }
         let read_res: Result<http.ClientBodyChunk, http.ClientError> = try { .Ok(http.Client.read_body(mut handle, 16384u64)?) } catch { e => .Err(e) }
         let chunk: http.ClientBodyChunk = match read_res {
@@ -1052,11 +1074,12 @@ priv fn pull_http_next_one(move stream: PullHttpStream) -> (PullHttpStream, Opti
 priv fn pull_http_finish_stream(move stream: PullHttpStream) -> a1code.model.Reply needs { http.Client } fails { a1code.model.ModelError } {
     let current: PullHttpStream = stream
     loop {
-        let (next_stream, chunk): (PullHttpStream, Option<str>) = pull_http_next_one(move current)?
+        let (next_stream, chunk): (PullHttpStream, a1code.model.PullChunk) = pull_http_next_one(move current)?
         current = next_stream
         match chunk {
-            .Some(_) => {}
-            .None => break,
+            .Text { .. } => {}
+            .Thinking => {}
+            .Done => break,
         }
     }
     let PullHttpStream { id: _, handle, acc, pending: _, done: _, handed: _ } = move current
@@ -1163,6 +1186,47 @@ test "accumulateur SSE : content delta numérique reste BadResponse" {
     }
 }
 
+test "accumulateur SSE : reasoning_content/reasoning/thinking lèvent pending_thinking sans jamais entrer dans le texte" {
+    let acc: DeltaAcc = delta_acc_new()
+    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"reasoning_content\":\"secret-1\"}}]}"))?
+    assert acc.pending_thinking
+    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"thinking\":\"secret-2\"}}]}"))?
+    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"reasoning\":\"secret-3\",\"content\":\"Bonjour\"}}]}"))?
+    let (chunks, reply) = delta_acc_finish(move acc)?
+    assert chunks == ["Bonjour"]
+    assert reply == a1code.model.Reply.Text { text: "Bonjour" }
+}
+
+test "HttpModel pull : reasoning_content puis texte donne Thinking avant le texte, sans le contenu reasoning" {
+    provide { http.Client.Stub(.empty()), a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200,
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"secret-1\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"secret-2\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"salut\"}}]}\n\ndata: [DONE]\n\n",
+        )
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
+        let id: u64 = a1code.model.StreamingPull.open(messages)?
+        assert a1code.model.StreamingPull.next_chunk(id)? == .Thinking
+        let thinking_count: u64 = 1u64
+        let saw_text: bool = false
+        loop {
+            match a1code.model.StreamingPull.next_chunk(id)? {
+                .Thinking => thinking_count += 1u64,
+                .Text { text } => {
+                    assert text == "salut"
+                    saw_text = true
+                }
+                .Done => break,
+            }
+        }
+        assert thinking_count >= 1u64
+        assert saw_text
+        let reply = a1code.model.StreamingPull.finish(id)?
+        assert reply == a1code.model.Reply.Text { text: "salut" }
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
 test "reply_from_text : content null sans tool_calls reste BadResponse" {
     let res: Result<a1code.model.Reply, a1code.model.ModelError> = try { .Ok(reply_from_text("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null}}]}")?) } catch { e => .Err(e) }
     match res {
@@ -1244,7 +1308,7 @@ test "delta_acc_finish reconnaît le JSON nu Ollama arrivé en plusieurs deltas"
 
 test "delta_acc_finish convertit la fixture d accumulée en ToolCalls" {
     let text: str = "```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"package.blood\"}}\n```"
-    let acc = DeltaAcc { chunks: [text.clone()], text, calls: [], seen_delta: true }
+    let acc = DeltaAcc { chunks: [text.clone()], text, calls: [], seen_delta: true, pending_thinking: false }
     let (_chunks, reply) = delta_acc_finish(move acc)?
     assert reply == a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_text_0", name: "read_file", args_json: "{\"path\":\"package.blood\"}" }] }
 }
@@ -1430,13 +1494,13 @@ pub layer a1code.model_http.HttpModel(move cfg: a1code.config.Config, api_key: s
         id
     }
 
-    fn next_chunk(id: u64) -> Option<str> fails { a1code.model.ModelError } {
+    fn next_chunk(id: u64) -> a1code.model.PullChunk fails { a1code.model.ModelError } {
         let taken: Option<PullHttpStream> = pull_state.with(|mut st: PullHttpState| -> Option<PullHttpStream> { pull_http_take(mut st, id) })
         let stream: PullHttpStream = match taken {
             .Some(value) => value,
             .None => fail a1code.model.ModelError.BadResponse { detail: "stream pull inconnu ou fermé : ${id}" },
         }
-        let (next_stream, chunk): (PullHttpStream, Option<str>) = pull_http_next_one(move stream)?
+        let (next_stream, chunk): (PullHttpStream, a1code.model.PullChunk) = pull_http_next_one(move stream)?
         pull_state.with(|mut st: PullHttpState| -> () { st.streams.push_linear(move next_stream) })
         chunk
     }
@@ -1569,10 +1633,10 @@ test "HttpModel pull rend les deltas texte dans l'ordre en petits morceaux puis 
         let id: u64 = a1code.model.StreamingPull.open(messages)?
         assert id > 0u64
         assert http.ClientStubCtrl.open_body_count() == 1u64
-        assert a1code.model.StreamingPull.next_chunk(id)? == .Some("caf")
-        assert a1code.model.StreamingPull.next_chunk(id)? == .Some("é 🦀")
-        assert a1code.model.StreamingPull.next_chunk(id)? == .None
-        assert a1code.model.StreamingPull.next_chunk(id)? == .None
+        assert a1code.model.StreamingPull.next_chunk(id)? == .Text { text: "caf" }
+        assert a1code.model.StreamingPull.next_chunk(id)? == .Text { text: "é 🦀" }
+        assert a1code.model.StreamingPull.next_chunk(id)? == .Done
+        assert a1code.model.StreamingPull.next_chunk(id)? == .Done
         let reply = a1code.model.StreamingPull.finish(id)?
         assert reply == a1code.model.Reply.Text { text: "café 🦀" }
         assert http.ClientStubCtrl.open_body_count() == 0u64
@@ -1589,7 +1653,7 @@ test "HttpModel pull : finish sans tout consommer draine le reste et assemble le
         http.ClientStubCtrl.set_chunk_size(5u64)
         let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
         let id: u64 = a1code.model.StreamingPull.open(messages)?
-        assert a1code.model.StreamingPull.next_chunk(id)? == .Some("Bon")
+        assert a1code.model.StreamingPull.next_chunk(id)? == .Text { text: "Bon" }
         let reply = a1code.model.StreamingPull.finish(id)?
         assert reply == a1code.model.Reply.Text { text: "Bonjour" }
         assert http.ClientStubCtrl.open_body_count() == 0u64
@@ -1606,7 +1670,7 @@ test "HttpModel pull sur tool_calls : aucun chunk texte, finish assemble les fra
         http.ClientStubCtrl.set_chunk_size(5u64)
         let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "lis data.txt" }]
         let id: u64 = a1code.model.StreamingPull.open(messages)?
-        assert a1code.model.StreamingPull.next_chunk(id)? == .None
+        assert a1code.model.StreamingPull.next_chunk(id)? == .Done
         let reply = a1code.model.StreamingPull.finish(id)?
         assert reply == a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] }
         assert http.ClientStubCtrl.open_body_count() == 0u64
@@ -1623,7 +1687,7 @@ test "HttpModel pull : next_chunk et finish après finish sont BadResponse" {
         let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
         let id: u64 = a1code.model.StreamingPull.open(messages)?
         assert a1code.model.StreamingPull.finish(id)? == a1code.model.Reply.Text { text: "salut" }
-        let next_res: Result<Option<str>, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.next_chunk(id)?) } catch { e => .Err(e) }
+        let next_res: Result<a1code.model.PullChunk, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.next_chunk(id)?) } catch { e => .Err(e) }
         match next_res {
             .Err(a1code.model.ModelError.BadResponse { .. }) => assert true,
             .Err(a1code.model.ModelError.Unavailable { .. }) => assert false,
@@ -1672,14 +1736,14 @@ test "HttpModel pull : chunk JSON invalide en next_chunk est BadResponse et ferm
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "data: {oops}\n\ndata: [DONE]\n\n")
         let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
         let id: u64 = a1code.model.StreamingPull.open(messages)?
-        let res: Result<Option<str>, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.next_chunk(id)?) } catch { e => .Err(e) }
+        let res: Result<a1code.model.PullChunk, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.next_chunk(id)?) } catch { e => .Err(e) }
         match res {
             .Err(a1code.model.ModelError.BadResponse { detail }) => assert detail.contains("JSON invalide"),
             .Err(a1code.model.ModelError.Unavailable { detail }) => assert false,
             .Ok(_) => assert false,
         }
         assert http.ClientStubCtrl.open_body_count() == 0u64
-        let after: Result<Option<str>, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.next_chunk(id)?) } catch { e => .Err(e) }
+        let after: Result<a1code.model.PullChunk, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.next_chunk(id)?) } catch { e => .Err(e) }
         match after {
             .Err(a1code.model.ModelError.BadResponse { .. }) => assert true,
             .Err(a1code.model.ModelError.Unavailable { .. }) => assert false,
@@ -1838,7 +1902,7 @@ test "HttpModel sans clé sur endpoint local : le pull open part sans en-tête A
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "data: {\"choices\":[{\"delta\":{\"content\":\"salut\"}}]}\n\ndata: [DONE]\n\n")
         let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
         let id: u64 = a1code.model.StreamingPull.open(messages)?
-        assert a1code.model.StreamingPull.next_chunk(id)? == .Some("salut")
+        assert a1code.model.StreamingPull.next_chunk(id)? == .Text { text: "salut" }
         assert a1code.model.StreamingPull.finish(id)? == a1code.model.Reply.Text { text: "salut" }
         let recorded = http.ClientStubCtrl.requests()
         assert recorded.len() == 1u64

@@ -25,7 +25,8 @@ un seul binaire, zéro dépendance runtime autre que le compilateur Blood.
 - **Boucle agent** — machine à états bornée (25 tours max par prompt) : le modèle peut
   enchaîner des appels d'outils, approuvés un à un, jusqu'à sa réponse finale.
 - **Streaming SSE** — les réponses du modèle arrivent en deltas ; les `tool_calls` sont
-  assemblés par index. Le port `Model` est interchangeable (serveur local ou distant).
+  assemblés par index. Les phases de raisonnement sont signalées (« Thinking… »)
+  sans jamais en montrer le contenu. Le port `Model` est interchangeable (local ou distant).
 - **6 outils** — `read_file`, `write_file`, `edit`, `list_dir`, `grep`, `bash` (voir le tableau ci-dessous).
 - **Permissions** — une politique centrale (`Allow`/`Ask`/`Deny`) décide avant chaque effet :
   les chemins sensibles (`.env`, clés privées, credentials…) ne s'écrivent jamais, ne se lisent
@@ -171,7 +172,7 @@ src/
 ## Développement
 
 ```sh
-blood test                 # 291 tests, aucun réseau requis (services doublés)
+blood test                 # 324 tests, aucun réseau requis (services doublés)
 blood check                # types, ownership, effets
 blood lint                 # gate bloquant (warnings) ; les advice restent affichés
 blood build a1code.main -o a1code

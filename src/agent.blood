@@ -22,21 +22,31 @@ pub fn grant_key(tool: str, path: str, args_json: str) -> str {
 
 /// Réception des deltas de texte en direct d'un tour (affichage live) :
 /// appelé à chaque chunk reçu, avant la journalisation de l'`AssistantDelta`.
+/// `thinking()` signale une activité de raisonnement du modèle (une fois par
+/// fetch côté agent) : c'est un signal d'affichage seul, jamais journalisé,
+/// et il ne porte aucun contenu.
 pub service DeltaSink {
     fn delta(text: str);
+    fn thinking();
 }
 
 /// Puits de deltas qui ne fait rien (défaut des tests).
 pub layer NullDeltaSink: DeltaSink {
     fn delta(_text: str) {}
+    fn thinking() {}
 }
 
 /// Puits de deltas de test : chaque chunk est poussé dans le `Mutex` passé en
 /// argument (emprunté, comme les canaux de `TuiApprovals`), que le test relit
-/// après le tour pour vérifier exactement les chunks reçus.
+/// après le tour pour vérifier exactement les chunks reçus. Un signal
+/// thinking y est poussé sous le marqueur `<<thinking>>` (comptable par le
+/// test, jamais confondu avec un chunk de texte ordinaire).
 pub layer RecordingDeltaSink(recorded: view std.sync.Mutex<Vec<str>>): DeltaSink {
     fn delta(text: str) {
         recorded.with(|mut v: Vec<str>| -> () { v.push(text.clone()) })
+    }
+    fn thinking() {
+        recorded.with(|mut v: Vec<str>| -> () { v.push("<<thinking>>") })
     }
 }
 
@@ -300,7 +310,12 @@ priv fn summarize(messages: Vec<a1code.chat.ApiMessage>) -> SummaryOutcome needs
     let outcome: Result<SummaryOutcome, a1code.model.ModelError> = try {
         let id: u64 = a1code.model.StreamingPull.open(prompt_msgs)?
         loop {
-            let .Some(_chunk) = a1code.model.StreamingPull.next_chunk(id)? else { break }
+            // Résumé interne : ni affichage live ni signal Thinking exposé.
+            match a1code.model.StreamingPull.next_chunk(id)? {
+                .Text { .. } => {}
+                .Thinking => {}
+                .Done => break,
+            }
         }
         match a1code.model.StreamingPull.finish(id)? {
             .Text { text } => Result<SummaryOutcome, a1code.model.ModelError>.Ok(.Summarized { summary: truncate_chars(text, 2000) }),
@@ -400,14 +415,28 @@ priv fn tool_path(args_json: str) -> str {
 }
 
 
-/// Fichiers modifiés par un tour : chemins des `write_file`/`edit` dont le
-/// `ToolRequested` a un `ToolCompleted` `ok=true` dans `emitted` (chemin
-/// extrait des `args_json` au mieux, ignoré si illisible), dédupliqués dans
-/// l'ordre d'apparition. Pur : partagé par la REPL et la TUI pour la mise en avant `✎`.
-pub fn modified_files(emitted: Vec<a1code.events.Event>) -> Vec<str> {
-    let req_ids: Vec<str> = []
-    let req_paths: Vec<str> = []
-    let out: Vec<str> = []
+/// En-tête d'un bloc d'édition du chat : l'appel `write_file`/`edit`
+/// (`tool`, `path`) corrélé par `call_id` à un `ToolCompleted` réussi.
+@derive(Eq, Show)
+pub struct EditHeader {
+    call_id: str
+    tool: str
+    path: str
+}
+
+/// Ligne d'en-tête d'un bloc d'édition : `✎ <tool> — <path>`. Pur.
+pub fn edit_header_line(header: EditHeader) -> str {
+    "✎ ${header.tool} — ${header.path}"
+}
+
+/// En-têtes des blocs d'édition d'un tour : pour chaque `ToolCompleted`
+/// `ok=true` corrélé à un `ToolRequested` `write_file`/`edit` de `emitted`
+/// (chemin extrait des `args_json`, ignoré si illisible), un en-tête dans
+/// l'ordre d'apparition des complétions, dédupliqué par `call_id`. Pur :
+/// partagé par la REPL et la TUI.
+pub fn edit_headers(emitted: Vec<a1code.events.Event>) -> Vec<EditHeader> {
+    let reqs: Vec<EditHeader> = []
+    let out: Vec<EditHeader> = []
     for i in 0..emitted.len() {
         let ev = emitted[i].clone()
         match move ev {
@@ -415,36 +444,163 @@ pub fn modified_files(emitted: Vec<a1code.events.Event>) -> Vec<str> {
                 if tool == "write_file" || tool == "edit" {
                     let p = tool_path(args_json)
                     if p != "." {
-                        req_ids.push(call_id)
-                        req_paths.push(p)
+                        reqs.push(EditHeader { call_id, tool, path: p })
                     }
                 }
             }
             .ToolCompleted { call_id, ok, .. } => {
                 if ok {
-                    let hit: u64 = req_ids.len()
+                    let hit: u64 = reqs.len()
                     let j: u64 = 0
-                    while j < req_ids.len() {
-                        if req_ids[j] == call_id && hit == req_ids.len() {
+                    while j < reqs.len() {
+                        if reqs[j].call_id == call_id && hit == reqs.len() {
                             hit = j
                         }
                         j += 1
                     }
-                    if hit < req_ids.len() {
-                        let p = req_paths[hit].clone()
+                    if hit < reqs.len() {
+                        let header: EditHeader = reqs[hit].clone()
                         let seen: bool = false
                         for k in 0..out.len() {
-                            if out[k] == p {
+                            if out[k].call_id == header.call_id {
                                 seen = true
                             }
                         }
                         if !seen {
-                            out.push(p)
+                            out.push(header)
                         }
                     }
                 }
             }
             _ => {}
+        }
+    }
+    out
+}
+
+/// Fichiers modifiés par un tour : chemins des en-têtes d'édition de
+/// `emitted` (voir [[edit_headers]]), dédupliqués dans l'ordre d'apparition.
+pub fn modified_files(emitted: Vec<a1code.events.Event>) -> Vec<str> {
+    let out: Vec<str> = []
+    for header in edit_headers(emitted) {
+        if !out.contains(header.path.clone()) {
+            out.push(header.path.clone())
+        }
+    }
+    out
+}
+
+/// `call_id` d'une entrée de transcript `résultat <id> ok=true: …`, ou
+/// `None` (autre entrée, échec `ok=false`, format inattendu). Pur : c'est la
+/// corrélation par parse du préfixe utilisée par la REPL et la TUI pour
+/// placer les en-têtes `✎` juste avant l'entrée correspondante.
+pub fn result_call_id(entry: str) -> Option<str> {
+    if !entry.starts_with("résultat ") {
+        return .None
+    }
+    let rest: str = entry["résultat ".len()..entry.len()].clone()
+    let n: u64 = 0u64
+    while n < rest.len() && rest.byte(n) != ' ' {
+        n += 1u64
+    }
+    if n == 0u64 || n >= rest.len() {
+        return .None
+    }
+    if !rest[n..rest.len()].starts_with(" ok=true:") {
+        return .None
+    }
+    .Some(rest[0..n].clone())
+}
+
+/// Ligne d'en-tête `✎ …` associée à une entrée de transcript, si l'entrée
+/// est un résultat réussi corrélé à l'un des `headers`. Pur.
+pub fn edit_header_for_entry(headers: Vec<EditHeader>, entry: str) -> Option<str> {
+    let .Some(id) = result_call_id(entry) else { return .None }
+    let out: Option<str> = .None
+    for i in 0..headers.len() {
+        if out.is_none() && headers[i].call_id == id {
+            out = .Some(edit_header_line(headers[i].clone()))
+        }
+    }
+    out
+}
+
+/// Demande d'outil relue depuis une ligne de transcript
+/// `tool <nom> (<id>): <args_json>` : `Some(EditHeader)` (appel encore sans
+/// complétion) seulement pour un `write_file`/`edit` à chemin lisible. Pur.
+priv fn transcript_tool_request(line: str) -> Option<EditHeader> {
+    if !line.starts_with("tool ") {
+        return .None
+    }
+    let rest: str = line[5..line.len()].clone()
+    let n: u64 = 0u64
+    while n < rest.len() && rest.byte(n) != ' ' {
+        n += 1u64
+    }
+    let tool: str = rest[0..n].clone()
+    if tool != "write_file" && tool != "edit" {
+        return .None
+    }
+    let after_tool: str = rest[n..rest.len()].clone()
+    if !after_tool.starts_with(" (") {
+        return .None
+    }
+    let inside: str = after_tool[2..after_tool.len()].clone()
+    let close: u64 = 0u64
+    while close < inside.len() && inside.byte(close) != ')' {
+        close += 1u64
+    }
+    if close >= inside.len() || close == 0u64 {
+        return .None
+    }
+    let call_id: str = inside[0..close].clone()
+    let args_part: str = inside[close + 1u64..inside.len()].clone()
+    let args_json: str = if args_part.starts_with(": ") {
+        args_part[2..args_part.len()].clone()
+    } else if args_part.starts_with(":") {
+        args_part[1..args_part.len()].trim().clone()
+    } else {
+        return .None
+    }
+    let path: str = tool_path(args_json)
+    if path == "." {
+        return .None
+    }
+    .Some(EditHeader { call_id, tool, path })
+}
+
+/// En-têtes des blocs d'édition relus depuis un transcript projeté (lignes
+/// `tool …` puis `résultat <id> ok=true: …`) : même corrélation que
+/// [[edit_headers]], sur les chaînes du journal — c'est ce dont la TUI
+/// dispose au rendu, la `State` ne portant pas les événements. Pur.
+pub fn transcript_edit_headers(transcript: Vec<str>) -> Vec<EditHeader> {
+    let reqs: Vec<EditHeader> = []
+    let out: Vec<EditHeader> = []
+    for i in 0..transcript.len() {
+        let entry: str = transcript[i].clone()
+        match transcript_tool_request(entry) {
+            .Some(req) => reqs.push(req),
+            .None => match result_call_id(entry) {
+                .Some(id) => {
+                    let j: u64 = 0u64
+                    while j < reqs.len() {
+                        if reqs[j].call_id == id {
+                            let header: EditHeader = reqs[j].clone()
+                            let seen: bool = false
+                            for k in 0..out.len() {
+                                if out[k].call_id == header.call_id {
+                                    seen = true
+                                }
+                            }
+                            if !seen {
+                                out.push(header)
+                            }
+                        }
+                        j += 1u64
+                    }
+                }
+                .None => {}
+            },
         }
     }
     out
@@ -543,10 +699,21 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
             .None => {
                 let stream_id: u64 = a1code.model.StreamingPull.open(messages)?
                 let chunks: Vec<str> = []
+                let thinking_signaled: bool = false
                 loop {
-                    let .Some(chunk) = a1code.model.StreamingPull.next_chunk(stream_id)? else { break }
-                    a1code.agent.DeltaSink.delta(chunk)
-                    chunks.push(chunk)
+                    match a1code.model.StreamingPull.next_chunk(stream_id)? {
+                        .Text { text } => {
+                            a1code.agent.DeltaSink.delta(text)
+                            chunks.push(text)
+                        }
+                        .Thinking => {
+                            if !thinking_signaled {
+                                a1code.agent.DeltaSink.thinking()
+                                thinking_signaled = true
+                            }
+                        }
+                        .Done => break,
+                    }
                 }
                 (a1code.model.StreamingPull.finish(stream_id)?, chunks)
             }
@@ -634,7 +801,8 @@ priv fn transcript_has(s: a1code.events.State, needle: str) -> bool {
 /// Flux pull de test à chunks explicites (miroir de `a1code.model.Scripted`,
 /// qui ne produit aucun chunk pour des `ToolCalls`) : chaque `open` consomme
 /// l'entrée suivante — une liste de chunks rendus par `next_chunk` dans
-/// l'ordre, puis la réponse finale du `finish`. Sert à prouver que des chunks
+/// l'ordre (le chunk marqueur `<<THINKING>>` devient `PullChunk.Thinking`),
+/// puis la réponse finale du `finish`. Sert à prouver que des chunks
 /// reçus avant un `finish` en ToolCalls (pseudo-tool-call textuel d'Ollama)
 /// sont bien affichés en direct mais jamais journalisés en `AssistantDelta`.
 priv struct ChunkedStream {
@@ -669,16 +837,24 @@ priv fn chunked_pull_open(mut st: ChunkedState) -> Result<u64, a1code.model.Mode
     .Ok(id)
 }
 
-priv fn chunked_pull_next(mut st: ChunkedState, id: u64) -> Result<Option<str>, a1code.model.ModelError> {
+/// Marqueur de test `ChunkedPull` : un chunk égal à cette chaîne est rendu
+/// comme `PullChunk.Thinking` (consommé) au lieu d'un chunk texte.
+priv const CHUNKED_THINKING_MARKER: str = "<<THINKING>>"
+
+priv fn chunked_pull_next(mut st: ChunkedState, id: u64) -> Result<a1code.model.PullChunk, a1code.model.ModelError> {
     let .Some(pull) = st.pulls.remove(id) else {
         return .Err(a1code.model.ModelError.BadResponse { detail: "stream pull inconnu ou fermé : ${id}" })
     }
-    let chunk: Option<str> = if pull.next_chunk_idx < pull.chunks.len() {
+    let chunk: a1code.model.PullChunk = if pull.next_chunk_idx < pull.chunks.len() {
         let text: str = pull.chunks[pull.next_chunk_idx].clone()
         pull.next_chunk_idx = pull.next_chunk_idx + 1u64
-        .Some(text)
+        if text == CHUNKED_THINKING_MARKER {
+            .Thinking
+        } else {
+            .Text { text }
+        }
     } else {
-        .None
+        .Done
     }
     st.pulls.insert(id, move pull)
     .Ok(chunk)
@@ -702,8 +878,8 @@ priv layer ChunkedPull(move chunk_lists: Vec<Vec<str>>, move replies: Vec<a1code
         }
     }
 
-    fn next_chunk(id: u64) -> Option<str> fails { a1code.model.ModelError } {
-        let resp = state.with(|mut st: ChunkedState| -> Result<Option<str>, a1code.model.ModelError> { chunked_pull_next(mut st, id) })
+    fn next_chunk(id: u64) -> a1code.model.PullChunk fails { a1code.model.ModelError } {
+        let resp = state.with(|mut st: ChunkedState| -> Result<a1code.model.PullChunk, a1code.model.ModelError> { chunked_pull_next(mut st, id) })
         match resp {
             .Ok(chunk) => chunk,
             .Err(error) => fail error,
@@ -1056,6 +1232,34 @@ test "agent: RecordingDeltaSink reçoit exactement les chunks du texte scripté"
     assert chunks == ["bonjour le monde"]
 }
 
+test "agent: Thinking signalé une fois par fetch au DeltaSink, jamais journalisé, réponse finale présente" {
+    let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move recorded) }
+    provide { ChunkedPull([
+        ["<<THINKING>>", "<<THINKING>>", "bonjour"],
+    ], [
+        .Text { text: "bonjour" },
+    ]), a1code.agent.AlwaysApprove, RecordingDeltaSink(recorded), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let (s, emitted) = run_turn(move a1code.events.initial(), "salut", default_limits())?
+        assert transcript_has(s, "assistant: bonjour")
+        assert !transcript_has(s, "THINKING")
+        assert !transcript_has(s, "<<thinking>>")
+        let kinds: Vec<str> = []
+        for ev in move emitted {
+            let kind: str = match move ev {
+                .UserPrompt { .. } => "UserPrompt",
+                .AssistantDelta { .. } => "AssistantDelta",
+                .TurnFinished { .. } => "TurnFinished",
+                _ => "autre",
+            }
+            kinds.push(kind)
+        }
+        assert kinds == ["UserPrompt", "AssistantDelta", "TurnFinished"]
+    }
+    let chunks: Vec<str> = recorded.with(|mut v: Vec<str>| -> Vec<str> { v.clone() })
+    assert chunks == ["<<thinking>>", "bonjour"]
+}
+
 test "agent: un edit approuvé produit un résumé contenant le diff -/+ exact" {
     provide { a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "e1", name: "edit", args_json: "{\"path\":\"a.txt\",\"old\":\"ancien\",\"new\":\"nouveau\"}" }] },
@@ -1111,6 +1315,46 @@ test "agent: modified_files extrait les écritures réussies, filtre les échecs
     ]
     assert modified_files(emitted) == ["a.txt", "d.txt"]
     assert modified_files([]) == []
+}
+
+test "agent: edit_headers corrèle les écritures réussies par call_id, dédupliqués, et result_call_id parse ok=true seulement" {
+    let emitted: Vec<a1code.events.Event> = [
+        .ToolRequested { call_id: "c1", tool: "write_file", args_json: "{\"path\":\"a.txt\",\"content\":\"x\"}" },
+        .ToolCompleted { call_id: "c1", ok: true, summary: "écrit: a.txt" },
+        .ToolCompleted { call_id: "c1", ok: true, summary: "bis" },
+        .ToolRequested { call_id: "c2", tool: "read_file", args_json: "{\"path\":\"b.txt\"}" },
+        .ToolCompleted { call_id: "c2", ok: true, summary: "contenu" },
+        .ToolRequested { call_id: "c3", tool: "edit", args_json: "{\"path\":\"c.txt\",\"old\":\"x\",\"new\":\"y\"}" },
+        .ToolCompleted { call_id: "c3", ok: false, summary: "refusé" },
+        .ToolRequested { call_id: "c4", tool: "edit", args_json: "{\"path\":\"d.txt\",\"old\":\"x\",\"new\":\"y\"}" },
+        .ToolCompleted { call_id: "c4", ok: true, summary: "édité: d.txt" },
+    ]
+    let headers: Vec<EditHeader> = edit_headers(emitted.clone())
+    assert headers == [
+        EditHeader { call_id: "c1", tool: "write_file", path: "a.txt" },
+        EditHeader { call_id: "c4", tool: "edit", path: "d.txt" },
+    ]
+    assert edit_header_line(headers[0].clone()) == "✎ write_file — a.txt"
+    assert modified_files(emitted) == ["a.txt", "d.txt"]
+    assert result_call_id("résultat c4 ok=true: édité: d.txt") == .Some("c4")
+    assert result_call_id("résultat c3 ok=false: refusé").is_none()
+    assert result_call_id("résultat c2 ok=true: contenu") == .Some("c2")
+    assert result_call_id("assistant: résumé c4 ok=true:").is_none()
+    assert edit_header_for_entry(headers, "résultat c4 ok=true: édité: d.txt") == .Some("✎ edit — d.txt")
+    assert edit_header_for_entry(headers, "résultat c2 ok=true: contenu").is_none()
+}
+
+test "agent: transcript_edit_headers relit les en-têtes depuis les lignes tool/résultat du journal" {
+    let transcript: Vec<str> = [
+        "tool edit (e1): {\"path\":\"a.txt\",\"old\":\"x\",\"new\":\"y\"}",
+        "résultat e1 ok=true: édité: a.txt\n--- a.txt\n- x\n+ y",
+        "tool read_file (r1): {\"path\":\"b.txt\"}",
+        "résultat r1 ok=true: contenu",
+        "tool write_file (w1): {\"path\":\"c.txt\",\"content\":\"z\"}",
+        "résultat w1 ok=false: refusé",
+        "tool edit (e9): {\"path\":\"sans-résultat.txt\"}",
+    ]
+    assert transcript_edit_headers(transcript) == [EditHeader { call_id: "e1", tool: "edit", path: "a.txt" }]
 }
 
 test "agent: RecordingApprovals reçoit le diff avant exécution pour un edit scripté" {

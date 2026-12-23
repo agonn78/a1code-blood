@@ -1,6 +1,6 @@
 namespace a1code
 
-pub const VERSION: str = "0.0.6"
+pub const VERSION: str = "0.0.7"
 
 pub const USAGE: str = """
 usage: a1code <commande> [arguments]
@@ -99,6 +99,28 @@ priv fn printable_lines(fresh: Vec<str>, live: bool) -> Vec<str> {
     kept
 }
 
+/// Insère les en-têtes des blocs d'édition (`headers`, voir
+/// `a1code.agent.edit_headers`) dans les lignes fraîches de transcript à
+/// imprimer en REPL : une ligne vide de séparation puis l'en-tête `✎ …`
+/// juste avant l'entrée `résultat <call_id> ok=true: …` correspondante
+/// (corrélation par `a1code.agent.edit_header_for_entry`). Les entrées
+/// ordinaires passent inchangées. Pur.
+priv fn insert_edit_headers(lines: Vec<str>, headers: Vec<a1code.agent.EditHeader>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..lines.len() {
+        let line: str = lines[i].clone()
+        match a1code.agent.edit_header_for_entry(headers, line) {
+            .Some(header) => {
+                out.push("")
+                out.push(header)
+            }
+            .None => {}
+        }
+        out.push(line)
+    }
+    out
+}
+
 /// La ligne (après trim) est-elle une commande de sortie de la REPL ?
 pub fn repl_quit(line: str) -> bool {
     let t = line.trim()
@@ -171,10 +193,15 @@ priv layer ConsoleApprovals(grants: view std.sync.Mutex<Vec<str>>): a1code.agent
 
 /// Deltas console : chaque chunk est écrit tel quel sur stdout (affichage
 /// live pendant le tour) ; un échec d'écriture est ignoré localement, il ne
-/// doit jamais faire échouer le tour.
+/// doit jamais faire échouer le tour. `thinking()` écrit « Thinking… » une
+/// fois par fetch (l'agent ne l'appelle qu'une fois par stream, ce layer
+/// reste donc stateless) — jamais le contenu du raisonnement.
 priv layer ConsoleDeltaSink: a1code.agent.DeltaSink needs { std.sys.Stdio } {
     fn delta(text: str) {
         let _written: bool = try { std.sys.Stdio.write_out(text)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    fn thinking() {
+        let _written: bool = try { std.sys.Stdio.write_out("Thinking…\n")?; true } catch { std.sys.IoError { .. } => false }
     }
 }
 
@@ -728,10 +755,11 @@ priv fn repl_loop(model: str, api_key: str, api_base: str, provider: str) -> u8 
                 state = new_state
                 let live = live_printed(emitted)
                 let modified = a1code.agent.modified_files(emitted)
+                let edit_headers = a1code.agent.edit_headers(emitted)
                 for ev in move emitted {
                     a1code.store.append(SESSION_PATH, ev)?
                 }
-                let fresh = printable_lines(new_lines(state, before), live)
+                let fresh = insert_edit_headers(printable_lines(new_lines(state, before), live), edit_headers)
                 if live {
                     std.sys.Stdio.write_out("\n")?
                 }
@@ -1017,6 +1045,43 @@ test "ConsoleDeltaSink écrit les chunks tels quels sur stdout" {
         a1code.agent.DeltaSink.delta("faite")
         assert std.sys.Stdio.Capture.stdout_text()? == "annonce faite"
     }
+}
+
+test "ConsoleDeltaSink.thinking écrit Thinking… une fois par appel, sans autre contenu" {
+    provide { std.sys.Stdio.Capture, ConsoleDeltaSink } {
+        a1code.agent.DeltaSink.thinking()
+        assert std.sys.Stdio.Capture.stdout_text()? == "Thinking…\n"
+    }
+}
+
+test "insert_edit_headers place l'en-tête ✎ et une ligne vide avant le résultat d'édition, entrées ordinaires inchangées" {
+    let emitted: Vec<a1code.events.Event> = [
+        .ToolRequested { call_id: "e1", tool: "edit", args_json: "{\"path\":\"a.txt\",\"old\":\"ancien\",\"new\":\"nouveau\"}" },
+        .ToolCompleted { call_id: "e1", ok: true, summary: "édité: a.txt\n--- a.txt\n- ancien\n+ nouveau" },
+        .ToolRequested { call_id: "r1", tool: "read_file", args_json: "{\"path\":\"b.txt\"}" },
+        .ToolCompleted { call_id: "r1", ok: true, summary: "contenu" },
+        .ToolRequested { call_id: "w1", tool: "write_file", args_json: "{\"path\":\"c.txt\",\"content\":\"z\"}" },
+        .ToolCompleted { call_id: "w1", ok: false, summary: "refusé" },
+    ]
+    let headers: Vec<a1code.agent.EditHeader> = a1code.agent.edit_headers(emitted)
+    let fresh: Vec<str> = [
+        "user: salut",
+        "tool edit (e1): {\"path\":\"a.txt\"}",
+        "résultat e1 ok=true: édité: a.txt\n--- a.txt\n- ancien\n+ nouveau",
+        "résultat r1 ok=true: contenu",
+        "résultat w1 ok=false: refusé",
+        "assistant: terminé",
+    ]
+    assert insert_edit_headers(fresh, headers) == [
+        "user: salut",
+        "tool edit (e1): {\"path\":\"a.txt\"}",
+        "",
+        "✎ edit — a.txt",
+        "résultat e1 ok=true: édité: a.txt\n--- a.txt\n- ancien\n+ nouveau",
+        "résultat r1 ok=true: contenu",
+        "résultat w1 ok=false: refusé",
+        "assistant: terminé",
+    ]
 }
 
 test "usage_line compte tours, compactages, historique et transcript" {
