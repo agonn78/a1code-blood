@@ -1,40 +1,175 @@
+<div align="center">
+
 # ewancode-blood
 
-Harness d'agent de code en [Blood](https://github.com/anomalyco/blood), conçu from scratch :
-un seul binaire, boucle agent, outils fichiers/shell sous permissions, REPL.
-Le modèle est un port interchangeable : tout fournisseur compatible
-`POST /v1/chat/completions` convient, aucun n'est présupposé par le code.
+**Un harness d'agent de code en [Blood](https://github.com/anomalyco/blood), conçu from scratch.**
 
-> État : **phase 0** — squelette vérifiable. `ewancode chat "<prompt>"` appelle
-> l'endpoint configuré (réponse bufferisée) ; `ewancode read <fichier>`
-> démontre l'outil `read_file`. Boucle agent/tool-calling ensuite.
+Boucle agent en streaming, outils fichiers/shell sous permissions, journal de session événementiel —
+un seul binaire, zéro dépendance runtime autre que le compilateur Blood.
 
-⚠️ Blood est en pré-alpha (0.x, aucun back-compat avant 1.0) et son TLS (`pkg/http`)
-est **non audité** : usage de développement personnel uniquement, pas de production.
+[![CI](https://github.com/agonn78/ewancode-blood/actions/workflows/ci.yml/badge.svg)](https://github.com/agonn78/ewancode-blood/actions/workflows/ci.yml)
+![Blood](https://img.shields.io/badge/Blood-0.0.19-8b0000)
+![License](https://img.shields.io/badge/License-Apache--2.0-blue)
 
-## Développement (WSL2 Ubuntu)
+</div>
 
-Blood n'a pas de binaire Windows publié : tout se fait sous WSL2 (Clang 16+, `ld.lld` requis),
-et le store Blood doit vivre dans le système de fichiers Linux — pas sous `/mnt/c`.
+> ⚠️ Blood est en pré-alpha (0.x, sans compatibilité descendante avant 1.0) et son TLS
+> (`pkg/http`) est **non audité**. `ewancode` est un outil de développement personnel :
+> ne l'utilisez pas en production, et ne transmettez une clé API qu'à un endpoint en `https://`.
+
+## Fonctionnalités
+
+- **Boucle agent** — machine à états bornée (25 tours max par prompt) : le modèle peut
+  enchaîner des appels d'outils, approuvés un à un, jusqu'à sa réponse finale.
+- **Streaming SSE** — les réponses du modèle arrivent en deltas ; les `tool_calls` sont
+  assemblés par index. Le port `Model` est interchangeable (serveur local ou distant).
+- **6 outils** — `read_file`, `write_file`, `edit`, `list_dir`, `grep`, `bash` (voir le tableau ci-dessous).
+- **Permissions** — une politique centrale (`Allow`/`Ask`/`Deny`) décide avant chaque effet :
+  les chemins sensibles (`.env`, clés privées, credentials…) ne s'écrivent jamais, ne se lisent
+  qu'après confirmation ; toute écriture ou commande est approuvée dans la console, sauf les
+  commandes `bash` en lecture seule de l'allowlist (`ls`, `cat`, `git status`…).
+- **`bash` sans shell** — les commandes sont exécutées en `argv` (aucune interprétation shell,
+  donc pas d'injection), avec capture des sorties tronquée à 32 Ko et timeout configurable.
+- **Journal de session** — chaque événement (prompts, demandes d'outils, approbations,
+  résultats, compactions) est appendu dans `.ewancode/session.jsonl` ; l'état se reconstruit
+  par projection, la session reprend automatiquement au lancement suivant.
+- **Compaction v1** — au-delà de 24 000 caractères de contexte dans un tour, les anciens
+  messages sont tronqués et l'opération est journalisée (le transcript complet est conservé).
+- **Mémoire inter-tours** — l'historique question/réponse est reprojeté dans le contexte
+  envoyé au modèle d'un prompt à l'autre.
+
+## Démarrage rapide
+
+Prérequis : **WSL2 Ubuntu 24.04** (Blood n'a pas de binaire Windows publié), `clang` 16+ et `lld`.
 
 ```sh
-wsl -d Ubuntu-24.04
-export PATH="$HOME/.blood/bin:$PATH"     # blood 0.0.19
+# Dépendances système (clients Blood + linkeur)
+sudo apt-get update && sudo apt-get install -y clang lld
+
+# Compilateur Blood 0.0.19 (archive vérifiée SHA-256, installée dans ~/.blood)
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+sh install.sh --version 0.0.19
+export PATH="$HOME/.blood/bin:$PATH"
+
+# Projet
 git clone https://github.com/agonn78/ewancode-blood ~/ewancode-blood
 cd ~/ewancode-blood
-blood test                               # tests Stub/MemFs : aucun réseau, aucune clé requise
-blood check && blood lint                # gate de fin
+blood pkg lock
 blood build ewancode.main -o ewancode
-./ewancode --help
-EWANCODE_MODEL=<ton-modèle> EWANCODE_API_KEY=… ./ewancode chat "résume ce projet"
 ```
 
-Configuration (phase 0, variables d'environnement) :
+Configurez le fournisseur (tout endpoint compatible `POST /v1/chat/completions` convient) :
+
+```sh
+export EWANCODE_MODEL="<identifiant-du-modèle>"
+export EWANCODE_API_KEY="<votre-clé>"        # peut rester vide pour un serveur local sans clé
+export EWANCODE_API_BASE="https://…/v1"      # défaut : http://localhost:11434/v1
+
+./ewancode chat "résume ce projet en trois phrases"
+./ewancode run                               # REPL interactive, session reprise automatiquement
+```
+
+> Travaillez dans le système de fichiers Linux (`~/…`) : le store Blood ne se construit
+> pas correctement sous `/mnt/c`.
+
+## Utilisation
+
+| Commande | Effet |
+|---|---|
+| `ewancode run` | REPL interactive (historique + approbations console) ; `/help`, `/exit` dans la REPL |
+| `ewancode chat <prompt…>` | Question unique, réponse affichée (sans outils) |
+| `ewancode read <fichier>` | Affiche un fichier via l'outil `read_file` |
+| `ewancode --help` / `--version` | Aide / version |
+
+Variables d'environnement :
 
 | Variable | Défaut | Rôle |
 |---|---|---|
-| `EWANCODE_API_KEY` | — (obligatoire pour `chat` distant) | clé du fournisseur configuré |
-| `EWANCODE_MODEL` | — (obligatoire) | modèle à utiliser, aucun défaut présupposé |
+| `EWANCODE_MODEL` | — (**obligatoire**) | modèle à utiliser ; aucun défaut lié à un fournisseur |
+| `EWANCODE_API_KEY` | — | clé du fournisseur (jamais écrite sur disque ni journalisée) |
 | `EWANCODE_API_BASE` | `http://localhost:11434/v1` | base de l'API (serveur local par défaut) |
 
-La clé API ne doit jamais être écrite dans le repo ni dans les logs.
+Le client HTTP est configuré pour servir d'abord les endpoints locaux de développement :
+les garde-fous « HTTP clair » et « adresses privées » sont relâchés pour la session.
+Un endpoint distant doit rester en `https://` — une clé envoyée en clair y serait exposée.
+
+## Les outils du modèle
+
+| Outil | Effet | Approbation |
+|---|---|---|
+| `read_file` | Lecture bornée (2000 lignes / 64 Ko max) | non, sauf chemin sensible |
+| `list_dir` | Liste triée d'un dossier | non |
+| `grep` | Recherche de sous-chaîne fixe, 100 lignes max | non |
+| `write_file` | Écriture (écrase/crée), refuse les chemins sensibles | oui |
+| `edit` | Remplacement d'une occurrence exacte unique | oui |
+| `bash` | Commande en `argv`, timeout, sorties tronquées | oui, sauf allowlist lecture seule |
+
+## Architecture
+
+```
+REPL / CLI (main)
+      │
+      ▼
+Agent — machine à états pure : événements → contexte → appels d'outils
+      │        ▲                        │
+  port Model   │                        ▼
+      │        └──── Policy (Allow/Ask/Deny) + Approvals (console)
+      ▼
+Adapters : HttpModel (SSE) · outils (Fs/Process) · store (journal JSONL)
+```
+
+Le cœur (`events`, `agent`, `policy`) est sans I/O : il transforme des événements en
+décisions. Les effets passent par des services Blood (`needs { … }`) — `Model`,
+`StreamingModel`, `Approvals`, `std.sys.Fs`, `std.sys.Process` — ce que les tests
+remplacent par des doublures (`Scripted`, `MemFs`, `Env.Empty`, Stub HTTP) :
+**toute la boucle se prouve hors-ligne, sans réseau ni clé.**
+
+```
+src/
+  main.blood       CLI + REPL (approbations console, reprise de session)
+  agent.blood      machine à états, dispatch des outils, compaction
+  events.blood     journal événementiel + projection d'état (transcript, historique)
+  model.blood      ports Model / StreamingModel (+ doublure Scripted)
+  model_http.blood adapter SSE réel (tool-calls assemblés par index)
+  tools.blood      les 6 outils + descripteurs ToolSpec
+  policy.blood     Allow / Ask / Deny, motifs sensibles
+  store.blood      journal JSONL (append incrémental, rejeu, préfixe)
+  config.blood     configuration par environnement, agnostique du fournisseur
+  chat.blood       type de message du protocole Chat Completions
+```
+
+## Développement
+
+```sh
+blood test                 # 70 tests, aucun réseau requis (services doublés)
+blood check                # types, ownership, effets
+blood lint                 # signalements (exports en réserve, catch volontaires)
+blood build ewancode.main -o ewancode
+```
+
+La CI (GitHub Actions, Ubuntu + Clang/lld + Blood 0.0.19 épinglé) exécute
+`pkg lock`, les tests, le check et un build+smoke à chaque push et pull request ;
+le lint y est informatif tant que ses avertissements connus n'ont pas été traités.
+
+Performances mesurées en local (build `--release`) : tour agent scripté ≈ 6 µs et
+~17 allocations ; `store.append` incrémental ≈ 200× plus rapide sur FS réel que la
+réécriture complète initiale. En REPL réelle, la latence reste dominée par le réseau.
+
+## État et limites connues
+
+**Fait** : boucle agent streaming, 6 outils sous permissions, journal persistant avec
+reprise, compaction v1, mémoire inter-tours, CI verte.
+
+**Limites assumées** :
+
+- pas d'affichage token-par-token en direct (les deltas sont journalisés et affichés
+  coalescés à la fin du tour) ;
+- la compaction est une troncature, pas encore un résumé produit par le modèle ;
+- les sous-processus `bash` héritent de l'environnement du parent (la clé API n'est pas
+  filtrée de leur env) — évitez de lancer des commandes non approuvées ;
+- le transcript projeté reste entièrement en mémoire sur les très longues sessions ;
+- l'historique reproposé au modèle exclut les résultats d'outils des tours précédents.
+
+## Licence
+
+Apache-2.0 — voir [LICENSE](LICENSE).
