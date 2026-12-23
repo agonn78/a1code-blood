@@ -51,9 +51,18 @@ pub struct App {
     model: str
     api_base: str
     api_key: str
+    provider: str
+    connect_open: bool
+    connect_sel: u64
+    connect_lines: Vec<str>
+    connect_ids: Vec<str>
+    key_mode: bool
+    models_open: bool
+    models_items: Vec<a1code.model_http.ModelInfo>
+    models_sel: u64
 }
 
-pub fn new_app(move session: a1code.events.State, model: str, api_base: str, api_key: str) -> App {
+pub fn new_app(move session: a1code.events.State, model: str, api_base: str, api_key: str, provider: str) -> App {
     App {
         session,
         input: a1code.tui_input.new(),
@@ -72,6 +81,15 @@ pub fn new_app(move session: a1code.events.State, model: str, api_base: str, api
         model: model.clone(),
         api_base: api_base.clone(),
         api_key: api_key.clone(),
+        provider: provider.clone(),
+        connect_open: false,
+        connect_sel: 0u64,
+        connect_lines: [],
+        connect_ids: [],
+        key_mode: false,
+        models_open: false,
+        models_items: [],
+        models_sel: 0u64,
     }
 }
 
@@ -248,7 +266,32 @@ priv fn parse_seq_arg(arg: str) -> Option<u64> {
 /// réservée par ligne de notice), donc ce texte multi-lignes s'affiche en
 /// entier au lieu d'être tronqué sur une seule ligne sans retour à la ligne.
 pub fn help_text() -> str {
-    "/new nouvelle session (archive l'ancienne)\n/rewind <seq> revenir à l'événement <seq>\n/usage tours, historique, transcript\n/tools noms des outils\n/model <nom> modèle · /key … clé API · /base <url> base API\n/exit quitter · PgUp/PgDn défiler · y/n approuver"
+    "/new nouvelle session (archive l'ancienne)\n/rewind <seq> revenir à l'événement <seq>\n/usage tours, historique, transcript\n/tools noms des outils\n/model <nom> modèle · /key … clé API · /base <url> base API\n/connect fournisseur · /models modèles du fournisseur\n/exit quitter · PgUp/PgDn défiler · y/n approuver"
+}
+
+/// Fenêtre `[start, end)` de `max_visible` lignes autour de `sel`
+/// (panneau `/models`) : `sel` centrée quand c'est possible, bornée aux
+/// deux extrémités. Pur (testable sans écran).
+pub fn visible_range(count: u64, sel: u64, max_visible: u64) -> (u64, u64) {
+    if count == 0u64 || max_visible == 0u64 {
+        return (0u64, 0u64)
+    }
+    let s: u64 = if sel >= count { count - 1u64 } else { sel }
+    let half: u64 = max_visible / 2u64
+    let start: u64 = if s > half { s - half } else { 0u64 }
+    let start_bounded: u64 = if count >= max_visible && start + max_visible > count { count - max_visible } else { start }
+    let end: u64 = if start_bounded + max_visible < count { start_bounded + max_visible } else { count }
+    (start_bounded, end)
+}
+
+/// Texte masqué d'une clé en cours de saisie : un `•` par caractère
+/// (jamais la clé elle-même). Pur.
+pub fn mask_key_text(s: str) -> str {
+    let out: str = ""
+    for _ch in s.chars() {
+        out.push("•")
+    }
+    out
 }
 
 /// Commande de session saisie dans l'écran TUI : les trois
@@ -259,6 +302,9 @@ pub enum ConfigCmd {
     Model { name: str }
     Key { value: str }
     Base { url: str }
+    Connect { arg: Option<str> }
+    Disconnect
+    Models
     New
     Rewind { seq: u64 }
     Usage
@@ -294,6 +340,15 @@ pub fn parse_config_cmd(trimmed: str) -> Option<a1code.tui.ConfigCmd> {
             .Some(url) => .Some(.Base { url }),
             .None => .Some(.Invalid { usage: "usage : /base <url>" }),
         }
+    }
+    if cmd == "/connect" {
+        return .Some(.Connect { arg: slash_arg(trimmed, "/connect") })
+    }
+    if cmd == "/disconnect" {
+        return .Some(.Disconnect)
+    }
+    if cmd == "/models" {
+        return .Some(.Models)
     }
     if cmd == "/new" {
         return .Some(.New)
@@ -476,6 +531,253 @@ priv fn approval_key(mut app: a1code.tui.App, code: u32, mods: u8, answer_sink: 
     tui.Action.Redraw
 }
 
+/// Journalise un `SessionStarted { model }` comme la commande `/model`
+/// de la REPL (append au journal + application à `app.session`, modèle
+/// courant de l'écran mis à jour) : rend `false` sans rien changer si
+/// l'append échoue (l'appelant affiche la notice d'erreur).
+priv fn journal_session_model(mut app: a1code.tui.App, model_name: str) -> bool needs { std.sys.Fs } {
+    let sid: str = if app.session.session_id.is_empty() { "local" } else { app.session.session_id.clone() }
+    let rec_outcome: Result<a1code.events.Record, str> = try { Result<a1code.events.Record, str>.Ok(a1code.store.append(a1code.SESSION_PATH, .SessionStarted { id: sid, model: model_name.clone(), workspace: "." })?) } catch {
+        std.sys.IoError { .. } => Result<a1code.events.Record, str>.Err("erreur : journal de session non persisté"),
+        std.Malformed { .. } => Result<a1code.events.Record, str>.Err("erreur : journal de session non persisté"),
+    }
+    match move rec_outcome {
+        .Ok(rec) => {
+            let prev = app.session.clone()
+            app.session = a1code.events.apply(move prev, rec)
+            app.model = model_name.clone()
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+/// Clé à utiliser pour une connexion directe à `info` : clé persistée
+/// (`a1code.auth.load_key`) prioritaire ; sinon, pour un fournisseur non
+/// local, `A1CODE_API_KEY` de l'environnement, puis la clé courante si le
+/// fournisseur est déjà le provider courant. Un preset local retombe sur
+/// `""` (aucune clé requise).
+priv fn stored_key_for(app: a1code.tui.App, info: a1code.auth.ProviderInfo) -> str needs { std.sys.Env, std.sys.Fs } {
+    match a1code.auth.load_key(info.id.clone()) {
+        .Some(k) => k,
+        .None => {
+            if a1code.is_local_base(info.api_base.clone()) {
+                ""
+            } else {
+                match std.sys.Env.var(a1code.config.API_KEY_ENV) {
+                    .Some(v) => if v.is_empty() { if app.provider == info.id { app.api_key.clone() } else { "" } } else { v },
+                    .None => if app.provider == info.id { app.api_key.clone() } else { "" },
+                }
+            }
+        }
+    }
+}
+
+/// Achève une connexion à `info` avec `key` : journalise le modèle
+/// courant (même mécanique que `/model`), bascule base/clé/provider de
+/// l'écran, persiste la configuration (jamais la clé), ferme les panneaux
+/// et affiche la notice « connecté à … ». Échec du journal : notice
+/// d'erreur, état inchangé (panneau et saisie conservés).
+priv fn complete_connect(mut app: a1code.tui.App, info: a1code.auth.ProviderInfo, key: str) -> tui.Action needs { std.sys.Fs, std.sys.Env } {
+    let model_keep: str = app.model.clone()
+    if journal_session_model(mut app, model_keep.clone()) {
+        app.api_base = info.api_base.clone()
+        app.api_key = key.clone()
+        app.provider = info.id.clone()
+        app.connect_open = false
+        app.key_mode = false
+        app.models_open = false
+        app.palette_open = false
+        app.input = a1code.tui_input.clear(move app.input)
+        app.notice = "connecté à ${info.name}"
+        let _ = a1code.config_file.save(a1code.config_file.FileConfig { model: model_keep, api_base: info.api_base.clone(), provider: info.id.clone() })
+        return tui.Action.Redraw
+    }
+    app.notice = "erreur : journal de session non persisté"
+    tui.Action.Redraw
+}
+
+/// Fournisseur du catalogue à l'indice `sel` du panneau `/connect`
+/// (via `connect_ids`, rempli à l'ouverture), `None` si hors bornes.
+priv fn connect_info_at(app: a1code.tui.App, sel: u64) -> Option<a1code.auth.ProviderInfo> {
+    if sel >= app.connect_ids.len() {
+        return .None
+    }
+    let id: str = app.connect_ids[sel].clone()
+    for info in a1code.auth.providers() {
+        if info.id == id {
+            return .Some(info.clone())
+        }
+    }
+    .None
+}
+
+/// Active le fournisseur `info` choisi dans le panneau `/connect` :
+/// connexion directe si le preset est local ou déjà configuré
+/// ([[stored_key_for]]), sinon bascule en `key_mode` (saisie masquée,
+/// le panneau reste ouvert sur ce fournisseur).
+priv fn activate_connect_provider(mut app: a1code.tui.App, info: a1code.auth.ProviderInfo) -> tui.Action needs { std.sys.Fs, std.sys.Env } {
+    if a1code.is_local_base(info.api_base.clone()) || a1code.auth.is_configured(info.id.clone()) {
+        let key: str = stored_key_for(app, info.clone())
+        return complete_connect(mut app, info, key)
+    }
+    app.connect_open = true
+    app.key_mode = true
+    app.palette_open = false
+    app.models_open = false
+    app.input = a1code.tui_input.clear(move app.input)
+    app.notice = "clé API pour ${info.name} (${info.api_base})"
+    tui.Action.Redraw
+}
+
+/// Ouvre le panneau `/connect` : statuts frais via
+/// `a1code.auth.is_configured`, lignes [[a1code.format_connect_line]]
+/// (même helper pur que la REPL), sélection sur le provider courant si
+/// présent, autres panneaux fermés, saisie effacée.
+priv fn open_connect_panel(mut app: a1code.tui.App) -> tui.Action needs { std.sys.Fs, std.sys.Env } {
+    let provs = a1code.auth.providers()
+    let lines: Vec<str> = []
+    let ids: Vec<str> = []
+    let sel: u64 = 0u64
+    for i in 0..provs.len() {
+        let info = provs[i].clone()
+        if info.id == app.provider {
+            sel = i
+        }
+        lines.push(a1code.format_connect_line(info.clone(), a1code.auth.is_configured(info.id.clone()), i))
+        ids.push(info.id.clone())
+    }
+    app.connect_lines = lines
+    app.connect_ids = ids
+    app.connect_sel = sel
+    app.connect_open = true
+    app.key_mode = false
+    app.palette_open = false
+    app.models_open = false
+    app.input = a1code.tui_input.clear(move app.input)
+    app.notice = ""
+    tui.Action.Redraw
+}
+
+/// Touche pendant que le panneau `/connect` est ouvert (routée avant la
+/// palette dans [[handle_key]]) : en `key_mode`, les autres touches
+/// éditent le texte caché de la saisie (masqué au rendu), Entrée
+/// persiste la clé (`a1code.auth.save_key`) puis connecte, Échap revient
+/// à la liste ; sinon ↑/↓ déplacent la sélection bornée, Entrée active
+/// (directe ou `key_mode` selon [[activate_connect_provider]]), Échap
+/// ferme le panneau et rend la saisie normale.
+priv fn connect_key(mut app: a1code.tui.App, code: u32, mods: u8) -> tui.Action needs { std.sys.Fs, std.sys.Env } {
+    if app.key_mode {
+        if code == terminal.KEY_ESCAPE {
+            app.key_mode = false
+            app.input = a1code.tui_input.clear(move app.input)
+            return tui.Action.Redraw
+        }
+        if code == terminal.KEY_ENTER {
+            match connect_info_at(app, app.connect_sel) {
+                .Some(info) => {
+                    let typed: str = a1code.tui_input.text(app.input)
+                    let key: str = ""
+                    if typed.is_empty() {
+                        key = stored_key_for(app, info.clone())
+                    } else {
+                        let _ = a1code.auth.save_key(info.id.clone(), typed.clone())
+                        key = typed.clone()
+                    }
+                    if a1code.is_local_base(info.api_base.clone()) || !key.is_empty() {
+                        return complete_connect(mut app, info, key)
+                    }
+                    app.key_mode = false
+                    app.input = a1code.tui_input.clear(move app.input)
+                    app.notice = "erreur : connexion annulée : clé API requise"
+                    return tui.Action.Redraw
+                }
+                .None => {
+                    app.key_mode = false
+                    app.input = a1code.tui_input.clear(move app.input)
+                    return tui.Action.Redraw
+                }
+            }
+        }
+        match map_key(code, mods) {
+            .Some(k) => {
+                app.input = a1code.tui_input.apply_key(move app.input, k)
+                tui.Action.Redraw
+            }
+            .None => tui.Action.None,
+        }
+    } else {
+        if code == terminal.KEY_ESCAPE {
+            app.connect_open = false
+            return tui.Action.Redraw
+        }
+        if code == terminal.KEY_UP {
+            if app.connect_sel > 0u64 {
+                app.connect_sel -= 1u64
+            }
+            return tui.Action.Redraw
+        }
+        if code == terminal.KEY_DOWN {
+            if !app.connect_ids.is_empty() && app.connect_sel + 1u64 < app.connect_ids.len() {
+                app.connect_sel += 1u64
+            }
+            return tui.Action.Redraw
+        }
+        if code == terminal.KEY_ENTER {
+            match connect_info_at(app, app.connect_sel) {
+                .Some(info) => return activate_connect_provider(mut app, info),
+                .None => return tui.Action.Redraw,
+            }
+        }
+        tui.Action.None
+    }
+}
+
+/// Touche pendant que le panneau `/models` est ouvert : Échap ferme,
+/// ↑/↓ déplacent la sélection bornée, Entrée choisit le modèle
+/// ([[a1code.model_supported]] requis : un kind non supporté donne une
+/// notice de refus explicite et le panneau RESTE ouvert pour choisir un
+/// autre modèle — choix documenté), sinon même chemin que `/model`
+/// (journal + save avec le provider courant).
+priv fn models_key(mut app: a1code.tui.App, code: u32, mods: u8) -> tui.Action needs { std.sys.Fs, std.sys.Env } {
+    if code == terminal.KEY_ESCAPE {
+        app.models_open = false
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_UP {
+        if app.models_sel > 0u64 {
+            app.models_sel -= 1u64
+        }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_DOWN {
+        if !app.models_items.is_empty() && app.models_sel + 1u64 < app.models_items.len() {
+            app.models_sel += 1u64
+        }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        if app.models_sel < app.models_items.len() {
+            let info = app.models_items[app.models_sel].clone()
+            if !a1code.model_supported(info.clone()) {
+                app.notice = "erreur : modèle non supporté par l'adaptateur actuel : ${info.id} (${info.api_kind})"
+                return tui.Action.Redraw
+            }
+            if journal_session_model(mut app, info.id.clone()) {
+                app.models_open = false
+                app.notice = "modèle : ${info.id}"
+                let _ = a1code.config_file.save(a1code.config_file.FileConfig { model: info.id.clone(), api_base: app.api_base.clone(), provider: app.provider.clone() })
+                return tui.Action.Redraw
+            }
+            app.notice = "erreur : journal de session non persisté"
+            return tui.Action.Redraw
+        }
+        return tui.Action.Redraw
+    }
+    let _ = mods
+    tui.Action.None
+}
+
 /// Envoi du prompt saisi : vide ignoré, `/exit` quitte, puis les
 /// slash-commands de session alignées sur la REPL sont traitées localement
 /// (saisie effacée, notice, aucun tour lancé) : `/help` affiche [[help_text]],
@@ -495,7 +797,7 @@ priv fn approval_key(mut app: a1code.tui.App, code: u32, mods: u8, answer_sink: 
 /// notice d'erreur et laisse l'état de l'écran inchangé. Sinon la demande
 /// part au worker avec la configuration courante et l'écran passe en
 /// occupation ; si le canal est fermé (worker parti), l'état est restauré.
-priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env } {
+priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client } {
     if a1code.tui_input.is_empty(app.input) {
         return tui.Action.Redraw
     }
@@ -516,22 +818,11 @@ priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.Tu
     match parse_config_cmd(trimmed) {
         .Some(.Model { name }) => {
             app.input = a1code.tui_input.clear(move app.input)
-            let sid: str = if app.session.session_id.is_empty() { "local" } else { app.session.session_id.clone() }
-            let rec_outcome: Result<a1code.events.Record, str> = try { Result<a1code.events.Record, str>.Ok(a1code.store.append(a1code.SESSION_PATH, .SessionStarted { id: sid, model: name.clone(), workspace: "." })?) } catch {
-                std.sys.IoError { .. } => Result<a1code.events.Record, str>.Err("erreur : journal de session non persisté"),
-                std.Malformed { .. } => Result<a1code.events.Record, str>.Err("erreur : journal de session non persisté"),
-            }
-            match move rec_outcome {
-                .Ok(rec) => {
-                    app.model = name.clone()
-                    let prev = app.session.clone()
-                    app.session = a1code.events.apply(move prev, rec)
-                    app.notice = "modèle : ${name}"
-                    let _ = a1code.config_file.save(a1code.config_file.FileConfig { model: name.clone(), api_base: app.api_base.clone() })
-                }
-                .Err(msg) => {
-                    app.notice = msg
-                }
+            if journal_session_model(mut app, name.clone()) {
+                app.notice = "modèle : ${name}"
+                let _ = a1code.config_file.save(a1code.config_file.FileConfig { model: name.clone(), api_base: app.api_base.clone(), provider: app.provider.clone() })
+            } else {
+                app.notice = "erreur : journal de session non persisté"
             }
             return tui.Action.Redraw
         }
@@ -545,7 +836,77 @@ priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.Tu
             app.api_base = url.clone()
             app.input = a1code.tui_input.clear(move app.input)
             app.notice = "base API : ${url}"
-            let _ = a1code.config_file.save(a1code.config_file.FileConfig { model: app.model.clone(), api_base: url.clone() })
+            let _ = a1code.config_file.save(a1code.config_file.FileConfig { model: app.model.clone(), api_base: url.clone(), provider: app.provider.clone() })
+            return tui.Action.Redraw
+        }
+        .Some(.Connect { arg }) => {
+            app.input = a1code.tui_input.clear(move app.input)
+            match arg {
+                .Some(a) => {
+                    match a1code.provider_by_choice(a, a1code.auth.providers()) {
+                        .Some(info) => {
+                            let _ = open_connect_panel(mut app)
+                            for i in 0..app.connect_ids.len() {
+                                if app.connect_ids[i] == info.id {
+                                    app.connect_sel = i
+                                }
+                            }
+                            return activate_connect_provider(mut app, info)
+                        }
+                        .None => {
+                            app.notice = "erreur : fournisseur inconnu : ${a}"
+                            return tui.Action.Redraw
+                        }
+                    }
+                }
+                .None => {
+                    return open_connect_panel(mut app)
+                }
+            }
+        }
+        .Some(.Disconnect) => {
+            app.input = a1code.tui_input.clear(move app.input)
+            if app.provider.is_empty() {
+                app.notice = "aucun fournisseur actif à déconnecter"
+            } else if a1code.auth.clear_key(app.provider.clone()) {
+                app.api_key = ""
+                app.notice = "déconnecté de ${app.provider} (clé stockée effacée)"
+            } else {
+                app.notice = "attention : clé non effacée"
+            }
+            return tui.Action.Redraw
+        }
+        .Some(.Models) => {
+            app.input = a1code.tui_input.clear(move app.input)
+            let cfg_lm = a1code.config.Config { model: app.model.clone(), api_base: app.api_base.clone() }
+            let outcome_lm: Result<Vec<a1code.model_http.ModelInfo>, a1code.model.ModelError> = try { Result<Vec<a1code.model_http.ModelInfo>, a1code.model.ModelError>.Ok(a1code.model_http.list_models(cfg_lm, app.api_key.clone())?) } catch { e => Result<Vec<a1code.model_http.ModelInfo>, a1code.model.ModelError>.Err(e) }
+            match move outcome_lm {
+                .Err(err_lm) => {
+                    let detail_lm: str = match move err_lm {
+                        .Unavailable { detail } => detail,
+                        .BadResponse { detail } => detail,
+                    }
+                    app.notice = "erreur modèle : ${detail_lm}"
+                }
+                .Ok(items_lm) => {
+                    if items_lm.is_empty() {
+                        app.notice = "aucun modèle retourné"
+                    } else {
+                        app.models_sel = 0u64
+                        for i in 0..items_lm.len() {
+                            if items_lm[i].id == app.model {
+                                app.models_sel = i
+                            }
+                        }
+                        app.models_items = items_lm
+                        app.models_open = true
+                        app.connect_open = false
+                        app.key_mode = false
+                        app.palette_open = false
+                        app.notice = ""
+                    }
+                }
+            }
             return tui.Action.Redraw
         }
         .Some(.New) => {
@@ -648,7 +1009,7 @@ priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.Tu
 /// Commandes proposées par la palette (Ctrl+P) : les slash-commands de session,
 /// avec l'espace d'argument prêt à compléter pour celles qui en prennent un.
 priv fn palette_items() -> Vec<str> {
-    ["/new", "/rewind ", "/usage", "/tools", "/model ", "/key ", "/base ", "/help", "/exit"]
+    ["/new", "/rewind ", "/usage", "/tools", "/model ", "/key ", "/base ", "/connect", "/models", "/help", "/exit"]
 }
 
 /// Items de la palette filtrés par le texte courant de la saisie (la requête).
@@ -762,7 +1123,7 @@ priv fn map_key(code: u32, mods: u8) -> Option<a1code.tui_input.Key> {
 /// `/rewind` déjà saisi est refusée avec la notice « tour en cours », comme le
 /// garde-fou de `submit`), enfin la saisie du prompt. `needs { std.sys.Fs }` :
 /// `submit` journalise `/model` et exécute `/new`/`/rewind` sur le journal.
-pub fn handle_key(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>, answer_sink: std.sync.Sink<bool>) -> tui.Action needs { std.sys.Fs, std.sys.Env } {
+pub fn handle_key(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>, answer_sink: std.sync.Sink<bool>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client } {
     if ev is terminal.Event.Key { code, mods, kind, key: _, us_key: _ } {
         if kind == terminal.KEY_RELEASE {
             return tui.Action.None
@@ -788,6 +1149,12 @@ pub fn handle_key(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std.
             }
             return tui.Action.Redraw
         }
+        if app.connect_open {
+            return connect_key(mut app, code, mods)
+        }
+        if app.models_open {
+            return models_key(mut app, code, mods)
+        }
         if app.palette_open {
             return palette_key(mut app, code, mods)
         }
@@ -802,6 +1169,9 @@ pub fn handle_key(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std.
             .Some(.TogglePalette) => {
                 app.palette_open = true
                 app.palette_sel = 0u64
+                app.connect_open = false
+                app.key_mode = false
+                app.models_open = false
                 app.input = a1code.tui_input.clear(move app.input)
                 tui.Action.Redraw
             }
@@ -1281,7 +1651,16 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
     // préfixe « ❯ »/continuation (2) + curseur (1) = 7 cellules ;
     // largeur utile saturée à 1 sur les terminaux minuscules.
     let input_width: u64 = if term_w > 7u64 { term_w - 7u64 } else { 1u64 }
-    let input_rows: Vec<str> = a1code.tui_input.visual_rows(app.input, input_width)
+    let input_rows_raw: Vec<str> = a1code.tui_input.visual_rows(app.input, input_width)
+    let input_rows: Vec<str> = if app.key_mode {
+        let masked_rows: Vec<str> = []
+        for raw_row in input_rows_raw {
+            masked_rows.push(mask_key_text(raw_row))
+        }
+        masked_rows
+    } else {
+        input_rows_raw
+    }
     let input_visual: u64 = if input_rows.is_empty() { 1u64 } else { input_rows.len() }
     let input_panel_h: u64 = input_visual + 2u64
     let input_empty: bool = a1code.tui_input.is_empty(app.input)
@@ -1293,11 +1672,19 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
     }
     // Panneau palette bordé : lignes + bordure haut/bas (padding x seul).
     let palette_panel_h: u64 = if app.palette_open { palette_lines + 2u64 } else { 0u64 }
+    let connect_panel_h: u64 = if app.connect_open { app.connect_lines.len() + 2u64 } else { 0u64 }
+    let (models_start, models_end): (u64, u64) = if app.models_open {
+        visible_range(app.models_items.len(), app.models_sel, 8u64)
+    } else {
+        (0u64, 0u64)
+    }
+    let models_visible: u64 = models_end - models_start
+    let models_panel_h: u64 = if app.models_open { models_visible + 2u64 } else { 0u64 }
     let now_ns: u64 = v.now()
     // La modale d'approbation est un overlay (hors flux) : elle ne
     // réserve aucune hauteur dans la colonne.
     // Réserve hors conversation : statut (1) + aide (1) + saisie + palette.
-    let base_reserved = 2u64 + input_panel_h + notice_rows + palette_panel_h
+    let base_reserved = 2u64 + input_panel_h + notice_rows + palette_panel_h + connect_panel_h + models_panel_h
     // Frais du panneau de conversation : bordure haut/bas (2) + titre
     // « Conversation » et divider dessinés dans le corps du panneau (2).
     // Au moins une ligne de contenu, même sur un écran minuscule
@@ -1426,6 +1813,37 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                     }
                 }
             }
+            if app.connect_open {
+                // Panneau /connect bordé au-dessus de la saisie, même
+                // motif que la palette (pas d'ancre basse dans tui.Anchor).
+                v.col_keyed("connect", width: .Fill, height: .fixed(connect_panel_h.to_u16()), padding: .x(1), border: .Single, border_color: pal.border, background: pal.overlay, clip: true) { v =>
+                    for i in 0..app.connect_lines.len() {
+                        let .Some(cline) = app.connect_lines.get_view(i) else { continue }
+                        if i == app.connect_sel {
+                            v.text_untrusted("▸ ${cline}", .{ foreground: pal.title.foreground, background: pal.selected, bold: true, wrap: false, width: .Fill })
+                        } else {
+                            v.text_untrusted("  ${cline}", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                        }
+                    }
+                }
+            }
+            if app.models_open {
+                // Panneau /models bordé au-dessus de la saisie, fenêtre
+                // de 8 lignes autour de la sélection (visible_range).
+                v.col_keyed("models", width: .Fill, height: .fixed(models_panel_h.to_u16()), padding: .x(1), border: .Single, border_color: pal.border, background: pal.overlay, clip: true) { v =>
+                    let mi: u64 = models_start
+                    while mi < models_end {
+                        let minfo = app.models_items[mi].clone()
+                        let mline: str = a1code.format_model_line(minfo, mi)
+                        if mi == app.models_sel {
+                            v.text_untrusted("▸ ${mline}", .{ foreground: pal.title.foreground, background: pal.selected, bold: true, wrap: false, width: .Fill })
+                        } else {
+                            v.text_untrusted("  ${mline}", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                        }
+                        mi += 1u64
+                    }
+                }
+            }
             v.col_keyed("saisie", width: .Fill, height: .fixed(input_panel_h.to_u16()), padding: .x(1), border: .Single, border_color: pal.border, background: pal.sunken, clip: true) { v =>
                 if input_rows.is_empty() {
                     v.text("❯", .{ foreground: pal.danger.foreground, bold: true })
@@ -1441,7 +1859,11 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                         }
                         v.span(shown, tui.Style { foreground: pal.text.foreground })
                         if input_empty && i == 0 {
-                            v.span(" Tapez votre instruction… (/help)", tui.Style { foreground: pal.quiet.foreground, italic: true })
+                            if app.key_mode {
+                                v.span(" clé API (Entrée valider · Échap revenir)", tui.Style { foreground: pal.quiet.foreground, italic: true })
+                            } else {
+                                v.span(" Tapez votre instruction… (/help)", tui.Style { foreground: pal.quiet.foreground, italic: true })
+                            }
                         }
                     }
                 }
@@ -1472,12 +1894,13 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
 /// en construit un par tour depuis la demande (cf. `worker_turn`).
 /// Le contrôle tty est vérifié par l'appelant (`cli`, commande `tui` ou
 /// lancement nu) afin de ne jamais émettre d'échappements dans un pipe.
-pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys, terminal.HostSys, std.os.ExitCleanup, http.Client, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+pub fn run_loop(move cfg: a1code.config.Config, move api_key: str, provider: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys, terminal.HostSys, std.os.ExitCleanup, http.Client, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     std.sys.Fs.make_dir_all(".a1code")?
     let (session, _) = a1code.load_or_start(cfg.model.clone())?
     let launch_model: str = cfg.model.clone()
     let launch_base: str = cfg.api_base.clone()
     let launch_key: str = api_key
+    let launch_provider: str = provider.clone()
     // tick_ms : redessin périodique du runtime pour animer le spinner
     // d'activité ([[busy_glyph]], horloge `View.now`) pendant un tour.
     let config = tui.RunConfig { title: "a1code", tick_ms: 120u64 }
@@ -1493,7 +1916,7 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
         let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
         let answer_sink: std.sync.Sink<bool> = approval_ch.sink()
         let rt = tui.Runtime.new<a1code.tui.Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
-        let app = a1code.tui.new_app(move session, launch_model, launch_base, launch_key)
+        let app = a1code.tui.new_app(move session, launch_model, launch_base, launch_key, launch_provider)
         let rc: i32 = 1i32
         scope {
             // Env n'est pas shareable à travers le fork : le worker reçoit un snapshot immuable.
@@ -1640,7 +2063,7 @@ test "tui: hiérarchie transcript ❯/outils/erreurs à l'écran (TestApp)" {
         last_delta: false,
         history: [],
     }
-    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key")
+    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "")
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 14)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert tui_app.contains("❯ user: salut")
@@ -1650,7 +2073,7 @@ test "tui: hiérarchie transcript ❯/outils/erreurs à l'écran (TestApp)" {
 }
 
 test "tui: palette Ctrl+P en panneau bordé avec sélection (TestApp)" {
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
     app.palette_open = true
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 16)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
@@ -1685,18 +2108,18 @@ test "tui: Shift Kitty seul n'insère rien, puis les lettres tapées arrivent vi
     let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
-    let app = new_app(sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+    let app = new_app(sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
     let shift_ev = terminal.Event.Key { code: 57447u32, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS, key: 57447u32, us_key: Option.None }
-    let act_shift = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app, shift_ev, prompt_sink, answer_sink) }
+    let act_shift = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, shift_ev, prompt_sink, answer_sink) }
     assert act_shift == tui.Action.None
     assert a1code.tui_input.is_empty(app.input)
-    let _ = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app, key_ev('s'), prompt_sink, answer_sink) }
-    let _ = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app, key_ev('a'), prompt_sink, answer_sink) }
+    let _ = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('s'), prompt_sink, answer_sink) }
+    let _ = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('a'), prompt_sink, answer_sink) }
     assert a1code.tui_input.text(app.input) == "sa"
     let maj_ev = terminal.Event.Key { code: 'S', mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS, key: 's', us_key: Option.Some('S') }
-    let _ = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app, maj_ev, prompt_sink, answer_sink) }
+    let _ = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, maj_ev, prompt_sink, answer_sink) }
     assert a1code.tui_input.text(app.input) == "saS"
-    let _ = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app, key_ev(233u32), prompt_sink, answer_sink) }
+    let _ = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(233u32), prompt_sink, answer_sink) }
     assert a1code.tui_input.text(app.input) == "saSé"
     std.sync.Sink.release(move prompt_sink)
     std.sync.Sink.release(move answer_sink)
@@ -1705,7 +2128,7 @@ test "tui: Shift Kitty seul n'insère rien, puis les lettres tapées arrivent vi
 }
 
 test "tui: clamped_cursor garde le curseur visible en fin de ligne pleine et à vide" {
-    let app = new_app(sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+    let app = new_app(sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
     let (vr0, vc0): (u64, u64) = clamped_cursor(app.input, 5u64, a1code.tui_input.visual_rows(app.input, 5u64))
     assert vr0 == 0u64 && vc0 == 0u64
     assert with_cursor("", vc0) == "▏"
@@ -1736,9 +2159,9 @@ test "tui: Entrée envoie le prompt au worker et passe en occupation" {
     let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
     app.input = a1code.tui_input.set_text(move app.input, "question test")
-    let act = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act == tui.Action.Redraw
     assert app.busy
     assert app.pending_echo == "question test"
@@ -1764,15 +2187,15 @@ test "tui: /exit quitte, Échap quitte au repos mais est avalé en occupation" {
     let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
     app.input = a1code.tui_input.set_text(move app.input, "/exit")
-    let act_exit = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act_exit = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_exit == tui.Action.Quit
-    let app2 = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
-    let act_esc = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app2, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink) }
+    let app2 = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    let act_esc = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app2, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink) }
     assert act_esc == tui.Action.Quit
     app2.busy = true
-    let act_busy_esc = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app2, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink) }
+    let act_busy_esc = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app2, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink) }
     assert act_busy_esc == tui.Action.Redraw
     std.sync.Sink.release(move prompt_sink)
     std.sync.Sink.release(move answer_sink)
@@ -1785,16 +2208,16 @@ test "tui: y approuve et n refuse pendant une approbation en attente" {
     let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
     app.pending = true
     app.pending_tool = "read_file"
-    let act_y = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app, key_ev('y'), prompt_sink, answer_sink) }
+    let act_y = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('y'), prompt_sink, answer_sink) }
     assert act_y == tui.Action.Redraw
     assert !app.pending
     let ans_yes: bool = try { answer_ch.recv()? } catch { std.sync.ChannelClosed { .. } => false }
     assert ans_yes == true
     app.pending = true
-    let act_n = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app, key_ev('n'), prompt_sink, answer_sink) }
+    let act_n = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('n'), prompt_sink, answer_sink) }
     assert act_n == tui.Action.Redraw
     assert !app.pending
     let ans_no: bool = try { answer_ch.recv()? } catch { std.sync.ChannelClosed { .. } => true }
@@ -1810,12 +2233,12 @@ test "tui: PgUp/PgDn ajustent le recul de défilement sans saturation négative"
     let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
-    let _ = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app, key_ev(terminal.KEY_PAGE_UP), prompt_sink, answer_sink) }
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    let _ = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_PAGE_UP), prompt_sink, answer_sink) }
     assert app.scroll_back == 5u64
-    let _ = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app, key_ev(terminal.KEY_PAGE_DOWN), prompt_sink, answer_sink) }
+    let _ = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_PAGE_DOWN), prompt_sink, answer_sink) }
     assert app.scroll_back == 0u64
-    let _ = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app, key_ev(terminal.KEY_PAGE_DOWN), prompt_sink, answer_sink) }
+    let _ = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_PAGE_DOWN), prompt_sink, answer_sink) }
     assert app.scroll_back == 0u64
     std.sync.Sink.release(move prompt_sink)
     std.sync.Sink.release(move answer_sink)
@@ -1904,7 +2327,7 @@ test "tui: le worker exécute un tour via HttpModel par tour (Stub) et rend Turn
 }
 
 test "tui: l'écran dessiné contient transcript et statut (TestApp)" {
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 10)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert tui_app.contains("assistant: bonjour")
@@ -1924,7 +2347,7 @@ test "tui: transcript vide affiche l'accueil dans le panneau (TestApp)" {
         last_delta: false,
         history: [],
     }
-    let app = new_app(move empty, "m-test", "http://localhost:11434/v1", "test-key")
+    let app = new_app(move empty, "m-test", "http://localhost:11434/v1", "test-key", "")
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 12)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert tui_app.contains("Conversation")
@@ -1975,14 +2398,13 @@ test "tui: écran d'accueil grand affiche le logo complet (TestApp)" {
         last_delta: false,
         history: [],
     }
-    let app = new_app(move empty, "m-test", "http://localhost:11434/v1", "test-key")
+    let app = new_app(move empty, "m-test", "http://localhost:11434/v1", "test-key", "")
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(90, 28)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert tui_app.contains("█")
     assert tui_app.contains("▼")
-    assert tui_app.contains("</>")
     assert tui_app.contains(a1code.tui_logo.LOGO_FULL[0].clone())
-    assert tui_app.contains(a1code.tui_logo.LOGO_FULL[9].clone())
+    assert tui_app.contains(a1code.tui_logo.LOGO_FULL[12].clone())
     assert tui_app.contains("a1code")
     assert tui_app.contains("Tapez votre première instruction")
 }
@@ -1997,12 +2419,12 @@ test "tui: écran d'accueil moyen affiche le logo compact (TestApp)" {
         last_delta: false,
         history: [],
     }
-    let app = new_app(move empty, "m-test", "http://localhost:11434/v1", "test-key")
+    let app = new_app(move empty, "m-test", "http://localhost:11434/v1", "test-key", "")
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(50, 18)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert tui_app.contains("▼")
-    assert tui_app.contains("</>")
     assert tui_app.contains(a1code.tui_logo.LOGO_COMPACT[0].clone())
+    assert tui_app.contains(a1code.tui_logo.LOGO_COMPACT[6].clone())
     assert tui_app.contains("a1code")
 }
 
@@ -2016,12 +2438,12 @@ test "tui: écran d'accueil petit affiche le wordmark seul (TestApp)" {
         last_delta: false,
         history: [],
     }
-    let app = new_app(move empty, "", "http://localhost:11434/v1", "")
+    let app = new_app(move empty, "", "http://localhost:11434/v1", "", "")
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(20, 5)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert tui_app.contains("a1code")
     assert !tui_app.contains("█")
-    assert !tui_app.contains("</>")
+    assert !tui_app.contains("▼")
 }
 
 test "tui: is_home_lines démarrage réel (session seule) et vraie conversation" {
@@ -2042,23 +2464,23 @@ test "tui: session seule (lancement frais) affiche le logo (TestApp)" {
         last_delta: false,
         history: [],
     }
-    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key")
+    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "")
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(90, 28)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
-    assert tui_app.contains("</>")
+    assert tui_app.contains("▼")
     assert tui_app.contains("a1code")
 }
 
 test "tui: transcript non vide masque le logo d'accueil (TestApp)" {
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(90, 28)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert tui_app.contains("assistant: bonjour")
-    assert !tui_app.contains("</>")
+    assert !tui_app.contains("▼")
 }
 
 test "tui: notice erreur rendue dans l'écran (TestApp)" {
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
     app.notice = "erreur modèle : détail visible"
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 12)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
@@ -2066,7 +2488,7 @@ test "tui: notice erreur rendue dans l'écran (TestApp)" {
 }
 
 test "tui: spinner d'activité visible pendant un tour (TestApp + tick)" {
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
     app.busy = true
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 10)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
@@ -2078,7 +2500,7 @@ test "tui: spinner d'activité visible pendant un tour (TestApp + tick)" {
 }
 
 test "tui: écrans minuscules sans panic (TestApp)" {
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
     app.notice = "erreur : minuscule"
     let sizes: Vec<(u16, u16)> = [(80u16, 24u16), (20u16, 6u16), (10u16, 4u16), (4u16, 2u16), (2u16, 1u16)]
     for i in 0..sizes.len() {
@@ -2091,8 +2513,8 @@ test "tui: écrans minuscules sans panic (TestApp)" {
 test "tui: deux Delta accumulent le live, TurnDone l'efface" {
     let answers: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
     let answer_sink: std.sync.Sink<bool> = answers.sink()
-    provide { std.sys.MemFs, std.sys.Env.Empty } {
-        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+    provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
         let _ = on_msg(mut app, .Delta { text: "annonce " }, answer_sink)
         assert app.live == "annonce "
         let _ = on_msg(mut app, .Delta { text: "faite" }, answer_sink)
@@ -2106,7 +2528,7 @@ test "tui: deux Delta accumulent le live, TurnDone l'efface" {
 }
 
 test "tui: le live en cours s'affiche comme ligne assistant (TestApp)" {
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
     app.live = "annonce faite"
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 10)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
@@ -2199,9 +2621,11 @@ test "tui: help_text liste les commandes de session de la TUI en plusieurs ligne
     assert help.contains("/model <nom>")
     assert help.contains("/key")
     assert help.contains("/base <url>")
+    assert help.contains("/connect")
+    assert help.contains("/models")
     assert help.contains("/exit")
     assert help.contains("\n")
-    assert help.lines().len() == 6u64
+    assert help.lines().len() == 7u64
 }
 
 test "tui: /model, /key, /base et commande invalide mettent à jour l'écran sans tour" {
@@ -2209,9 +2633,9 @@ test "tui: /model, /key, /base et commande invalide mettent à jour l'écran san
     let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
-    let app = new_app(sample_session(), "", "http://localhost:11434/v1", "")
+    let app = new_app(sample_session(), "", "http://localhost:11434/v1", "", "")
     app.input = a1code.tui_input.set_text(move app.input, "/model test-model")
-    let act_model = provide { std.sys.MemFs, std.sys.Env.Empty } {
+    let act_model = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let act = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
@@ -2232,7 +2656,7 @@ test "tui: /model, /key, /base et commande invalide mettent à jour l'écran san
     assert a1code.tui_input.is_empty(app.input)
     assert !app.busy
     app.input = a1code.tui_input.set_text(move app.input, "/key ma-cle-secrete")
-    let act_key = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act_key = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_key == tui.Action.Redraw
     assert app.api_key == "ma-cle-secrete"
     assert app.notice == "clé API mise à jour"
@@ -2240,14 +2664,14 @@ test "tui: /model, /key, /base et commande invalide mettent à jour l'écran san
     assert a1code.tui_input.is_empty(app.input)
     assert !app.busy
     app.input = a1code.tui_input.set_text(move app.input, "/base http://localhost:9999/v1")
-    let act_base = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act_base = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_base == tui.Action.Redraw
     assert app.api_base == "http://localhost:9999/v1"
     assert app.notice == "base API : http://localhost:9999/v1"
     assert a1code.tui_input.is_empty(app.input)
     assert !app.busy
     app.input = a1code.tui_input.set_text(move app.input, "/model")
-    let act_invalid = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act_invalid = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_invalid == tui.Action.Redraw
     assert app.notice == "usage : /model <nom>"
     assert app.model == "test-model"
@@ -2270,13 +2694,13 @@ test "tui: /new archive le journal, remplace la session et ne sollicite pas le w
     let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
-    provide { std.sys.MemFs, std.sys.Env.Empty } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let _app1: bool = try { a1code.store.append(a1code.SESSION_PATH, .SessionStarted { id: "s-old", model: "m-test", workspace: "." })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
         let _app2: bool = try { a1code.store.append(a1code.SESSION_PATH, .UserPrompt { text: "ancienne session" })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
         assert _app1 && _app2
-        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
         app.input = a1code.tui_input.set_text(move app.input, "/new")
         let act = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
         assert act == tui.Action.Redraw
@@ -2314,10 +2738,10 @@ test "tui: /new sans journal existant démarre une session vierge sans archive" 
     let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
-    provide { std.sys.MemFs, std.sys.Env.Empty } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
-        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
         app.input = a1code.tui_input.set_text(move app.input, "/new")
         let act = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
         assert act == tui.Action.Redraw
@@ -2347,14 +2771,14 @@ test "tui: /rewind <seq> remplace la session et tronque le journal, sans tour" {
     let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
-    provide { std.sys.MemFs, std.sys.Env.Empty } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let _app1: bool = try { a1code.store.append(a1code.SESSION_PATH, .SessionStarted { id: "s1", model: "m-test", workspace: "." })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
         let _app2: bool = try { a1code.store.append(a1code.SESSION_PATH, .UserPrompt { text: "un" })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
         let _app3: bool = try { a1code.store.append(a1code.SESSION_PATH, .UserPrompt { text: "deux" })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
         assert _app1 && _app2 && _app3
-        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
         app.input = a1code.tui_input.set_text(move app.input, "/rewind 2")
         let act = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
         assert act == tui.Action.Redraw
@@ -2385,14 +2809,14 @@ test "tui: /rewind sans seq valide est une notice d'erreur, session et journal i
     let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
-    provide { std.sys.MemFs, std.sys.Env.Empty } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let _app1: bool = try { a1code.store.append(a1code.SESSION_PATH, .SessionStarted { id: "s1", model: "m-test", workspace: "." })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
         let _app2: bool = try { a1code.store.append(a1code.SESSION_PATH, .UserPrompt { text: "un" })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
         let _app3: bool = try { a1code.store.append(a1code.SESSION_PATH, .UserPrompt { text: "deux" })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
         assert _app1 && _app2 && _app3
-        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
         app.input = a1code.tui_input.set_text(move app.input, "/rewind abc")
         let act = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
         assert act == tui.Action.Redraw
@@ -2426,27 +2850,27 @@ test "tui: /usage, /tools, /help et commande '/' inconnue donnent des notices sa
     let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
     app.input = a1code.tui_input.set_text(move app.input, "/usage")
-    let act_usage = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act_usage = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_usage == tui.Action.Redraw
     assert app.notice == "tours=1 compactages=0 historique=0 messages ≈0 caractères, transcript=2 lignes"
     assert !app.busy
     assert a1code.tui_input.is_empty(app.input)
     app.input = a1code.tui_input.set_text(move app.input, "/tools")
-    let act_tools = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act_tools = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_tools == tui.Action.Redraw
     assert app.notice == "read_file, write_file, edit, bash, grep, list_dir"
     assert !app.busy
     assert a1code.tui_input.is_empty(app.input)
     app.input = a1code.tui_input.set_text(move app.input, "/bidon xyz")
-    let act_unknown = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act_unknown = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_unknown == tui.Action.Redraw
     assert app.notice == "commande inconnue : /bidon — tapez /help"
     assert !app.busy
     assert a1code.tui_input.is_empty(app.input)
     app.input = a1code.tui_input.set_text(move app.input, "/help")
-    let act_help = provide { std.sys.MemFs, std.sys.Env.Empty } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act_help = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_help == tui.Action.Redraw
     assert app.notice == help_text()
     assert !app.busy
@@ -2468,10 +2892,10 @@ test "tui: /new et /rewind sont refusés pendant un tour (notice tour en cours)"
     let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
-    provide { std.sys.MemFs, std.sys.Env.Empty } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
-        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
         app.busy = true
         app.input = a1code.tui_input.set_text(move app.input, "/new")
         let act = submit(mut app, prompt_sink)
@@ -2484,7 +2908,7 @@ test "tui: /new et /rewind sont refusés pendant un tour (notice tour en cours)"
         assert app.session.transcript.len() == 2u64
         let has_journal: bool = try { std.sys.Fs.exists(a1code.SESSION_PATH)? } catch { std.sys.IoError { .. } => false }
         assert !has_journal
-        let app2 = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+        let app2 = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
         app2.busy = true
         app2.input = a1code.tui_input.set_text(move app2.input, "/rewind 2")
         let act2 = handle_key(mut app2, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
@@ -2508,7 +2932,7 @@ test "tui: /new et /rewind sont refusés pendant un tour (notice tour en cours)"
 }
 
 test "tui: la notice /help multiligne s'affiche ligne par ligne (TestApp)" {
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
     app.notice = help_text()
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 24)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
@@ -2539,10 +2963,10 @@ test "tui: TurnDone avec écritures met la notice ✎ modifiés dédupliquée, e
     let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
-    provide { std.sys.MemFs, std.sys.Env.Empty } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
-        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
         let emitted: Vec<a1code.events.Event> = [
             .ToolRequested { call_id: "w1", tool: "write_file", args_json: "{\"path\":\"a.txt\",\"content\":\"x\"}" },
             .ToolCompleted { call_id: "w1", ok: true, summary: "écrit: a.txt" },
@@ -2568,7 +2992,7 @@ test "tui: TurnDone avec écritures met la notice ✎ modifiés dédupliquée, e
 }
 
 test "tui: la modale d'approbation affiche le diff (TestApp)" {
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
     app.pending = true
     app.pending_tool = "edit"
     app.pending_args = "{\"path\":\"a.txt\"}"
@@ -2597,4 +3021,221 @@ test "tui: approval_diff_lines borne l'aperçu et marque la troncature" {
     let shown = approval_diff_lines(many, 5u64)
     assert shown.len() == 5u64
     assert shown[4] == "… (diff tronqué)"
+}
+
+test "tui: visible_range, mask_key_text et parse_config_cmd /connect + /models (helpers purs)" {
+    assert visible_range(20u64, 10u64, 8u64) == (6u64, 14u64)
+    assert visible_range(20u64, 0u64, 8u64) == (0u64, 8u64)
+    assert visible_range(20u64, 19u64, 8u64) == (12u64, 20u64)
+    assert visible_range(3u64, 1u64, 8u64) == (0u64, 3u64)
+    assert visible_range(0u64, 0u64, 8u64) == (0u64, 0u64)
+    assert mask_key_text("sk-123") == "••••••"
+    assert mask_key_text("") == ""
+    assert mask_key_text("éé") == "••"
+    match parse_config_cmd("/connect") {
+        .Some(.Connect { arg }) => assert arg is .None,
+        _ => assert false,
+    }
+    match parse_config_cmd("/connect ollama") {
+        .Some(.Connect { arg }) => assert arg == .Some("ollama"),
+        _ => assert false,
+    }
+    assert parse_config_cmd("/models") is .Some(.Models)
+}
+
+test "tui: submit /connect ouvre le panneau avec les statuts, Échap le ferme" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), http.Client.Stub(.empty()) } {
+        let app = new_app(sample_session(), "m-test", "https://opencode.ai/inference/openai/v1", "", "")
+        app.input = a1code.tui_input.set_text(move app.input, "/connect")
+        let act = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert act == tui.Action.Redraw
+        assert app.connect_open
+        assert !app.palette_open
+        assert !app.models_open
+        assert !app.key_mode
+        assert !app.busy
+        assert a1code.tui_input.is_empty(app.input)
+        assert app.connect_ids == ["opencode", "ollama"]
+        assert app.connect_lines.len() == 2u64
+        assert app.connect_lines[0] == "1. OpenCode (https://opencode.ai/inference/openai/v1) — non configuré"
+        assert app.connect_lines[1] == "2. Ollama (local) (http://localhost:11434/v1) — connecté"
+        let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 16)
+        tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+        assert tui_app.contains("OpenCode")
+        assert tui_app.contains("non configuré")
+        assert tui_app.contains("Ollama (local)")
+        let _ = handle_key(mut app, key_ev(terminal.KEY_DOWN), prompt_sink, answer_sink)
+        assert app.connect_sel == 1u64
+        let _ = handle_key(mut app, key_ev(terminal.KEY_DOWN), prompt_sink, answer_sink)
+        assert app.connect_sel == 1u64
+        let _ = handle_key(mut app, key_ev(terminal.KEY_UP), prompt_sink, answer_sink)
+        assert app.connect_sel == 0u64
+        let act_esc = handle_key(mut app, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink)
+        assert act_esc == tui.Action.Redraw
+        assert !app.connect_open
+    }
+    prompt_ch.close()
+    let got_conn: Result<a1code.tui.TurnRequest, str> = try { Result<a1code.tui.TurnRequest, str>.Ok(prompt_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => Result<a1code.tui.TurnRequest, str>.Err("closed") }
+    match got_conn {
+        .Err(_) => assert true,
+        .Ok(_) => assert false,
+    }
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
+}
+
+test "tui: key_mode masque la clé au rendu, la persiste dans auth.toml et connecte sans la fuiter" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), http.Client.Stub(.empty()) } {
+        let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
+        assert _made
+        let app = new_app(sample_session(), "m-test", "https://opencode.ai/inference/openai/v1", "", "")
+        app.input = a1code.tui_input.set_text(move app.input, "/connect")
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert app.connect_open
+        assert app.connect_sel == 0u64
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert app.key_mode
+        assert app.connect_open
+        let _ = handle_key(mut app, key_ev('s'), prompt_sink, answer_sink)
+        let _ = handle_key(mut app, key_ev('k'), prompt_sink, answer_sink)
+        let _ = handle_key(mut app, key_ev('-'), prompt_sink, answer_sink)
+        let _ = handle_key(mut app, key_ev('1'), prompt_sink, answer_sink)
+        let _ = handle_key(mut app, key_ev('2'), prompt_sink, answer_sink)
+        let _ = handle_key(mut app, key_ev('3'), prompt_sink, answer_sink)
+        assert a1code.tui_input.text(app.input) == "sk-123"
+        let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 16)
+        tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+        assert tui_app.contains("••••••")
+        assert !tui_app.contains("sk-123")
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert !app.key_mode
+        assert !app.connect_open
+        assert app.provider == "opencode"
+        assert app.api_base == "https://opencode.ai/inference/openai/v1"
+        assert app.api_key == "sk-123"
+        assert app.notice == "connecté à OpenCode"
+        assert !app.notice.contains("sk-123")
+        assert a1code.auth.load_key("opencode") == .Some("sk-123")
+        let raw_auth: str = try { std.sys.Fs.read_text("/cfg/a1code/auth.toml")? } catch { std.sys.IoError { .. } => "<auth absent>", std.Malformed { .. } => "<auth illisible>" }
+        assert raw_auth.contains("sk-123")
+        let fc = a1code.config_file.load()
+        assert fc.provider == "opencode"
+        assert fc.api_base == "https://opencode.ai/inference/openai/v1"
+        assert fc.model == "m-test"
+        let recs: Vec<a1code.events.Record> = try { a1code.store.load(a1code.SESSION_PATH)? } catch { std.sys.IoError { .. } => [], std.Malformed { .. } => [] }
+        assert recs.len() == 1u64
+        let journal_model: str = match recs[0].clone().event {
+            .SessionStarted { model, .. } => model,
+            _ => "autre",
+        }
+        assert journal_model == "m-test"
+    }
+    prompt_ch.close()
+    let got_key: Result<a1code.tui.TurnRequest, str> = try { Result<a1code.tui.TurnRequest, str>.Ok(prompt_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => Result<a1code.tui.TurnRequest, str>.Err("closed") }
+    match got_key {
+        .Err(_) => assert true,
+        .Ok(_) => assert false,
+    }
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
+}
+
+test "tui: /models liste via le Stub, kind non supporté refusé (panneau ouvert), sélection journalisée avec provider" {
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
+    provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/models", 200, "{\"data\":[{\"id\":\"m1\",\"name\":\"Modele Un\",\"recommended_api\":\"chat-completions\",\"capabilities\":{\"tools\":{\"supported\":true}}},{\"id\":\"img\",\"name\":\"Image\",\"recommended_api\":\"images\"}]}")
+        let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
+        assert _made
+        let app = new_app(sample_session(), "img", "http://localhost:11434/v1", "test-key", "ollama")
+        app.input = a1code.tui_input.set_text(move app.input, "/models")
+        let act = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert act == tui.Action.Redraw
+        assert app.models_open
+        assert !app.connect_open
+        assert !app.palette_open
+        assert !app.busy
+        assert app.models_items.len() == 2u64
+        assert app.models_sel == 1u64
+        let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 18)
+        tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+        assert tui_app.contains("m1")
+        assert tui_app.contains("chat-completions")
+        assert tui_app.contains("non supporté")
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert app.models_open
+        assert app.model == "img"
+        assert app.notice.contains("non supporté")
+        let _ = handle_key(mut app, key_ev(terminal.KEY_UP), prompt_sink, answer_sink)
+        assert app.models_sel == 0u64
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert !app.models_open
+        assert app.model == "m1"
+        assert app.notice == "modèle : m1"
+        let fc = a1code.config_file.load()
+        assert fc.model == "m1"
+        assert fc.provider == "ollama"
+        assert fc.api_base == "http://localhost:11434/v1"
+        let recs: Vec<a1code.events.Record> = try { a1code.store.load(a1code.SESSION_PATH)? } catch { std.sys.IoError { .. } => [], std.Malformed { .. } => [] }
+        assert recs.len() == 1u64
+        let journal_model: str = match recs[0].clone().event {
+            .SessionStarted { model, .. } => model,
+            _ => "autre",
+        }
+        assert journal_model == "m1"
+    }
+    prompt_ch.close()
+    let got_models: Result<a1code.tui.TurnRequest, str> = try { Result<a1code.tui.TurnRequest, str>.Ok(prompt_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => Result<a1code.tui.TurnRequest, str>.Err("closed") }
+    match got_models {
+        .Err(_) => assert true,
+        .Ok(_) => assert false,
+    }
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
+}
+
+test "tui: /models en erreur du Stub donne une notice erreur modèle sans ouvrir le panneau" {
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
+    provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/models", 500, "{\"error\":\"boom\"}")
+        let app = new_app(sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+        app.input = a1code.tui_input.set_text(move app.input, "/models")
+        let act = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert act == tui.Action.Redraw
+        assert !app.models_open
+        assert !app.busy
+        assert app.notice.contains("erreur modèle")
+        assert !app.notice.contains("test-key")
+    }
+    prompt_ch.close()
+    let got_err: Result<a1code.tui.TurnRequest, str> = try { Result<a1code.tui.TurnRequest, str>.Ok(prompt_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => Result<a1code.tui.TurnRequest, str>.Err("closed") }
+    match got_err {
+        .Err(_) => assert true,
+        .Ok(_) => assert false,
+    }
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
 }

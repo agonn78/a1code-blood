@@ -2,11 +2,15 @@ namespace a1code.config_file
 
 /// Configuration persistante d'A1code : un fichier TOML lu/écrit par ce module,
 /// fusionné avec l'environnement par [[resolve]] (env > fichier > défauts).
-/// La clé API n'est JAMAIS lue ni écrite ici : elle reste dans `A1CODE_API_KEY`
-/// (voir a1code.config) — un secret ne va pas sur disque en clair.
+/// La clé API n'est JAMAIS lue ni écrite ici : elle vit dans le fichier d'auth
+/// séparé (`auth.toml`, voir a1code.auth) ou dans `A1CODE_API_KEY` — jamais
+/// dans ce fichier. `provider` n'est qu'un identifiant de fournisseur
+/// (`"opencode"`…), pas un secret ; sa valeur par défaut vide garde
+/// compatibles les littéraux existants qui ne le renseignent pas.
 pub struct FileConfig {
     model: str
     api_base: str
+    provider: str = ""
 }
 
 /// Chemin complet du fichier de configuration, si `A1CODE_CONFIG` est défini.
@@ -25,15 +29,36 @@ pub const HOME_ENV: str = "HOME"
 pub fn config_path() -> str needs { std.sys.Env } {
     let direct = env_nonempty(CONFIG_ENV)
     if direct is .Some(p) { return p }
+    std.path.join(config_dir(), "config.toml")
+}
+
+/// Le dossier qui contient [[config_path]] (et, dans [[a1code.auth]], le
+/// fichier d'auth frère `auth.toml`) : dossier parent de `$A1CODE_CONFIG` si
+/// défini (`.` quand le chemin n'a pas de composante dossier), sinon
+/// `$XDG_CONFIG_HOME/a1code`, sinon `~/.config/a1code` (`$HOME`), sinon le
+/// relatif `.a1code`. Même résolution et même repli relatif que
+/// [[config_path]] ; [[a1code.auth]] s'en sert pour placer `auth.toml` au
+/// même endroit que `config.toml`.
+pub fn config_dir() -> str needs { std.sys.Env } {
+    let direct = env_nonempty(CONFIG_ENV)
+    if direct is .Some(p) {
+        let parent: Option<str> = try { .Some(std.path.parent(p)?) } catch {
+            std.NotFound { .. } => .None,
+        }
+        return match parent {
+            .Some(dir) => if dir.is_empty() { "." } else { dir },
+            .None => ".",
+        }
+    }
     let xdg = env_nonempty(XDG_CONFIG_HOME_ENV)
-    if xdg is .Some(dir) { return std.path.join(dir, "a1code/config.toml") }
+    if xdg is .Some(dir) { return std.path.join(dir, "a1code") }
     let home = env_nonempty(HOME_ENV)
-    if home is .Some(h) { return std.path.join(std.path.join(h, ".config"), "a1code/config.toml") }
-    ".a1code/config.toml"
+    if home is .Some(h) { return std.path.join(std.path.join(h, ".config"), "a1code") }
+    ".a1code"
 }
 
 priv fn empty() -> FileConfig {
-    FileConfig { model: "", api_base: "" }
+    FileConfig { model: "", api_base: "", provider: "" }
 }
 
 /// La valeur de `name` dans l'environnement, `None` si absente ou vide.
@@ -42,9 +67,9 @@ priv fn env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
     if v.is_empty() { .None } else { .Some(v) }
 }
 
-/// Lit le fichier TOML de [[config_path]] : seuls `model` et `api_base`
-/// textuels sont retenus (une clé d'un autre type est ignorée, les autres
-/// clés — dont toute clé API potentielle — aussi). Infaillible par
+/// Lit le fichier TOML de [[config_path]] : seuls `model`, `api_base` et
+/// `provider` textuels sont retenus (une clé d'un autre type est ignorée, les
+/// autres clés — dont toute clé API potentielle — aussi). Infaillible par
 /// conception : fichier absent, illisible ou TOML invalide => [[FileConfig]]
 /// vide (champs vides = non définis dans le fichier).
 pub fn load() -> FileConfig needs { std.sys.Env, std.sys.Fs } {
@@ -65,12 +90,13 @@ priv fn parse_text(text: str) -> FileConfig {
     FileConfig {
         model: doc.get_str("model") ?? "",
         api_base: doc.get_str("api_base") ?? "",
+        provider: doc.get_str("provider") ?? "",
     }
 }
 
 /// Écrit `fc` dans [[config_path]] au format TOML minimal et stable (en-tête
-/// puis `model`/`api_base`, champs vides omis), en créant le dossier parent
-/// si besoin. La clé API n'est jamais écrite. Retourne le succès ; en cas
+/// puis `model`/`api_base`/`provider`, champs vides omis), en créant le dossier
+/// parent si besoin. La clé API n'est jamais écrite. Retourne le succès ; en cas
 /// d'échec d'E/S, retourne `false` sans jamais lever — l'appelant décide
 /// d'afficher un avertissement.
 pub fn save(fc: FileConfig) -> bool needs { std.sys.Env, std.sys.Fs } {
@@ -92,7 +118,7 @@ pub fn save(fc: FileConfig) -> bool needs { std.sys.Env, std.sys.Fs } {
 }
 
 priv fn serialize(fc: FileConfig) -> str {
-    let out: str = "# a1code — configuration persistante (la clé API reste dans A1CODE_API_KEY)\n"
+    let out: str = "# a1code — configuration persistante (la clé API reste dans auth.toml / A1CODE_API_KEY)\n"
     if !fc.model.is_empty() {
         out.push("model = \"")
         escape_into(mut out, fc.model)
@@ -101,6 +127,11 @@ priv fn serialize(fc: FileConfig) -> str {
     if !fc.api_base.is_empty() {
         out.push("api_base = \"")
         escape_into(mut out, fc.api_base)
+        out.push("\"\n")
+    }
+    if !fc.provider.is_empty() {
+        out.push("provider = \"")
+        escape_into(mut out, fc.provider)
         out.push("\"\n")
     }
     out
@@ -142,12 +173,28 @@ priv fn hex_digit(n: u64) -> str {
     }
 }
 
+/// Base par défaut d'un fournisseur déclaré dans le fichier (`provider`) :
+/// celle de [[a1code.auth.providers]] quand l'id y figure (ex. `opencode`
+/// → base OpenCode Zen), sinon [[a1code.config.DEFAULT_API_BASE]].
+priv fn provider_base(provider: str) -> str {
+    for info in a1code.auth.providers() {
+        if info.id == provider {
+            return info.api_base.clone()
+        }
+    }
+    a1code.config.DEFAULT_API_BASE.clone()
+}
+
 /// Fusion env > fichier > défauts, pour les modes interactifs (`run`, `tui`) ;
 /// le mode one-shot `chat` garde les gates strictes de `a1code.config` :
 /// modèle = `A1CODE_MODEL` ?? fichier `model` ?? `""` ; base =
-/// `A1CODE_API_BASE` ?? fichier `api_base` ?? [[a1code.config.DEFAULT_API_BASE]]
-/// (une variable ou un champ vide vaut une absence) ; clé = `A1CODE_API_KEY`
-/// uniquement, jamais le fichier.
+/// `A1CODE_API_BASE` ?? fichier `api_base` ?? base du `provider` du fichier
+/// ([[provider_base]], ex. base Zen pour `opencode`) ??
+/// [[a1code.config.DEFAULT_API_BASE]] ; clé = `A1CODE_API_KEY` ??
+/// `a1code.auth.load_key(provider du fichier)` ?? `""`. Une variable ou un
+/// champ vide vaut une absence. Le champ `api_key` du fichier de
+/// configuration reste toujours ignoré : la clé vient du fichier d'auth
+/// (`auth.toml`), jamais d'ici.
 pub fn resolve() -> (a1code.config.Config, str) needs { std.sys.Env, std.sys.Fs } {
     let fc = load()
     let model: str = match env_nonempty(a1code.config.MODEL_ENV) {
@@ -156,9 +203,12 @@ pub fn resolve() -> (a1code.config.Config, str) needs { std.sys.Env, std.sys.Fs 
     }
     let api_base: str = match env_nonempty(a1code.config.API_BASE_ENV) {
         .Some(v) => v,
-        .None => if fc.api_base.is_empty() { a1code.config.DEFAULT_API_BASE.clone() } else { fc.api_base.clone() },
+        .None => if fc.api_base.is_empty() { provider_base(fc.provider) } else { fc.api_base.clone() },
     }
-    let key: str = env_nonempty(a1code.config.API_KEY_ENV) ?? ""
+    let key: str = match env_nonempty(a1code.config.API_KEY_ENV) {
+        .Some(v) => v,
+        .None => a1code.auth.load_key(fc.provider) ?? "",
+    }
     (a1code.config.Config { model, api_base }, key)
 }
 
@@ -189,15 +239,16 @@ test "config_path : sans aucune variable, repli relatif .a1code/config.toml" {
     }
 }
 
-test "save puis load : aller-retour modèle et base, format écrit exact" {
+test "save puis load : aller-retour modèle, base et provider, format écrit exact" {
     let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
     provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
-        assert a1code.config_file.save(a1code.config_file.FileConfig { model: "qwen3:8b", api_base: "http://localhost:11434/v1" })
+        assert a1code.config_file.save(a1code.config_file.FileConfig { model: "qwen3:8b", api_base: "http://localhost:11434/v1", provider: "opencode" })
         let raw = std.sys.Fs.read_text("/cfg/a1code/config.toml")?
-        assert raw == "# a1code — configuration persistante (la clé API reste dans A1CODE_API_KEY)\nmodel = \"qwen3:8b\"\napi_base = \"http://localhost:11434/v1\"\n"
+        assert raw == "# a1code — configuration persistante (la clé API reste dans auth.toml / A1CODE_API_KEY)\nmodel = \"qwen3:8b\"\napi_base = \"http://localhost:11434/v1\"\nprovider = \"opencode\"\n"
         let fc = a1code.config_file.load()
         assert fc.model == "qwen3:8b"
         assert fc.api_base == "http://localhost:11434/v1"
+        assert fc.provider == "opencode"
     }
 }
 
@@ -226,10 +277,11 @@ test "save omet les champs vides" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
         assert a1code.config_file.save(a1code.config_file.FileConfig { model: "m1", api_base: "" })
         let raw = std.sys.Fs.read_text("/cfg/a1code/config.toml")?
-        assert raw == "# a1code — configuration persistante (la clé API reste dans A1CODE_API_KEY)\nmodel = \"m1\"\n"
+        assert raw == "# a1code — configuration persistante (la clé API reste dans auth.toml / A1CODE_API_KEY)\nmodel = \"m1\"\n"
         let fc = a1code.config_file.load()
         assert fc.model == "m1"
         assert fc.api_base == ""
+        assert fc.provider == ""
     }
 }
 
@@ -302,9 +354,68 @@ test "resolve : une clé présente dans le fichier TOML est toujours ignorée" {
     let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
     provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
         std.sys.Fs.make_dir_all("/cfg/a1code")?
-        std.sys.write_text("/cfg/a1code/config.toml", "model = \"file-model\"\napi_key = \"file-secret\"\nA1CODE_API_KEY = \"also-secret\"\nkey = \"third-secret\"\n")?
+        std.sys.write_text("/cfg/a1code/config.toml", "model = \"file-model\"\nprovider = \"opencode\"\napi_key = \"file-secret\"\nA1CODE_API_KEY = \"also-secret\"\nkey = \"third-secret\"\n")?
         let (cfg, key) = a1code.config_file.resolve()
         assert cfg.model == "file-model"
+        assert key == ""
+    }
+}
+
+test "resolve : provider opencode sans base dans le fichier donne la base Zen et la clé d'auth.toml" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        std.sys.write_text("/cfg/a1code/config.toml", "model = \"file-model\"\nprovider = \"opencode\"\napi_key = \"file-secret\"\n")?
+        std.sys.write_text("/cfg/a1code/auth.toml", "\"opencode\" = \"auth-key\"\n")?
+        let (cfg, key) = a1code.config_file.resolve()
+        assert cfg.model == "file-model"
+        assert cfg.api_base == "https://opencode.ai/inference/openai/v1"
+        assert key == "auth-key"
+    }
+}
+
+test "resolve : A1CODE_API_KEY prime sur la clé d'auth.toml" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml"), ("A1CODE_API_KEY", "env-key")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        std.sys.write_text("/cfg/a1code/config.toml", "provider = \"opencode\"\n")?
+        std.sys.write_text("/cfg/a1code/auth.toml", "\"opencode\" = \"auth-key\"\n")?
+        let (cfg, key) = a1code.config_file.resolve()
+        assert cfg.api_base == "https://opencode.ai/inference/openai/v1"
+        assert key == "env-key"
+    }
+}
+
+test "resolve : une api_base explicite dans le fichier prime sur la base du provider" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        std.sys.write_text("/cfg/a1code/config.toml", "provider = \"opencode\"\napi_base = \"http://file/v1\"\n")?
+        let (cfg, key) = a1code.config_file.resolve()
+        assert cfg.api_base == "http://file/v1"
+        assert key == ""
+    }
+}
+
+test "resolve : provider ollama sans base dans le fichier donne la base du preset local, sans clé" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        std.sys.write_text("/cfg/a1code/config.toml", "model = \"qwen2.5-coder:7b\"\nprovider = \"ollama\"\n")?
+        let (cfg, key) = a1code.config_file.resolve()
+        assert cfg.model == "qwen2.5-coder:7b"
+        assert cfg.api_base == "http://localhost:11434/v1"
+        assert key == ""
+    }
+}
+
+test "resolve : un provider inconnu sans base garde la base par défaut locale" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        std.sys.write_text("/cfg/a1code/config.toml", "provider = \"inconnu\"\n")?
+        let (cfg, key) = a1code.config_file.resolve()
+        assert cfg.api_base == a1code.config.DEFAULT_API_BASE
         assert key == ""
     }
 }

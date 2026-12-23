@@ -107,14 +107,16 @@ Variables d'environnement :
 | Variable | Défaut | Rôle |
 |---|---|---|
 | `A1CODE_MODEL` | vide (choix via `/model` dans l'interface) | modèle à utiliser ; aucun défaut lié à un fournisseur |
-| `A1CODE_API_KEY` | vide (choix via `/key` dans l'interface) | clé du fournisseur (jamais écrite sur disque ni journalisée) |
+| `A1CODE_API_KEY` | vide (choix via `/key` ou `/connect` dans l'interface) | clé du fournisseur (jamais journalisée) |
 | `A1CODE_API_BASE` | `http://localhost:11434/v1` | base de l'API (serveur local par défaut) |
 
 Le modèle et la base peuvent aussi être persistés dans un fichier TOML
 (`$A1CODE_CONFIG`, sinon `$XDG_CONFIG_HOME/a1code/config.toml`, sinon
 `~/.config/a1code/config.toml`) : les commandes `/model` et `/base` y écrivent,
-les variables d'environnement restent prioritaires, et la clé API n'y est
-jamais stockée (environnement ou `/key` en session uniquement).
+les variables d'environnement restent prioritaires. La clé API, elle, ne va
+dans `config.toml` que via `/connect` : elle est alors stockée dans un fichier
+**séparé** `auth.toml` (même dossier, en clair — protégez-le), effaçable par
+`/disconnect`. Le mode one-shot `chat` ne persiste rien.
 
 Le client HTTP est configuré pour servir d'abord les endpoints locaux de développement :
 les garde-fous « HTTP clair » et « adresses privées » sont relâchés pour la session.
@@ -169,7 +171,7 @@ src/
 ## Développement
 
 ```sh
-blood test                 # 218 tests, aucun réseau requis (services doublés)
+blood test                 # 291 tests, aucun réseau requis (services doublés)
 blood check                # types, ownership, effets
 blood lint                 # gate bloquant (warnings) ; les advice restent affichés
 blood build a1code.main -o a1code
@@ -187,7 +189,8 @@ réécriture complète initiale. En REPL réelle, la latence reste dominée par 
 
 **Fait** : boucle agent streaming, 6 outils sous permissions, journal persistant avec
 reprise, compaction par résumé modèle, mémoire inter-tours complète (outils inclus),
-REPL + TUI avec parité des commandes de session, configuration persistante, CI verte
+REPL + TUI avec parité des commandes de session, configuration persistante,
+`/connect` et `/models` (fournisseurs OpenCode Zen et Ollama local), CI verte
 et release binaire à chaque tag `v*`.
 
 **Limites assumées** :

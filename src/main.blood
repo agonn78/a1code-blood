@@ -1,6 +1,6 @@
 namespace a1code
 
-pub const VERSION: str = "0.0.5"
+pub const VERSION: str = "0.0.6"
 
 pub const USAGE: str = """
 usage: a1code <commande> [arguments]
@@ -16,6 +16,8 @@ commandes:
 commandes de session (REPL) :
   /new             archive la session courante puis démarre une session vierge
   /model <nom>     change le modèle courant pour la suite de la session
+  /connect [id]    connecte un fournisseur du catalogue (liste si sans argument)
+  /models          liste les modèles du fournisseur courant et en choisit un
   /key <valeur>    met à jour la clé API courante (jamais réaffichée)
   /rewind <seq>    revient à l'événement <seq> (tronque le journal après <seq>)
   /usage           affiche tours, compactages, historique et transcript
@@ -316,6 +318,103 @@ priv fn model_error_detail(move err: a1code.model.ModelError) -> str {
     }
 }
 
+/// Ligne de la liste `/connect` (pur, partagée REPL/TUI) : `idx` est
+/// l'indice 0-based dans le catalogue, affiché en numéro 1-based.
+pub fn format_connect_line(info: a1code.auth.ProviderInfo, configured: bool, idx: u64) -> str {
+    let statut: str = if configured { "connecté" } else { "non configuré" }
+    "${idx + 1u64}. ${info.name} (${info.api_base}) — ${statut}"
+}
+
+/// Vrai si `api_base` désigne un endpoint local en clair (`http://localhost`
+/// ou `http://127.0.0.1` suivi d'une fin de chaîne, d'un `/` ou d'un `:`) :
+/// même règle que `a1code.auth.is_configured` pour les presets locaux.
+/// Pur ; `pub` pour la TUI (`a1code.is_local_base`).
+pub fn is_local_base(api_base: str) -> bool {
+    for prefix in ["http://localhost", "http://127.0.0.1"] {
+        if api_base.starts_with(prefix) {
+            if api_base.len() == prefix.len() {
+                return true
+            }
+            let c: u8 = api_base.byte(prefix.len())
+            if c == ':' || c == '/' {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Un modèle est utilisable par l'adaptateur actuel si son `api_kind`
+/// (catalogue distant) est vide ou `chat-completions`. Pur ; `pub` pour la TUI.
+pub fn model_supported(info: a1code.model_http.ModelInfo) -> bool {
+    info.api_kind.is_empty() || info.api_kind == "chat-completions"
+}
+
+/// Ligne de la liste `/models` (pur, partagée REPL/TUI) : `idx` 0-based
+/// affiché en numéro 1-based, badges d'api et d'outils selon le catalogue.
+pub fn format_model_line(info: a1code.model_http.ModelInfo, idx: u64) -> str {
+    let head: str = "${idx + 1u64}. ${info.id} — ${info.name}"
+    if model_supported(info) {
+        let outils: str = if info.tools_supported { " · outils" } else { " · sans outils" }
+        "${head} [chat-completions]${outils}"
+    } else {
+        "${head} [${info.api_kind} : non supporté par l'adaptateur actuel]"
+    }
+}
+
+/// Parse un choix utilisateur (`parse_choice`) : `line` trimée doit être un
+/// numéro décimal 1-based dans `1..=count` ; rend ce numéro (1-based), sinon
+/// `None`. Pur.
+pub fn parse_choice(line: str, count: u64) -> Option<u64> {
+    let trimmed = line.trim()
+    let .Some(n) = parse_seq_arg(trimmed) else { return .None }
+    if n >= 1u64 && n <= count {
+        .Some(n)
+    } else {
+        .None
+    }
+}
+
+/// Fournisseur du catalogue désigné par `arg` : numéro 1-based
+/// ([[parse_choice]]) ou `id` exact ; `None` si inconnu. Pur.
+pub fn provider_by_choice(arg: str, providers_list: Vec<a1code.auth.ProviderInfo>) -> Option<a1code.auth.ProviderInfo> {
+    match parse_choice(arg, providers_list.len()) {
+        .Some(n) => return .Some(providers_list[n - 1u64].clone()),
+        .None => {}
+    }
+    let wanted = arg.trim()
+    for i in 0..providers_list.len() {
+        let info = providers_list[i].clone()
+        if info.id == wanted {
+            return .Some(info)
+        }
+    }
+    .None
+}
+
+/// Modèle désigné par `arg` dans `items` : numéro 1-based, sinon `id`
+/// exact, sinon `name` exact ; `None` si inconnu. Pur.
+pub fn model_by_choice(arg: str, items: Vec<a1code.model_http.ModelInfo>) -> Option<a1code.model_http.ModelInfo> {
+    match parse_choice(arg, items.len()) {
+        .Some(n) => return .Some(items[n - 1u64].clone()),
+        .None => {}
+    }
+    let wanted = arg.trim()
+    for i in 0..items.len() {
+        let info = items[i].clone()
+        if info.id == wanted {
+            return .Some(info)
+        }
+    }
+    for i in 0..items.len() {
+        let info = items[i].clone()
+        if info.name == wanted {
+            return .Some(info)
+        }
+    }
+    .None
+}
+
 /// Boucle REPL : prompt, lecture d'une ligne, tour de modèle, affichage des
 /// nouvelles lignes de transcript. Les slash-commands de session (`/new`,
 /// `/model`, `/rewind`, `/usage`, `/tools`, `/help`) sont traitées localement,
@@ -332,10 +431,12 @@ priv fn model_error_detail(move err: a1code.model.ModelError) -> str {
 /// choisi, un prompt libre rappelle `/model` sur stderr sans appel réseau ;
 /// un échec `ModelError` d'un tour est rattrapé par tour (état restauré depuis
 /// le clone fait avant l'appel, détail sur stderr) et la boucle continue.
-priv fn repl_loop(model: str, api_key: str, api_base: str) -> u8 needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+priv fn repl_loop(model: str, api_key: str, api_base: str, provider: str) -> u8 needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     std.sys.Fs.make_dir_all(".a1code")?
     let current_model: str = model.clone()
     let current_key: str = api_key.clone()
+    let current_base: str = api_base.clone()
+    let current_provider: str = provider.clone()
     let (state, loaded_count) = load_or_start(current_model)?
     if loaded_count > 0 {
         std.sys.Stdio.write_out("session reprise : ${SESSION_PATH} (${loaded_count} événements)\n")?
@@ -370,6 +471,17 @@ priv fn repl_loop(model: str, api_key: str, api_base: str) -> u8 needs { http.Cl
                 }
                 continue
             }
+            if cmd == "/disconnect" {
+                if current_provider.is_empty() {
+                    std.sys.Stdio.eprintln("aucun fournisseur actif à déconnecter")
+                } else if a1code.auth.clear_key(current_provider.clone()) {
+                    current_key = ""
+                    std.sys.Stdio.write_out("déconnecté de ${current_provider} (clé stockée effacée)\n")?
+                } else {
+                    std.sys.Stdio.eprintln("attention : clé non effacée")
+                }
+                continue
+            }
             if cmd == "/model" {
                 match slash_arg(trimmed, "/model") {
                     .Some(name) => {
@@ -378,13 +490,154 @@ priv fn repl_loop(model: str, api_key: str, api_base: str) -> u8 needs { http.Cl
                         let rec = a1code.store.append(SESSION_PATH, .SessionStarted { id: sid, model: name.clone(), workspace: "." })?
                         state = a1code.events.apply(move state, rec)
                         std.sys.Stdio.write_out("modèle : ${name}\n")?
-                        let saved: bool = a1code.config_file.save(a1code.config_file.FileConfig { model: name.clone(), api_base: api_base.clone() })
+                        let saved: bool = a1code.config_file.save(a1code.config_file.FileConfig { model: name.clone(), api_base: current_base.clone(), provider: current_provider.clone() })
                         if !saved {
                             std.sys.Stdio.eprintln("attention : configuration non enregistrée")
                         }
                     }
                     .None => {
                         std.sys.Stdio.eprintln("usage : /model <nom>")
+                    }
+                }
+                continue
+            }
+            if cmd == "/connect" {
+                let providers = a1code.auth.providers()
+                let chosen: Option<a1code.auth.ProviderInfo> = .None
+                let cancelled: bool = false
+                match slash_arg(trimmed, "/connect") {
+                    .Some(arg) => {
+                        match provider_by_choice(arg, providers.clone()) {
+                            .Some(info) => {
+                                chosen = .Some(info)
+                            }
+                            .None => {
+                                std.sys.Stdio.eprintln("fournisseur inconnu : ${arg}")
+                                cancelled = true
+                            }
+                        }
+                    }
+                    .None => {
+                        for i in 0..providers.len() {
+                            let info_i = providers[i].clone()
+                            let line_out: str = format_connect_line(info_i, a1code.auth.is_configured(providers[i].id.clone()), i)
+                            std.sys.Stdio.write_out("${line_out}\n")?
+                        }
+                        std.sys.Stdio.write_out("choisir (numéro, id ou Entrée pour annuler) : ")?
+                        let pick: Option<str> = read_line()?
+                        match pick {
+                            .Some(raw) => {
+                                let sel = raw.trim()
+                                if sel.is_empty() {
+                                    cancelled = true
+                                } else {
+                                    match provider_by_choice(sel, providers.clone()) {
+                                        .Some(info_sel) => {
+                                            chosen = .Some(info_sel)
+                                        }
+                                        .None => {
+                                            std.sys.Stdio.eprintln("fournisseur inconnu : ${sel}")
+                                            cancelled = true
+                                        }
+                                    }
+                                }
+                            }
+                            .None => {
+                                cancelled = true
+                            }
+                        }
+                    }
+                }
+                if cancelled {
+                    continue
+                }
+                let .Some(info_c) = chosen else {
+                    continue
+                }
+                let local_c: bool = is_local_base(info_c.api_base.clone())
+                let final_key: str = ""
+                if local_c {
+                    final_key = a1code.auth.load_key(info_c.id.clone()) ?? ""
+                } else {
+                    std.sys.Stdio.write_out("clé API pour ${info_c.name} (Entrée = inchangée) : ")?
+                    let entered: str = match read_line()? {
+                        .Some(value_e) => value_e,
+                        .None => "",
+                    }
+                    if entered.is_empty() {
+                        final_key = match a1code.auth.load_key(info_c.id.clone()) {
+                            .Some(k) => k,
+                            .None => if current_provider == info_c.id { current_key.clone() } else { "" },
+                        }
+                    } else {
+                        if !a1code.auth.save_key(info_c.id.clone(), entered.clone()) {
+                            std.sys.Stdio.eprintln("attention : clé non enregistrée")
+                        }
+                        final_key = entered.clone()
+                    }
+                }
+                if !local_c && final_key.is_empty() {
+                    std.sys.Stdio.eprintln("connexion annulée : clé API requise")
+                    continue
+                }
+                current_base = info_c.api_base.clone()
+                current_key = final_key
+                current_provider = info_c.id.clone()
+                let sid_c: str = if state.session_id.is_empty() { "local" } else { state.session_id.clone() }
+                let rec_c = a1code.store.append(SESSION_PATH, .SessionStarted { id: sid_c, model: current_model.clone(), workspace: "." })?
+                state = a1code.events.apply(move state, rec_c)
+                let saved_c: bool = a1code.config_file.save(a1code.config_file.FileConfig { model: current_model.clone(), api_base: current_base.clone(), provider: current_provider.clone() })
+                if !saved_c {
+                    std.sys.Stdio.eprintln("attention : configuration non enregistrée")
+                }
+                std.sys.Stdio.write_out("connecté à ${info_c.name} (${info_c.api_base})\n")?
+                continue
+            }
+            if cmd == "/models" {
+                let cfg_m = a1code.config.Config { model: current_model.clone(), api_base: current_base.clone() }
+                let outcome_m: Result<Vec<a1code.model_http.ModelInfo>, a1code.model.ModelError> = try { Result<Vec<a1code.model_http.ModelInfo>, a1code.model.ModelError>.Ok(a1code.model_http.list_models(cfg_m, current_key.clone())?) } catch { e => Result<Vec<a1code.model_http.ModelInfo>, a1code.model.ModelError>.Err(e) }
+                match move outcome_m {
+                    .Err(err_m) => {
+                        std.sys.Stdio.eprintln("erreur modèle : ${model_error_detail(move err_m)}")
+                    }
+                    .Ok(items_m) => {
+                        if items_m.is_empty() {
+                            std.sys.Stdio.write_out("aucun modèle retourné\n")?
+                        } else {
+                            for i in 0..items_m.len() {
+                                let info_m = items_m[i].clone()
+                                std.sys.Stdio.write_out("${format_model_line(info_m, i)}\n")?
+                            }
+                            std.sys.Stdio.write_out("choisir (numéro, nom exact ou Entrée) : ")?
+                            let answer_m: Option<str> = read_line()?
+                            let choice_m: str = match answer_m {
+                                .Some(value_m) => value_m.trim().clone(),
+                                .None => "",
+                            }
+                            if choice_m.is_empty() {
+                            } else {
+                                match model_by_choice(choice_m, items_m) {
+                                    .Some(info_m) => {
+                                        if !model_supported(info_m) {
+                                            std.sys.Stdio.eprintln("modèle non supporté par l'adaptateur actuel : ${info_m.id} (api : ${info_m.api_kind})")
+                                        } else {
+                                            current_model = info_m.id.clone()
+                                            let sid_m: str = if state.session_id.is_empty() { "local" } else { state.session_id.clone() }
+                                            let rec_m = a1code.store.append(SESSION_PATH, .SessionStarted { id: sid_m, model: info_m.id.clone(), workspace: "." })?
+                                            state = a1code.events.apply(move state, rec_m)
+                                            std.sys.Stdio.write_out("modèle : ${info_m.id}\n")?
+                                            let saved_m: bool = a1code.config_file.save(a1code.config_file.FileConfig { model: info_m.id.clone(), api_base: current_base.clone(), provider: current_provider.clone() })
+                                            if !saved_m {
+                                                std.sys.Stdio.eprintln("attention : configuration non enregistrée")
+                                            }
+                                        }
+                                    }
+                                    .None => {
+                                        std.sys.Stdio.eprintln("modèle inconnu : ${choice_m}")
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 continue
@@ -435,7 +688,7 @@ priv fn repl_loop(model: str, api_key: str, api_base: str) -> u8 needs { http.Cl
         }
         let before = state.transcript.len()
         let backup = state.clone()
-        let cfg = a1code.config.Config { model: current_model.clone(), api_base: api_base.clone() }
+        let cfg = a1code.config.Config { model: current_model.clone(), api_base: current_base.clone() }
         let outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = try {
             Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(provide { a1code.model_http.HttpModel(move cfg, current_key), ConsoleApprovals, ConsoleDeltaSink } {
                 a1code.agent.run_turn(move state, line, a1code.agent.default_limits())?
@@ -478,7 +731,8 @@ fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, http.Client, std.
         // en pipe, USAGE sur stdout et sortie 0 (aucun échappement émis).
         if std.sys.Stdio.is_tty(0i32) && std.sys.Stdio.is_tty(1i32) {
             let (cfg, api_key) = a1code.config_file.resolve()
-            return a1code.tui.run_loop(move cfg, move api_key)?
+            let provider_start = a1code.config_file.load().provider
+            return a1code.tui.run_loop(move cfg, move api_key, provider_start)?
         }
         std.sys.Stdio.write_out(USAGE)?
         return 0
@@ -535,7 +789,8 @@ fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, http.Client, std.
         let (cfg, api_key) = a1code.config_file.resolve()
         let model = cfg.model.clone()
         let api_base = cfg.api_base.clone()
-        return repl_loop(model, api_key, api_base)?
+        let provider_start = a1code.config_file.load().provider
+        return repl_loop(model, api_key, api_base, provider_start)?
     }
     if cmd == "tui" {
         // Même configuration paresseuse que le lancement nu ; le gate tty-est-2
@@ -545,7 +800,8 @@ fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, http.Client, std.
             std.sys.Stdio.eprintln("erreur : la commande tui exige un terminal interactif (stdin/stdout non-tty détecté, aucun échappement émis)")
             return 2
         }
-        return a1code.tui.run_loop(move cfg, move api_key)?
+        let provider_start = a1code.config_file.load().provider
+        return a1code.tui.run_loop(move cfg, move api_key, provider_start)?
     }
     std.sys.Stdio.eprintln("commande inconnue : ${cmd}\n\n${USAGE}")
     2
@@ -795,4 +1051,63 @@ test "approbations console : le diff s'affiche sur stderr avant la question y/N"
         let idx_question = err.find("approuver ?")?
         assert idx_diff < idx_question
     }
+}
+
+test "format_connect_line : numéro 1-based, statut connecté ou non configuré" {
+    let zen = a1code.auth.ProviderInfo { id: "opencode", name: "OpenCode", api_base: "https://opencode.ai/inference/openai/v1" }
+    let oll = a1code.auth.ProviderInfo { id: "ollama", name: "Ollama (local)", api_base: "http://localhost:11434/v1" }
+    assert format_connect_line(zen.clone(), true, 0u64) == "1. OpenCode (https://opencode.ai/inference/openai/v1) — connecté"
+    assert format_connect_line(zen, false, 0u64) == "1. OpenCode (https://opencode.ai/inference/openai/v1) — non configuré"
+    assert format_connect_line(oll, true, 1u64) == "2. Ollama (local) (http://localhost:11434/v1) — connecté"
+}
+
+test "format_model_line : badges chat-completions/outils et kind non supporté" {
+    let a = a1code.model_http.ModelInfo { id: "glm-5", name: "GLM 5", api_kind: "chat-completions", tools_supported: true }
+    assert format_model_line(a.clone(), 0u64) == "1. glm-5 — GLM 5 [chat-completions] · outils"
+    let b = a1code.model_http.ModelInfo { id: "qwen3:8b", name: "qwen3:8b", api_kind: "", tools_supported: false }
+    assert format_model_line(b.clone(), 1u64) == "2. qwen3:8b — qwen3:8b [chat-completions] · sans outils"
+    let c = a1code.model_http.ModelInfo { id: "img-1", name: "Image One", api_kind: "images", tools_supported: false }
+    assert format_model_line(c.clone(), 2u64) == "3. img-1 — Image One [images : non supporté par l'adaptateur actuel]"
+    assert model_supported(a)
+    assert model_supported(b)
+    assert !model_supported(c)
+}
+
+test "parse_choice : numéro 1-based borné, trim, refus du reste" {
+    assert parse_choice("1", 3u64) == .Some(1u64)
+    assert parse_choice(" 3 ", 3u64) == .Some(3u64)
+    assert parse_choice("0", 3u64) == .None
+    assert parse_choice("4", 3u64) == .None
+    assert parse_choice("", 3u64) == .None
+    assert parse_choice("abc", 3u64) == .None
+    assert parse_choice("12a", 30u64) == .None
+    assert parse_choice("-1", 3u64) == .None
+    assert parse_choice("1", 0u64) == .None
+}
+
+test "provider_by_choice et model_by_choice : numéro, id exact (et nom pour les modèles)" {
+    let provs = a1code.auth.providers()
+    let p2 = provider_by_choice("2", provs.clone())
+    let p2_id: str = match p2 { .Some(info) => info.id, .None => "aucun" }
+    assert p2_id == "ollama"
+    let p_id = provider_by_choice("opencode", provs.clone())
+    let p_id_id: str = match p_id { .Some(info) => info.id, .None => "aucun" }
+    assert p_id_id == "opencode"
+    assert provider_by_choice("inconnu", provs) is .None
+    let items: Vec<a1code.model_http.ModelInfo> = [
+        a1code.model_http.ModelInfo { id: "m1", name: "Modele Un", api_kind: "", tools_supported: true },
+        a1code.model_http.ModelInfo { id: "m2", name: "Modele Deux", api_kind: "images", tools_supported: false },
+    ]
+    let m_num: str = match model_by_choice("2", items.clone()) { .Some(i) => i.id, .None => "aucun" }
+    assert m_num == "m2"
+    let m_id: str = match model_by_choice("m1", items.clone()) { .Some(i) => i.id, .None => "aucun" }
+    assert m_id == "m1"
+    let m_name: str = match model_by_choice("Modele Deux", items) { .Some(i) => i.id, .None => "aucun" }
+    assert m_name == "m2"
+    assert is_local_base("http://localhost:11434/v1")
+    assert is_local_base("http://127.0.0.1:11434/v1")
+    assert !is_local_base("https://opencode.ai/inference/openai/v1")
+    assert !is_local_base("http://localhost.evil.example/v1")
+    assert USAGE.contains("/connect")
+    assert USAGE.contains("/models")
 }

@@ -1,0 +1,431 @@
+namespace a1code.auth
+
+/// Fichier d'authentification d'A1code (`auth.toml`, frère de `config.toml`
+/// dans le dossier résolu par [[a1code.config_file.config_dir]]) : une ligne
+/// TOML par fournisseur, `"<id>" = "<clé>"`. Ce module est le seul à lire et
+/// écrire les clés API persistées ; [[a1code.config_file.resolve]] les
+/// consomme via [[load_key]] (la clé reste prioritaire dans l'environnement,
+/// `A1CODE_API_KEY`). Aucune clé n'est jamais journalisée ni incluse dans un
+/// message d'erreur : les fonctions de lecture sont infaillibles « au mieux »
+/// (absent/illisible/invalide => `None`), celles d'écriture rendent un `bool`.
+/// Fournisseur connu du catalogue [[providers]].
+@derive(Eq, Show)
+pub struct ProviderInfo {
+    id: str
+    name: str
+    api_base: str
+}
+
+/// Identifiant du fournisseur OpenCode (Zen).
+pub const OPENCODE_ID: str = "opencode"
+/// Identifiant du fournisseur Ollama local (endpoint OpenAI-compatible).
+pub const OLLAMA_ID: str = "ollama"
+
+/// Catalogue des fournisseurs connus, dans l'ordre d'affichage de l'UI :
+/// OpenCode d'abord (fournisseur distant principal, base Chat Completions
+/// Zen `POST /inference/openai/v1/chat/completions`), puis Ollama en local
+/// (`http://localhost:11434/v1`, même forme OpenAI-compatible, sans clé requise).
+pub fn providers() -> Vec<ProviderInfo> {
+    [
+        ProviderInfo { id: OPENCODE_ID, name: "OpenCode", api_base: "https://opencode.ai/inference/openai/v1" },
+        ProviderInfo { id: OLLAMA_ID, name: "Ollama (local)", api_base: "http://localhost:11434/v1" },
+    ]
+}
+
+/// Chemin complet du fichier d'auth : `auth.toml` dans le même dossier que
+/// `config.toml` ([[a1code.config_file.config_dir]]) — frère nommé
+/// `auth.toml` si `A1CODE_CONFIG` est défini, sinon
+/// `$XDG_CONFIG_HOME/a1code/auth.toml`, sinon `~/.config/a1code/auth.toml`,
+/// sinon le relatif `.a1code/auth.toml`.
+pub fn auth_path() -> str needs { std.sys.Env } {
+    let dir: str = a1code.config_file.config_dir()
+    if dir == "." { "auth.toml" } else { std.path.join(dir, "auth.toml") }
+}
+
+/// Document TOML du fichier d'auth déjà parsé : `None` si le fichier est
+/// absent, illisible, non UTF-8 ou TOML invalide.
+priv fn read_doc() -> Option<toml.Value> needs { std.sys.Env, std.sys.Fs } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(auth_path())?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text else { return .None }
+    try { .Some(toml.parse(text)?) } catch {
+        toml.Error { .. } => .None,
+    }
+}
+
+/// Clé non vide de `provider` dans un document déjà parsé : `None` si la
+/// clé est absente, non textuelle ou vide.
+priv fn entry_key(doc: toml.Value, provider: str) -> Option<str> {
+    match doc.get_str(provider) {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+        .None => .None,
+    }
+}
+
+/// La clé API persistée de `provider` dans `auth.toml` (voir [[auth_path]]) :
+/// `None` si le fournisseur est vide, le fichier absent/illisible/invalide,
+/// ou l'entrée absente, non textuelle ou vide. Ne lève jamais.
+pub fn load_key(provider: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if provider.is_empty() { return .None }
+    let .Some(doc) = read_doc() else { return .None }
+    entry_key(doc, provider)
+}
+
+/// Échappe `value` pour une chaîne TOML basic : copie de l'échappement de
+/// `a1code.config_file.escape_into` (a1code.auth ne dépend de config_file
+/// que pour le chemin du dossier).
+priv fn escape_into(mut out: str, value: str) {
+    for c in value.chars() {
+        if c == 34u32 { out.push("\\\"") } else if c == 92u32 { out.push("\\\\") } else if c == 10u32 { out.push("\\n") } else if c == 13u32 { out.push("\\r") } else if c == 9u32 { out.push("\\t") } else if c < 32u32 || c == 127u32 {
+            out.push("\\u00")
+            out.push(hex_digit(c.to_u64() / 16u64))
+            out.push(hex_digit(c.to_u64() % 16u64))
+        } else { out.push(std.text.from_scalar(c)) }
+    }
+}
+
+priv fn hex_digit(n: u64) -> str {
+    match n {
+        0u64 => "0",
+        1u64 => "1",
+        2u64 => "2",
+        3u64 => "3",
+        4u64 => "4",
+        5u64 => "5",
+        6u64 => "6",
+        7u64 => "7",
+        8u64 => "8",
+        9u64 => "9",
+        10u64 => "a",
+        11u64 => "b",
+        12u64 => "c",
+        13u64 => "d",
+        14u64 => "e",
+        15u64 => "f",
+        _ => "0",
+    }
+}
+
+/// Sérialise les entrées `(id, clé)` au format TOML minimal stable : une
+/// ligne `"<id>" = "<clé>"` par entrée, franchissement basic pour l'id
+/// comme pour la clé.
+priv fn serialize_entries(entries: Vec<(str, str)>) -> str {
+    let out: str = ""
+    for entry in entries {
+        out.push("\"")
+        escape_into(mut out, entry.0)
+        out.push("\" = \"")
+        escape_into(mut out, entry.1)
+        out.push("\"\n")
+    }
+    out
+}
+
+/// Les entrées textuelles non vides d'un document déjà parsé, dans l'ordre
+/// du fichier (les entrées non textuelles ou vides sont écartées).
+priv fn doc_entries(doc: toml.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match doc {
+        .Table { entries } => {
+            for e in entries {
+                match e.value {
+                    .Str { v } => {
+                        if !v.is_empty() {
+                            out.push((e.key.clone(), v.clone()))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// La première valeur de `id` dans des entrées déjà extraites, si elle existe.
+priv fn find_entry(entries: Vec<(str, str)>, id: str) -> Option<str> {
+    for e in entries {
+        if e.0 == id {
+            return .Some(e.1.clone())
+        }
+    }
+    .None
+}
+
+/// Vrai si `id` figure dans le catalogue [[providers]].
+priv fn is_known(id: str) -> bool {
+    for info in providers() {
+        if info.id == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Persiste `key` pour `provider` dans `auth.toml` : relit l'existant
+/// (absent/illisible/invalide => repart de zéro), remplace ou ajoute
+/// l'entrée du fournisseur, préserve les entrées des autres fournisseurs —
+/// ceux du catalogue ([[providers]]) d'abord, dans l'ordre du catalogue,
+/// puis les entrées hors catalogue déjà présentes, dans l'ordre du fichier —
+/// ajoute en fin de fichier un fournisseur hors catalogue absent de
+/// l'existant, crée le dossier parent si besoin et réécrit le fichier.
+/// Une clé vide supprime l'entrée ([[clear_key]]) ; un fournisseur vide est
+/// refusé (`false`). Retourne le succès ; ne lève jamais (échec d'E/S =>
+/// `false`, l'appelant décide de l'affichage).
+pub fn save_key(provider: str, key: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if provider.is_empty() { return false }
+    let existing_entries: Vec<(str, str)> = match read_doc() {
+        .Some(doc) => doc_entries(doc),
+        .None => [],
+    }
+    let entries: Vec<(str, str)> = []
+    let rewritten: bool = false
+    for info in providers() {
+        if info.id == provider {
+            rewritten = true
+            if !key.is_empty() {
+                entries.push((info.id.clone(), key.clone()))
+            }
+        } else {
+            match find_entry(existing_entries, info.id) {
+                .Some(other) => entries.push((info.id.clone(), other)),
+                .None => {}
+            }
+        }
+    }
+    for e in existing_entries {
+        if e.0 != provider && !is_known(e.0) {
+            entries.push((e.0.clone(), e.1.clone()))
+        }
+    }
+    if !rewritten && !key.is_empty() {
+        entries.push((provider.clone(), key.clone()))
+    }
+    let path: str = auth_path()
+    let parent: Option<str> = try { .Some(std.path.parent(path)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    let ok: bool = try {
+        match parent {
+            .Some(p) => if !p.is_empty() { std.sys.Fs.make_dir_all(p)? },
+            .None => {},
+        }
+        std.sys.write_text(path, serialize_entries(entries))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+/// Efface la clé persistée de `provider` (`save_key(provider, "")`).
+pub fn clear_key(provider: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    save_key(provider, "")
+}
+
+/// Vrai si `api_base` désigne un endpoint local en clair : préfixe
+/// `http://localhost` ou `http://127.0.0.1` suivi d'une fin de chaîne,
+/// d'un `/` ou d'un `:` (port) — `http://localhost.evil.example` et les
+/// bases `https://…` ne sont pas locales au sens de [[is_configured]].
+priv fn is_local_base(api_base: str) -> bool {
+    for prefix in ["http://localhost", "http://127.0.0.1"] {
+        if api_base.starts_with(prefix) {
+            if api_base.len() == prefix.len() {
+                return true
+            }
+            let c: u8 = api_base.byte(prefix.len())
+            if c == ':' || c == '/' {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Vrai si `provider` est « connecté » : entrée non vide dans `auth.toml`
+/// ([[load_key]]), ou variable `A1CODE_API_KEY` non vide (clé générique
+/// d'environnement, valable quel que soit le fournisseur), ou fournisseur
+/// du catalogue dont la base est un endpoint local en clair
+/// ([[is_local_base]], ex. Ollama sur `http://localhost:11434/v1`) : un
+/// preset local par défaut n'exige pas de clé — le serveur tourne sur la
+/// machine de l'utilisateur. Un fournisseur distant (ou hors catalogue,
+/// sans base connue) reste donc soumis à la clé.
+pub fn is_configured(provider: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if load_key(provider).is_some() {
+        return true
+    }
+    match std.sys.Env.var(a1code.config.API_KEY_ENV) {
+        .Some(v) => {
+            if !v.is_empty() {
+                return true
+            }
+        }
+        .None => {}
+    }
+    for info in providers() {
+        if info.id == provider && is_local_base(info.api_base) {
+            return true
+        }
+    }
+    false
+}
+
+test "providers : le catalogue contient OpenCode Zen puis Ollama local, dans cet ordre" {
+    assert a1code.auth.OPENCODE_ID == "opencode"
+    assert a1code.auth.OLLAMA_ID == "ollama"
+    assert a1code.auth.providers() == [
+        a1code.auth.ProviderInfo { id: "opencode", name: "OpenCode", api_base: "https://opencode.ai/inference/openai/v1" },
+        a1code.auth.ProviderInfo { id: "ollama", name: "Ollama (local)", api_base: "http://localhost:11434/v1" },
+    ]
+}
+
+test "is_local_base : localhost et 127.0.0.1 en http sont locaux, les imitations ne le sont pas" {
+    assert is_local_base("http://localhost:11434/v1")
+    assert is_local_base("http://localhost")
+    assert is_local_base("http://127.0.0.1:11434/v1")
+    assert is_local_base("http://127.0.0.1/v1")
+    assert !is_local_base("http://localhost.evil.example/v1")
+    assert !is_local_base("http://127.0.0.1.evil.example/v1")
+    assert !is_local_base("https://localhost:11434/v1")
+    assert !is_local_base("https://opencode.ai/inference/openai/v1")
+    assert !is_local_base("http://192.168.1.20:11434/v1")
+}
+
+test "auth_path : A1CODE_CONFIG donne un frère auth.toml dans le même dossier" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/tmp/x/custom.toml"), ("XDG_CONFIG_HOME", "/xdg"), ("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(env_map) } {
+        assert a1code.auth.auth_path() == "/tmp/x/auth.toml"
+    }
+}
+
+test "auth_path : XDG_CONFIG_HOME devant HOME" {
+    let env_map = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/xdg"), ("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(env_map) } {
+        assert a1code.auth.auth_path() == "/xdg/a1code/auth.toml"
+    }
+}
+
+test "auth_path : HOME seul donne ~/.config/a1code/auth.toml" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(env_map) } {
+        assert a1code.auth.auth_path() == "/home/u/.config/a1code/auth.toml"
+    }
+}
+
+test "auth_path : sans aucune variable, repli relatif .a1code/auth.toml" {
+    provide { std.sys.Env.Empty } {
+        assert a1code.auth.auth_path() == ".a1code/auth.toml"
+    }
+}
+
+test "save puis load : aller-retour de la clé, format écrit exact et dossier créé" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        assert a1code.auth.load_key("opencode") is .None
+        assert a1code.auth.save_key("opencode", "sk-test-123")
+        let raw = std.sys.Fs.read_text("/cfg/a1code/auth.toml")?
+        assert raw == "\"opencode\" = \"sk-test-123\"\n"
+        assert a1code.auth.load_key("opencode") == .Some("sk-test-123")
+        assert a1code.auth.load_key("autre") is .None
+    }
+}
+
+test "save remplace sa propre entrée et préserve les autres fournisseurs" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        assert a1code.auth.save_key("opencode", "cle-1")
+        assert a1code.auth.save_key("futur", "cle-2")
+        assert a1code.auth.save_key("opencode", "cle-1b")
+        assert a1code.auth.load_key("opencode") == .Some("cle-1b")
+        assert a1code.auth.load_key("futur") == .Some("cle-2")
+        let raw = std.sys.Fs.read_text("/cfg/a1code/auth.toml")?
+        assert raw == "\"opencode\" = \"cle-1b\"\n\"futur\" = \"cle-2\"\n"
+    }
+}
+
+test "clear_key supprime l'entrée en préservant les autres, jusqu'au fichier vide" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        assert a1code.auth.save_key("opencode", "cle-1")
+        assert a1code.auth.save_key("futur", "cle-2")
+        assert a1code.auth.clear_key("opencode")
+        assert a1code.auth.load_key("opencode") is .None
+        assert a1code.auth.load_key("futur") == .Some("cle-2")
+        assert a1code.auth.clear_key("futur")
+        assert a1code.auth.load_key("futur") is .None
+        let raw = std.sys.Fs.read_text("/cfg/a1code/auth.toml")?
+        assert raw == ""
+    }
+}
+
+test "save_key refuse un fournisseur vide sans rien écrire" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        assert !a1code.auth.save_key("", "cle")
+        let exists_now: bool = std.sys.Fs.exists("/cfg/a1code/auth.toml")?
+        assert !exists_now
+        assert !a1code.auth.clear_key("")
+    }
+}
+
+test "load_key : fichier invalide, entrée non textuelle ou vide donnent None sans échouer" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        std.sys.write_text("/cfg/a1code/auth.toml", "\"opencode\" = \"x\"\n[section\n")?
+        assert a1code.auth.load_key("opencode") is .None
+        std.sys.write_text("/cfg/a1code/auth.toml", "\"opencode\" = 42\n")?
+        assert a1code.auth.load_key("opencode") is .None
+        std.sys.write_text("/cfg/a1code/auth.toml", "\"opencode\" = \"\"\n")?
+        assert a1code.auth.load_key("opencode") is .None
+        assert a1code.auth.load_key("") is .None
+    }
+}
+
+test "save échappe guillemets et antislashs de la clé, load les retrouve" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        assert a1code.auth.save_key("opencode", "sk\"a\\b")
+        let raw = std.sys.Fs.read_text("/cfg/a1code/auth.toml")?
+        assert raw == "\"opencode\" = \"sk\\\"a\\\\b\"\n"
+        assert a1code.auth.load_key("opencode") == .Some("sk\"a\\b")
+    }
+}
+
+test "is_configured : clé du fichier d'auth seule suffit" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        assert !a1code.auth.is_configured("opencode")
+        assert a1code.auth.save_key("opencode", "cle-1")
+        assert a1code.auth.is_configured("opencode")
+        assert !a1code.auth.is_configured("autre")
+    }
+}
+
+test "is_configured : A1CODE_API_KEY non vide suffit pour tout fournisseur" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml"), ("A1CODE_API_KEY", "env-key")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        assert a1code.auth.is_configured("opencode")
+        assert a1code.auth.is_configured("autre")
+    }
+}
+
+test "is_configured : A1CODE_API_KEY vide ne compte pas" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml"), ("A1CODE_API_KEY", "")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        assert !a1code.auth.is_configured("opencode")
+    }
+}
+
+test "is_configured : le preset local Ollama est connecté sans clé ni env, le distant ne l'est pas" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        assert a1code.auth.is_configured("ollama")
+        assert !a1code.auth.is_configured("opencode")
+        assert !a1code.auth.is_configured("inconnu")
+        assert a1code.auth.load_key("ollama") is .None
+    }
+}
