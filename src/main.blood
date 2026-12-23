@@ -16,6 +16,8 @@ commandes:
 commandes de session (REPL) :
   /new             archive la session courante puis démarre une session vierge
   /sessions [n°|nom|delete n°|nom] liste les sessions, en reprend ou en supprime une
+  /cd <dossier>    change le répertoire de travail de la session (chemins relatifs, policy, prompt)
+  /title [texte]   affiche ou définit le titre de la session (dérivé du premier prompt sinon)
   /model <nom>     change le modèle courant pour la suite de la session
   /connect [id]    connecte un fournisseur du catalogue (liste si sans argument)
   /models          liste les modèles du fournisseur courant et en choisit un
@@ -31,6 +33,7 @@ variables d'environnement :
   A1CODE_API_KEY    clé du fournisseur (obligatoire pour chat distant)
   A1CODE_MODEL      modèle à utiliser (optionnel pour run/tui : /model en session)
   A1CODE_API_BASE   base API (défaut : http://localhost:11434/v1)
+  A1CODE_API_KIND   protocole du modèle : chat-completions (défaut) ou messages (Anthropic)
 """
 
 /// Retire un '\r' final éventuel d'un tampon de ligne accumulé.
@@ -341,12 +344,20 @@ priv fn bang_args_json(argv: Vec<str>) -> str {
 /// d'exécution et exit non-zéro rendent `false` avec une ligne stderr
 /// explicite, et la boucle REPL continue.
 priv fn run_bang_command(body: str) -> bool needs { a1code.agent.Approvals, std.sys.Stdio, std.sys.Process, std.sys.Env } {
+    run_bang_command_in(body, ".")
+}
+
+/// [[run_bang_command]] dans le répertoire de travail de la session (`/cd`) :
+/// la policy et le cwd d'exécution suivent le workspace (l'allowlist
+/// lecture-seule reste évaluée contre `"."` — plus stricte pour les argv
+/// relatifs, jamais plus permissive).
+priv fn run_bang_command_in(body: str, workspace: str) -> bool needs { a1code.agent.Approvals, std.sys.Stdio, std.sys.Process, std.sys.Env } {
     let argv = shell_split(body)
     if argv.is_empty() {
         std.sys.Stdio.eprintln("usage : !<commande> (ex. !ls -la)")
         return false
     }
-    match a1code.policy.decide_in(a1code.policy.Effect.Exec, "", ".") {
+    match a1code.policy.decide_in(a1code.policy.Effect.Exec, "", workspace) {
         .Deny { reason } => {
             std.sys.Stdio.eprintln("commande refusée par la politique : ${reason}")
             return false
@@ -363,7 +374,7 @@ priv fn run_bang_command(body: str) -> bool needs { a1code.agent.Approvals, std.
         return false
     }
     let outcome: Result<a1code.tools.BashResult, std.sys.IoError> = try {
-        Result<a1code.tools.BashResult, std.sys.IoError>.Ok(a1code.tools.bash(argv, ".", 60)?)
+        Result<a1code.tools.BashResult, std.sys.IoError>.Ok(a1code.tools.bash(argv, workspace, 60)?)
     } catch {
         e => Result<a1code.tools.BashResult, std.sys.IoError>.Err(e),
     }
@@ -554,7 +565,47 @@ pub fn usage_line(state: a1code.events.State) -> str {
     for i in 0..state.history.len() {
         chars += state.history[i].content.len()
     }
-    "tours=${state.turns} compactages=${state.compactions} historique=${state.history.len()} messages ≈${chars} caractères, transcript=${state.transcript.len()} lignes"
+    let pct: u64 = a1code.agent.context_percent(chars)
+    let line: str = "tours=${state.turns} compactages=${state.compactions} historique=${state.history.len()} messages ≈${chars} caractères (${pct}% du budget de compaction), transcript=${state.transcript.len()} lignes"
+    let line: str = if state.title.is_empty() { line } else { "${line}, titre « ${state.title} »" }
+    if state.workspace.is_empty() || state.workspace == "." {
+        line
+    } else {
+        "${line}, répertoire ${state.workspace}"
+    }
+}
+
+/// Répertoire de travail effectif d'un état projeté : `"."` (lancement)
+/// quand le champ est vide (anciens états construits à la main).
+pub fn session_workspace(state: a1code.events.State) -> str {
+    if state.workspace.is_empty() { ".".clone() } else { state.workspace.clone() }
+}
+
+/// Résout le répertoire de travail visé par `/cd <arg>` contre le répertoire
+/// courant de la session : absolu tel quel (normalisé), relatif joint au
+/// workspace courant — ou au répertoire de lancement (`PWD`) quand la
+/// session est encore sur `"."` — puis normalisé lexicalement. Pur hors
+/// lecture du répertoire de lancement ; l'existence se vérifie séparément
+/// ([[is_existing_dir]]).
+pub fn resolve_workspace(current: str, arg: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let trimmed: str = arg.trim().clone()
+    if trimmed.starts_with("/") {
+        return std.path.normalize(trimmed)
+    }
+    let base: str = if current.is_empty() || current == "." {
+        a1code.prompt.launch_dir()
+    } else {
+        current.clone()
+    }
+    std.path.normalize(std.path.join(base, trimmed))
+}
+
+/// Vrai si `path` est un dossier existant (liste réussie) — garde de `/cd`.
+pub fn is_existing_dir(path: str) -> bool needs { std.sys.Fs } {
+    let ok: bool = try { let _entries = std.sys.Fs.list(path)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
 }
 
 /// Archive le journal `path` vers `<dir>/session-<n>.jsonl` (n = nombre de
@@ -597,6 +648,9 @@ pub struct SessionInfo {
     events: u64
     model: str
     preview: str
+    /// Titre explicite (`SessionTitled`, dernier vu dans le journal) ;
+    /// vide = aucun titre explicite, l'affichage retombe sur `preview`.
+    title: str = ""
 }
 
 /// Nom de fichier (après le dernier '/') d'un chemin. Pur.
@@ -653,12 +707,13 @@ priv fn variant_field(root: std.json.Value, variant: str, field: str) -> Option<
 
 /// Scanne le texte d'un journal : `(nb de lignes non vides, dernier
 /// `SessionStarted.model` vu, premier `UserPrompt.text` tronqué à 60 points
-/// de code)`. Les lignes illisibles sont sautées pour modèle/preview mais
-/// comptent dans les événements. Pur.
-priv fn scan_session_text(text: str) -> (u64, str, str) {
+/// de code, dernier `SessionTitled.title` vu)`. Les lignes illisibles sont
+/// sautées pour modèle/preview/titre mais comptent dans les événements. Pur.
+priv fn scan_session_text(text: str) -> (u64, str, str, str) {
     let events: u64 = 0
     let model: str = ""
     let preview: str = ""
+    let title: str = ""
     let preview_found: bool = false
     for line in text.split("\n") {
         if line.trim().is_empty() {
@@ -675,6 +730,12 @@ priv fn scan_session_text(text: str) -> (u64, str, str) {
             }
             .None => {}
         }
+        match variant_field(root.clone(), "SessionTitled", "title") {
+            .Some(t) => {
+                title = t
+            }
+            .None => {}
+        }
         if !preview_found {
             match variant_field(root, "UserPrompt", "text") {
                 .Some(t) => {
@@ -685,7 +746,7 @@ priv fn scan_session_text(text: str) -> (u64, str, str) {
             }
         }
     }
-    (events, model, preview)
+    (events, model, preview, title)
 }
 
 /// Liste les sessions du dossier de [[SESSION_PATH]] (`session.jsonl` et
@@ -721,12 +782,12 @@ pub fn list_sessions() -> Vec<SessionInfo> needs { std.sys.Fs } {
             std.sys.IoError { .. } => .None,
             std.Malformed { .. } => .None,
         }
-        let (events, model, preview): (u64, str, str) = match content {
+        let (events, model, preview, title): (u64, str, str, str) = match content {
             .Some(text) => scan_session_text(text),
-            .None => (0u64, "", ""),
+            .None => (0u64, "", "", ""),
         }
         if events > 0u64 || current {
-            out.push(SessionInfo { path, current, events, model, preview })
+            out.push(SessionInfo { path, current, events, model, preview, title })
         }
     }
     out
@@ -769,13 +830,20 @@ pub fn delete_session(path: str) -> bool needs { std.sys.Fs } {
 }
 
 /// Ligne d'affichage d'une session (pur) : `idx` 0-based affiché 1-based,
-/// `●` si courante sinon `○`, modèle `?` si vide, preview « (vide) » si vide.
+/// `●` si courante sinon `○`, modèle `?` si vide, titre explicite sinon
+/// preview, « (vide) » si les deux sont vides.
 pub fn format_session_line(info: SessionInfo, idx: u64) -> str {
     let marker: str = if info.current { "●" } else { "○" }
     let base: str = session_basename(info.path.clone())
     let model: str = if info.model.is_empty() { "?" } else { info.model.clone() }
-    let preview: str = if info.preview.is_empty() { "(vide)" } else { info.preview.clone() }
-    "${idx + 1u64}. ${marker} ${base} — ${model} · ${info.events} évén. · « ${preview} »"
+    let label: str = if !info.title.is_empty() {
+        info.title.clone()
+    } else if info.preview.is_empty() {
+        "(vide)".clone()
+    } else {
+        info.preview.clone()
+    }
+    "${idx + 1u64}. ${marker} ${base} — ${model} · ${info.events} évén. · « ${label} »"
 }
 
 /// Session désignée par `arg` dans `items` : numéro 1-based
@@ -878,10 +946,16 @@ pub fn is_local_base(api_base: str) -> bool {
     false
 }
 
-/// Un modèle est utilisable par l'adaptateur actuel si son `api_kind`
-/// (catalogue distant) est vide ou `chat-completions`. Pur ; `pub` pour la TUI.
+/// Un modèle est utilisable si son `api_kind` (catalogue distant) est vide
+/// (défaut Chat Completions), `chat-completions` ou `messages` (Anthropic,
+/// [[a1code.model_http.AnthropicModel]]). Pur ; `pub` pour la TUI.
 pub fn model_supported(info: a1code.model_http.ModelInfo) -> bool {
-    info.api_kind.is_empty() || info.api_kind == "chat-completions"
+    info.api_kind.is_empty() || info.api_kind == "chat-completions" || info.api_kind == "messages"
+}
+
+/// Étiquette d'`api_kind` pour l'affichage : vide = défaut Chat Completions.
+pub fn api_kind_label(api_kind: str) -> str {
+    if api_kind.is_empty() { "chat-completions".clone() } else { api_kind.clone() }
 }
 
 /// Ligne de la liste `/models` (pur, partagée REPL/TUI) : `idx` 0-based
@@ -890,7 +964,7 @@ pub fn format_model_line(info: a1code.model_http.ModelInfo, idx: u64) -> str {
     let head: str = "${idx + 1u64}. ${info.id} — ${info.name}"
     if model_supported(info) {
         let outils: str = if info.tools_supported { " · outils" } else { " · sans outils" }
-        "${head} [chat-completions]${outils}"
+        "${head} [${api_kind_label(info.api_kind.clone())}]${outils}"
     } else {
         "${head} [${info.api_kind} : non supporté par l'adaptateur actuel]"
     }
@@ -968,11 +1042,12 @@ pub fn model_by_choice(arg: str, items: Vec<a1code.model_http.ModelInfo>) -> Opt
 /// choisi, un prompt libre rappelle `/model` sur stderr sans appel réseau ;
 /// un échec `ModelError` d'un tour est rattrapé par tour (état restauré depuis
 /// le clone fait avant l'appel, détail sur stderr) et la boucle continue.
-priv fn repl_loop(model: str, api_key: str, api_base: str, provider: str) -> u8 needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+priv fn repl_loop(model: str, api_key: str, api_base: str, api_kind: str, provider: str) -> u8 needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     std.sys.Fs.make_dir_all(".a1code")?
     let current_model: str = model.clone()
     let current_key: str = api_key.clone()
     let current_base: str = api_base.clone()
+    let current_api_kind: str = api_kind.clone()
     let current_provider: str = provider.clone()
     let (state, loaded_count) = load_or_start(current_model)?
     if loaded_count > 0 {
@@ -1104,15 +1179,55 @@ priv fn repl_loop(model: str, api_key: str, api_base: str, provider: str) -> u8 
                 }
                 continue
             }
+            if cmd == "/cd" {
+                match slash_arg(trimmed, "/cd") {
+                    .Some(dir_arg) => {
+                        let target: str = resolve_workspace(session_workspace(state), dir_arg.clone())
+                        if is_existing_dir(target.clone()) {
+                            let rec_cd = a1code.store.append(SESSION_PATH, .WorkspaceChanged { workspace: target.clone() })?
+                            state = a1code.events.apply(move state, rec_cd)
+                            std.sys.Stdio.write_out("répertoire : ${target}\n")?
+                        } else {
+                            std.sys.Stdio.eprintln("erreur : répertoire inexistant : ${dir_arg}")
+                        }
+                    }
+                    .None => {
+                        std.sys.Stdio.eprintln("usage : /cd <dossier>")
+                    }
+                }
+                continue
+            }
+            if cmd == "/title" {
+                match slash_arg(trimmed, "/title") {
+                    .Some(title_arg) => {
+                        let new_title: str = a1code.events.derive_title(title_arg.clone())
+                        if new_title.is_empty() {
+                            std.sys.Stdio.eprintln("usage : /title <texte non vide>")
+                        } else {
+                            let rec_t = a1code.store.append(SESSION_PATH, .SessionTitled { title: new_title.clone() })?
+                            state = a1code.events.apply(move state, rec_t)
+                            std.sys.Stdio.write_out("titre : ${new_title}\n")?
+                        }
+                    }
+                    .None => {
+                        if state.title.is_empty() {
+                            std.sys.Stdio.write_out("aucun titre explicite (dérivé du premier prompt à venir)\n")?
+                        } else {
+                            std.sys.Stdio.write_out("titre : ${state.title}\n")?
+                        }
+                    }
+                }
+                continue
+            }
             if cmd == "/model" {
                 match slash_arg(trimmed, "/model") {
                     .Some(name) => {
                         current_model = name.clone()
                         let sid: str = if state.session_id.is_empty() { "local" } else { state.session_id.clone() }
-                        let rec = a1code.store.append(SESSION_PATH, .SessionStarted { id: sid, model: name.clone(), workspace: "." })?
+                        let rec = a1code.store.append(SESSION_PATH, .SessionStarted { id: sid, model: name.clone(), workspace: session_workspace(state) })?
                         state = a1code.events.apply(move state, rec)
                         std.sys.Stdio.write_out("modèle : ${name}\n")?
-                        let saved: bool = a1code.config_file.save(a1code.config_file.FileConfig { model: name.clone(), api_base: current_base.clone(), provider: current_provider.clone() })
+                        let saved: bool = a1code.config_file.save(a1code.config_file.FileConfig { model: name.clone(), api_base: current_base.clone(), provider: current_provider.clone(), api_kind: current_api_kind.clone() })
                         if !saved {
                             std.sys.Stdio.eprintln("attention : configuration non enregistrée")
                         }
@@ -1206,9 +1321,9 @@ priv fn repl_loop(model: str, api_key: str, api_base: str, provider: str) -> u8 
                 current_key = final_key
                 current_provider = info_c.id.clone()
                 let sid_c: str = if state.session_id.is_empty() { "local" } else { state.session_id.clone() }
-                let rec_c = a1code.store.append(SESSION_PATH, .SessionStarted { id: sid_c, model: current_model.clone(), workspace: "." })?
+                let rec_c = a1code.store.append(SESSION_PATH, .SessionStarted { id: sid_c, model: current_model.clone(), workspace: session_workspace(state) })?
                 state = a1code.events.apply(move state, rec_c)
-                let saved_c: bool = a1code.config_file.save(a1code.config_file.FileConfig { model: current_model.clone(), api_base: current_base.clone(), provider: current_provider.clone() })
+                let saved_c: bool = a1code.config_file.save(a1code.config_file.FileConfig { model: current_model.clone(), api_base: current_base.clone(), provider: current_provider.clone(), api_kind: current_api_kind.clone() })
                 if !saved_c {
                     std.sys.Stdio.eprintln("attention : configuration non enregistrée")
                 }
@@ -1216,7 +1331,7 @@ priv fn repl_loop(model: str, api_key: str, api_base: str, provider: str) -> u8 
                 continue
             }
             if cmd == "/models" {
-                let cfg_m = a1code.config.Config { model: current_model.clone(), api_base: current_base.clone() }
+                let cfg_m = a1code.config.Config { model: current_model.clone(), api_base: current_base.clone(), api_kind: current_api_kind.clone() }
                 let outcome_m: Result<Vec<a1code.model_http.ModelInfo>, a1code.model.ModelError> = try { Result<Vec<a1code.model_http.ModelInfo>, a1code.model.ModelError>.Ok(a1code.model_http.list_models(cfg_m, current_key.clone())?) } catch { e => Result<Vec<a1code.model_http.ModelInfo>, a1code.model.ModelError>.Err(e) }
                 match move outcome_m {
                     .Err(err_m) => {
@@ -1244,11 +1359,12 @@ priv fn repl_loop(model: str, api_key: str, api_base: str, provider: str) -> u8 
                                             std.sys.Stdio.eprintln("modèle non supporté par l'adaptateur actuel : ${info_m.id} (api : ${info_m.api_kind})")
                                         } else {
                                             current_model = info_m.id.clone()
+                                            current_api_kind = api_kind_label(info_m.api_kind.clone())
                                             let sid_m: str = if state.session_id.is_empty() { "local" } else { state.session_id.clone() }
-                                            let rec_m = a1code.store.append(SESSION_PATH, .SessionStarted { id: sid_m, model: info_m.id.clone(), workspace: "." })?
+                                            let rec_m = a1code.store.append(SESSION_PATH, .SessionStarted { id: sid_m, model: info_m.id.clone(), workspace: session_workspace(state) })?
                                             state = a1code.events.apply(move state, rec_m)
                                             std.sys.Stdio.write_out("modèle : ${info_m.id}\n")?
-                                            let saved_m: bool = a1code.config_file.save(a1code.config_file.FileConfig { model: info_m.id.clone(), api_base: current_base.clone(), provider: current_provider.clone() })
+                                            let saved_m: bool = a1code.config_file.save(a1code.config_file.FileConfig { model: info_m.id.clone(), api_base: current_base.clone(), provider: current_provider.clone(), api_kind: current_api_kind.clone() })
                                             if !saved_m {
                                                 std.sys.Stdio.eprintln("attention : configuration non enregistrée")
                                             }
@@ -1309,7 +1425,7 @@ priv fn repl_loop(model: str, api_key: str, api_base: str, provider: str) -> u8 
             // (voir `run_bang_command`). Disponible même sans modèle choisi.
             let body: str = trimmed[1u64..trimmed.len()].trim().clone()
             let _bang_ok: bool = provide { ConsoleApprovals(grants) } {
-                run_bang_command(body)
+                run_bang_command_in(body, session_workspace(state))
             }
             continue
         }
@@ -1319,12 +1435,21 @@ priv fn repl_loop(model: str, api_key: str, api_base: str, provider: str) -> u8 
         }
         let before = state.transcript.len()
         let backup = state.clone()
-        let cfg = a1code.config.Config { model: current_model.clone(), api_base: current_base.clone() }
-        let outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = try {
-            Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(provide { a1code.model_http.HttpModel(move cfg, current_key), ConsoleApprovals(grants), ConsoleDeltaSink } {
-                a1code.agent.run_turn(move state, line, a1code.agent.default_limits())?
-            })
-        } catch { e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e) }
+        let outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = if current_api_kind == "messages" {
+            let cfg = a1code.config.Config { model: current_model.clone(), api_base: current_base.clone(), api_kind: current_api_kind.clone() }
+            try {
+                Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(provide { a1code.model_http.AnthropicModel(move cfg, current_key), ConsoleApprovals(grants), ConsoleDeltaSink, a1code.agent.NeverCancelled } {
+                    a1code.agent.run_turn(move state, line, a1code.agent.default_limits())?
+                })
+            } catch { e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e) }
+        } else {
+            let cfg = a1code.config.Config { model: current_model.clone(), api_base: current_base.clone(), api_kind: current_api_kind.clone() }
+            try {
+                Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(provide { a1code.model_http.HttpModel(move cfg, current_key), ConsoleApprovals(grants), ConsoleDeltaSink, a1code.agent.NeverCancelled } {
+                    a1code.agent.run_turn(move state, line, a1code.agent.default_limits())?
+                })
+            } catch { e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e) }
+        }
         match move outcome {
             .Ok(pair) => {
                 let (new_state, emitted) = pair
@@ -1392,8 +1517,14 @@ fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, http.Client, std.
             std.sys.Stdio.eprintln("erreur : ${a1code.config.API_KEY_ENV} est absente de l'environnement")
             return 2
         }
-        let (_, reply) = provide { a1code.model_http.HttpModel(move cfg, api_key) } {
-            a1code.model.StreamingModel.reply_streaming([a1code.chat.ApiMessage { role: "user", content: prompt }])?
+        let (_, reply) = if cfg.api_kind == "messages" {
+            provide { a1code.model_http.AnthropicModel(move cfg, api_key) } {
+                a1code.model.StreamingModel.reply_streaming([a1code.chat.ApiMessage { role: "user", content: prompt }])?
+            }
+        } else {
+            provide { a1code.model_http.HttpModel(move cfg, api_key) } {
+                a1code.model.StreamingModel.reply_streaming([a1code.chat.ApiMessage { role: "user", content: prompt }])?
+            }
         }
         match move reply {
             .Text { text } => {
@@ -1421,8 +1552,9 @@ fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, http.Client, std.
         let (cfg, api_key) = a1code.config_file.resolve()
         let model = cfg.model.clone()
         let api_base = cfg.api_base.clone()
+        let api_kind = cfg.api_kind.clone()
         let provider_start = a1code.config_file.load().provider
-        return repl_loop(model, api_key, api_base, provider_start)?
+        return repl_loop(model, api_key, api_base, api_kind, provider_start)?
     }
     if cmd == "tui" {
         // Même configuration paresseuse que le lancement nu ; le gate tty-est-2
@@ -1673,7 +1805,47 @@ test "usage_line compte tours, compactages, historique et transcript" {
             a1code.chat.ApiMessage { role: "assistant", content: "bonjour" },
         ],
     }
-    assert usage_line(s) == "tours=3 compactages=1 historique=2 messages ≈12 caractères, transcript=3 lignes"
+    assert usage_line(s) == "tours=3 compactages=1 historique=2 messages ≈12 caractères (0% du budget de compaction), transcript=3 lignes"
+    let s2 = a1code.events.State {
+        session_id: "s2",
+        model: "m-test",
+        transcript: [],
+        turns: 0,
+        compactions: 0,
+        last_delta: false,
+        history: [a1code.chat.ApiMessage { role: "user", content: std.text.repeat("x", 12000u64) }],
+        title: "mon titre",
+        workspace: "/ws/projet",
+    }
+    assert usage_line(s2) == "tours=0 compactages=0 historique=1 messages ≈12000 caractères (50% du budget de compaction), transcript=0 lignes, titre « mon titre », répertoire /ws/projet"
+}
+
+test "resolve_workspace : absolu normalisé, relatif joint au workspace ou au lancement ; is_existing_dir" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("PWD", "/launch")])?) } {
+        std.sys.Fs.make_dir_all("/launch")?
+        assert resolve_workspace(".", "sub/dir") == "/launch/sub/dir"
+        assert resolve_workspace("/ws/projet", "../autre") == "/ws/autre"
+        assert resolve_workspace(".", "/abs//path/./x") == "/abs/path/x"
+        assert resolve_workspace("", "rel") == "/launch/rel"
+        std.sys.Fs.make_dir_all("/launch/sub")?
+        assert is_existing_dir("/launch/sub")
+        assert !is_existing_dir("/launch/absent")
+        std.sys.write_text("/launch/fichier.txt", "x")?
+        assert !is_existing_dir("/launch/fichier.txt")
+    }
+}
+
+test "sessions : titre explicite lu par scan et préféré à la preview dans format_session_line" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".a1code")?
+        a1code.store.append(".a1code/session-0.jsonl", .SessionStarted { id: "old", model: "m-old", workspace: "." })?
+        a1code.store.append(".a1code/session-0.jsonl", .UserPrompt { text: "premier prompt" })?
+        a1code.store.append(".a1code/session-0.jsonl", .SessionTitled { title: "titre de la session" })?
+        let items = list_sessions()
+        assert items.len() == 1u64
+        assert items[0].title == "titre de la session"
+        assert format_session_line(items[0].clone(), 0u64) == "1. ○ session-0.jsonl — m-old · 3 évén. · « titre de la session »"
+    }
 }
 
 test "parse_seq_arg et slash_arg/slash_name pour les arguments de commandes" {

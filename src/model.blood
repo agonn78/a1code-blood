@@ -52,8 +52,11 @@ pub service StreamingModel {
 /// `open` démarre un flux et rend un id > 0 ; `next_chunk` rend le prochain
 /// [[PullChunk]] (`.Text`, `.Thinking` signal d'activité sans contenu, ou
 /// `.Done` = plus rien à lire avant `finish`, le stream reste ouvert) ;
-/// `finish` rend la réponse finale assemblée et libère le stream.
-/// `finish` (et `next_chunk`) sur un id inconnu ou fermé est un
+/// `finish` rend la réponse finale assemblée et libère le stream ;
+/// `close` libère le stream SANS répondre ni drainer le transport (fermeture
+/// du corps côté HTTP) — c'est le chemin d'annulation d'un tour en cours,
+/// qui ne doit pas attendre la fin du flux.
+/// `finish` (et `next_chunk`, `close`) sur un id inconnu ou fermé est un
 /// `ModelError.BadResponse` ; `next_chunk` répété après épuisement rend
 /// `.Done`, sans erreur.
 pub service StreamingPull {
@@ -63,6 +66,8 @@ pub service StreamingPull {
     fn next_chunk(id: u64) -> PullChunk fails { a1code.model.ModelError }
     /// Réponse finale du flux `id` ; libère le stream.
     fn finish(id: u64) -> a1code.model.Reply fails { a1code.model.ModelError }
+    /// Libère le flux `id` sans réponse finale (annulation) ; le transport est fermé sans drain.
+    fn close(id: u64) fails { a1code.model.ModelError }
 }
 
 /// État d'un flux pull scripté : chunks restant à rendre (dans l'ordre) et
@@ -142,6 +147,15 @@ priv fn scripted_pull_next(mut st: ScriptedState, id: u64) -> Result<PullChunk, 
     .Ok(chunk)
 }
 
+/// Ferme le flux `id` sans réponse finale (annulation) : retire le stream.
+/// Id inconnu ou déjà fermé : `BadResponse`, comme `finish`.
+priv fn scripted_pull_close(mut st: ScriptedState, id: u64) -> Result<(), ModelError> {
+    match st.pulls.remove(id) {
+        .Some(_) => .Ok(()),
+        .None => .Err(ModelError.BadResponse { detail: "stream pull inconnu ou fermé : ${id}" }),
+    }
+}
+
 /// Termine le flux `id` : retire le stream et rend sa réponse finale.
 /// Id inconnu ou déjà fermé : `BadResponse`.
 priv fn scripted_pull_finish(mut st: ScriptedState, id: u64) -> Result<Reply, ModelError> {
@@ -196,6 +210,14 @@ pub layer a1code.model.Scripted(move script: Vec<Reply>): Model, StreamingModel,
         let resp = state.with(|mut st: ScriptedState| -> Result<Reply, ModelError> { scripted_pull_finish(mut st, id) })
         match resp {
             .Ok(value) => value,
+            .Err(error) => fail error,
+        }
+    }
+
+    fn close(id: u64) fails { ModelError } {
+        let resp = state.with(|mut st: ScriptedState| -> Result<(), ModelError> { scripted_pull_close(mut st, id) })
+        match resp {
+            .Ok(()) => {}
             .Err(error) => fail error,
         }
     }
@@ -330,5 +352,24 @@ test "Scripted pull : open épuisé est Unavailable, script partagé avec reply"
         assert a1code.model.StreamingPull.finish(id)? == .Text { text: "deux" }
         let res: Result<u64, ModelError> = try { .Ok(a1code.model.StreamingPull.open(messages)?) } catch { e => .Err(e) }
         assert res == .Err(ModelError.Unavailable { detail: "script épuisé : plus aucune réponse scriptée" })
+    }
+}
+
+test "Scripted pull : close libère le stream sans réponse, ensuite finish et close sont BadResponse" {
+    provide { a1code.model.Scripted([.Text { text: "salut" }]) } {
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "bonjour" }]
+        let id: u64 = a1code.model.StreamingPull.open(messages)?
+        assert a1code.model.StreamingPull.next_chunk(id)? == .Text { text: "salut" }
+        a1code.model.StreamingPull.close(id)?
+        let finish_res: Result<Reply, ModelError> = try { .Ok(a1code.model.StreamingPull.finish(id)?) } catch { e => .Err(e) }
+        match finish_res {
+            .Err(ModelError.BadResponse { .. }) => assert true,
+            _ => assert false,
+        }
+        let close_res: Result<(), ModelError> = try { a1code.model.StreamingPull.close(id)?; .Ok(()) } catch { e => .Err(e) }
+        match close_res {
+            .Err(ModelError.BadResponse { .. }) => assert true,
+            _ => assert false,
+        }
     }
 }

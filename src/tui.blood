@@ -27,7 +27,17 @@ pub struct TurnRequest {
     model: str
     api_base: str
     api_key: str
+    /// Protocole du modèle (`"chat-completions"`/`"messages"`) : le worker
+    /// choisit l'adaptateur HTTP de ce tour selon ce champ.
+    api_kind: str
+    /// Numéro de génération du tour (compteur strictement croissant de
+    /// l'écran, [[App.turn_generation]]) : une annulation Échap ne vise que
+    /// la génération du tour en cours, jamais le suivant.
+    generation: u64
 }
+
+/// Borne de la file de prompts en attente pendant un tour (voir [[App.queue]]).
+pub const QUEUE_CAP: u64 = 20
 
 /// État de l'écran TUI : la session projetée, la saisie courante, l'occupation,
 /// l'approbation en attente (répondue touche y/n ou par les boutons), le texte
@@ -63,7 +73,21 @@ pub struct App {
     notice: str
     pending_echo: str
     live: str
-    queued: str
+    /// File des prompts tapés pendant un tour (Entrée pendant `busy`) :
+    /// FIFO bornée à [[QUEUE_CAP]], soumise dans l'ordre par
+    /// [[drain_queued]] ; éditable via le panneau Ctrl+Q ([[queue_key]]).
+    queue: Vec<str>
+    queue_open: bool
+    queue_sel: u64
+    /// Recherche transcript Ctrl+F : requête courante (séparée de la
+    /// saisie), sélection parmi les occurrences et saut de défilement
+    /// demandé au prochain dessin (la hauteur n'est connue qu'au draw).
+    search_open: bool
+    search_query: str
+    search_sel: u64
+    search_jump: bool
+    /// Compteur de générations de tours (voir [[TurnRequest.generation]]).
+    turn_generation: u64
     expanded: Vec<str>
     click_top: u64
     click_ids: Vec<str>
@@ -72,6 +96,7 @@ pub struct App {
     model: str
     api_base: str
     api_key: str
+    api_kind: str
     provider: str
     connect_open: bool
     connect_sel: u64
@@ -87,7 +112,7 @@ pub struct App {
     delete_armed: bool
 }
 
-pub fn new_app(move session: a1code.events.State, model: str, api_base: str, api_key: str, provider: str) -> App {
+pub fn new_app(move session: a1code.events.State, model: str, api_base: str, api_key: str, api_kind: str, provider: str) -> App {
     App {
         session,
         input: a1code.tui_input.new(),
@@ -104,7 +129,14 @@ pub fn new_app(move session: a1code.events.State, model: str, api_base: str, api
         notice: "",
         pending_echo: "",
         live: "",
-        queued: "",
+        queue: [],
+        queue_open: false,
+        queue_sel: 0u64,
+        search_open: false,
+        search_query: "",
+        search_sel: 0u64,
+        search_jump: false,
+        turn_generation: 0u64,
         expanded: [],
         click_top: 0u64,
         click_ids: [],
@@ -113,6 +145,7 @@ pub fn new_app(move session: a1code.events.State, model: str, api_base: str, api
         model: model.clone(),
         api_base: api_base.clone(),
         api_key: api_key.clone(),
+        api_kind: api_kind.clone(),
         provider: provider.clone(),
         connect_open: false,
         connect_sel: 0u64,
@@ -747,6 +780,9 @@ priv struct DisplayRow {
     call_id: str
     /// Contexte diff de la ligne logique source (voir [[LogicalLine.in_diff]]).
     in_diff: bool
+    /// Indice de la ligne logique source dans le bouquet dessiné
+    /// (recherche transcript : surbrillance et saut à l'occurrence).
+    logical_idx: u64
 }
 
 /// Texte plein concaténé de spans stylés.
@@ -791,7 +827,7 @@ priv fn display_rows(lines: Vec<LogicalLine>, width: u64, live_last: bool) -> Ve
         for r in 0..wrapped.len() {
             let row_spans = wrapped[r].clone()
             let row_text = spans_text(row_spans)
-            rows.push(DisplayRow { spans: row_spans, text: row_text, kind, live: is_live_line, first: r == 0u64, call_id: call_id.clone(), in_diff: lines[i].in_diff })
+            rows.push(DisplayRow { spans: row_spans, text: row_text, kind, live: is_live_line, first: r == 0u64, call_id: call_id.clone(), in_diff: lines[i].in_diff, logical_idx: i })
         }
     }
     rows
@@ -819,7 +855,7 @@ priv fn visible_rows(rows: Vec<DisplayRow>, height: u64, scroll_back: u64) -> Ve
 
 /// Rangée de troncature partagée par [[bound_display_rows]].
 priv fn truncation_row() -> DisplayRow {
-    DisplayRow { spans: a1code.tui_style.styled_line("… (diff tronqué)", false), text: "… (diff tronqué)", kind: .Other, live: false, first: true, call_id: "", in_diff: false }
+    DisplayRow { spans: a1code.tui_style.styled_line("… (diff tronqué)", false), text: "… (diff tronqué)", kind: .Other, live: false, first: true, call_id: "", in_diff: false, logical_idx: 0u64 }
 }
 
 /// Borne un bouquet de rangées physiques à `max_rows` (modale
@@ -895,7 +931,7 @@ priv fn parse_seq_arg(arg: str) -> Option<u64> {
 /// réservée par ligne de notice), donc ce texte multi-lignes s'affiche en
 /// entier au lieu d'être tronqué sur une seule ligne sans retour à la ligne.
 pub fn help_text() -> str {
-    "/new nouvelle session (archive l'ancienne)\n/rewind <seq> revenir à l'événement <seq>\n/usage tours, historique, transcript\n/tools noms des outils\n/model <nom> modèle · /key … clé API · /base <url> base API\n/connect fournisseur · /models modèles du fournisseur\n/sessions sessions · Entrée reprendre · Suppr/d supprimer\n/exit quitter · PgUp/PgDn défiler · y/n approuver"
+    "/new nouvelle session (archive l'ancienne)\n/rewind <seq> revenir à l'événement <seq>\n/cd <dossier> répertoire de travail de la session\n/title [texte] titre de la session\n/usage tours, historique, transcript\n/tools noms des outils\n/model <nom> modèle · /key … clé API · /base <url> base API\n/connect fournisseur · /models modèles du fournisseur\n/sessions sessions · Entrée reprendre · Suppr/d supprimer\n/exit quitter · PgUp/PgDn défiler · Ctrl+F rechercher · Ctrl+Q file · Échap annuler un tour\n/y/n approuver"
 }
 
 /// Fenêtre `[start, end)` de `max_visible` lignes autour de `sel`
@@ -966,6 +1002,8 @@ pub enum ConfigCmd {
     Sessions
     New
     Rewind { seq: u64 }
+    Cd { dir: str }
+    Title { text: str }
     Usage
     Tools
     Help
@@ -1028,6 +1066,15 @@ pub fn parse_config_cmd(trimmed: str) -> Option<a1code.tui.ConfigCmd> {
             .None => .Some(.Invalid { usage: "usage : /rewind <seq>" }),
         }
     }
+    if cmd == "/cd" {
+        return match slash_arg(trimmed, "/cd") {
+            .Some(dir) => .Some(.Cd { dir }),
+            .None => .Some(.Invalid { usage: "usage : /cd <dossier>" }),
+        }
+    }
+    if cmd == "/title" {
+        return .Some(.Title { text: slash_arg(trimmed, "/title") ?? "" })
+    }
     if cmd == "/usage" {
         return .Some(.Usage)
     }
@@ -1068,6 +1115,19 @@ priv layer TuiApprovals(req_sink: std.sync.Sink<a1code.tui.Msg>, reply_ch: std.s
     }
 }
 
+/// Jeton d'annulation du worker : annulé ssi la cellule partagée (créée
+/// avant le fork dans `run_loop`, Échap y écrit la génération visée) porte
+/// la génération DU tour courant — une annulation tardive ne peut donc
+/// tuer le tour suivant. `generation` 0 = jamais annulé par ce jeton.
+priv layer TuiCancelToken(cell: view std.sync.Shared<std.sync.Mutex<u64>>, generation: u64): a1code.agent.CancelToken {
+    fn cancelled() -> bool {
+        if generation == 0u64 {
+            return false
+        }
+        std.sync.Shared.with_mutex<u64, bool>(cell, |mut v: u64| -> bool { v == generation })
+    }
+}
+
 /// Deltas TUI : chaque chunk part dans l'inbox de l'UI (affiché en direct)
 /// avec réveil, en `try_send` non bloquant (un inbox plein dégrade le live,
 /// le transcript final prend le relais). Le sink reste la propriété de
@@ -1083,14 +1143,22 @@ priv layer TuiDeltaSink(sink: std.sync.Sink<a1code.tui.Msg>, waker: terminal.Wak
     }
 }
 
-/// Un tour du worker : construit un `HttpModel` pour CE tour depuis la
-/// configuration portée par la demande (modèle/base/clé courants de l'écran),
-/// puis exécute `run_turn` sous ce provide. C'est ce qui rend `/model`, `/key`
-/// et `/base` effectifs dès le tour suivant, et qui fait échouer proprement
+/// Un tour du worker : construit l'adaptateur HTTP pour CE tour depuis la
+/// configuration portée par la demande (`messages` => Anthropic, sinon
+/// Chat Completions), branche le jeton d'annulation de la génération du
+/// tour ([[TuiCancelToken]]), puis exécute `run_turn` sous ce provide.
+/// C'est ce qui rend `/model`, `/key`, `/base` et le choix de protocole
+/// effectifs dès le tour suivant, et qui fait échouer proprement
 /// (garde-fou adapter, `Unavailable`) un prompt envoyé sans modèle choisi.
-priv fn worker_turn(move session: a1code.events.State, prompt: str, move cfg: a1code.config.Config, api_key: str) -> (a1code.events.State, Vec<a1code.events.Event>) needs { http.Client, a1code.agent.Approvals, a1code.agent.DeltaSink, std.sys.Fs, std.sys.Process, std.sys.Env } fails { a1code.model.ModelError } {
-    provide { a1code.model_http.HttpModel(move cfg, api_key) } {
-        a1code.agent.run_turn(move session, prompt, a1code.agent.default_limits())?
+priv fn worker_turn(move session: a1code.events.State, prompt: str, move cfg: a1code.config.Config, api_key: str, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, generation: u64) -> (a1code.events.State, Vec<a1code.events.Event>) needs { http.Client, a1code.agent.Approvals, a1code.agent.DeltaSink, std.sys.Fs, std.sys.Process, std.sys.Env } fails { a1code.model.ModelError } {
+    if cfg.api_kind == "messages" {
+        provide { a1code.model_http.AnthropicModel(move cfg, api_key), a1code.tui.TuiCancelToken(cancel_cell, generation) } {
+            a1code.agent.run_turn(move session, prompt, a1code.agent.default_limits())?
+        }
+    } else {
+        provide { a1code.model_http.HttpModel(move cfg, api_key), a1code.tui.TuiCancelToken(cancel_cell, generation) } {
+            a1code.agent.run_turn(move session, prompt, a1code.agent.default_limits())?
+        }
     }
 }
 
@@ -1100,14 +1168,15 @@ priv fn worker_turn(move session: a1code.events.State, prompt: str, move cfg: a1
 /// réveil). Un échec du modèle rend la session de départ et le détail — l'UI
 /// reste utilisable. La boucle se termine quand le canal de demandes est
 /// fermé (sortie de la TUI).
-priv fn worker_loop(prompt_ch: std.sync.Channel<a1code.tui.TurnRequest>, done_sink: std.sync.Sink<a1code.tui.Msg>, waker: terminal.Waker) -> u8 needs { http.Client, a1code.agent.Approvals, a1code.agent.DeltaSink, std.sys.Fs, std.sys.Process, std.sys.Env, terminal.TermWakeSys } {
+priv fn worker_loop(prompt_ch: std.sync.Channel<a1code.tui.TurnRequest>, done_sink: std.sync.Sink<a1code.tui.Msg>, waker: terminal.Waker, move cancel_cell: std.sync.Shared<std.sync.Mutex<u64>>) -> u8 needs { http.Client, a1code.agent.Approvals, a1code.agent.DeltaSink, std.sys.Fs, std.sys.Process, std.sys.Env, terminal.TermWakeSys } {
+    defer { std.sync.Shared.release_mutex<u64>(move cancel_cell) }
     while true {
         let got: Result<a1code.tui.TurnRequest, str> = try { Result<a1code.tui.TurnRequest, str>.Ok(prompt_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => Result<a1code.tui.TurnRequest, str>.Err("closed") }
         match move got {
             .Ok(req) => {
                 let backup = req.session.clone()
-                let req_cfg = a1code.config.Config { model: req.model.clone(), api_base: req.api_base.clone() }
-                let outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = try { Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(worker_turn(req.session, req.prompt, move req_cfg, req.api_key)?) } catch { e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e) }
+                let req_cfg = a1code.config.Config { model: req.model.clone(), api_base: req.api_base.clone(), api_kind: req.api_kind.clone() }
+                let outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = try { Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(worker_turn(req.session, req.prompt, move req_cfg, req.api_key, cancel_cell, req.generation)?) } catch { e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e) }
                 match move outcome {
                     .Ok(pair) => {
                         let _ = done_sink.send(.TurnDone { session: pair.0, emitted: pair.1 })
@@ -1128,19 +1197,40 @@ priv fn worker_loop(prompt_ch: std.sync.Channel<a1code.tui.TurnRequest>, done_si
     0u8
 }
 
-/// Soumet le prompt en file d'attente (`app.queued`, tapé pendant le tour)
-/// comme un nouveau tour, par le chemin complet de [[submit]] : le texte
-/// repasse dans la saisie puis [[submit]] le traite (prompts envoyés au
-/// worker via l'extraction [[submit_text]], slash-commands locales
-/// exécutées à ce moment-là — jamais pendant le tour). La file est vidée
-/// AVANT l'envoi (une seule place, pas de double emploi si l'envoi échoue :
-/// [[submit_text]] restaure alors l'état « prêt » avec sa notice).
+/// Soumet le PREMIER prompt en file d'attente (`app.queue`, tapé pendant le
+/// tour) comme un nouveau tour, par le chemin complet de [[submit]] : le
+/// texte repasse dans la saisie puis [[submit]] le traite (prompts envoyés
+/// au worker via l'extraction [[submit_text]], slash-commands locales
+/// exécutées à ce moment-là — jamais pendant le tour). L'entrée est retirée
+/// de la file AVANT l'envoi (pas de double emploi si l'envoi échoue :
+/// [[submit_text]] restaure alors l'état « prêt » avec sa notice). Appelant
+/// ([[on_msg]]) : boucler tant que la file n'est pas vide et que le drain
+/// n'a pas relancé de tour (`busy` faux = commande locale exécutée).
 priv fn drain_queued(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client } {
-    let queued_text = app.queued.clone()
-    app.queued = ""
+    if app.queue.is_empty() {
+        return tui.Action.Redraw
+    }
+    let queued_text: str = app.queue[0].clone()
+    app.queue = app.queue.slice(1u64, app.queue.len())
     app.input = a1code.tui_input.clear(move app.input)
     app.input = a1code.tui_input.set_text(move app.input, queued_text)
     submit(mut app, prompt_sink)
+}
+
+/// Draine la file après un tour terminé/échoué : soumet les entrées dans
+/// l'ordre tant qu'aucune ne relance de tour (une commande locale drainée
+/// ne met jamais `busy` — sans cette boucle elle bloquerait la suite de la
+/// file jusqu'à un `TurnDone` qui ne viendrait jamais). S'arrête dès
+/// qu'un tour repart (`busy`) : le solde sera drainé à sa fin.
+priv fn drain_queue_loop(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client } {
+    let act: tui.Action = tui.Action.Redraw
+    while !app.queue.is_empty() {
+        act = drain_queued(mut app, prompt_sink)
+        if app.busy {
+            break
+        }
+    }
+    act
 }
 
 /// Applique un message du worker ou d'un bouton à l'état de l'écran.
@@ -1201,11 +1291,7 @@ pub fn on_msg(mut app: a1code.tui.App, move msg: a1code.tui.Msg, answer_sink: st
             } else if !modified.is_empty() {
                 app.notice = "✎ modifiés : ${std.text.join(modified, ", ")}"
             }
-            if !app.queued.is_empty() {
-                drain_queued(mut app, prompt_sink)
-            } else {
-                tui.Action.Redraw
-            }
+            drain_queue_loop(mut app, prompt_sink)
         }
         .TurnFailed { session, detail } => {
             app.session = session
@@ -1216,11 +1302,7 @@ pub fn on_msg(mut app: a1code.tui.App, move msg: a1code.tui.Msg, answer_sink: st
             app.live = ""
             app.pending_echo = ""
             app.notice = "erreur modèle : ${detail}"
-            if !app.queued.is_empty() {
-                drain_queued(mut app, prompt_sink)
-            } else {
-                tui.Action.Redraw
-            }
+            drain_queue_loop(mut app, prompt_sink)
         }
     }
 }
@@ -1263,9 +1345,9 @@ priv fn approval_key(mut app: a1code.tui.App, code: u32, mods: u8, answer_sink: 
 /// de la REPL (append au journal + application à `app.session`, modèle
 /// courant de l'écran mis à jour) : rend `false` sans rien changer si
 /// l'append échoue (l'appelant affiche la notice d'erreur).
-priv fn journal_session_model(mut app: a1code.tui.App, model_name: str) -> bool needs { std.sys.Fs } {
+priv fn journal_session_model(mut app: a1code.tui.App, model_name: str, kind: str) -> bool needs { std.sys.Fs } {
     let sid: str = if app.session.session_id.is_empty() { "local" } else { app.session.session_id.clone() }
-    let rec_outcome: Result<a1code.events.Record, str> = try { Result<a1code.events.Record, str>.Ok(a1code.store.append(a1code.SESSION_PATH, .SessionStarted { id: sid, model: model_name.clone(), workspace: "." })?) } catch {
+    let rec_outcome: Result<a1code.events.Record, str> = try { Result<a1code.events.Record, str>.Ok(a1code.store.append(a1code.SESSION_PATH, .SessionStarted { id: sid, model: model_name.clone(), workspace: a1code.session_workspace(app.session) })?) } catch {
         std.sys.IoError { .. } => Result<a1code.events.Record, str>.Err("erreur : journal de session non persisté"),
         std.Malformed { .. } => Result<a1code.events.Record, str>.Err("erreur : journal de session non persisté"),
     }
@@ -1274,6 +1356,7 @@ priv fn journal_session_model(mut app: a1code.tui.App, model_name: str) -> bool 
             let prev = app.session.clone()
             app.session = a1code.events.apply(move prev, rec)
             app.model = model_name.clone()
+            app.api_kind = kind.clone()
             true
         }
         .Err(_) => false,
@@ -1308,7 +1391,7 @@ priv fn stored_key_for(app: a1code.tui.App, info: a1code.auth.ProviderInfo) -> s
 /// d'erreur, état inchangé (panneau et saisie conservés).
 priv fn complete_connect(mut app: a1code.tui.App, info: a1code.auth.ProviderInfo, key: str) -> tui.Action needs { std.sys.Fs, std.sys.Env } {
     let model_keep: str = app.model.clone()
-    if journal_session_model(mut app, model_keep.clone()) {
+    if journal_session_model(mut app, model_keep.clone(), app.api_kind.clone()) {
         app.api_base = info.api_base.clone()
         app.api_key = key.clone()
         app.provider = info.id.clone()
@@ -1318,7 +1401,7 @@ priv fn complete_connect(mut app: a1code.tui.App, info: a1code.auth.ProviderInfo
         app.palette_open = false
         app.input = a1code.tui_input.clear(move app.input)
         app.notice = "connecté à ${info.name}"
-        let _ = a1code.config_file.save(a1code.config_file.FileConfig { model: model_keep, api_base: info.api_base.clone(), provider: info.id.clone() })
+        let _ = a1code.config_file.save(a1code.config_file.FileConfig { model: model_keep, api_base: info.api_base.clone(), provider: info.id.clone(), api_kind: app.api_kind.clone() })
         return tui.Action.Redraw
     }
     app.notice = "erreur : journal de session non persisté"
@@ -1352,6 +1435,8 @@ priv fn activate_connect_provider(mut app: a1code.tui.App, info: a1code.auth.Pro
     app.connect_open = true
     app.key_mode = true
     app.palette_open = false
+    app.search_open = false
+    app.queue_open = false
     app.models_open = false
     app.input = a1code.tui_input.clear(move app.input)
     app.notice = "clé API pour ${info.name} (${info.api_base})"
@@ -1381,6 +1466,8 @@ priv fn open_connect_panel(mut app: a1code.tui.App) -> tui.Action needs { std.sy
     app.connect_open = true
     app.key_mode = false
     app.palette_open = false
+    app.search_open = false
+    app.queue_open = false
     app.models_open = false
     app.sessions_open = false
     app.delete_armed = false
@@ -1594,10 +1681,10 @@ priv fn models_key(mut app: a1code.tui.App, code: u32, mods: u8) -> tui.Action n
                 app.notice = "erreur : modèle non supporté par l'adaptateur actuel : ${info.id} (${info.api_kind})"
                 return tui.Action.Redraw
             }
-            if journal_session_model(mut app, info.id.clone()) {
+            if journal_session_model(mut app, info.id.clone(), a1code.api_kind_label(info.api_kind.clone())) {
                 app.models_open = false
                 app.notice = "modèle : ${info.id}"
-                let _ = a1code.config_file.save(a1code.config_file.FileConfig { model: info.id.clone(), api_base: app.api_base.clone(), provider: app.provider.clone() })
+                let _ = a1code.config_file.save(a1code.config_file.FileConfig { model: info.id.clone(), api_base: app.api_base.clone(), provider: app.provider.clone(), api_kind: app.api_kind.clone() })
                 return tui.Action.Redraw
             }
             app.notice = "erreur : journal de session non persisté"
@@ -1620,13 +1707,14 @@ priv fn submit_text(mut app: a1code.tui.App, move text: str, prompt_sink: std.sy
     app.busy = true
     app.thinking = false
     app.thought_this_turn = false
+    app.turn_generation += 1u64
     app.pending_echo = text.clone()
     app.live = ""
     app.scroll_back = 0u64
     app.notice = ""
     app.input = a1code.tui_input.push_history(move app.input, text.clone())
     app.input = a1code.tui_input.clear(move app.input)
-    let req = a1code.tui.TurnRequest { prompt: text, session: app.session.clone(), model: app.model.clone(), api_base: app.api_base.clone(), api_key: app.api_key.clone() }
+    let req = a1code.tui.TurnRequest { prompt: text, session: app.session.clone(), model: app.model.clone(), api_base: app.api_base.clone(), api_key: app.api_key.clone(), api_kind: app.api_kind.clone(), generation: app.turn_generation }
     match prompt_sink.send(req) {
         .Ok(_) => tui.Action.Redraw,
         .Err(_) => {
@@ -1641,12 +1729,12 @@ priv fn submit_text(mut app: a1code.tui.App, move text: str, prompt_sink: std.sy
 /// Entrée pendant un tour (`busy`, routée par `handle_key` à la place de
 /// [[submit]]) : `/new` et `/rewind` gardent leur refus existant (notice
 /// « tour en cours », saisie effacée, rien en file) ; tout autre texte non
-/// vide part en file d'attente (`app.queued`, saisie effacée, notice
-/// « en file — envoyé après la réponse »), soumise automatiquement à la
-/// fin du tour par [[on_msg]]/[[drain_queued]]. Une seule place en file :
-/// un second Entrée pendant le même tour REMPLACE le prompt en attente
-/// (choix documenté, la notice le redit). Les autres slash-commands
-/// tapées pendant le tour sont mises en file telles quelles et exécutées
+/// vide part en file d'attente (`app.queue`, FIFO bornée à [[QUEUE_CAP]],
+/// saisie effacée, notice avec le compteur), soumise automatiquement à la
+/// fin du tour par [[on_msg]]/[[drain_queue_loop]]. La file est éditable
+/// via le panneau Ctrl+Q ([[queue_key]]) : réordonner n'y est pas, mais
+/// supprimer/retirer pour éditer oui. Les autres slash-commands tapées
+/// pendant le tour sont mises en file telles quelles et exécutées
 /// localement par [[submit]] au moment du drain, jamais pendant le tour.
 priv fn queue_prompt(mut app: a1code.tui.App) -> tui.Action {
     let text = a1code.tui_input.text(app.input)
@@ -1660,9 +1748,13 @@ priv fn queue_prompt(mut app: a1code.tui.App) -> tui.Action {
         app.notice = "tour en cours : ${cmd_name} refusé"
         return tui.Action.Redraw
     }
-    app.queued = text.clone()
+    if app.queue.len() >= QUEUE_CAP {
+        app.notice = "erreur : file pleine (${QUEUE_CAP} — Ctrl+Q pour éditer)"
+        return tui.Action.Redraw
+    }
+    app.queue.push(text.clone())
     app.input = a1code.tui_input.clear(move app.input)
-    app.notice = "en file — envoyé après la réponse"
+    app.notice = "en file (${app.queue.len()}) — envoyé après la réponse"
     tui.Action.Redraw
 }
 
@@ -1707,9 +1799,9 @@ priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.Tu
     match parse_config_cmd(trimmed) {
         .Some(.Model { name }) => {
             app.input = a1code.tui_input.clear(move app.input)
-            if journal_session_model(mut app, name.clone()) {
+            if journal_session_model(mut app, name.clone(), app.api_kind.clone()) {
                 app.notice = "modèle : ${name}"
-                let _ = a1code.config_file.save(a1code.config_file.FileConfig { model: name.clone(), api_base: app.api_base.clone(), provider: app.provider.clone() })
+                let _ = a1code.config_file.save(a1code.config_file.FileConfig { model: name.clone(), api_base: app.api_base.clone(), provider: app.provider.clone(), api_kind: app.api_kind.clone() })
             } else {
                 app.notice = "erreur : journal de session non persisté"
             }
@@ -1725,7 +1817,7 @@ priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.Tu
             app.api_base = url.clone()
             app.input = a1code.tui_input.clear(move app.input)
             app.notice = "base API : ${url}"
-            let _ = a1code.config_file.save(a1code.config_file.FileConfig { model: app.model.clone(), api_base: url.clone(), provider: app.provider.clone() })
+            let _ = a1code.config_file.save(a1code.config_file.FileConfig { model: app.model.clone(), api_base: url.clone(), provider: app.provider.clone(), api_kind: app.api_kind.clone() })
             return tui.Action.Redraw
         }
         .Some(.Connect { arg }) => {
@@ -1773,7 +1865,7 @@ priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.Tu
         }
         .Some(.Models) => {
             app.input = a1code.tui_input.clear(move app.input)
-            let cfg_lm = a1code.config.Config { model: app.model.clone(), api_base: app.api_base.clone() }
+            let cfg_lm = a1code.config.Config { model: app.model.clone(), api_base: app.api_base.clone(), api_kind: app.api_kind.clone() }
             let outcome_lm: Result<Vec<a1code.model_http.ModelInfo>, a1code.model.ModelError> = try { Result<Vec<a1code.model_http.ModelInfo>, a1code.model.ModelError>.Ok(a1code.model_http.list_models(cfg_lm, app.api_key.clone())?) } catch { e => Result<Vec<a1code.model_http.ModelInfo>, a1code.model.ModelError>.Err(e) }
             match move outcome_lm {
                 .Err(err_lm) => {
@@ -1798,6 +1890,8 @@ priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.Tu
                         app.connect_open = false
                         app.key_mode = false
                         app.palette_open = false
+                        app.search_open = false
+                        app.queue_open = false
                         app.sessions_open = false
                         app.delete_armed = false
                         app.notice = ""
@@ -1820,6 +1914,8 @@ priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.Tu
             app.delete_armed = false
             app.sessions_open = true
             app.palette_open = false
+            app.search_open = false
+            app.queue_open = false
             app.connect_open = false
             app.key_mode = false
             app.models_open = false
@@ -1876,6 +1972,52 @@ priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.Tu
             }
             return tui.Action.Redraw
         }
+        .Some(.Cd { dir }) => {
+            app.input = a1code.tui_input.clear(move app.input)
+            let target: str = a1code.resolve_workspace(a1code.session_workspace(app.session), dir.clone())
+            if a1code.is_existing_dir(target.clone()) {
+                let rec_outcome: Result<a1code.events.Record, str> = try { Result<a1code.events.Record, str>.Ok(a1code.store.append(a1code.SESSION_PATH, .WorkspaceChanged { workspace: target.clone() })?) } catch {
+                    std.sys.IoError { .. } => Result<a1code.events.Record, str>.Err("erreur : journal de session non persisté"),
+                    std.Malformed { .. } => Result<a1code.events.Record, str>.Err("erreur : journal de session non persisté"),
+                }
+                match move rec_outcome {
+                    .Ok(rec) => {
+                        let prev_cd = app.session.clone()
+                        app.session = a1code.events.apply(move prev_cd, rec)
+                        app.notice = "répertoire : ${target}"
+                    }
+                    .Err(msg) => {
+                        app.notice = msg
+                    }
+                }
+            } else {
+                app.notice = "erreur : répertoire inexistant : ${dir}"
+            }
+            return tui.Action.Redraw
+        }
+        .Some(.Title { text: title_arg }) => {
+            app.input = a1code.tui_input.clear(move app.input)
+            let new_title: str = a1code.events.derive_title(title_arg.clone())
+            if new_title.is_empty() {
+                app.notice = if app.session.title.is_empty() { "aucun titre explicite (dérivé du premier prompt à venir)" } else { "titre : ${app.session.title}" }
+            } else {
+                let rec_outcome_t: Result<a1code.events.Record, str> = try { Result<a1code.events.Record, str>.Ok(a1code.store.append(a1code.SESSION_PATH, .SessionTitled { title: new_title.clone() })?) } catch {
+                    std.sys.IoError { .. } => Result<a1code.events.Record, str>.Err("erreur : journal de session non persisté"),
+                    std.Malformed { .. } => Result<a1code.events.Record, str>.Err("erreur : journal de session non persisté"),
+                }
+                match move rec_outcome_t {
+                    .Ok(rec) => {
+                        let prev_t = app.session.clone()
+                        app.session = a1code.events.apply(move prev_t, rec)
+                        app.notice = "titre : ${new_title}"
+                    }
+                    .Err(msg) => {
+                        app.notice = msg
+                    }
+                }
+            }
+            return tui.Action.Redraw
+        }
         .Some(.Usage) => {
             app.input = a1code.tui_input.clear(move app.input)
             app.notice = a1code.usage_line(app.session.clone())
@@ -1910,7 +2052,7 @@ priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.Tu
 /// Commandes proposées par la palette (Ctrl+P) : les slash-commands de session,
 /// avec l'espace d'argument prêt à compléter pour celles qui en prennent un.
 priv fn palette_items() -> Vec<str> {
-    ["/new", "/rewind ", "/usage", "/tools", "/model ", "/key ", "/base ", "/connect", "/models", "/sessions", "/help", "/exit"]
+    ["/new", "/rewind ", "/cd ", "/title ", "/usage", "/tools", "/model ", "/key ", "/base ", "/connect", "/models", "/sessions", "/help", "/exit"]
 }
 
 /// Items de la palette filtrés par le texte courant de la saisie (la requête).
@@ -1957,6 +2099,133 @@ priv fn palette_key(mut app: a1code.tui.App, code: u32, mods: u8) -> tui.Action 
             tui.Action.Redraw
         }
         .None => tui.Action.None,
+    }
+}
+
+/// Retire l'élément `idx` d'une liste de chaînes (nouvelle liste).
+priv fn remove_at_str(items: Vec<str>, idx: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        if i != idx {
+            out.push(items[i].clone())
+        }
+    }
+    out
+}
+
+/// Touche pendant que le panneau de file (Ctrl+Q) est ouvert : Échap ou
+/// Ctrl+Q ferme, ↑/↓ déplacent la sélection bornée, Entrée charge le
+/// prompt sélectionné dans la saisie pour édition (et le retire de la
+/// file), Suppr/Backspace retire le prompt sélectionné sans ouvrir.
+priv fn queue_key(mut app: a1code.tui.App, code: u32, mods: u8) -> tui.Action {
+    if (mods & terminal.MOD_CTRL) != 0u8 && (code == 'q' || code == 'Q') {
+        app.queue_open = false
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_ESCAPE {
+        app.queue_open = false
+        return tui.Action.Redraw
+    }
+    if app.queue_sel >= app.queue.len() {
+        app.queue_sel = if app.queue.is_empty() { 0u64 } else { app.queue.len() - 1u64 }
+    }
+    if code == terminal.KEY_UP {
+        if app.queue_sel > 0u64 {
+            app.queue_sel -= 1u64
+        }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_DOWN {
+        if !app.queue.is_empty() && app.queue_sel + 1u64 < app.queue.len() {
+            app.queue_sel += 1u64
+        }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        if app.queue_sel < app.queue.len() {
+            let text: str = app.queue[app.queue_sel].clone()
+            app.queue = remove_at_str(app.queue.clone(), app.queue_sel)
+            app.queue_open = false
+            app.queue_sel = 0u64
+            app.input = a1code.tui_input.set_text(move app.input, text)
+        }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_DELETE || code == terminal.KEY_BACKSPACE {
+        if app.queue_sel < app.queue.len() {
+            app.queue = remove_at_str(app.queue.clone(), app.queue_sel)
+            if app.queue_sel >= app.queue.len() && !app.queue.is_empty() {
+                app.queue_sel = app.queue.len() - 1u64
+            }
+            if app.queue.is_empty() {
+                app.queue_open = false
+                app.queue_sel = 0u64
+            }
+        }
+        return tui.Action.Redraw
+    }
+    tui.Action.None
+}
+
+/// Occurrences courantes de la requête de recherche dans les lignes
+/// affichées (même base que le panneau Conversation, hors ligne live).
+priv fn current_search_matches(app: a1code.tui.App) -> Vec<u64> {
+    a1code.tui_style.search_matches(display_lines_expanded(app.session.clone(), app.pending_echo.clone(), app.expanded.clone()), app.search_query.clone())
+}
+
+/// Recalcule la selection de recherche après édition de la requête :
+/// retour à la première occurrence et saut demandé au prochain dessin.
+priv fn refresh_search(mut app: a1code.tui.App) {
+    app.search_sel = 0u64
+    app.search_jump = !current_search_matches(app).is_empty()
+}
+
+/// Touche pendant que la recherche (Ctrl+F) est ouverte : Échap ferme et
+/// efface (la saisie du prompt, séparée, est intacte), Entrée passe à
+/// l'occurrence suivante (cycle), Backspace retire un caractère, Ctrl+U
+/// efface, les caractères saisissables étendent la requête (sélection
+/// ramenée à la première occurrence à chaque édition).
+priv fn search_key(mut app: a1code.tui.App, code: u32, mods: u8) -> tui.Action {
+    if code == terminal.KEY_ESCAPE {
+        app.search_open = false
+        app.search_query = ""
+        app.search_sel = 0u64
+        app.search_jump = false
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        let matches: Vec<u64> = current_search_matches(app)
+        if !matches.is_empty() {
+            app.search_sel = (app.search_sel + 1u64) % matches.len()
+            app.search_jump = true
+        }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_BACKSPACE {
+        if !app.search_query.is_empty() {
+            let cut: u64 = app.search_query.floor_char_boundary(app.search_query.len() - 1u64)
+            app.search_query = app.search_query[0..cut].clone()
+            refresh_search(mut app)
+        }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_DELETE {
+        app.search_query = ""
+        refresh_search(mut app)
+        return tui.Action.Redraw
+    }
+    match map_key(code, mods) {
+        .Some(.Char(cp)) => {
+            app.search_query.push(std.text.from_scalar(cp))
+            refresh_search(mut app)
+            tui.Action.Redraw
+        }
+        .Some(.CtrlU) => {
+            app.search_query = ""
+            refresh_search(mut app)
+            tui.Action.Redraw
+        }
+        _ => tui.Action.None,
     }
 }
 
@@ -2029,6 +2298,20 @@ priv fn map_key(code: u32, mods: u8) -> Option<a1code.tui_input.Key> {
 /// `needs { std.sys.Fs }` :
 /// `submit` journalise `/model` et exécute `/new`/`/rewind` sur le journal.
 pub fn handle_key(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>, answer_sink: std.sync.Sink<u8>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client } {
+    // Sans cellule partagée (tests directs) : cellule jetable créée pour
+    // l'appel — Échap pendant un tour y écrit sans effet hors ce tour-ci.
+    let cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let act: tui.Action = handle_key_cancellable(mut app, ev, prompt_sink, answer_sink, cell)
+    std.sync.Shared.release_mutex<u64>(move cell)
+    act
+}
+
+/// [[handle_key]] avec la cellule d'annulation partagée UI↔worker : Échap
+/// pendant un tour y écrit la génération du tour (voir [[TuiCancelToken]]).
+/// La cellule ne peut pas vivre dans `App` (`Shared` linéaire, `App` doit
+/// rester `Discard` pour `tui.run`) : `run_loop` la capture dans la closure
+/// clavier du runtime.
+priv fn handle_key_cancellable(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client } {
     if ev is terminal.Event.Key { code, mods, kind, key: _, us_key: _ } {
         if kind == terminal.KEY_RELEASE {
             return tui.Action.None
@@ -2061,13 +2344,64 @@ pub fn handle_key(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std.
         if app.models_open {
             return models_key(mut app, code, mods)
         }
+        if app.search_open {
+            return search_key(mut app, code, mods)
+        }
+        if app.queue_open {
+            return queue_key(mut app, code, mods)
+        }
         if app.palette_open {
             return palette_key(mut app, code, mods)
         }
         let chord: str = a1code.tui_input.chord_name(code, (mods & terminal.MOD_CTRL) != 0u8, (mods & terminal.MOD_SHIFT) != 0u8, (mods & terminal.MOD_ALT) != 0u8)
         match a1code.tui_input.command_for(a1code.tui_input.default_bindings(), chord) {
             .Some(.Submit) => if app.busy { queue_prompt(mut app) } else { submit(mut app, prompt_sink) },
-            .Some(.Quit) => if app.busy { tui.Action.Redraw } else { tui.Action.Quit },
+            .Some(.Quit) => {
+                if app.busy {
+                    // Échap pendant un tour : annulation de LA génération
+                    // en cours (le worker consulte le jeton entre chunks) ;
+                    // Ctrl-C reste avalé (sortie entre deux tours).
+                    if code == terminal.KEY_ESCAPE {
+                        let gen: u64 = app.turn_generation
+                        std.sync.Shared.with_mutex<u64, ()>(cancel_cell, |mut v: u64| -> () { v = gen })
+                        app.notice = "annulation du tour demandée…"
+                    }
+                    tui.Action.Redraw
+                } else {
+                    tui.Action.Quit
+                }
+            }
+            .Some(.ToggleSearch) => {
+                app.search_open = true
+                app.search_sel = 0u64
+                app.queue_open = false
+                app.palette_open = false
+                app.connect_open = false
+                app.key_mode = false
+                app.models_open = false
+                app.sessions_open = false
+                app.delete_armed = false
+                app.search_jump = !current_search_matches(app).is_empty()
+                tui.Action.Redraw
+            }
+            .Some(.ToggleQueue) => {
+                if app.queue.is_empty() {
+                    app.notice = "file vide"
+                } else {
+                    app.queue_open = true
+                    app.search_open = false
+                    app.palette_open = false
+                    app.connect_open = false
+                    app.key_mode = false
+                    app.models_open = false
+                    app.sessions_open = false
+                    app.delete_armed = false
+                    if app.queue_sel >= app.queue.len() {
+                        app.queue_sel = app.queue.len() - 1u64
+                    }
+                }
+                tui.Action.Redraw
+            }
             .Some(.Newline) => {
                 app.input = a1code.tui_input.apply_key(move app.input, .Enter)
                 tui.Action.Redraw
@@ -2075,6 +2409,8 @@ pub fn handle_key(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std.
             .Some(.TogglePalette) => {
                 app.palette_open = true
                 app.palette_sel = 0u64
+                app.search_open = false
+                app.queue_open = false
                 app.connect_open = false
                 app.key_mode = false
                 app.models_open = false
@@ -2175,7 +2511,8 @@ pub fn model_label(model: str) -> str {
 pub fn status_stats(session: a1code.events.State, busy: bool, thinking: bool) -> str {
     let etat = if thinking { "Thinking…" } else if busy { "occupation…" } else { "prêt" }
     let contexte: u64 = history_chars(session)
-    "tours ${session.turns} · compactions ${session.compactions} · contexte ≈${contexte} · ${etat}"
+    let pct: u64 = a1code.agent.context_percent(contexte)
+    "tours ${session.turns} · compactions ${session.compactions} · contexte ≈${contexte} (${pct}%) · ${etat}"
 }
 
 /// Nature d'une ligne de transcript pour la hiérarchie visuelle.
@@ -2268,6 +2605,7 @@ priv fn tone_style(tone: a1code.tui_style.Tone, pal: tui.Theme, bg: tui.Color) -
         .Comment => tui.Style { foreground: pal.faint.foreground, italic: true, background: bg },
         .Number => tui.Style { foreground: pal.title.foreground, bold: true, background: bg },
         .TypeName => tui.Style { foreground: pal.title.foreground, bold: true, background: bg },
+        .SearchMatch => tui.Style { foreground: tui.Color.hex(0xFFFFFF), background: pal.danger.foreground, bold: true },
     }
 }
 
@@ -2297,6 +2635,24 @@ priv fn draw_styled_line_kind(mut v: tui.View<a1code.tui.Msg>, line: str, pal: t
 /// rendues dim pleines). Le texte affiché par rangée reste exactement
 /// `plain` (les préfixes sont des spans ajoutés devant).
 priv fn draw_styled_spans_kind(mut v: tui.View<a1code.tui.Msg>, spans: Vec<a1code.tui_style.Span>, plain: str, pal: tui.Theme, bg: tui.Color, kind: a1code.tui.LineKind, live: bool, first: bool) {
+    // Recherche transcript : les kinds rendus en texte plein ci-dessous
+    // (en-têtes/résultats d'outils) perdraient la surbrillance — quand un
+    // span porte le ton de recherche, cette rangée passe par le rendu
+    // span-par-span (les autres kinds le font déjà nativement).
+    let has_search: bool = false
+    for i in 0..spans.len() {
+        if spans[i].tone == .SearchMatch {
+            has_search = true
+        }
+    }
+    if has_search && (kind == .ToolHead || kind == .EditHead || kind == .ToolResult || kind == .ToolError) {
+        v.rich(.{ wrap: false, width: .Fill, background: bg }) { v =>
+            for span in spans {
+                v.span(span.text, tone_style(span.tone, pal, bg))
+            }
+        }
+        return
+    }
     match kind {
         .User => {
             v.rich(.{ wrap: false, width: .Fill, background: bg }) { v =>
@@ -2647,13 +3003,21 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
     }
     let sessions_visible: u64 = sessions_end - sessions_start
     let sessions_panel_h: u64 = if app.sessions_open { sessions_visible + 1u64 + 2u64 } else { 0u64 }
+    let (queue_start, queue_end): (u64, u64) = if app.queue_open {
+        visible_range(app.queue.len(), app.queue_sel, 6u64)
+    } else {
+        (0u64, 0u64)
+    }
+    let queue_visible: u64 = queue_end - queue_start
+    let queue_panel_h: u64 = if app.queue_open { queue_visible + 1u64 + 2u64 } else { 0u64 }
+    let search_rows: u64 = if app.search_open { 1u64 } else { 0u64 }
     let now_ns: u64 = v.now()
     // La modale d'approbation est un overlay (hors flux) : elle ne
     // réserve aucune hauteur dans la colonne.
     // Réserve hors conversation : statut (1) + aide (1) + saisie + palette
     // + rangée de chargement (1 quand un tour tourne, voir ci-dessous).
     let loading_rows: u64 = if app.busy { 1u64 } else { 0u64 }
-    let base_reserved = 2u64 + input_panel_h + notice_rows + palette_panel_h + connect_panel_h + models_panel_h + sessions_panel_h + loading_rows
+    let base_reserved = 2u64 + input_panel_h + notice_rows + palette_panel_h + connect_panel_h + models_panel_h + sessions_panel_h + queue_panel_h + search_rows + loading_rows
     // Frais du panneau de conversation : bordure haut/bas (2) + titre
     // « Conversation » et divider dessinés dans le corps du panneau (2).
     // Au moins une ligne de contenu, même sur un écran minuscule
@@ -2683,7 +3047,29 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
     // comptent des rangées, jamais des lignes logiques — plus aucun
     // débordement du wrap du kit dans la hauteur fixe du panneau.
     let (content_w, col_left_pad): (u64, u64) = reading_layout(term_w)
-    let all_rows = display_rows(logical, content_w, !app.live.is_empty())
+    let all_rows = display_rows(logical.clone(), content_w, !app.live.is_empty())
+    // Recherche transcript (Ctrl+F) : occurrences sur les lignes logiques
+    // du dessin courant (live inclus) ; saut demandé par la touche
+    // (édition/Entrée) appliqué ici, seul endroit connaissant les rangées :
+    // le recul vise la première rangée de l'occurrence sélectionnée.
+    let search_matches: Vec<u64> = if app.search_open && !app.search_query.is_empty() {
+        a1code.tui_style.search_matches(logical_texts(logical.clone()), app.search_query.clone())
+    } else {
+        []
+    }
+    if !search_matches.is_empty() && app.search_sel >= search_matches.len() {
+        app.search_sel = search_matches.len() - 1u64
+    }
+    if app.search_jump && !search_matches.is_empty() {
+        let target: u64 = search_matches[app.search_sel]
+        for ri in 0..all_rows.len() {
+            if all_rows[ri].logical_idx == target {
+                app.scroll_back = all_rows.len() - ri - 1u64
+                break
+            }
+        }
+        app.search_jump = false
+    }
     // Chip « ↓ bas de page » : visible quand le recul effectif est > 0,
     // sa rangée est réservée dans la hauteur (avail réduit d'1) — le
     // recul est alors reborné sur la hauteur réduite.
@@ -2711,7 +3097,7 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
     let is_busy: bool = app.busy
     let loading_text: str = if app.thinking { "Thinking…" } else { "Travaille…" }
     let queued_preview_w: u64 = if content_w > 24u64 { content_w - 24u64 } else { 1u64 }
-    let queued_line: str = if app.queued.is_empty() { "" } else { "en file : ${queued_preview(app.queued, queued_preview_w)}" }
+    let queued_line: str = if app.queue.is_empty() { "" } else { "en file (${app.queue.len()}) : ${queued_preview(app.queue[0].clone(), queued_preview_w)}" }
     let modal_inner_w: u64 = if modal_w > 4u64 { modal_w - 4u64 } else { 1u64 }
     let diff_rows = bound_display_rows(display_rows(plain_logical(diff_lines), modal_inner_w, false), 10u64)
     // Carte de clic du repliage : rangée écran de la première rangée
@@ -2764,13 +3150,18 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                     }
                     for i in 0..visible.len() {
                         let .Some(vrow) = visible.get_view(i) else { continue }
+                        let row_spans: Vec<a1code.tui_style.Span> = if search_matches.contains(vrow.logical_idx) {
+                            a1code.tui_style.apply_highlights(vrow.spans.clone(), a1code.tui_style.highlight_ranges(vrow.text.clone(), app.search_query.clone()))
+                        } else {
+                            vrow.spans.clone()
+                        }
                         if col_left_pad > 0u64 {
                             v.row(width: .Fill, height: .fixed(1)) { v =>
                                 v.spacer(.fixed(col_left_pad.to_u16()), .fixed(1))
-                                draw_styled_spans_kind(mut v, vrow.spans.clone(), vrow.text.clone(), pal, pal.base, vrow.kind, vrow.live, vrow.first)
+                                draw_styled_spans_kind(mut v, row_spans, vrow.text.clone(), pal, pal.base, vrow.kind, vrow.live, vrow.first)
                             }
                         } else {
-                            draw_styled_spans_kind(mut v, vrow.spans.clone(), vrow.text.clone(), pal, pal.base, vrow.kind, vrow.live, vrow.first)
+                            draw_styled_spans_kind(mut v, row_spans, vrow.text.clone(), pal, pal.base, vrow.kind, vrow.live, vrow.first)
                         }
                     }
                     if jump_chip {
@@ -2891,6 +3282,24 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                     }
                 }
             }
+            if app.queue_open {
+                // Panneau d'édition de la file (Ctrl+Q), même motif que les
+                // autres panneaux : fenêtre de 6 lignes autour de la sélection.
+                v.col_keyed("queue", width: .Fill, height: .fixed(queue_panel_h.to_u16()), padding: .x(1), border: .Single, border_color: pal.border, background: pal.overlay, clip: true) { v =>
+                    v.text_untrusted("file — ↑↓ Entrée éditer · Suppr retirer · Échap fermer", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                    let qi: u64 = queue_start
+                    let preview_w: u64 = if term_w > 8u64 { term_w - 8u64 } else { 1u64 }
+                    while qi < queue_end {
+                        let qline: str = "${qi + 1u64}. ${queued_preview(app.queue[qi].clone(), preview_w)}"
+                        if qi == app.queue_sel {
+                            v.text_untrusted("▸ ${qline}", .{ foreground: pal.title.foreground, background: pal.selected, bold: true, wrap: false, width: .Fill })
+                        } else {
+                            v.text_untrusted("  ${qline}", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                        }
+                        qi += 1u64
+                    }
+                }
+            }
             if is_busy {
                 v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { v =>
                     v.rich(.{ wrap: false }) { v =>
@@ -2902,6 +3311,17 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                         v.rich(.{ wrap: false }) { v =>
                             v.span(queued_line, tui.Style { foreground: pal.quiet.foreground, italic: true })
                         }
+                    }
+                }
+            }
+            if app.search_open {
+                let sel_display: u64 = if search_matches.is_empty() { 0u64 } else { app.search_sel + 1u64 }
+                let shown_query: str = if app.search_query.is_empty() { "…".clone() } else { app.search_query.clone() }
+                v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { v =>
+                    v.rich(.{ wrap: false }) { v =>
+                        v.span("recherche : ", tui.Style { foreground: pal.quiet.foreground })
+                        v.span(shown_query, tui.Style { foreground: pal.title.foreground, bold: true })
+                        v.span(" (${sel_display}/${search_matches.len()}) Entrée suivant · Échap fermer", tui.Style { foreground: pal.quiet.foreground, italic: true })
                     }
                 }
             }
@@ -2931,7 +3351,7 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                     }
                 }
             }
-            let hints_text: str = "Entrée envoyer · Shift+Entrée nouvelle ligne · Ctrl+P commandes · PgUp/PgDn défiler · Esc quitter"
+            let hints_text: str = "Entrée envoyer · Shift+Entrée nouvelle ligne · Ctrl+P commandes · Ctrl+F rechercher · Ctrl+Q file · PgUp/PgDn défiler · Esc quitter/annuler"
             let ver_text: str = "a1code v${a1code.VERSION}"
             let used_w: u64 = count_chars(hints_text) + count_chars(ver_text)
             let pad: u64 = if v.width().to_u64() > used_w + 1u64 { v.width().to_u64() - used_w } else { 1u64 }
@@ -2963,6 +3383,7 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str, provider: str
     let launch_model: str = cfg.model.clone()
     let launch_base: str = cfg.api_base.clone()
     let launch_key: str = api_key
+    let launch_kind: str = cfg.api_kind.clone()
     let launch_provider: str = provider.clone()
     // tick_ms : redessin périodique du runtime pour animer le spinner
     // d'activité ([[busy_glyph]], horloge `View.now`) pendant un tour.
@@ -2977,6 +3398,10 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str, provider: str
         // entre les tours de la session TUI. Le `scope` ci-dessous
         // (fork + join) garde le `Shared` en vie pendant le tour.
         let grants: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+        // Annulation de tour (Échap) : même pattern `Shared` que les grants —
+        // la cellule (génération annulée, 0 = aucune) est partagée entre
+        // l'écran (qui écrit) et le worker (qui lit via `TuiCancelToken`).
+        let cancel_cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
         let wch: terminal.WakeChannel = terminal.WakeChannel.open()
         let waker: terminal.Waker = wch.waker()
         let worker_sink: std.sync.Sink<a1code.tui.Msg> = inbox.sink()
@@ -2986,16 +3411,16 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str, provider: str
         let msg_prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
         let answer_sink: std.sync.Sink<u8> = approval_ch.sink()
         let rt = tui.Runtime.new<a1code.tui.Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
-        let app = a1code.tui.new_app(move session, launch_model, launch_base, launch_key, launch_provider)
+        let app = a1code.tui.new_app(move session, launch_model, launch_base, launch_key, launch_kind, launch_provider)
         let rc: i32 = 1i32
         scope {
             // Env n'est pas shareable à travers le fork : le worker reçoit un snapshot immuable.
-            let worker = fork { provide { std.sys.Env.Snapshot, a1code.tui.TuiApprovals(loop_sink, approval_ch, waker, grants), a1code.tui.TuiDeltaSink(delta_sink, waker) } { a1code.tui.worker_loop(prompt_ch, worker_sink, waker) } }
+            let worker = fork { provide { std.sys.Env.Snapshot, a1code.tui.TuiApprovals(loop_sink, approval_ch, waker, grants), a1code.tui.TuiDeltaSink(delta_sink, waker) } { a1code.tui.worker_loop(prompt_ch, worker_sink, waker, std.sync.Shared.share(cancel_cell)) } }
             rc = tui.run(
                 mut rt, mut app, config, wch, inbox,
                 { mut s, mut v => a1code.tui.draw_app(mut s, mut v, a1code.tui.theme_palette()) },
                 { mut s, move msg => a1code.tui.on_msg(mut s, move msg, answer_sink, msg_prompt_sink) },
-                { mut s, ev, _rx => a1code.tui.handle_key(mut s, ev, prompt_sink, answer_sink) },
+                { mut s, ev, _rx => a1code.tui.handle_key_cancellable(mut s, ev, prompt_sink, answer_sink, cancel_cell) },
             )
             prompt_ch.close()
             let _ = std.tasks.Task.join(move worker)
@@ -3012,6 +3437,7 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str, provider: str
         let _ = std.sync.Channel.into_vec(move approval_ch)
         terminal.WakeChannel.close(move wch)
         std.sync.Shared.release_mutex<Vec<str>>(move grants)
+        std.sync.Shared.release_mutex<u64>(move cancel_cell)
         if rc == 0 { 0u8 } else { 1u8 }
     }
 }
@@ -3038,14 +3464,14 @@ priv fn sample_session() -> a1code.events.State {
 
 test "tui: status_line nomme modèle, tours, compactions, contexte et état" {
     let s = sample_session()
-    assert status_line(s.clone(), false, false, "m-test") == "modèle m-test · tours 1 · compactions 0 · contexte ≈0 · prêt"
-    assert status_line(s.clone(), true, false, "m-test") == "modèle m-test · tours 1 · compactions 0 · contexte ≈0 · occupation…"
-    assert status_line(s, true, true, "m-test") == "modèle m-test · tours 1 · compactions 0 · contexte ≈0 · Thinking…"
+    assert status_line(s.clone(), false, false, "m-test") == "modèle m-test · tours 1 · compactions 0 · contexte ≈0 (0%) · prêt"
+    assert status_line(s.clone(), true, false, "m-test") == "modèle m-test · tours 1 · compactions 0 · contexte ≈0 (0%) · occupation…"
+    assert status_line(s, true, true, "m-test") == "modèle m-test · tours 1 · compactions 0 · contexte ≈0 (0%) · Thinking…"
 }
 
 test "tui: status_line sans modèle affiche l'invite /model" {
     let s = sample_session()
-    assert status_line(s, false, false, "") == "modèle aucun modèle (/model <nom>) · tours 1 · compactions 0 · contexte ≈0 · prêt"
+    assert status_line(s, false, false, "") == "modèle aucun modèle (/model <nom>) · tours 1 · compactions 0 · contexte ≈0 (0%) · prêt"
 }
 
 test "tui: history_chars somme les content de l'historique (miroir /usage)" {
@@ -3059,7 +3485,7 @@ test "tui: history_chars somme les content de l'historique (miroir /usage)" {
         history: [a1code.chat.ApiMessage { role: "user", content: "salut" }, a1code.chat.ApiMessage { role: "assistant", content: "bonjour monde" }],
     }
     assert history_chars(s.clone()) == 18u64
-    assert status_line(s, false, false, "m-test") == "modèle m-test · tours 2 · compactions 1 · contexte ≈18 · prêt"
+    assert status_line(s, false, false, "m-test") == "modèle m-test · tours 2 · compactions 1 · contexte ≈18 (0%) · prêt"
     assert history_chars(sample_session()) == 0u64
 }
 
@@ -3126,9 +3552,9 @@ test "tui: notice_kind erreur, accent ✎ et info" {
 
 test "tui: status_stats et model_label (segments de la barre de statut)" {
     let s = sample_session()
-    assert status_stats(s.clone(), false, false) == "tours 1 · compactions 0 · contexte ≈0 · prêt"
-    assert status_stats(s.clone(), true, false) == "tours 1 · compactions 0 · contexte ≈0 · occupation…"
-    assert status_stats(s, true, true) == "tours 1 · compactions 0 · contexte ≈0 · Thinking…"
+    assert status_stats(s.clone(), false, false) == "tours 1 · compactions 0 · contexte ≈0 (0%) · prêt"
+    assert status_stats(s.clone(), true, false) == "tours 1 · compactions 0 · contexte ≈0 (0%) · occupation…"
+    assert status_stats(s, true, true) == "tours 1 · compactions 0 · contexte ≈0 (0%) · Thinking…"
     assert model_label("m-test") == "m-test"
     assert model_label("") == "aucun modèle (/model <nom>)"
 }
@@ -3143,7 +3569,7 @@ test "tui: hiérarchie transcript ❯/outils/erreurs à l'écran (TestApp)" {
         last_delta: false,
         history: [],
     }
-    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 14)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert tui_app.contains("❯ user: salut")
@@ -3170,7 +3596,7 @@ test "tui: reformulation list_dir masque call_id, approbation et JSON brut (Test
     assert !joined.contains("{\"path\"")
     assert joined.contains("list_dir — .")
     assert joined.contains("✓ list_dir — .a1code")
-    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 18)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert !tui_app.contains("call_text_0")
@@ -3236,13 +3662,13 @@ test "tui: puces markdown assistant Plain, diff d'edit coloré ensuite (pipeline
 }
 
 test "tui: palette Ctrl+P en panneau bordé avec sélection (TestApp)" {
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     app.palette_open = true
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 16)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert tui_app.contains("▸ /new")
+    assert tui_app.contains("/cd")
     assert tui_app.contains("/usage")
-    assert tui_app.contains("/model")
 }
 
 test "tui: is_error_notice et welcome_text (helpers purs du rendu)" {
@@ -3271,7 +3697,7 @@ test "tui: Shift Kitty seul n'insère rien, puis les lettres tapées arrivent vi
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    let app = new_app(sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     let shift_ev = terminal.Event.Key { code: 57447u32, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS, key: 57447u32, us_key: Option.None }
     let act_shift = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, shift_ev, prompt_sink, answer_sink) }
     assert act_shift == tui.Action.None
@@ -3291,7 +3717,7 @@ test "tui: Shift Kitty seul n'insère rien, puis les lettres tapées arrivent vi
 }
 
 test "tui: clamped_cursor garde le curseur visible en fin de ligne pleine et à vide" {
-    let app = new_app(sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     let (vr0, vc0): (u64, u64) = clamped_cursor(app.input, 5u64, a1code.tui_input.visual_rows(app.input, 5u64))
     assert vr0 == 0u64 && vc0 == 0u64
     assert with_cursor("", vc0) == "▏"
@@ -3322,7 +3748,7 @@ test "tui: Entrée envoie le prompt au worker et passe en occupation" {
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     app.input = a1code.tui_input.set_text(move app.input, "question test")
     let act = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act == tui.Action.Redraw
@@ -3332,7 +3758,7 @@ test "tui: Entrée envoie le prompt au worker et passe en occupation" {
     let got: Result<a1code.tui.TurnRequest, str> = try { Result<a1code.tui.TurnRequest, str>.Ok(prompt_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => Result<a1code.tui.TurnRequest, str>.Err("closed") }
     let req = match move got {
         .Ok(r) => r,
-        .Err(_) => a1code.tui.TurnRequest { prompt: "", session: sample_session(), model: "", api_base: "", api_key: "" },
+        .Err(_) => a1code.tui.TurnRequest { prompt: "", session: sample_session(), model: "", api_base: "", api_key: "", api_kind: "", generation: 0u64 },
     }
     assert req.prompt == "question test"
     assert req.session.model == "m-test"
@@ -3350,11 +3776,11 @@ test "tui: /exit quitte, Échap quitte au repos mais est avalé en occupation" {
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     app.input = a1code.tui_input.set_text(move app.input, "/exit")
     let act_exit = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_exit == tui.Action.Quit
-    let app2 = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app2 = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     let act_esc = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app2, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink) }
     assert act_esc == tui.Action.Quit
     app2.busy = true
@@ -3371,7 +3797,7 @@ test "tui: y approuve, a approuve toujours et n refuse pendant une approbation e
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     app.pending = true
     app.pending_tool = "read_file"
     let act_y = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('y'), prompt_sink, answer_sink) }
@@ -3402,7 +3828,7 @@ test "tui: PgUp/PgDn ajustent le recul de défilement sans saturation négative"
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     let _ = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_PAGE_UP), prompt_sink, answer_sink) }
     assert app.scroll_back == 5u64
     let _ = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_PAGE_DOWN), prompt_sink, answer_sink) }
@@ -3559,8 +3985,10 @@ test "tui: le worker exécute un tour via HttpModel par tour (Stub) et rend Turn
     let answers: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let grants: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
     defer std.sync.Shared.release_mutex(move grants)
+    let cancel_cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex(move cancel_cell)
     let req_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
-    let _ = req_sink.send(a1code.tui.TurnRequest { prompt: "salut worker", session: sample_session(), model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key" })
+    let _ = req_sink.send(a1code.tui.TurnRequest { prompt: "salut worker", session: sample_session(), model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", api_kind: "chat-completions", generation: 1u64 })
     prompt_ch.close()
     let rc: u8 = provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, http.Client.Stub(.empty()), a1code.agent.NullDeltaSink } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "data: {\"choices\":[{\"delta\":{\"content\":\"réponse worker\"}}]}\n\ndata: [DONE]\n\n")
@@ -3569,7 +3997,7 @@ test "tui: le worker exécute un tour via HttpModel par tour (Stub) et rend Turn
         let req_sink: std.sync.Sink<a1code.tui.Msg> = inbox.sink()
         let done_sink: std.sync.Sink<a1code.tui.Msg> = inbox.sink()
         let r: u8 = provide { TuiApprovals(req_sink, answers, waker, grants) } {
-            worker_loop(prompt_ch, done_sink, waker)
+            worker_loop(prompt_ch, done_sink, waker, std.sync.Shared.share(cancel_cell))
         }
         std.sync.Sink.release(move req_sink)
         std.sync.Sink.release(move done_sink)
@@ -3600,7 +4028,7 @@ test "tui: le worker exécute un tour via HttpModel par tour (Stub) et rend Turn
 }
 
 test "tui: l'écran dessiné contient transcript et statut (TestApp)" {
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 10)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert tui_app.contains("assistant: bonjour")
@@ -3620,7 +4048,7 @@ test "tui: transcript vide affiche l'accueil dans le panneau (TestApp)" {
         last_delta: false,
         history: [],
     }
-    let app = new_app(move empty, "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move empty, "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 12)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert tui_app.contains("Conversation")
@@ -3671,7 +4099,7 @@ test "tui: écran d'accueil grand affiche le logo complet (TestApp)" {
         last_delta: false,
         history: [],
     }
-    let app = new_app(move empty, "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move empty, "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(90, 28)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert tui_app.contains("█")
@@ -3692,7 +4120,7 @@ test "tui: écran d'accueil moyen affiche le logo compact (TestApp)" {
         last_delta: false,
         history: [],
     }
-    let app = new_app(move empty, "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move empty, "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(50, 18)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert tui_app.contains("▼")
@@ -3711,7 +4139,7 @@ test "tui: écran d'accueil petit affiche le wordmark seul (TestApp)" {
         last_delta: false,
         history: [],
     }
-    let app = new_app(move empty, "", "http://localhost:11434/v1", "", "")
+    let app = new_app(move empty, "", "http://localhost:11434/v1", "", "chat-completions", "")
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(20, 5)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert tui_app.contains("a1code")
@@ -3737,7 +4165,7 @@ test "tui: session seule (lancement frais) affiche le logo (TestApp)" {
         last_delta: false,
         history: [],
     }
-    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(90, 28)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert tui_app.contains("▼")
@@ -3745,7 +4173,7 @@ test "tui: session seule (lancement frais) affiche le logo (TestApp)" {
 }
 
 test "tui: transcript non vide masque le logo d'accueil (TestApp)" {
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(90, 28)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert tui_app.contains("assistant: bonjour")
@@ -3753,7 +4181,7 @@ test "tui: transcript non vide masque le logo d'accueil (TestApp)" {
 }
 
 test "tui: notice erreur rendue dans l'écran (TestApp)" {
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     app.notice = "erreur modèle : détail visible"
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 12)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
@@ -3761,7 +4189,7 @@ test "tui: notice erreur rendue dans l'écran (TestApp)" {
 }
 
 test "tui: spinner d'activité visible pendant un tour (TestApp + tick)" {
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     app.busy = true
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 10)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
@@ -3773,7 +4201,7 @@ test "tui: spinner d'activité visible pendant un tour (TestApp + tick)" {
 }
 
 test "tui: écrans minuscules sans panic (TestApp)" {
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     app.notice = "erreur : minuscule"
     let sizes: Vec<(u16, u16)> = [(80u16, 24u16), (20u16, 6u16), (10u16, 4u16), (4u16, 2u16), (2u16, 1u16)]
     for i in 0..sizes.len() {
@@ -3789,7 +4217,7 @@ test "tui: deux Delta accumulent le live, TurnDone l'efface" {
     let prompts: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompts.sink()
     provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
-        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
         let _ = on_msg(mut app, .Delta { text: "annonce " }, answer_sink, prompt_sink)
         assert app.live == "annonce "
         let _ = on_msg(mut app, .Delta { text: "faite" }, answer_sink, prompt_sink)
@@ -3805,7 +4233,7 @@ test "tui: deux Delta accumulent le live, TurnDone l'efface" {
 }
 
 test "tui: le live en cours s'affiche comme ligne assistant (TestApp)" {
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     app.live = "annonce faite"
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 10)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
@@ -3868,12 +4296,12 @@ test "tui: Msg.Thinking lève l'indicateur, Delta/TurnDone/TurnFailed l'effacent
     provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
-        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
         app.busy = true
         let _ = on_msg(mut app, .Thinking, answer_sink, prompt_sink)
         assert app.thinking
         assert app.thought_this_turn
-        assert status_stats(app.session, app.busy, app.thinking) == "tours 1 · compactions 0 · contexte ≈0 · Thinking…"
+        assert status_stats(app.session, app.busy, app.thinking) == "tours 1 · compactions 0 · contexte ≈0 (0%) · Thinking…"
         let _ = on_msg(mut app, .Delta { text: "bonjour" }, answer_sink, prompt_sink)
         assert !app.thinking
         assert app.thought_this_turn
@@ -3921,7 +4349,7 @@ test "tui: en-tête de bloc d'édition ✎ présent pour un edit réussi, absent
     let shown_open: Vec<str> = display_lines_expanded(sess.clone(), "", ["tool-group:e1"])
     assert shown_open[2] == "✎ edit — a.txt"
     assert shown_open[3] == "✓ edit — édité: a.txt"
-    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     app.expanded = ["tool-group:e1"]
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 24)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
@@ -3999,7 +4427,9 @@ test "tui: help_text liste les commandes de session de la TUI en plusieurs ligne
     assert help.contains("/sessions")
     assert help.contains("/exit")
     assert help.contains("\n")
-    assert help.lines().len() == 8u64
+    assert help.contains("/cd <dossier>")
+    assert help.contains("/title")
+    assert help.lines().len() == 11u64
 }
 
 test "tui: /model, /key, /base et commande invalide mettent à jour l'écran sans tour" {
@@ -4007,7 +4437,7 @@ test "tui: /model, /key, /base et commande invalide mettent à jour l'écran san
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    let app = new_app(sample_session(), "", "http://localhost:11434/v1", "", "")
+    let app = new_app(sample_session(), "", "http://localhost:11434/v1", "", "chat-completions", "")
     app.input = a1code.tui_input.set_text(move app.input, "/model test-model")
     let act_model = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
@@ -4074,7 +4504,7 @@ test "tui: /new archive le journal, remplace la session et ne sollicite pas le w
         let _app1: bool = try { a1code.store.append(a1code.SESSION_PATH, .SessionStarted { id: "s-old", model: "m-test", workspace: "." })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
         let _app2: bool = try { a1code.store.append(a1code.SESSION_PATH, .UserPrompt { text: "ancienne session" })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
         assert _app1 && _app2
-        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
         app.input = a1code.tui_input.set_text(move app.input, "/new")
         let act = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
         assert act == tui.Action.Redraw
@@ -4115,7 +4545,7 @@ test "tui: /new sans journal existant démarre une session vierge sans archive" 
     provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
-        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
         app.input = a1code.tui_input.set_text(move app.input, "/new")
         let act = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
         assert act == tui.Action.Redraw
@@ -4152,7 +4582,7 @@ test "tui: /rewind <seq> remplace la session et tronque le journal, sans tour" {
         let _app2: bool = try { a1code.store.append(a1code.SESSION_PATH, .UserPrompt { text: "un" })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
         let _app3: bool = try { a1code.store.append(a1code.SESSION_PATH, .UserPrompt { text: "deux" })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
         assert _app1 && _app2 && _app3
-        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
         app.input = a1code.tui_input.set_text(move app.input, "/rewind 2")
         let act = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
         assert act == tui.Action.Redraw
@@ -4190,7 +4620,7 @@ test "tui: /rewind sans seq valide est une notice d'erreur, session et journal i
         let _app2: bool = try { a1code.store.append(a1code.SESSION_PATH, .UserPrompt { text: "un" })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
         let _app3: bool = try { a1code.store.append(a1code.SESSION_PATH, .UserPrompt { text: "deux" })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
         assert _app1 && _app2 && _app3
-        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
         app.input = a1code.tui_input.set_text(move app.input, "/rewind abc")
         let act = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
         assert act == tui.Action.Redraw
@@ -4224,11 +4654,11 @@ test "tui: /usage, /tools, /help et commande '/' inconnue donnent des notices sa
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     app.input = a1code.tui_input.set_text(move app.input, "/usage")
     let act_usage = provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_usage == tui.Action.Redraw
-    assert app.notice == "tours=1 compactages=0 historique=0 messages ≈0 caractères, transcript=2 lignes"
+    assert app.notice == "tours=1 compactages=0 historique=0 messages ≈0 caractères (0% du budget de compaction), transcript=2 lignes"
     assert !app.busy
     assert a1code.tui_input.is_empty(app.input)
     app.input = a1code.tui_input.set_text(move app.input, "/tools")
@@ -4269,7 +4699,7 @@ test "tui: /new et /rewind sont refusés pendant un tour (notice tour en cours)"
     provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
-        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
         app.busy = true
         app.input = a1code.tui_input.set_text(move app.input, "/new")
         let act = submit(mut app, prompt_sink)
@@ -4282,7 +4712,7 @@ test "tui: /new et /rewind sont refusés pendant un tour (notice tour en cours)"
         assert app.session.transcript.len() == 2u64
         let has_journal: bool = try { std.sys.Fs.exists(a1code.SESSION_PATH)? } catch { std.sys.IoError { .. } => false }
         assert !has_journal
-        let app2 = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+        let app2 = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
         app2.busy = true
         app2.input = a1code.tui_input.set_text(move app2.input, "/rewind 2")
         let act2 = handle_key(mut app2, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
@@ -4306,7 +4736,7 @@ test "tui: /new et /rewind sont refusés pendant un tour (notice tour en cours)"
 }
 
 test "tui: la notice /help multiligne s'affiche ligne par ligne (TestApp)" {
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     app.notice = help_text()
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 24)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
@@ -4340,7 +4770,7 @@ test "tui: TurnDone avec écritures met la notice ✎ modifiés dédupliquée, e
     provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
-        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
         let emitted: Vec<a1code.events.Event> = [
             .ToolRequested { call_id: "w1", tool: "write_file", args_json: "{\"path\":\"a.txt\",\"content\":\"x\"}" },
             .ToolCompleted { call_id: "w1", ok: true, summary: "écrit: a.txt" },
@@ -4366,7 +4796,7 @@ test "tui: TurnDone avec écritures met la notice ✎ modifiés dédupliquée, e
 }
 
 test "tui: la modale d'approbation affiche le diff (TestApp)" {
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     app.pending = true
     app.pending_tool = "edit"
     app.pending_args = "{\"path\":\"a.txt\"}"
@@ -4425,7 +4855,7 @@ test "tui: submit /connect ouvre le panneau avec les statuts, Échap le ferme" {
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), http.Client.Stub(.empty()) } {
-        let app = new_app(sample_session(), "m-test", "https://opencode.ai/inference/openai/v1", "", "")
+        let app = new_app(sample_session(), "m-test", "https://opencode.ai/inference/openai/v1", "", "chat-completions", "")
         app.input = a1code.tui_input.set_text(move app.input, "/connect")
         let act = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
         assert act == tui.Action.Redraw
@@ -4475,7 +4905,7 @@ test "tui: key_mode masque la clé au rendu, la persiste dans auth.toml et conne
     provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
-        let app = new_app(sample_session(), "m-test", "https://opencode.ai/inference/openai/v1", "", "")
+        let app = new_app(sample_session(), "m-test", "https://opencode.ai/inference/openai/v1", "", "chat-completions", "")
         app.input = a1code.tui_input.set_text(move app.input, "/connect")
         let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
         assert app.connect_open
@@ -4538,7 +4968,7 @@ test "tui: /models liste via le Stub, kind non supporté refusé (panneau ouvert
         http.ClientStubCtrl.on_get("/v1/models", 200, "{\"data\":[{\"id\":\"m1\",\"name\":\"Modele Un\",\"recommended_api\":\"chat-completions\",\"capabilities\":{\"tools\":{\"supported\":true}}},{\"id\":\"img\",\"name\":\"Image\",\"recommended_api\":\"images\"}]}")
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
-        let app = new_app(sample_session(), "img", "http://localhost:11434/v1", "test-key", "ollama")
+        let app = new_app(sample_session(), "img", "http://localhost:11434/v1", "test-key", "chat-completions", "ollama")
         app.input = a1code.tui_input.set_text(move app.input, "/models")
         let act = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
         assert act == tui.Action.Redraw
@@ -4594,7 +5024,7 @@ test "tui: /models en erreur du Stub donne une notice erreur modèle sans ouvrir
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_get("/v1/models", 500, "{\"error\":\"boom\"}")
-        let app = new_app(sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+        let app = new_app(sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
         app.input = a1code.tui_input.set_text(move app.input, "/models")
         let act = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
         assert act == tui.Action.Redraw
@@ -4655,7 +5085,7 @@ test "tui: une longue réponse wrappée apparaît sur plusieurs rangées sans pe
         last_delta: false,
         history: [],
     }
-    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 24)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert tui_app.contains("assistant: abcdefghij abcdefghij abcdefghij abcdefghij abcdefghij")
@@ -4694,7 +5124,7 @@ test "tui: PgUp répétés au-delà du haut gardent la première ligne (TestApp)
         last_delta: false,
         history: [],
     }
-    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let k: u64 = 0u64
         while k < 8u64 {
@@ -4720,7 +5150,7 @@ test "tui: saisie pendant busy accumule dans le textarea sans lancer de tour" {
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
-        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
         app.busy = true
         let _ = handle_key(mut app, key_ev('b'), prompt_sink, answer_sink)
         let _ = handle_key(mut app, key_ev('o'), prompt_sink, answer_sink)
@@ -4729,7 +5159,7 @@ test "tui: saisie pendant busy accumule dans le textarea sans lancer de tour" {
         let _ = handle_key(mut app, key_ev(terminal.KEY_BACKSPACE), prompt_sink, answer_sink)
         assert a1code.tui_input.text(app.input) == "bon"
         assert app.busy
-        assert app.queued == ""
+        assert app.queue.is_empty()
         assert app.pending_echo == ""
         let _ = handle_key(mut app, key_ev(terminal.KEY_LEFT), prompt_sink, answer_sink)
         let _ = handle_key(mut app, key_ev('!'), prompt_sink, answer_sink)
@@ -4747,32 +5177,37 @@ test "tui: saisie pendant busy accumule dans le textarea sans lancer de tour" {
     let _ = std.sync.Channel.into_vec(move answer_ch)
 }
 
-test "tui: Entrée pendant busy met en file (remplace), /new refusé, Échap avalé" {
+test "tui: Entrée pendant busy empile en file (FIFO bornée), /new refusé, Échap annule la génération" {
     let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
-        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
         app.busy = true
         app.input = a1code.tui_input.set_text(move app.input, "premier prompt en file")
         let act = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
         assert act == tui.Action.Redraw
         assert app.busy
-        assert app.queued == "premier prompt en file"
+        assert app.queue == ["premier prompt en file"]
         assert a1code.tui_input.is_empty(app.input)
-        assert app.notice == "en file — envoyé après la réponse"
+        assert app.notice == "en file (1) — envoyé après la réponse"
         app.input = a1code.tui_input.set_text(move app.input, "second prompt")
         let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
-        assert app.queued == "second prompt"
+        assert app.queue == ["premier prompt en file", "second prompt"]
         app.input = a1code.tui_input.set_text(move app.input, "/new")
         let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
-        assert app.queued == "second prompt"
+        assert app.queue == ["premier prompt en file", "second prompt"]
         assert app.notice == "tour en cours : /new refusé"
         assert a1code.tui_input.is_empty(app.input)
-        let act_esc = handle_key(mut app, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink)
+        app.turn_generation = 7u64
+        let cancel_cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move cancel_cell)
+        let act_esc = handle_key_cancellable(mut app, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink, cancel_cell)
         assert act_esc == tui.Action.Redraw
         assert app.busy
+        assert app.notice == "annulation du tour demandée…"
+        assert std.sync.Shared.with_mutex<u64, u64>(cancel_cell, |mut v: u64| -> u64 { v }) == 7u64
     }
     prompt_ch.close()
     let got_queued: Result<a1code.tui.TurnRequest, str> = try { Result<a1code.tui.TurnRequest, str>.Ok(prompt_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => Result<a1code.tui.TurnRequest, str>.Err("closed") }
@@ -4792,25 +5227,25 @@ test "tui: TurnDone et TurnFailed soumettent le prompt en file automatiquement" 
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
-        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
         app.busy = true
-        app.queued = "prompt en attente"
+        app.queue = ["prompt en attente"]
         let act = on_msg(mut app, .TurnDone { session: sample_session(), emitted: [] }, answer_sink, prompt_sink)
         assert act == tui.Action.Redraw
         assert app.busy
-        assert app.queued == ""
+        assert app.queue.is_empty()
         assert app.pending_echo == "prompt en attente"
         let got: Result<a1code.tui.TurnRequest, str> = try { Result<a1code.tui.TurnRequest, str>.Ok(prompt_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => Result<a1code.tui.TurnRequest, str>.Err("closed") }
         match got {
             .Ok(req) => assert req.prompt == "prompt en attente",
             .Err(_) => assert false,
         }
-        let app2 = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+        let app2 = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
         app2.busy = true
-        app2.queued = "second essai"
+        app2.queue = ["second essai"]
         let _ = on_msg(mut app2, .TurnFailed { session: sample_session(), detail: "boom" }, answer_sink, prompt_sink)
         assert app2.busy
-        assert app2.queued == ""
+        assert app2.queue.is_empty()
         assert app2.pending_echo == "second essai"
         let got2: Result<a1code.tui.TurnRequest, str> = try { Result<a1code.tui.TurnRequest, str>.Ok(prompt_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => Result<a1code.tui.TurnRequest, str>.Err("closed") }
         match got2 {
@@ -4824,23 +5259,113 @@ test "tui: TurnDone et TurnFailed soumettent le prompt en file automatiquement" 
     let _ = std.sync.Channel.into_vec(move answer_ch)
 }
 
+test "tui: drain de file — une commande locale drainée ne bloque pas les prompts suivants" {
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
+    provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
+        app.busy = true
+        app.queue = ["/usage", "prompt après usage"]
+        let _ = on_msg(mut app, .TurnDone { session: sample_session(), emitted: [] }, answer_sink, prompt_sink)
+        assert app.busy
+        assert app.queue.is_empty()
+        assert app.pending_echo == "prompt après usage"
+        let got: Result<a1code.tui.TurnRequest, str> = try { Result<a1code.tui.TurnRequest, str>.Ok(prompt_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => Result<a1code.tui.TurnRequest, str>.Err("closed") }
+        match got {
+            .Ok(req) => assert req.prompt == "prompt après usage",
+            .Err(_) => assert false,
+        }
+    }
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
+}
+
+test "tui: panneau de file Ctrl+Q — sélection, Entrée charge pour édition, Suppr retire" {
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
+    provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
+        app.busy = true
+        app.queue = ["premier en file", "second en file"]
+        let ctrl_q = terminal.Event.Key { code: 'q', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 'q', us_key: Option.None }
+        let _ = handle_key(mut app, ctrl_q, prompt_sink, answer_sink)
+        assert app.queue_open
+        let _ = handle_key(mut app, key_ev(terminal.KEY_DOWN), prompt_sink, answer_sink)
+        assert app.queue_sel == 1u64
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert !app.queue_open
+        assert app.queue == ["premier en file"]
+        assert a1code.tui_input.text(app.input) == "second en file"
+        app.input = a1code.tui_input.clear(move app.input)
+        let _ = handle_key(mut app, ctrl_q, prompt_sink, answer_sink)
+        assert app.queue_open
+        let _ = handle_key(mut app, key_ev(terminal.KEY_DELETE), prompt_sink, answer_sink)
+        assert app.queue.is_empty()
+        assert !app.queue_open
+    }
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
+}
+
+test "tui: recherche Ctrl+F — requête séparée, sélection cyclique, Échap ferme et efface (TestApp)" {
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
+    provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
+        app.input = a1code.tui_input.set_text(move app.input, "brouillon intact")
+        let ctrl_f = terminal.Event.Key { code: 'f', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 'f', us_key: Option.None }
+        let _ = handle_key(mut app, ctrl_f, prompt_sink, answer_sink)
+        assert app.search_open
+        for ch in "salut".chars() {
+            let _ = handle_key(mut app, key_ev(ch), prompt_sink, answer_sink)
+        }
+        assert app.search_query == "salut"
+        assert !current_search_matches(app).is_empty()
+        assert app.search_jump
+        assert a1code.tui_input.text(app.input) == "brouillon intact"
+        let search_app = tui.TestApp.new<a1code.tui.Msg>(80, 16)
+        search_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+        assert search_app.contains("recherche : salut")
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert app.search_jump
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink)
+        assert !app.search_open
+        assert app.search_query == ""
+        assert a1code.tui_input.text(app.input) == "brouillon intact"
+    }
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
+}
+
 test "tui: indicateurs busy visibles (rangée de chargement, placeholder, en file) (TestApp)" {
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     let idle_app = tui.TestApp.new<a1code.tui.Msg>(80, 14)
     idle_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert !idle_app.contains("Travaille…")
     assert !idle_app.contains("en file :")
     assert idle_app.contains("Tapez votre instruction")
-    let app2 = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app2 = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     app2.busy = true
     app2.thinking = true
-    app2.queued = "prompt suivant"
+    app2.queue = ["prompt suivant"]
     let thinking_app = tui.TestApp.new<a1code.tui.Msg>(80, 14)
     thinking_app.draw { mut v => draw_app(mut app2, mut v, a1code.tui.theme_palette()) }
     assert thinking_app.contains("Thinking…")
     assert thinking_app.contains("le modèle travaille…")
-    assert thinking_app.contains("en file : prompt suivant")
-    let app3 = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    assert thinking_app.contains("en file (1) : prompt suivant")
+    let app3 = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     app3.busy = true
     app3.thinking = false
     let working_app = tui.TestApp.new<a1code.tui.Msg>(80, 14)
@@ -4981,7 +5506,7 @@ test "tui: clic sur une sortie repliée la déplie, second clic la replie (handl
         last_delta: false,
         history: [],
     }
-    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 24)
     provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
@@ -5047,7 +5572,7 @@ test "tui: clic sur l'en-tête d'un groupe replié le déplie (handle_key + Test
         last_delta: false,
         history: [],
     }
-    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 24)
     provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
@@ -5092,7 +5617,7 @@ test "tui: chip bas de page présent remonté, clic revient en bas (TestApp + ha
         last_delta: false,
         history: [],
     }
-    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 18)
     provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
@@ -5127,7 +5652,7 @@ test "tui: les lignes « tour terminé » ne s'affichent jamais (display_lines +
     }
     assert display_lines_expanded(s.clone(), "", []) == ["user: salut", "", "assistant: bonjour"]
     assert display_lines_expanded(s.clone(), "tour terminé ?", []) == ["user: salut", "", "assistant: bonjour", "", "user: tour terminé ?"]
-    let app = new_app(move s, "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move s, "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 14)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert !tui_app.contains("tour terminé")
@@ -5141,7 +5666,7 @@ test "tui: la modale wrappe un diff très long sans perdre les boutons (TestApp)
         long_word.push("a")
         i += 1u64
     }
-    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
     app.pending = true
     app.pending_tool = "edit"
     app.pending_args = "{\"path\":\"a.txt\"}"
@@ -5172,7 +5697,7 @@ test "tui: /sessions ouvre le panneau, Entrée reprend, Suppr arme puis supprime
         let ok3: bool = try { a1code.store.append(".a1code/session-0.jsonl", .SessionStarted { id: "old", model: "m-old", workspace: "." })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
         let ok4: bool = try { a1code.store.append(".a1code/session-0.jsonl", .UserPrompt { text: "archive texte" })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
         assert ok1 && ok2 && ok3 && ok4
-        let app = new_app(sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+        let app = new_app(sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
         app.input = a1code.tui_input.set_text(move app.input, "/sessions")
         let act = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
         assert act == tui.Action.Redraw
@@ -5244,7 +5769,7 @@ test "tui: /sessions sans fichier donne la notice aucune session" {
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
-        let app = new_app(sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+        let app = new_app(sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "chat-completions", "")
         app.input = a1code.tui_input.set_text(move app.input, "/sessions")
         let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
         assert app.sessions_open

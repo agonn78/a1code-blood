@@ -14,6 +14,8 @@ pub enum Event {
     ToolCompleted { call_id: str, ok: bool, summary: str }
     ContextCompacted { summary: str, covered_up_to: u64 }
     TurnFinished { reason: str }
+    SessionTitled { title: str }
+    WorkspaceChanged { workspace: str }
 }
 
 @derive(std.Json, Eq, Show)
@@ -39,6 +41,15 @@ pub struct State {
     compactions: u64
     last_delta: bool
     history: Vec<a1code.chat.ApiMessage>
+    /// Titre de session : explicite (`SessionTitled`, commande `/title`) ou,
+    /// à défaut, dérivé du premier `UserPrompt` projeté ([[derive_title]]).
+    /// Vide tant qu'aucun prompt n'a été projeté (et aucun titre explicite).
+    title: str = ""
+    /// Répertoire de travail de la session (`/cd`) : chemin résolu contre le
+    /// répertoire de lancement, projeté depuis `SessionStarted.workspace`
+    /// puis chaque `WorkspaceChanged`. `"."` = répertoire de lancement
+    /// (défaut des anciens journaux, dont le workspace n'était pas projeté).
+    workspace: str = "."
 }
 
 pub fn initial() -> State {
@@ -50,7 +61,28 @@ pub fn initial() -> State {
         compactions: 0,
         last_delta: false,
         history: [],
+        title: "",
+        workspace: ".",
     }
+}
+
+/// Titre automatique d'une session à partir de son premier prompt : première
+/// ligne non vide, trimée, tronquée à 60 points de code (même borne que
+/// l'aperçu de `/sessions`). Vide si le texte n'a aucune ligne non vide. Pur.
+pub fn derive_title(text: str) -> str {
+    let parts: Vec<str> = text.split("\n")
+    let first: str = if parts.len() > 0u64 { parts[0].clone() } else { text.clone() }
+    let trimmed: str = first.trim().clone()
+    let out: str = ""
+    let n: u64 = 0
+    for cp in trimmed.chars() {
+        if n >= 60u64 {
+            break
+        }
+        out.push(std.text.from_scalar(cp))
+        n += 1u64
+    }
+    out
 }
 
 /// Applique un événement à l'état projeté. Fonction totale : tout événement
@@ -87,12 +119,19 @@ pub fn apply(move s: State, rec: Record) -> State {
         .SessionStarted { id, model, workspace } => {
             s.session_id = id.clone()
             s.model = model.clone()
+            s.workspace = if workspace.is_empty() { ".".clone() } else { workspace.clone() }
             s.last_delta = false
             s.transcript.push("session ${s.session_id} dans ${workspace}")
         }
         .UserPrompt { text } => {
             s.last_delta = false
             s.transcript.push("user: ${text}")
+            if s.title.is_empty() {
+                let derived: str = derive_title(text)
+                if !derived.is_empty() {
+                    s.title = derived
+                }
+            }
             s.history.push(a1code.chat.ApiMessage { role: "user", content: text.clone() })
         }
         .AssistantText { text } => {
@@ -161,6 +200,16 @@ pub fn apply(move s: State, rec: Record) -> State {
             s.turns += 1
             s.last_delta = false
             s.transcript.push("tour terminé (${reason})")
+        }
+        .SessionTitled { title } => {
+            s.title = title.clone()
+            s.last_delta = false
+            s.transcript.push("titre : ${title}")
+        }
+        .WorkspaceChanged { workspace } => {
+            s.workspace = if workspace.is_empty() { ".".clone() } else { workspace.clone() }
+            s.last_delta = false
+            s.transcript.push("répertoire : ${workspace}")
         }
     }
     s
@@ -377,6 +426,51 @@ test "compaction : cas limites history vide, 1 et 2 messages, sans trap ni doubl
     assert s_two.history[1].role == "assistant"
     assert s_two.history[1].content == "résumé deux"
     assert s_two.history[2].content == "second"
+}
+
+test "titre : dérivé du premier prompt (tronqué 60 points), explicite écrase, rewind par préfixe" {
+    assert derive_title("  bonjour le monde  ") == "bonjour le monde"
+    assert derive_title("première ligne\nseconde ligne") == "première ligne"
+    assert derive_title("") == ""
+    assert derive_title("   \n   ") == ""
+    let long: str = std.text.repeat("é", 70u64)
+    let derived: str = derive_title(long.clone())
+    let derived_len: u64 = 0
+    for _cp in derived.chars() {
+        derived_len += 1u64
+    }
+    assert derived_len == 60u64
+    let records: Vec<Record> = [
+        Record { seq: 1, event: .SessionStarted { id: "s1", model: "m1", workspace: "/ws" } },
+        Record { seq: 2, event: .UserPrompt { text: "premier prompt de la session" } },
+        Record { seq: 3, event: .UserPrompt { text: "deuxième prompt" } },
+        Record { seq: 4, event: .SessionTitled { title: "titre explicite" } },
+        Record { seq: 5, event: .UserPrompt { text: "troisième prompt" } },
+    ]
+    let auto_only = project_until(records.clone(), 3)
+    assert auto_only.title == "premier prompt de la session"
+    let full = project(move records)
+    assert full.title == "titre explicite"
+    assert full.workspace == "/ws"
+}
+
+test "workspace : SessionStarted projeté, WorkspaceChanged écrase, vide retombe sur le lancement" {
+    let records: Vec<Record> = [
+        Record { seq: 1, event: .SessionStarted { id: "s1", model: "m1", workspace: "/ws/projet" } },
+        Record { seq: 2, event: .WorkspaceChanged { workspace: "/ws/autre" } },
+    ]
+    assert project(records.clone()).workspace == "/ws/autre"
+    assert project_until(records, 1).workspace == "/ws/projet"
+    let legacy: Vec<Record> = [
+        Record { seq: 1, event: .SessionStarted { id: "s1", model: "m1", workspace: "." } },
+    ]
+    let s = project(move legacy)
+    assert s.workspace == "."
+    assert s.title == ""
+    let titled_roundtrip = Record { seq: 9, event: .SessionTitled { title: "mon titre" } }
+    assert std.json.decode<Record>(std.json.encode(titled_roundtrip.clone()))? == titled_roundtrip
+    let ws_roundtrip = Record { seq: 10, event: .WorkspaceChanged { workspace: "/ws/x" } }
+    assert std.json.decode<Record>(std.json.encode(ws_roundtrip.clone()))? == ws_roundtrip
 }
 
 test "un Record survit à l'aller-retour JSON du journal" {

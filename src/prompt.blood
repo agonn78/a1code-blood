@@ -242,10 +242,16 @@ priv fn git_context(cwd: str) -> str needs { std.sys.Env, std.sys.Process } {
     format_git_context(branch_out, refs_text, log_text, true)
 }
 
-// Répertoire courant de la session : `PWD` de l'environnement s'il désigne
-// un dossier existant, "." sinon. `std.sys.cwd()` exigerait `std.sys.FsSys`,
-// que MemFs (tests) ne fournit pas ; ce module ne change jamais de
-// répertoire en cours de session, donc `PWD` hérité reste fiable ici.
+// Répertoire de lancement du processus : `PWD` de l'environnement s'il
+// désigne un dossier existant, "." sinon. `std.sys.cwd()` exigerait
+// `std.sys.FsSys`, que MemFs (tests) ne fournit pas. Le processus ne change
+// jamais de répertoire (`/cd` est un workspace virtuel journalisé, résolu
+// lexicalement par l'agent), donc `PWD` hérité reste le répertoire de
+// lancement fiable ici.
+pub fn launch_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    current_dir()
+}
+
 priv fn current_dir() -> str needs { std.sys.Env, std.sys.Fs } {
     let .Some(pwd) = std.sys.Env.var("PWD") else { return "." }
     let dir = pwd.trim().clone()
@@ -263,11 +269,19 @@ priv fn current_dir() -> str needs { std.sys.Env, std.sys.Fs } {
 /// les commandes en lecture seule de [[git_context]] (délai 3 s chacune).
 /// Ne lève jamais : git absent ou dossier hors dépôt donne la ligne
 /// « pas un dépôt git (ou git indisponible) ».
-pub fn environment_context() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let dir = current_dir()
+/// Section environnement pour un répertoire de travail explicite (`/cd`) :
+/// `workspace` vide ou `"."` retombe sur le répertoire de lancement
+/// ([[current_dir]]) — comportement historique ; sinon le workspace est
+/// affiché tel quel et le contexte git y est lu (cwd des sous-commandes).
+pub fn environment_context_in(workspace: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let dir = if workspace.is_empty() || workspace == "." { current_dir() } else { workspace.clone() }
     let (platform_ok, platform_out) = run_command(["uname", "-srm"], dir)
     let platform = if platform_ok { platform_out } else { "" }
     format_environment(dir, platform, git_context(dir))
+}
+
+pub fn environment_context() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    environment_context_in(".")
 }
 
 // Libellé d'effet d'un outil dans l'inventaire.
@@ -332,7 +346,18 @@ priv fn user_agents_content() -> str needs { std.sys.Env, std.sys.Fs } {
 /// Contenu borné à [[MAX_PROJECT_CHARS]] du `AGENTS.md` du répertoire
 /// courant, "" sinon — jamais d'échec.
 priv fn project_agents_content() -> str needs { std.sys.Fs } {
-    read_agents_text("AGENTS.md", MAX_PROJECT_CHARS)
+    project_agents_content_in(".")
+}
+
+/// Idem pour un répertoire de travail explicite (`/cd`) : le `AGENTS.md`
+/// lu (et affiché) est celui du workspace ; `"."`/vide = répertoire courant.
+priv fn project_agents_content_in(workspace: str) -> str needs { std.sys.Fs } {
+    let path: str = if workspace.is_empty() || workspace == "." { "AGENTS.md".clone() } else { std.path.join(workspace, "AGENTS.md") }
+    read_agents_text(path, MAX_PROJECT_CHARS)
+}
+
+priv fn project_agents_path(workspace: str) -> str {
+    if workspace.is_empty() || workspace == "." { "AGENTS.md".clone() } else { std.path.join(workspace, "AGENTS.md") }
 }
 
 /// Rendu pur des sections AGENTS.md hiérarchisées (PURE) : "" si les deux
@@ -365,8 +390,14 @@ priv fn format_agents_sections(user_path: str, user_content: str, project_path: 
 /// répertoire courant (borné à 8000 octets), hiérarchisées par
 /// [[format_agents_sections]]. Absents ou illisibles => section omise.
 priv fn agents_instructions() -> str needs { std.sys.Env, std.sys.Fs } {
+    agents_instructions_in(".")
+}
+
+/// Sections AGENTS.md avec projet lu dans `workspace` (`/cd`) ; `"."`/vide
+/// = comportement historique (répertoire courant).
+priv fn agents_instructions_in(workspace: str) -> str needs { std.sys.Env, std.sys.Fs } {
     let user_path = user_agents_path()
-    format_agents_sections(user_path, user_agents_content(), "AGENTS.md", project_agents_content())
+    format_agents_sections(user_path, user_agents_content(), project_agents_path(workspace), project_agents_content_in(workspace))
 }
 
 /// Prompt système complet du tour, dans cet ordre : [[BASE_PROMPT]], la
@@ -377,11 +408,79 @@ priv fn agents_instructions() -> str needs { std.sys.Env, std.sys.Fs } {
 /// Toujours non vide : [[BASE_PROMPT]] garantit l'identité même sans
 /// projet, sans dépôt git ni compétences.
 pub fn system_prompt() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    system_prompt_in(".")
+}
+
+/// Prompt système complet pour un répertoire de travail explicite (`/cd`) :
+/// section environnement et `AGENTS.md` de projet ancrés sur `workspace`
+/// (vide/`"."` = répertoire de lancement, comportement historique). L'index
+/// des compétences reste ancré sur le répertoire de lancement (v1 : les
+/// skills ne suivent pas `/cd`, seul le workspace de travail change).
+/// Toujours non vide via [[BASE_PROMPT]].
+pub fn system_prompt_in(workspace: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let out: str = BASE_PROMPT.clone()
-    out = push_section(move out, environment_context())
+    out = push_section(move out, environment_context_in(workspace.clone()))
     out = push_section(move out, tools_prompt())
-    out = push_section(move out, agents_instructions())
+    out = push_section(move out, agents_instructions_in(workspace.clone()))
     out = push_section(move out, a1code.skills.skills_prompt(a1code.skills.load_skills()))
+    out
+}
+
+/// Octet d'un chemin de mention `@fichier` : alphanumériques ASCII et
+/// `. _ - / ~`. Tout autre octet (espace, ponctuation, UTF-8) termine le token.
+priv fn is_mention_path_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-' || b == '/' || b == '~'
+}
+
+/// Octet pouvant précéder un `@` de mention (début de texte ou séparateur) :
+/// blanc ou ouvrant/quote. Un `a@b` (e-mail) n'est donc jamais une mention.
+priv fn is_mention_delim(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '(' || b == '[' || b == '{' || b == '"' || b == '\'' || b == '`'
+}
+
+/// Bornage des mentions `@fichier` d'un prompt (voir [[mention_paths]]).
+priv const MAX_MENTIONS: u64 = 8
+
+/// Chemins des mentions `@fichier` d'un texte utilisateur, dans l'ordre,
+/// dédupliqués, au plus [[MAX_MENTIONS]] : un `@` en début de texte ou
+/// précédé d'un blanc/ouvrant, suivi d'un token de caractères de chemin
+/// (voir helpers), amputé de ses `.`/`/` finaux (ponctuation de phrase) et
+/// retenu seulement s'il contient un caractère alphanumérique. Pur :
+/// l'expansion (lecture bornée, policy) est dans `a1code.agent`.
+pub fn mention_paths(text: str) -> Vec<str> {
+    let bytes: [u8] = text
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        let prev_ok: bool = if i == 0u64 { true } else { is_mention_delim(bytes[i - 1u64]) }
+        if bytes[i] == '@' && prev_ok {
+            let start: u64 = i + 1u64
+            let j: u64 = start
+            while j < bytes.len() && is_mention_path_byte(bytes[j]) {
+                j += 1u64
+            }
+            if j > start {
+                let token: str = text[start..j].clone()
+                while token.ends_with(".") || token.ends_with("/") {
+                    token = token[0..token.len() - 1u64].clone()
+                }
+                let has_alnum: bool = false
+                let token_bytes: [u8] = token
+                for k in 0..token_bytes.len() {
+                    let tb = token_bytes[k]
+                    if (tb >= 'A' && tb <= 'Z') || (tb >= 'a' && tb <= 'z') || (tb >= '0' && tb <= '9') {
+                        has_alnum = true
+                    }
+                }
+                if has_alnum && !token.is_empty() && !out.contains(token.clone()) && out.len() < MAX_MENTIONS {
+                    out.push(move token)
+                }
+                i = j
+                continue
+            }
+        }
+        i += 1u64
+    }
     out
 }
 
@@ -560,6 +659,19 @@ test "system_prompt : base, environnement, outils, AGENTS, skills dans l'ordre" 
             previous = pos
         }
     }
+}
+
+test "mention_paths : mentions en début/milieu, e-mail ignoré, ponctuation finale amputée, dédup et borne" {
+    assert mention_paths("lis @data.txt stp") == ["data.txt"]
+    assert mention_paths("@src/main.blood et @README.md.") == ["src/main.blood", "README.md"]
+    assert mention_paths("mail a@b.com et @ok.txt") == ["ok.txt"]
+    assert mention_paths("aucune mention ici") == []
+    assert mention_paths("(@parenthese.txt)") == ["parenthese.txt"]
+    assert mention_paths("@../secret.txt") == ["../secret.txt"]
+    assert mention_paths("@a.txt @a.txt @b.txt") == ["a.txt", "b.txt"]
+    assert mention_paths("@.") == []
+    assert mention_paths("@@double.txt") == []
+    assert mention_paths("@un @deux @trois @quatre @cinq @six @sept @huit @neuf").len() == 8u64
 }
 
 test "system_prompt : sans projet, dépôt ni skills, jamais vide et commence par la base" {

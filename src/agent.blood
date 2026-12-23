@@ -71,6 +71,30 @@ pub layer RecordingApprovals(recorded: view std.sync.Mutex<Vec<str>>): Approvals
     }
 }
 
+/// Jeton d'annulation d'un tour en cours : consulté par `run_turn` entre les
+/// chunks du flux pull (et en tête d'itération). `true` = abandonner le tour
+/// (`TurnFinished { reason: "annulé" }`, flux fermé via `StreamingPull.close`
+/// sans drain, deltas bufferisés non journalisés). La REPL ne fournit jamais
+/// d'annulation ([[NeverCancelled]]) ; la TUI branche Échap sur un compteur
+/// de génération partagé (voir `tui`).
+pub service CancelToken {
+    fn cancelled() -> bool;
+}
+
+/// Jeton qui n'annule jamais (défaut : REPL et tests).
+pub layer NeverCancelled: CancelToken {
+    fn cancelled() -> bool { false }
+}
+
+/// Jeton sur drapeau partagé `Mutex<bool>` emprunté (tests : un double
+/// `DeltaSink` peut lever le drapeau en plein flux pour prouver l'arrêt
+/// entre chunks ; l'UI TUI utilise sa propre génération `Shared`).
+pub layer FlagCancelToken(cell: view std.sync.Mutex<bool>): CancelToken {
+    fn cancelled() -> bool {
+        cell.with(|mut v: bool| -> bool { v })
+    }
+}
+
 /// Bornes de la boucle agent : au plus `max_turns` allers-retours modèle par prompt.
 @derive(Copy, Eq, Show)
 pub struct Limits {
@@ -90,6 +114,15 @@ pub const CONTEXT_CHAR_LIMIT: u64 = 24_000
 /// HORS message système (prompt système = surcharge fixe régénérée à chaque
 /// tour, pas de la croissance de conversation : l'exclure garde le seuil
 /// stable quel que soit le prompt de base).
+/// Pourcentage du budget de compaction consommé par `chars` caractères de
+/// contexte (hors message système, comme [[context_chars]]) : `chars * 100 /
+/// [[CONTEXT_CHAR_LIMIT]]`, sans débordement (division avant multiplication
+/// du reste). Peut dépasser 100 entre deux tours (la compaction n'est
+/// évaluée qu'en tête d'itération de tour). Pur : jauge des UI.
+pub fn context_percent(chars: u64) -> u64 {
+    (chars / CONTEXT_CHAR_LIMIT) * 100u64 + ((chars % CONTEXT_CHAR_LIMIT) * 100u64) / CONTEXT_CHAR_LIMIT
+}
+
 priv fn context_chars(messages: Vec<a1code.chat.ApiMessage>) -> u64 {
     let total: u64 = 0
     for i in 0..messages.len() {
@@ -189,6 +222,74 @@ priv fn read_image_opt(path: str) -> Option<str> needs { std.sys.Fs } {
     outcome
 }
 
+/// Résout un chemin d'outil contre le répertoire de travail de la session
+/// (`/cd`) : relatif + workspace non `"."` => préfixe workspace ; absolu ou
+/// workspace `"."`/vide (défaut historique) => chemin inchangé. Lexical
+/// uniquement (`std.path.join`), aucun accès disque.
+priv fn resolve_tool_path(workspace: str, path: str) -> str {
+    if path.is_empty() || path.starts_with("/") || workspace.is_empty() || workspace == "." {
+        path.clone()
+    } else {
+        std.path.join(workspace, path)
+    }
+}
+
+/// Budget total (octets) des contenus injectés par les mentions `@fichier`
+/// d'un seul prompt (en plus du bornage par fichier de `read_file`).
+priv const MAX_MENTION_CHARS: u64 = 65536
+
+/// Développe les mentions `@fichier` d'un prompt utilisateur (voir
+/// `a1code.prompt.mention_paths` pour la syntaxe) avant sa journalisation :
+/// chaque fichier lisible (borne de `read_file` : 2000 lignes/64 Ko, budget
+/// total [[MAX_MENTION_CHARS]]) est injecté en fin de prompt sous
+/// `@<chemin> :\n```…``` ; les chemins sensibles ou hors répertoire de
+/// travail ne sont jamais lus (note explicite à la place, même discipline
+/// que la policy : l'expansion est déclenchée par l'utilisateur, mais un
+/// secret ne s'injecte jamais en silence). Sans mention, le prompt est rendu
+/// inchangé. Le texte développé est celui qui est journalisé (`UserPrompt`)
+/// et envoyé au modèle : la mémoire inter-tours conserve les contenus.
+priv fn expand_mentions(prompt: str, workspace: str) -> str needs { std.sys.Fs } {
+    let paths: Vec<str> = a1code.prompt.mention_paths(prompt)
+    if paths.is_empty() {
+        return prompt.clone()
+    }
+    let out: str = prompt.clone()
+    let budget: u64 = MAX_MENTION_CHARS
+    for path in paths {
+        let resolved: str = resolve_tool_path(workspace, path.clone())
+        if a1code.policy.is_sensitive(path.clone()) || a1code.policy.is_sensitive(resolved.clone()) {
+            out.push("\n\n[@${path} non inclus : chemin sensible]")
+            continue
+        }
+        if !a1code.policy.is_inside_workspace(resolved.clone(), workspace) {
+            out.push("\n\n[@${path} non inclus : hors du répertoire de travail]")
+            continue
+        }
+        let content: Option<str> = try { .Some(a1code.tools.read_file(resolved.clone(), 1, a1code.tools.DEFAULT_LINE_LIMIT)?) } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        match move content {
+            .Some(text) => {
+                let len: u64 = if text.len() > budget { budget } else { text.len() }
+                let piece: str = text[0..text.floor_char_boundary(len)].clone()
+                out.push("\n\n@${path} :\n```\n")
+                out.push(piece)
+                out.push("\n```")
+                budget -= len
+            }
+            .None => {
+                out.push("\n\n[@${path} non inclus : illisible]")
+            }
+        }
+        if budget == 0u64 {
+            out.push("\n\n[@mentions suivantes non incluses : budget dépassé]")
+            break
+        }
+    }
+    out
+}
+
 /// Exécute un outil approuvé et rend `(ok, résumé)`.
 /// Tout échec (arguments invalides, I/O, UTF-8, outil inconnu) devient un texte d'erreur :
 /// un échec d'outil ne fait jamais échouer le tour.
@@ -200,16 +301,18 @@ priv fn read_image_opt(path: str) -> Option<str> needs { std.sys.Fs } {
 /// `before_hint` est l'état d'avant-image relu à l'aperçu d'approbation
 /// (`.Some(.Some(contenu))` existant, `.Some(.None)` création) ; `.None` =
 /// pas d'aperçu disponible ou illisible alors, l'état est relu ici avant exécution.
-priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: Option<Option<str>>) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: Option<Option<str>>, workspace: str) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if name != "read_file" && name != "write_file" && name != "edit" && name != "list_dir" && name != "grep" && name != "bash" {
         return (false, "outil inconnu: ${name}")
     }
     let outcome: Result<str, str> = try {
         if name == "read_file" {
             let args = std.json.decode<PathArgs>(args_json)?
+            args.path = resolve_tool_path(workspace, args.path.clone())
             Result<str, str>.Ok(a1code.tools.read_file(args.path, 1, a1code.tools.DEFAULT_LINE_LIMIT)?)
         } else if name == "write_file" {
             let args = std.json.decode<WriteFileArgs>(args_json)?
+            args.path = resolve_tool_path(workspace, args.path.clone())
             let state: Option<Option<str>> = match move before_hint {
                 .Some(hint_state) => .Some(hint_state),
                 .None => before_state(args.path),
@@ -237,6 +340,7 @@ priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: 
             Result<str, str>.Ok(text)
         } else if name == "edit" {
             let args = std.json.decode<EditFileArgs>(args_json)?
+            args.path = resolve_tool_path(workspace, args.path.clone())
             let state: Option<Option<str>> = match move before_hint {
                 .Some(hint_state) => .Some(hint_state),
                 .None => before_state(args.path),
@@ -272,15 +376,21 @@ priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: 
             Result<str, str>.Ok(text)
         } else if name == "list_dir" {
             let args = std.json.decode<PathArgs>(args_json)?
+            args.path = resolve_tool_path(workspace, args.path.clone())
             let names = a1code.tools.list_dir(args.path)?
             Result<str, str>.Ok(if names.is_empty() { "(dossier vide)" } else { std.text.join(names, "\n") })
         } else if name == "grep" {
             let args = std.json.decode<GrepArgs>(args_json)?
+            args.path = resolve_tool_path(workspace, args.path.clone())
             let hits = a1code.tools.grep_text(args.path, args.needle)?
             Result<str, str>.Ok(if hits.is_empty() { "(aucun résultat)" } else { std.text.join(hits, "\n") })
         } else {
             let args = std.json.decode<BashArgs>(args_json)?
-            let r = a1code.tools.bash(args.argv, args.cwd ?? "", args.timeout_s ?? 0)?
+            let cwd: str = match args.cwd.clone() {
+                .Some(c) => resolve_tool_path(workspace, c),
+                .None => if workspace == "." { "".clone() } else { workspace.clone() },
+            }
+            let r = a1code.tools.bash(args.argv, cwd, args.timeout_s ?? 0)?
             if r.ok {
                 Result<str, str>.Ok(if r.stdout.is_empty() { r.stderr } else { r.stdout })
             } else if r.stderr.is_empty() {
@@ -350,6 +460,7 @@ priv enum SummaryOutcome {
     Summarized { summary: str }
     Fallback
     UsesReply { reply: a1code.model.Reply }
+    Cancelled
 }
 
 priv fn truncate_chars(move s: str, max: u64) -> str {
@@ -363,7 +474,7 @@ priv fn truncate_chars(move s: str, max: u64) -> str {
 /// Demande au modèle de résumer les messages accumulés du tour (prompt système
 /// dédié, aucun outil attendu). Tout échec (transport, statut, format) retombe
 /// sur la troncature simple — la compaction ne doit jamais faire échouer un tour.
-priv fn summarize(messages: Vec<a1code.chat.ApiMessage>) -> SummaryOutcome needs { a1code.model.StreamingPull } {
+priv fn summarize(messages: Vec<a1code.chat.ApiMessage>) -> SummaryOutcome needs { a1code.model.StreamingPull, a1code.agent.CancelToken } {
     let lines: Vec<str> = []
     for m in messages {
         lines.push("${m.role}: ${m.content}")
@@ -375,6 +486,12 @@ priv fn summarize(messages: Vec<a1code.chat.ApiMessage>) -> SummaryOutcome needs
     let outcome: Result<SummaryOutcome, a1code.model.ModelError> = try {
         let id: u64 = a1code.model.StreamingPull.open(prompt_msgs)?
         loop {
+            // Annulation en plein résumé : fermer sans drainer et remonter
+            // `.Cancelled` (le tour s'arrête sans compaction journalisée).
+            if a1code.agent.CancelToken.cancelled() {
+                let _closed: Result<(), a1code.model.ModelError> = try { a1code.model.StreamingPull.close(id)?; .Ok(()) } catch { e => .Err(e) }
+                return .Cancelled
+            }
             // Résumé interne : ni affichage live ni signal Thinking exposé.
             match a1code.model.StreamingPull.next_chunk(id)? {
                 .Text { .. } => {}
@@ -428,10 +545,11 @@ priv fn replace_first(text: str, needle: str, replacement: str) -> str {
 /// existant, `.Some(.None)` création — réutilisé par `execute_tool` pour le
 /// checkpoint et le diff, évitant une double lecture) ; `.None` pour `edit`
 /// (l'exécution relit déjà, la cohérence prime) et les autres outils.
-priv fn approval_diff_preview(name: str, args_json: str) -> (str, Option<Option<str>>) needs { std.sys.Fs } {
+priv fn approval_diff_preview(name: str, args_json: str, workspace: str) -> (str, Option<Option<str>>) needs { std.sys.Fs } {
     if name == "write_file" {
         let outcome: Option<(str, Option<Option<str>>)> = try {
             let args = std.json.decode<WriteFileArgs>(args_json)?
+            args.path = resolve_tool_path(workspace, args.path.clone())
             let before = before_state(args.path)
             let preview: str = match before.clone() {
                 .Some(inner) => match move inner {
@@ -452,6 +570,7 @@ priv fn approval_diff_preview(name: str, args_json: str) -> (str, Option<Option<
     if name == "edit" {
         let outcome: Option<str> = try {
             let args = std.json.decode<EditFileArgs>(args_json)?
+            args.path = resolve_tool_path(workspace, args.path.clone())
             let preview: str = match before_image(args.path) {
                 .Some(old) => {
                     if args.old.is_empty() || !old.contains(args.old) {
@@ -721,11 +840,18 @@ priv fn fail_streak(prev_key: str, prev_count: u64, ok: bool, key: str) -> (str,
 /// projeté de la même façon. Le transcript projeté (`State`) conserve tout.
 /// Retourne `(state, emitted)` : `emitted` est la liste des événements produits
 /// par CE tour, dans l'ordre d'émission (leurs `seq` restent à assigner par le store).
-pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.DeltaSink, std.sys.Fs, std.sys.Process, std.sys.Env } fails { a1code.model.ModelError } {
+pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env } fails { a1code.model.ModelError } {
     let emitted: Vec<a1code.events.Event> = []
-    state = emit(move state, .UserPrompt { text: prompt.clone() }, mut emitted)
+    // Répertoire de travail de la session (`/cd`, projeté dans l'état) :
+    // policy, résolution des chemins d'outils, cwd bash par défaut et
+    // section environnement du prompt système en dépendent. `"."` (défaut)
+    // préserve le comportement historique (répertoire de lancement).
+    let workspace: str = if state.workspace.is_empty() { ".".clone() } else { state.workspace.clone() }
+    // Mentions `@fichier` : le texte développé est journalisé et envoyé.
+    let expanded_prompt: str = expand_mentions(prompt, workspace.clone())
+    state = emit(move state, .UserPrompt { text: expanded_prompt.clone() }, mut emitted)
     let messages: Vec<a1code.chat.ApiMessage> = state.history.clone()
-    let skills_text: str = a1code.prompt.system_prompt()
+    let skills_text: str = a1code.prompt.system_prompt_in(workspace.clone())
     if !skills_text.is_empty() {
         let shifted: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "system", content: skills_text }]
         for m in move messages {
@@ -738,6 +864,12 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
     let fail_count: u64 = 0
     while turn < limits.max_turns {
         turn += 1
+        // Annulation demandée entre deux itérations (Échap TUI) : le tour
+        // s'arrête sans nouvel appel modèle.
+        if a1code.agent.CancelToken.cancelled() {
+            state = emit(move state, .TurnFinished { reason: "annulé" }, mut emitted)
+            return (state, emitted)
+        }
         let pending_reply: Option<a1code.model.Reply> = .None
         if context_chars(messages) > CONTEXT_CHAR_LIMIT && messages.len() > 3 {
             match summarize(messages) {
@@ -753,6 +885,10 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                     state = emit(move state, .ContextCompacted { summary: "contexte tronqué (v1)", covered_up_to: emitted.len() }, mut emitted)
                     messages = [messages[0].clone(), a1code.chat.ApiMessage { role: "assistant", content: "contexte tronqué (v1)" }, messages[messages.len() - 2].clone(), messages[messages.len() - 1].clone()]
                     pending_reply = .Some(reply)
+                }
+                .Cancelled => {
+                    state = emit(move state, .TurnFinished { reason: "annulé" }, mut emitted)
+                    return (state, emitted)
                 }
             }
         }
@@ -770,6 +906,16 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                 let chunks: Vec<str> = []
                 let thinking_signaled: bool = false
                 loop {
+                    // Annulation entre chunks (Échap TUI) : fermer le flux
+                    // sans le drainer (close, pas finish), abandonner les
+                    // deltas bufferisés (non journalisés) et clore le tour.
+                    // Les chunks déjà affichés en direct par le DeltaSink le
+                    // restent à l'écran jusqu'à la fin du tour.
+                    if a1code.agent.CancelToken.cancelled() {
+                        let _closed: Result<(), a1code.model.ModelError> = try { a1code.model.StreamingPull.close(stream_id)?; .Ok(()) } catch { e => .Err(e) }
+                        state = emit(move state, .TurnFinished { reason: "annulé" }, mut emitted)
+                        return (state, emitted)
+                    }
                     match a1code.model.StreamingPull.next_chunk(stream_id)? {
                         .Text { text } => {
                             a1code.agent.DeltaSink.delta(text)
@@ -813,9 +959,13 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                 }
                 messages.push(a1code.chat.assistant_tool_calls(pending_calls))
                 for call in move calls {
+                    if a1code.agent.CancelToken.cancelled() {
+                        state = emit(move state, .TurnFinished { reason: "annulé" }, mut emitted)
+                        return (state, emitted)
+                    }
                     state = emit(move state, .ToolRequested { call_id: call.id.clone(), tool: call.name.clone(), args_json: call.args_json.clone() }, mut emitted)
-                    let tpath: str = tool_path(call.args_json)
-                    let decision = a1code.policy.decide_in(tool_effect(call.name), tpath, ".")
+                    let tpath: str = resolve_tool_path(workspace.clone(), tool_path(call.args_json))
+                    let decision = a1code.policy.decide_in(tool_effect(call.name), tpath.clone(), workspace.clone())
                     match decision {
                         .Deny { reason } => {
                             state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved: false }, mut emitted)
@@ -830,14 +980,14 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                             }
                         }
                         _ => {
-                            let (diff_preview, before_hint) = approval_diff_preview(call.name, call.args_json)
+                            let (diff_preview, before_hint) = approval_diff_preview(call.name, call.args_json, workspace.clone())
                             // Path du grant : celui de la policy, "" si aucun
                             // ("." = illisible ou racine : le grant retombe
                             // alors sur l'`args_json` exact, jamais plus large).
                             let grant_path: str = if tpath == "." { "" } else { tpath.clone() }
                             let approved: bool = if bash_readonly(call.name, call.args_json) { true } else { a1code.agent.Approvals.approve(call.id, call.name, grant_path, call.args_json, diff_preview) }
                             state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved }, mut emitted)
-                            let (ok, result): (bool, str) = if approved { execute_tool(call.name, call.args_json, call.id, before_hint) } else { (false, "approbation refusée") }
+                            let (ok, result): (bool, str) = if approved { execute_tool(call.name, call.args_json, call.id, before_hint, workspace.clone()) } else { (false, "approbation refusée") }
                             state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok, summary: result.clone() }, mut emitted)
                             messages.push(a1code.chat.tool_result(call.id, result))
                             let (next_key, next_count) = fail_streak(fail_key, fail_count, ok, "${call.name}\n${call.args_json}\n${result}")
@@ -936,6 +1086,13 @@ priv fn chunked_pull_finish(mut st: ChunkedState, id: u64) -> Result<a1code.mode
     }
 }
 
+priv fn chunked_pull_close(mut st: ChunkedState, id: u64) -> Result<(), a1code.model.ModelError> {
+    match st.pulls.remove(id) {
+        .Some(_) => .Ok(()),
+        .None => .Err(a1code.model.ModelError.BadResponse { detail: "stream pull inconnu ou fermé : ${id}" }),
+    }
+}
+
 priv layer ChunkedPull(move chunk_lists: Vec<Vec<str>>, move replies: Vec<a1code.model.Reply>): a1code.model.StreamingPull {
     let state: std.sync.Mutex<ChunkedState> = chunked_pull_new(move chunk_lists, move replies)
 
@@ -962,10 +1119,18 @@ priv layer ChunkedPull(move chunk_lists: Vec<Vec<str>>, move replies: Vec<a1code
             .Err(error) => fail error,
         }
     }
+
+    fn close(id: u64) fails { a1code.model.ModelError } {
+        let resp = state.with(|mut st: ChunkedState| -> Result<(), a1code.model.ModelError> { chunked_pull_close(mut st, id) })
+        match resp {
+            .Ok(()) => {}
+            .Err(error) => fail error,
+        }
+    }
 }
 
 test "agent: réponse texte directe, un seul tour" {
-    provide { a1code.model.Scripted([.Text { text: "bonjour" }]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { a1code.model.Scripted([.Text { text: "bonjour" }]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, emitted) = run_turn(move a1code.events.initial(), "salut", default_limits())?
         assert s.turns == 1
         assert s.compactions == 0
@@ -975,7 +1140,7 @@ test "agent: réponse texte directe, un seul tour" {
 }
 
 test "agent: les deltas ne doublent pas la réponse finale en AssistantText" {
-    provide { a1code.model.Scripted([.Text { text: "bonjour" }]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { a1code.model.Scripted([.Text { text: "bonjour" }]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, emitted) = run_turn(move a1code.events.initial(), "salut", default_limits())?
         let count: u64 = 0
         for i in 0..s.transcript.len() {
@@ -990,6 +1155,8 @@ test "agent: les deltas ne doublent pas la réponse finale en AssistantText" {
                 .AssistantText { .. } => "AssistantText",
                 .AssistantDelta { .. } => "AssistantDelta",
                 .TurnFinished { .. } => "TurnFinished",
+                .SessionTitled { .. } => "SessionTitled",
+                .WorkspaceChanged { .. } => "WorkspaceChanged",
                 _ => "autre",
             }
             kinds.push(kind)
@@ -1012,7 +1179,7 @@ test "agent: chunks avant un finish ToolCalls jamais journalisés, deltas du tex
     ], [
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] },
         .Text { text: "fini" },
-    ]), a1code.agent.AlwaysApprove, RecordingDeltaSink(recorded), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    ]), a1code.agent.AlwaysApprove, RecordingDeltaSink(recorded), a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         std.sys.write_text("data.txt", "CONTENU\n")?
         let (s, emitted) = run_turn(move a1code.events.initial(), "lis data.txt", default_limits())?
         assert transcript_has(s, "ok=true")
@@ -1030,6 +1197,8 @@ test "agent: chunks avant un finish ToolCalls jamais journalisés, deltas du tex
                 .ApprovalDecided { .. } => "ApprovalDecided",
                 .ToolCompleted { .. } => "ToolCompleted",
                 .TurnFinished { .. } => "TurnFinished",
+                .SessionTitled { .. } => "SessionTitled",
+                .WorkspaceChanged { .. } => "WorkspaceChanged",
                 _ => "autre",
             }
             kinds.push(kind)
@@ -1047,7 +1216,7 @@ test "agent: read_file approuvé exécuté puis réponse finale" {
     provide { a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] },
         .Text { text: "fichier lu" },
-    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         std.sys.write_text("data.txt", "CONTENU_SECRET_123\n")?
         let (s, emitted) = run_turn(move a1code.events.initial(), "lis data.txt", default_limits())?
         assert s.turns == 1
@@ -1066,6 +1235,8 @@ test "agent: read_file approuvé exécuté puis réponse finale" {
                 .ToolCompleted { .. } => "ToolCompleted",
                 .ContextCompacted { .. } => "ContextCompacted",
                 .TurnFinished { .. } => "TurnFinished",
+                .SessionTitled { .. } => "SessionTitled",
+                .WorkspaceChanged { .. } => "WorkspaceChanged",
             }
             kinds.push(kind)
         }
@@ -1084,7 +1255,7 @@ test "agent: coupe-circuit après 3 échecs identiques consécutifs (boucle)" {
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c4", name: "read_file", args_json: "{\"path\":\"absent.txt\"}" }] },
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c5", name: "read_file", args_json: "{\"path\":\"absent.txt\"}" }] },
         .Text { text: "jamais atteint" },
-    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, emitted) = run_turn(move a1code.events.initial(), "lis absent.txt", default_limits())?
         assert s.turns == 1
         assert transcript_has(s, "tour terminé (boucle)")
@@ -1117,7 +1288,7 @@ test "agent: la policy refuse l'écriture sensible malgré AlwaysApprove" {
     provide { a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\".env\",\"content\":\"SECRET=1\"}" }] },
         .Text { text: "compris" },
-    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, _) = run_turn(move a1code.events.initial(), "écris .env", default_limits())?
         assert transcript_has(s, "ok=false")
         assert transcript_has(s, "sensible")
@@ -1130,7 +1301,7 @@ test "agent: write_file puis edit approuvés transforment le fichier" {
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"a.txt\",\"content\":\"bonjour\"}" }] },
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "e1", name: "edit", args_json: "{\"path\":\"a.txt\",\"old\":\"bonjour\",\"new\":\"monde\"}" }] },
         .Text { text: "terminé" },
-    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, _) = run_turn(move a1code.events.initial(), "modifie a.txt", default_limits())?
         assert transcript_has(s, "ok=true")
         assert a1code.tools.read_file("a.txt", 1, 10)? == "monde"
@@ -1141,7 +1312,7 @@ test "agent: approbation refusée, l'outil n'est jamais exécuté" {
     provide { a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] },
         .Text { text: "terminé" },
-    ]), a1code.agent.AlwaysDeny, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    ]), a1code.agent.AlwaysDeny, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         std.sys.write_text("data.txt", "CONTENU_SECRET_123\n")?
         let (s, _) = run_turn(move a1code.events.initial(), "lis data.txt", default_limits())?
         assert s.turns == 1
@@ -1156,7 +1327,7 @@ test "agent: bash en lecture seule est auto-approuvé malgré AlwaysDeny" {
     provide { a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "b1", name: "bash", args_json: "{\"argv\":[\"echo\",\"bonjour-bash\"]}" }] },
         .Text { text: "fait" },
-    ]), a1code.agent.AlwaysDeny, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    ]), a1code.agent.AlwaysDeny, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, _) = run_turn(move a1code.events.initial(), "dis bonjour", default_limits())?
         assert transcript_has(s, "ok=true")
         assert transcript_has(s, "bonjour-bash")
@@ -1167,7 +1338,7 @@ test "agent: bash hors allowlist reste soumis à l'approbation" {
     provide { a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "b1", name: "bash", args_json: "{\"argv\":[\"touch\",\"sentinel.txt\"]}" }] },
         .Text { text: "fait" },
-    ]), a1code.agent.AlwaysDeny, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    ]), a1code.agent.AlwaysDeny, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, _) = run_turn(move a1code.events.initial(), "touche", default_limits())?
         assert transcript_has(s, "ok=false")
         assert transcript_has(s, "approbation refusée")
@@ -1190,7 +1361,7 @@ test "agent: compaction v1 quand le contexte du tour dépasse le seuil" {
         script.push(a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "c${j}", name: "read_file", args_json: "{\"path\":\"gros.txt\"}" }] })
     }
     script.push(a1code.model.Reply.Text { text: "fini" })
-    provide { a1code.model.Scripted(move script), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { a1code.model.Scripted(move script), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         std.sys.write_text("gros.txt", content)?
         let (s, _) = run_turn(move a1code.events.initial(), "lis gros.txt", default_limits())?
         assert s.compactions == 1
@@ -1219,7 +1390,7 @@ test "agent: compaction par résumé du modèle quand il répond en texte" {
     script.push(a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "c10", name: "read_file", args_json: "{\"path\":\"gros.txt\"}" }] })
     script.push(a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "c11", name: "read_file", args_json: "{\"path\":\"gros.txt\"}" }] })
     script.push(a1code.model.Reply.Text { text: "fini" })
-    provide { a1code.model.Scripted(move script), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { a1code.model.Scripted(move script), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         std.sys.write_text("gros.txt", content)?
         let (s, _) = run_turn(move a1code.events.initial(), "lis gros.txt", default_limits())?
         assert s.compactions == 1
@@ -1230,7 +1401,7 @@ test "agent: compaction par résumé du modèle quand il répond en texte" {
 }
 
 test "agent: mémoire inter-tours, deux tours cumulent user/assistant dans history" {
-    provide { a1code.model.Scripted([.Text { text: "réponse un" }, .Text { text: "réponse deux" }]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { a1code.model.Scripted([.Text { text: "réponse un" }, .Text { text: "réponse deux" }]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s1, _) = run_turn(move a1code.events.initial(), "question un", default_limits())?
         let (s2, _) = run_turn(move s1, "question deux", default_limits())?
         assert s2.history.len() == 4
@@ -1250,7 +1421,7 @@ test "agent: le résultat d'outil du tour 1 entre dans history au tour 2 (assist
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] },
         .Text { text: "fichier lu" },
         .Text { text: "deuxième réponse" },
-    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         std.sys.write_text("data.txt", "CONTENU\n")?
         let (s1, _) = run_turn(move a1code.events.initial(), "lis data.txt", default_limits())?
         let (s2, _) = run_turn(move s1, "et ensuite ?", default_limits())?
@@ -1290,7 +1461,7 @@ test "agent: le résultat d'outil du tour 1 entre dans history au tour 2 (assist
 
 test "agent: RecordingDeltaSink reçoit exactement les chunks du texte scripté" {
     let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
-    provide { a1code.model.Scripted([.Text { text: "bonjour le monde" }]), a1code.agent.AlwaysApprove, RecordingDeltaSink(recorded), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { a1code.model.Scripted([.Text { text: "bonjour le monde" }]), a1code.agent.AlwaysApprove, RecordingDeltaSink(recorded), a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = try { Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(run_turn(move a1code.events.initial(), "salut", default_limits())?) } catch { e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e) }
         match move outcome {
             .Ok(pair) => assert transcript_has(pair.0, "assistant: bonjour le monde"),
@@ -1308,7 +1479,7 @@ test "agent: Thinking signalé une fois par fetch au DeltaSink, jamais journalis
         ["<<THINKING>>", "<<THINKING>>", "bonjour"],
     ], [
         .Text { text: "bonjour" },
-    ]), a1code.agent.AlwaysApprove, RecordingDeltaSink(recorded), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    ]), a1code.agent.AlwaysApprove, RecordingDeltaSink(recorded), a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, emitted) = run_turn(move a1code.events.initial(), "salut", default_limits())?
         assert transcript_has(s, "assistant: bonjour")
         assert !transcript_has(s, "THINKING")
@@ -1319,6 +1490,8 @@ test "agent: Thinking signalé une fois par fetch au DeltaSink, jamais journalis
                 .UserPrompt { .. } => "UserPrompt",
                 .AssistantDelta { .. } => "AssistantDelta",
                 .TurnFinished { .. } => "TurnFinished",
+                .SessionTitled { .. } => "SessionTitled",
+                .WorkspaceChanged { .. } => "WorkspaceChanged",
                 _ => "autre",
             }
             kinds.push(kind)
@@ -1333,7 +1506,7 @@ test "agent: un edit approuvé produit un résumé contenant le diff -/+ exact" 
     provide { a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "e1", name: "edit", args_json: "{\"path\":\"a.txt\",\"old\":\"ancien\",\"new\":\"nouveau\"}" }] },
         .Text { text: "terminé" },
-    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         std.sys.write_text("a.txt", "début\nancien\nfin")?
         let (s, _) = run_turn(move a1code.events.initial(), "remplace ancien par nouveau", default_limits())?
         assert transcript_has(s, "édité: a.txt")
@@ -1347,7 +1520,7 @@ test "agent: un write_file de création produit un diff que des +" {
     provide { a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"neuf.txt\",\"content\":\"bonjour\\nmonde\"}" }] },
         .Text { text: "fait" },
-    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, _) = run_turn(move a1code.events.initial(), "crée neuf.txt", default_limits())?
         assert transcript_has(s, "écrit: neuf.txt (13 octets)")
         assert transcript_has(s, "+ bonjour")
@@ -1359,7 +1532,7 @@ test "agent: un write_file qui écrase montre -/+ depuis l'avant-image lue avant
     provide { a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"a.txt\",\"content\":\"début\\nnouveau\\nfin\"}" }] },
         .Text { text: "fait" },
-    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         std.sys.write_text("a.txt", "début\nancien\nfin")?
         let (s, _) = run_turn(move a1code.events.initial(), "réécris a.txt", default_limits())?
         assert transcript_has(s, "- ancien")
@@ -1431,7 +1604,7 @@ test "agent: RecordingApprovals reçoit le diff avant exécution pour un edit sc
     provide { a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "e1", name: "edit", args_json: "{\"path\":\"a.txt\",\"old\":\"ancien\",\"new\":\"nouveau\"}" }] },
         .Text { text: "terminé" },
-    ]), RecordingApprovals(recorded), a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    ]), RecordingApprovals(recorded), a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let written: bool = try { std.sys.write_text("a.txt", "début\nancien\nfin")?; true } catch { std.sys.IoError { .. } => false }
         assert written
         let outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = try { Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(run_turn(move a1code.events.initial(), "remplace ancien par nouveau", default_limits())?) } catch { e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e) }
@@ -1451,7 +1624,7 @@ test "agent: RecordingApprovals reçoit le diff avant exécution pour un edit sc
 }
 
 test "agent: un tour avec une compétence projet détecte l'index sans échouer" {
-    provide { a1code.model.Scripted([.Text { text: "vu" }]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { a1code.model.Scripted([.Text { text: "vu" }]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         std.sys.Fs.make_dir_all(".a1code/skills/demo")?
         std.sys.write_text(".a1code/skills/demo/SKILL.md", "---\nname: demo\ndescription: Démo de compétence\n---\nCorps\n")?
         let (s, _) = run_turn(move a1code.events.initial(), "salut", default_limits())?
@@ -1482,7 +1655,7 @@ test "agent: un edit approuvé mentionne son checkpoint dans le résumé et l'av
     provide { a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "e1", name: "edit", args_json: "{\"path\":\"a.txt\",\"old\":\"ancien\",\"new\":\"nouveau\"}" }] },
         .Text { text: "terminé" },
-    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         std.sys.write_text("a.txt", "début\nancien\nfin")?
         let (s, _) = run_turn(move a1code.events.initial(), "remplace ancien par nouveau", default_limits())?
         assert transcript_has(s, "édité: a.txt (7 octets de nouveau texte) · checkpoint .a1code/checkpoints/e1.bak")
@@ -1498,12 +1671,103 @@ test "agent: un write_file de création mentionne le marqueur .created et sa res
     provide { a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"neuf.txt\",\"content\":\"bonjour\\nmonde\"}" }] },
         .Text { text: "fait" },
-    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, _) = run_turn(move a1code.events.initial(), "crée neuf.txt", default_limits())?
         assert transcript_has(s, "écrit: neuf.txt (13 octets) · checkpoint .a1code/checkpoints/w1.created")
         assert transcript_has(s, "+ bonjour")
         assert a1code.tools.restore_checkpoint(".a1code/checkpoints/w1.created", "")
         assert !std.sys.Fs.exists("neuf.txt")?
+    }
+}
+
+/// Double de test : enregistre les deltas ET lève le drapeau d'annulation
+/// dès le premier chunk (annulation « entre chunks » déterministe).
+priv layer CancelRecordingDeltaSink(cell: view std.sync.Mutex<bool>, recorded: view std.sync.Mutex<Vec<str>>): DeltaSink {
+    fn delta(text: str) {
+        recorded.with(|mut v: Vec<str>| -> () { v.push(text.clone()) })
+        cell.with(|mut v: bool| -> () { v = true })
+    }
+    fn thinking() {}
+}
+
+test "agent: context_percent est le ratio du budget de compaction, sans débordement" {
+    assert context_percent(0u64) == 0u64
+    assert context_percent(12000u64) == 50u64
+    assert context_percent(24000u64) == 100u64
+    assert context_percent(48000u64) == 200u64
+    assert context_percent(18446744073709551615u64) > 1000000000000000u64
+}
+
+test "agent: annulation entre chunks — tour annulé, deltas bufferisés non journalisés, flux fermé" {
+    let cell: std.sync.Mutex<bool> = std.sync.Mutex.new<bool>(false)
+    defer { let _flag: bool = std.sync.Mutex.into_inner(move cell) }
+    let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer { let _seen: Vec<str> = std.sync.Mutex.into_inner(move recorded) }
+    provide { ChunkedPull([["un", "deux", "trois"]], [.Text { text: "untrois" }]), a1code.agent.AlwaysApprove, CancelRecordingDeltaSink(cell, recorded), a1code.agent.FlagCancelToken(cell), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let (s, emitted) = run_turn(move a1code.events.initial(), "salut", default_limits())?
+        assert s.turns == 1
+        assert transcript_has(s, "tour terminé (annulé)")
+        assert !transcript_has(s, "assistant:")
+        let kinds: Vec<str> = []
+        for ev in move emitted {
+            let kind: str = match move ev {
+                .SessionStarted { .. } => "SessionStarted",
+                .UserPrompt { .. } => "UserPrompt",
+                .AssistantText { .. } => "AssistantText",
+                .AssistantDelta { .. } => "AssistantDelta",
+                .ToolRequested { .. } => "ToolRequested",
+                .ApprovalDecided { .. } => "ApprovalDecided",
+                .ToolCompleted { .. } => "ToolCompleted",
+                .ContextCompacted { .. } => "ContextCompacted",
+                .TurnFinished { .. } => "TurnFinished",
+                .SessionTitled { .. } => "SessionTitled",
+                .WorkspaceChanged { .. } => "WorkspaceChanged",
+            }
+            kinds.push(kind)
+        }
+        assert kinds == ["UserPrompt", "TurnFinished"]
+    }
+    assert recorded.with(|mut v: Vec<str>| -> Vec<str> { v.clone() }) == ["un"]
+}
+
+test "agent: annulation avant le premier chunk — aucun appel modèle consommé utilement, tour annulé" {
+    let cell: std.sync.Mutex<bool> = std.sync.Mutex.new<bool>(true)
+    defer { let _flag: bool = std.sync.Mutex.into_inner(move cell) }
+    provide { a1code.model.Scripted([.Text { text: "jamais vue" }]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.FlagCancelToken(cell), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let (s, emitted) = run_turn(move a1code.events.initial(), "salut", default_limits())?
+        assert s.turns == 1
+        assert transcript_has(s, "tour terminé (annulé)")
+        assert !transcript_has(s, "jamais vue")
+        let _ = emitted
+    }
+}
+
+test "agent: mention @fichier injecte le contenu borné, sensible/absent/hors workspace jamais lus" {
+    provide { a1code.model.Scripted([.Text { text: "vu" }]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        std.sys.write_text("data.txt", "CONTENU_MENTION\n")?
+        std.sys.write_text(".env", "SECRET_MENTION\n")?
+        let (s, _) = run_turn(move a1code.events.initial(), "lis @data.txt et @.env et @absent.txt et @/etc/passwd", default_limits())?
+        assert s.history[0].content.contains("CONTENU_MENTION")
+        assert s.history[0].content.contains("@data.txt :")
+        assert s.history[0].content.contains("non inclus : chemin sensible")
+        assert !s.history[0].content.contains("SECRET_MENTION")
+        assert s.history[0].content.contains("non inclus : illisible")
+        assert s.history[0].content.contains("hors du répertoire de travail")
+    }
+}
+
+test "agent: workspace de session — un chemin relatif d'outil est résolu contre le workspace" {
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] },
+        .Text { text: "lu" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/ws")?
+        std.sys.write_text("/ws/data.txt", "CONTENU_WORKSPACE\n")?
+        let st = a1code.events.initial()
+        st.workspace = "/ws"
+        let (s, _) = run_turn(move st, "lis data.txt", default_limits())?
+        assert transcript_has(s, "CONTENU_WORKSPACE")
+        assert transcript_has(s, "ok=true")
     }
 }
 
