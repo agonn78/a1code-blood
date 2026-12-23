@@ -8,14 +8,15 @@ usage: a1code <commande> [arguments]
 commandes:
   chat <prompt…>   pose une question au modèle (clé API : A1CODE_API_KEY)
   read <fichier>   affiche un fichier via l'outil read_file (phase 0)
-  run              REPL interactive (clé API : A1CODE_API_KEY)
-  tui              interface terminal plein écran (tty requis ; clé API : A1CODE_API_KEY)
+  run              REPL interactive (modèle optionnel au lancement : /model en session)
+  tui              interface terminal plein écran (tty requis ; modèle optionnel au lancement)
   --help           cette aide
   --version        version du programme
 
 commandes de session (REPL) :
   /new             archive la session courante puis démarre une session vierge
   /model <nom>     change le modèle courant pour la suite de la session
+  /key <valeur>    met à jour la clé API courante (jamais réaffichée)
   /rewind <seq>    revient à l'événement <seq> (tronque le journal après <seq>)
   /usage           affiche tours, compactages, historique et transcript
   /tools           liste les noms des outils du harness
@@ -24,7 +25,7 @@ commandes de session (REPL) :
 
 variables d'environnement :
   A1CODE_API_KEY    clé du fournisseur (obligatoire pour chat distant)
-  A1CODE_MODEL      modèle à utiliser (obligatoire)
+  A1CODE_MODEL      modèle à utiliser (optionnel pour run/tui : /model en session)
   A1CODE_API_BASE   base API (défaut : http://localhost:11434/v1)
 """
 
@@ -299,6 +300,15 @@ priv fn rewind_session(path: str, seq: u64) -> a1code.events.State needs { std.s
     a1code.events.project_until(all, seq)
 }
 
+/// Détail textuel d'un `ModelError` (même format que la notice TUI
+/// « erreur modèle : … ») : ni la clé API ni le corps réseau ne sont inclus.
+priv fn model_error_detail(move err: a1code.model.ModelError) -> str {
+    match move err {
+        .Unavailable { detail } => detail,
+        .BadResponse { detail } => detail,
+    }
+}
+
 /// Boucle REPL : prompt, lecture d'une ligne, tour de modèle, affichage des
 /// nouvelles lignes de transcript. Les slash-commands de session (`/new`,
 /// `/model`, `/rewind`, `/usage`, `/tools`, `/help`) sont traitées localement,
@@ -311,11 +321,14 @@ priv fn rewind_session(path: str, seq: u64) -> a1code.events.State needs { std.s
 /// à chaque tour autour du seul `run_turn`, avec un `Config` construit depuis
 /// le modèle courant (variable locale, `/model` peut la changer) : c'est ce
 /// qui permet à `/model` de prendre effet au tour suivant.
-/// v1 : une erreur du modèle (`ModelError`) propagée par `run_turn` remonte
-/// jusqu'au catch de `main` (exit 1) plutôt que de boucler dans la REPL.
-priv fn repl_loop(model: str, api_key: str, api_base: str) -> u8 needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed, a1code.model.ModelError } {
+/// Démarrage sans modèle/clé (`lazy_from_env`) : tant qu'aucun modèle n'est
+/// choisi, un prompt libre rappelle `/model` sur stderr sans appel réseau ;
+/// un échec `ModelError` d'un tour est rattrapé par tour (état restauré depuis
+/// le clone fait avant l'appel, détail sur stderr) et la boucle continue.
+priv fn repl_loop(model: str, api_key: str, api_base: str) -> u8 needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     std.sys.Fs.make_dir_all(".a1code")?
     let current_model: str = model.clone()
+    let current_key: str = api_key.clone()
     let (state, loaded_count) = load_or_start(current_model)?
     if loaded_count > 0 {
         std.sys.Stdio.write_out("session reprise : ${SESSION_PATH} (${loaded_count} événements)\n")?
@@ -365,6 +378,18 @@ priv fn repl_loop(model: str, api_key: str, api_base: str) -> u8 needs { http.Cl
                 }
                 continue
             }
+            if cmd == "/key" {
+                match slash_arg(trimmed, "/key") {
+                    .Some(value) => {
+                        current_key = value.clone()
+                        std.sys.Stdio.write_out("clé API mise à jour\n")?
+                    }
+                    .None => {
+                        std.sys.Stdio.eprintln("usage : /key <valeur>")
+                    }
+                }
+                continue
+            }
             if cmd == "/rewind" {
                 let seq_opt: Option<u64> = match slash_arg(trimmed, "/rewind") {
                     .Some(arg) => parse_seq_arg(arg),
@@ -393,22 +418,38 @@ priv fn repl_loop(model: str, api_key: str, api_base: str) -> u8 needs { http.Cl
             std.sys.Stdio.eprintln("commande inconnue : ${cmd} — tapez /help")
             continue
         }
+        if current_model.is_empty() {
+            std.sys.Stdio.eprintln("aucun modèle : tapez /model <nom> pour en choisir un")
+            continue
+        }
         let before = state.transcript.len()
+        let backup = state.clone()
         let cfg = a1code.config.Config { model: current_model.clone(), api_base: api_base.clone() }
-        let (new_state, emitted) = provide { a1code.model_http.HttpModel(move cfg, api_key), ConsoleApprovals, ConsoleDeltaSink } {
-            a1code.agent.run_turn(move state, line, a1code.agent.default_limits())?
-        }
-        state = new_state
-        let live = live_printed(emitted)
-        for ev in move emitted {
-            a1code.store.append(SESSION_PATH, ev)?
-        }
-        let fresh = printable_lines(new_lines(state, before), live)
-        if live {
-            std.sys.Stdio.write_out("\n")?
-        }
-        for fresh_line in move fresh {
-            std.sys.Stdio.write_out("${fresh_line}\n")?
+        let outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = try {
+            Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(provide { a1code.model_http.HttpModel(move cfg, current_key), ConsoleApprovals, ConsoleDeltaSink } {
+                a1code.agent.run_turn(move state, line, a1code.agent.default_limits())?
+            })
+        } catch { e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e) }
+        match move outcome {
+            .Ok(pair) => {
+                let (new_state, emitted) = pair
+                state = new_state
+                let live = live_printed(emitted)
+                for ev in move emitted {
+                    a1code.store.append(SESSION_PATH, ev)?
+                }
+                let fresh = printable_lines(new_lines(state, before), live)
+                if live {
+                    std.sys.Stdio.write_out("\n")?
+                }
+                for fresh_line in move fresh {
+                    std.sys.Stdio.write_out("${fresh_line}\n")?
+                }
+            }
+            .Err(err) => {
+                state = backup
+                std.sys.Stdio.eprintln("erreur modèle : ${model_error_detail(move err)}")
+            }
         }
     }
     0
@@ -417,6 +458,13 @@ priv fn repl_loop(model: str, api_key: str, api_base: str) -> u8 needs { http.Cl
 fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, http.Client, std.sys.Process, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys, terminal.HostSys, std.os.ExitCleanup, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, a1code.model.ModelError } {
     let args = std.os.args()
     if args.len() == 0 {
+        // Lancement nu : en tty (stdin ET stdout), même chemin que `tui` avec
+        // configuration paresseuse (modèle/clé choisis ensuite via /model, /key) ;
+        // en pipe, USAGE sur stdout et sortie 0 (aucun échappement émis).
+        if std.sys.Stdio.is_tty(0i32) && std.sys.Stdio.is_tty(1i32) {
+            let (cfg, api_key) = a1code.config.lazy_from_env()
+            return a1code.tui.run_loop(move cfg, move api_key)?
+        }
         std.sys.Stdio.write_out(USAGE)?
         return 0
     }
@@ -467,27 +515,17 @@ fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, http.Client, std.
         return 0
     }
     if cmd == "run" {
-        let .Some(cfg) = a1code.config.from_env() else {
-            std.sys.Stdio.eprintln("erreur : ${a1code.config.MODEL_ENV} est absente de l'environnement")
-            return 2
-        }
-        let .Some(api_key) = a1code.config.api_key() else {
-            std.sys.Stdio.eprintln("erreur : ${a1code.config.API_KEY_ENV} est absente de l'environnement")
-            return 2
-        }
+        // Sans gate exit 2 : modèle/clé peuvent être absents au lancement et
+        // choisis ensuite dans la REPL (/model, /key) — voir lazy_from_env.
+        let (cfg, api_key) = a1code.config.lazy_from_env()
         let model = cfg.model.clone()
         let api_base = cfg.api_base.clone()
         return repl_loop(model, api_key, api_base)?
     }
     if cmd == "tui" {
-        let .Some(cfg) = a1code.config.from_env() else {
-            std.sys.Stdio.eprintln("erreur : ${a1code.config.MODEL_ENV} est absente de l'environnement")
-            return 2
-        }
-        let .Some(api_key) = a1code.config.api_key() else {
-            std.sys.Stdio.eprintln("erreur : ${a1code.config.API_KEY_ENV} est absente de l'environnement")
-            return 2
-        }
+        // Même configuration paresseuse que le lancement nu ; le gate tty-est-2
+        // de la commande explicite est conservé (aucun échappement en pipe).
+        let (cfg, api_key) = a1code.config.lazy_from_env()
         if !std.sys.Stdio.is_tty(1i32) || !std.sys.Stdio.is_tty(0i32) {
             std.sys.Stdio.eprintln("erreur : la commande tui exige un terminal interactif (stdin/stdout non-tty détecté, aucun échappement émis)")
             return 2

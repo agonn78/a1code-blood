@@ -66,7 +66,12 @@ blood pkg lock
 blood build a1code.main -o a1code
 ```
 
-Configurez le fournisseur (tout endpoint compatible `POST /v1/chat/completions` convient) :
+Aucune configuration n'est requise pour ouvrir l'interface : lancez simplement
+`a1code` (TUI si un terminal est présent, sinon l'aide) ou `a1code tui` / `a1code run`,
+puis choisissez votre modèle avec `/model <nom>` dans l'interface
+(et `/key <valeur>` si votre endpoint distant exige une clé).
+Pour un usage par variables d'environnement (tout endpoint compatible
+`POST /v1/chat/completions` convient) :
 
 ```sh
 export A1CODE_MODEL="<identifiant-du-modèle>"
@@ -85,6 +90,7 @@ export A1CODE_API_BASE="https://…/v1"      # défaut : http://localhost:11434/
 
 | Commande | Effet |
 |---|---|
+| `a1code` | Sans argument : TUI si un terminal est présent, sinon l'aide |
 | `a1code run` | REPL interactive (historique + approbations console) ; `/help`, `/exit` dans la REPL |
 | `a1code tui` | TUI plein écran (conversation, approbations en modale, statut) ; tty requis |
 | `a1code chat <prompt…>` | Question unique, réponse affichée (sans outils) |
@@ -95,8 +101,8 @@ Variables d'environnement :
 
 | Variable | Défaut | Rôle |
 |---|---|---|
-| `A1CODE_MODEL` | — (**obligatoire**) | modèle à utiliser ; aucun défaut lié à un fournisseur |
-| `A1CODE_API_KEY` | — | clé du fournisseur (jamais écrite sur disque ni journalisée) |
+| `A1CODE_MODEL` | vide (choix via `/model` dans l'interface) | modèle à utiliser ; aucun défaut lié à un fournisseur |
+| `A1CODE_API_KEY` | vide (choix via `/key` dans l'interface) | clé du fournisseur (jamais écrite sur disque ni journalisée) |
 | `A1CODE_API_BASE` | `http://localhost:11434/v1` | base de l'API (serveur local par défaut) |
 
 Le client HTTP est configuré pour servir d'abord les endpoints locaux de développement :

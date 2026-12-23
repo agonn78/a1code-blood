@@ -66,6 +66,15 @@ priv fn invalid_header_detail(e: http.InvalidHeader) -> str {
     }
 }
 
+/// Garde-fou « aucun modèle configuré » : les modes interactifs peuvent démarrer
+/// sans modèle (choix ensuite via `/model`), mais aucun appel réseau ne part avec
+/// un modèle vide — échec immédiat `Unavailable`, avant toute construction de requête.
+priv fn require_model(cfg: a1code.config.Config) -> () fails { a1code.model.ModelError } {
+    if cfg.model.is_empty() {
+        fail a1code.model.ModelError.Unavailable { detail: "aucun modèle configuré : choisissez-en un avec /model <nom>" }
+    }
+}
+
 /// Descripteur d'un outil au format Chat Completions, construit depuis son `ToolSpec` :
 /// nom et description encodés, `parameters_json` (déjà du JSON) injecté tel quel.
 priv fn tool_def(spec: a1code.tools.ToolSpec) -> str {
@@ -635,6 +644,7 @@ pub layer a1code.model_http.HttpModel(move cfg: a1code.config.Config, api_key: s
     defer pull_http_state_drop(move pull_state)
 
     fn reply(messages: Vec<a1code.chat.ApiMessage>) -> a1code.model.Reply fails { a1code.model.ModelError } {
+        require_model(cfg)?
         let body: str = request_body(cfg, messages, false)
         let req: http.ClientRequest = try {
             http.ClientRequest.post("${cfg.api_base}/chat/completions").with_bearer(api_key)?.with_json_body(body)
@@ -654,6 +664,7 @@ pub layer a1code.model_http.HttpModel(move cfg: a1code.config.Config, api_key: s
     }
 
     fn reply_streaming(messages: Vec<a1code.chat.ApiMessage>) -> (Vec<str>, a1code.model.Reply) fails { a1code.model.ModelError } {
+        require_model(cfg)?
         let body: str = request_body(cfg, messages, true)
         let req: http.ClientRequest = try {
             http.ClientRequest.post("${cfg.api_base}/chat/completions").with_bearer(api_key)?.with_json_body(body).with_timeout(http.ClientTimeout.streaming())
@@ -731,6 +742,7 @@ pub layer a1code.model_http.HttpModel(move cfg: a1code.config.Config, api_key: s
     }
 
     fn open(messages: Vec<a1code.chat.ApiMessage>) -> u64 fails { a1code.model.ModelError } {
+        require_model(cfg)?
         let body: str = request_body(cfg, messages, true)
         let req: http.ClientRequest = try {
             http.ClientRequest.post("${cfg.api_base}/chat/completions").with_bearer(api_key)?.with_json_body(body).with_timeout(http.ClientTimeout.streaming())
@@ -1028,5 +1040,32 @@ test "HttpModel pull : chunk JSON invalide en next_chunk est BadResponse et ferm
             .Err(a1code.model.ModelError.Unavailable { .. }) => assert false,
             .Ok(_) => assert false,
         }
+    }
+}
+
+test "HttpModel sans modèle : open, reply et reply_streaming échouent Unavailable avant tout réseau" {
+    provide { http.Client.Stub(.empty()), a1code.model_http.HttpModel(a1code.config.Config { model: "", api_base: "http://localhost:11434/v1" }, "test-key") } {
+        // Même avec une réponse simulée prête, le garde-fou doit court-circuiter.
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "data: {\"choices\":[{\"delta\":{\"content\":\"salut\"}}]}\n\ndata: [DONE]\n\n")
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
+        let open_res: Result<u64, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.open(messages)?) } catch { e => .Err(e) }
+        match open_res {
+            .Err(a1code.model.ModelError.Unavailable { detail }) => assert detail.contains("aucun modèle"),
+            .Err(a1code.model.ModelError.BadResponse { .. }) => assert false,
+            .Ok(_) => assert false,
+        }
+        let reply_res: Result<a1code.model.Reply, a1code.model.ModelError> = try { .Ok(a1code.model.Model.reply(messages)?) } catch { e => .Err(e) }
+        match reply_res {
+            .Err(a1code.model.ModelError.Unavailable { detail }) => assert detail.contains("aucun modèle"),
+            .Err(a1code.model.ModelError.BadResponse { .. }) => assert false,
+            .Ok(_) => assert false,
+        }
+        let stream_res: Result<(Vec<str>, a1code.model.Reply), a1code.model.ModelError> = try { .Ok(a1code.model.StreamingModel.reply_streaming(messages)?) } catch { e => .Err(e) }
+        match stream_res {
+            .Err(a1code.model.ModelError.Unavailable { detail }) => assert detail.contains("aucun modèle"),
+            .Err(a1code.model.ModelError.BadResponse { .. }) => assert false,
+            .Ok(_) => assert false,
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0u64
     }
 }
