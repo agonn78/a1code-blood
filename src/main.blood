@@ -15,6 +15,7 @@ commandes:
 
 commandes de session (REPL) :
   /new             archive la session courante puis démarre une session vierge
+  /sessions [n°|nom|delete n°|nom] liste les sessions, en reprend ou en supprime une
   /model <nom>     change le modèle courant pour la suite de la session
   /connect [id]    connecte un fournisseur du catalogue (liste si sans argument)
   /models          liste les modèles du fournisseur courant et en choisit un
@@ -589,6 +590,212 @@ pub fn archive_session(path: str) -> Option<str> needs { std.sys.Fs } fails { st
     .Some(archive_path)
 }
 
+/// Métadonnées d'une session du journal `.a1code/` (voir [[list_sessions]]).
+pub struct SessionInfo {
+    path: str
+    current: bool
+    events: u64
+    model: str
+    preview: str
+}
+
+/// Nom de fichier (après le dernier '/') d'un chemin. Pur.
+priv fn session_basename(path: str) -> str {
+    let slash: u64 = 0
+    let has_slash: bool = false
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            slash = i
+            has_slash = true
+        }
+    }
+    if !has_slash {
+        return path.clone()
+    }
+    path[slash + 1u64..path.len()].clone()
+}
+
+/// Vrai si `name` est `session.jsonl` ou `session-*.jsonl`. Pur.
+priv fn is_session_file_name(name: str) -> bool {
+    name == "session.jsonl" || (name.starts_with("session-") && name.ends_with(".jsonl"))
+}
+
+/// Tronque à `max` points de code (sans ellipse). Pur.
+priv fn truncate_codepoints(s: str, max: u64) -> str {
+    let out: str = ""
+    let n: u64 = 0u64
+    for cp in s.chars() {
+        if n < max {
+            out.push(std.text.from_scalar(cp))
+            n += 1u64
+        }
+    }
+    out
+}
+
+/// Champ textuel `field` de l'objet variante `variant` de `event` d'une ligne
+/// de journal parsée en `Value` (`{"seq":…,"event":{"<variant>":{…}}}`) ;
+/// repli sur les champs directs de `event`. `None` si absent/non textuel. Pur.
+priv fn variant_field(root: std.json.Value, variant: str, field: str) -> Option<str> {
+    let .Some(ev) = root.get_view("event") else { return .None }
+    let obj = match ev.get_view(variant) {
+        .Some(v) => v,
+        .None => ev,
+    }
+    match obj.get_view(field) {
+        .Some(raw) => match raw.as_str_view() {
+            .Some(s) => .Some(s.to_owned()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Scanne le texte d'un journal : `(nb de lignes non vides, dernier
+/// `SessionStarted.model` vu, premier `UserPrompt.text` tronqué à 60 points
+/// de code)`. Les lignes illisibles sont sautées pour modèle/preview mais
+/// comptent dans les événements. Pur.
+priv fn scan_session_text(text: str) -> (u64, str, str) {
+    let events: u64 = 0
+    let model: str = ""
+    let preview: str = ""
+    let preview_found: bool = false
+    for line in text.split("\n") {
+        if line.trim().is_empty() {
+            continue
+        }
+        events += 1
+        let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(line)?) } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(root) = parsed else { continue }
+        match variant_field(root.clone(), "SessionStarted", "model") {
+            .Some(m) => {
+                model = m
+            }
+            .None => {}
+        }
+        if !preview_found {
+            match variant_field(root, "UserPrompt", "text") {
+                .Some(t) => {
+                    preview = truncate_codepoints(t, 60u64)
+                    preview_found = true
+                }
+                .None => {}
+            }
+        }
+    }
+    (events, model, preview)
+}
+
+/// Liste les sessions du dossier de [[SESSION_PATH]] (`session.jsonl` et
+/// `session-*.jsonl`), triées par chemin : métadonnées [[scan_session_text]]
+/// par fichier (illisible => 0 événement, modèle/preview vides) ; un fichier
+/// n'est inclus que s'il a des événements ou s'il est la session courante.
+/// Dossier absent/illisible => liste vide.
+pub fn list_sessions() -> Vec<SessionInfo> needs { std.sys.Fs } {
+    let out: Vec<SessionInfo> = []
+    let dir: str = session_dir_of(SESSION_PATH)
+    let present: bool = try { std.sys.Fs.exists(dir.clone())? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !present {
+        return out
+    }
+    let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir.clone())?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(entries) = entries else { return out }
+    let paths: Vec<str> = []
+    for i in 0..entries.len() {
+        let name: str = entries[i].name.clone()
+        if is_session_file_name(name.clone()) {
+            paths.push("${dir}/${name}")
+        }
+    }
+    paths.sort_by { a, b => std.text.cmp(a, b) }
+    for i in 0..paths.len() {
+        let path: str = paths[i].clone()
+        let current: bool = path == SESSION_PATH
+        let content: Option<str> = try { .Some(std.sys.Fs.read_text(path.clone())?) } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        let (events, model, preview): (u64, str, str) = match content {
+            .Some(text) => scan_session_text(text),
+            .None => (0u64, "", ""),
+        }
+        if events > 0u64 || current {
+            out.push(SessionInfo { path, current, events, model, preview })
+        }
+    }
+    out
+}
+
+/// Reprend la session `path` : si c'est la courante, simple projection ;
+/// sinon lit son contenu, archive la session courante
+/// ([[archive_session]], valeur ignorée), copie le contenu dans
+/// [[SESSION_PATH]] et projette le journal ainsi restauré.
+pub fn resume_session(path: str) -> a1code.events.State needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if path == SESSION_PATH {
+        return a1code.events.project(a1code.store.load(path)?)
+    }
+    let content = std.sys.Fs.read_text(path)?
+    let _archived: Option<str> = archive_session(SESSION_PATH)?
+    std.sys.write_text(SESSION_PATH, content)?
+    a1code.events.project(a1code.store.load(SESSION_PATH)?)
+}
+
+/// Supprime la session `path` en la vidant (`std.sys.Fs` n'a pas d'unlink) :
+/// refuse (`false`) tout chemin hors du dossier de session ou dont le nom
+/// ne matche pas `session*.jsonl` ; sinon vide le fichier en best-effort
+/// (`true` si l'écriture réussit). La session courante vidée sera redémarrée
+/// par `load_or_start` côté appelant.
+pub fn delete_session(path: str) -> bool needs { std.sys.Fs } {
+    if session_dir_of(path.clone()) != session_dir_of(SESSION_PATH) {
+        return false
+    }
+    let name: str = session_basename(path.clone())
+    if !name.starts_with("session") || !name.ends_with(".jsonl") {
+        return false
+    }
+    let ok: bool = try {
+        std.sys.write_text(path.clone(), "")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+/// Ligne d'affichage d'une session (pur) : `idx` 0-based affiché 1-based,
+/// `●` si courante sinon `○`, modèle `?` si vide, preview « (vide) » si vide.
+pub fn format_session_line(info: SessionInfo, idx: u64) -> str {
+    let marker: str = if info.current { "●" } else { "○" }
+    let base: str = session_basename(info.path.clone())
+    let model: str = if info.model.is_empty() { "?" } else { info.model.clone() }
+    let preview: str = if info.preview.is_empty() { "(vide)" } else { info.preview.clone() }
+    "${idx + 1u64}. ${marker} ${base} — ${model} · ${info.events} évén. · « ${preview} »"
+}
+
+/// Session désignée par `arg` dans `items` : numéro 1-based
+/// ([[parse_choice]]), sinon basename exact, sinon chemin complet exact ;
+/// `None` si inconnue. Pur.
+priv fn resolve_session_choice(arg: str, items: Vec<SessionInfo>) -> Option<SessionInfo> {
+    match parse_choice(arg, items.len()) {
+        .Some(n) => return .Some(items[n - 1u64].clone()),
+        .None => {}
+    }
+    let wanted = arg.trim()
+    for i in 0..items.len() {
+        let info = items[i].clone()
+        if info.path == wanted || session_basename(info.path.clone()) == wanted {
+            return .Some(info)
+        }
+    }
+    .None
+}
+
 /// Rewind destructif : garde le préfixe `seq <= upto` du journal `path`
 /// (via `store.load_prefix`), réécrit le fichier avec exactement ces records
 /// (un JSON par ligne), et rend la projection jusqu'à `seq` du journal complet.
@@ -823,6 +1030,77 @@ priv fn repl_loop(model: str, api_key: str, api_base: str, provider: str) -> u8 
                     std.sys.Stdio.write_out("${msg}\n")?
                 } else {
                     std.sys.Stdio.eprintln(msg)
+                }
+                continue
+            }
+            if cmd == "/sessions" {
+                let items_s = list_sessions()
+                match slash_arg(trimmed, "/sessions") {
+                    .None => {
+                        if items_s.is_empty() {
+                            std.sys.Stdio.write_out("aucune session\n")?
+                        } else {
+                            for i in 0..items_s.len() {
+                                let info_s = items_s[i].clone()
+                                std.sys.Stdio.write_out("${format_session_line(info_s, i)}\n")?
+                            }
+                            std.sys.Stdio.write_out("reprendre : /sessions <numéro|nom> · supprimer : /sessions delete <numéro|nom>\n")?
+                        }
+                    }
+                    .Some(arg_s) => {
+                        if arg_s == "delete" {
+                            std.sys.Stdio.eprintln("usage : /sessions delete <numéro|nom>")
+                        } else if arg_s.starts_with("delete ") {
+                            let target_s: str = arg_s[7u64..arg_s.len()].trim().clone()
+                            if target_s.is_empty() {
+                                std.sys.Stdio.eprintln("usage : /sessions delete <numéro|nom>")
+                            } else {
+                                match resolve_session_choice(target_s.clone(), items_s) {
+                                    .Some(info_s) => {
+                                        let was_current_s: bool = info_s.current || info_s.path == SESSION_PATH
+                                        if delete_session(info_s.path.clone()) {
+                                            if was_current_s {
+                                                let (fresh_s, _loaded_s) = load_or_start(current_model.clone())?
+                                                state = fresh_s
+                                                std.sys.Stdio.write_out("session supprimée (nouvelle session démarrée)\n")?
+                                            } else {
+                                                std.sys.Stdio.write_out("session supprimée : ${info_s.path}\n")?
+                                            }
+                                        } else {
+                                            std.sys.Stdio.eprintln("échec de la suppression : ${info_s.path}")
+                                        }
+                                    }
+                                    .None => {
+                                        std.sys.Stdio.eprintln("session inconnue : ${target_s}")
+                                    }
+                                }
+                            }
+                        } else {
+                            match resolve_session_choice(arg_s.clone(), items_s) {
+                                .Some(info_s) => {
+                                    let outcome_s: Result<a1code.events.State, str> = try { Result<a1code.events.State, str>.Ok(resume_session(info_s.path.clone())?) } catch {
+                                        std.sys.IoError { .. } => Result<a1code.events.State, str>.Err("erreur d'E/S"),
+                                        std.Malformed { .. } => Result<a1code.events.State, str>.Err("journal illisible"),
+                                    }
+                                    match move outcome_s {
+                                        .Ok(new_state_s) => {
+                                            if !new_state_s.model.is_empty() {
+                                                current_model = new_state_s.model.clone()
+                                            }
+                                            state = new_state_s
+                                            std.sys.Stdio.write_out("session reprise : ${info_s.path}\n")?
+                                        }
+                                        .Err(msg_s) => {
+                                            std.sys.Stdio.eprintln("échec de la reprise : ${info_s.path} (${msg_s})")
+                                        }
+                                    }
+                                }
+                                .None => {
+                                    std.sys.Stdio.eprintln("session inconnue : ${arg_s}")
+                                }
+                            }
+                        }
+                    }
                 }
                 continue
             }
@@ -1649,4 +1927,72 @@ test "!bash direct : exit non-zéro affiche l'en-tête et une ligne stderr d'éc
         let err = std.sys.Stdio.Capture.stderr_text()?
         assert err.contains("commande en échec : !false")
     }
+}
+
+test "list_sessions : métadonnées, tri, current, preview tronquée ; dossier absent => []" {
+    provide { std.sys.MemFs } {
+        assert list_sessions().is_empty()
+        std.sys.Fs.make_dir_all(".a1code")?
+        a1code.store.append(".a1code/session-0.jsonl", .SessionStarted { id: "old", model: "m-old", workspace: "." })?
+        a1code.store.append(".a1code/session-0.jsonl", .UserPrompt { text: "ancien prompt" })?
+        std.sys.write_text(".a1code/session-1.jsonl", "")?
+        a1code.store.append(SESSION_PATH, .SessionStarted { id: "local", model: "m-vieux", workspace: "." })?
+        a1code.store.append(SESSION_PATH, .UserPrompt { text: std.text.repeat("0123456789", 7u64) })?
+        a1code.store.append(SESSION_PATH, .SessionStarted { id: "local", model: "m-cur", workspace: "." })?
+        let items = list_sessions()
+        assert items.len() == 2u64
+        assert items[0].path == ".a1code/session-0.jsonl"
+        assert !items[0].current
+        assert items[0].events == 2u64
+        assert items[0].model == "m-old"
+        assert items[0].preview == "ancien prompt"
+        assert items[1].path == SESSION_PATH
+        assert items[1].current
+        assert items[1].events == 3u64
+        assert items[1].model == "m-cur"
+        assert items[1].preview == "012345678901234567890123456789012345678901234567890123456789"
+    }
+}
+
+test "resume_session : reprend une archive, l'ancienne courante est archivée" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".a1code")?
+        a1code.store.append(SESSION_PATH, .SessionStarted { id: "local", model: "m-cur", workspace: "." })?
+        a1code.store.append(SESSION_PATH, .UserPrompt { text: "prompt courant" })?
+        a1code.store.append(".a1code/session-0.jsonl", .SessionStarted { id: "old", model: "m-old", workspace: "." })?
+        a1code.store.append(".a1code/session-0.jsonl", .UserPrompt { text: "prompt archive" })?
+        let st = resume_session(".a1code/session-0.jsonl")?
+        assert st.model == "m-old"
+        assert st.session_id == "old"
+        assert st.history.len() == 1u64
+        assert st.history[0].content == "prompt archive"
+        assert a1code.store.load(SESSION_PATH)?.len() == 2u64
+        assert std.sys.Fs.exists(".a1code/session-1.jsonl")?
+        assert a1code.store.load(".a1code/session-1.jsonl")?.len() == 2u64
+        let st2 = resume_session(SESSION_PATH)?
+        assert st2.model == "m-old"
+        assert !std.sys.Fs.exists(".a1code/session-2.jsonl")?
+    }
+}
+
+test "delete_session vide une archive et refuse hors motif ; format_session_line exact" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".a1code")?
+        std.sys.write_text(".a1code/session-0.jsonl", "contenu\n")?
+        assert delete_session(".a1code/session-0.jsonl")
+        assert std.sys.Fs.read_text(".a1code/session-0.jsonl")? == ""
+        assert !delete_session("ailleurs/session-0.jsonl")
+        assert !delete_session(".a1code/autre.txt")
+        assert !delete_session(".a1code/session-0.txt")
+        assert !delete_session("session.jsonl")
+    }
+    let info = SessionInfo { path: ".a1code/session-0.jsonl", current: false, events: 12u64, model: "m1", preview: "bonjour" }
+    assert format_session_line(info, 0u64) == "1. ○ session-0.jsonl — m1 · 12 évén. · « bonjour »"
+    let cur = SessionInfo { path: ".a1code/session.jsonl", current: true, events: 0u64, model: "", preview: "" }
+    assert format_session_line(cur, 1u64) == "2. ● session.jsonl — ? · 0 évén. · « (vide) »"
+    let items: Vec<SessionInfo> = [SessionInfo { path: ".a1code/session-0.jsonl", current: false, events: 1u64, model: "m", preview: "p" }]
+    assert resolve_session_choice("1", items.clone()).is_some()
+    assert resolve_session_choice("session-0.jsonl", items.clone()).is_some()
+    assert resolve_session_choice(".a1code/session-0.jsonl", items.clone()).is_some()
+    assert resolve_session_choice("inconnue", items).is_none()
 }

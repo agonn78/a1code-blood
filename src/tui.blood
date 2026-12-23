@@ -81,6 +81,10 @@ pub struct App {
     models_open: bool
     models_items: Vec<a1code.model_http.ModelInfo>
     models_sel: u64
+    sessions_open: bool
+    sessions_sel: u64
+    sessions_items: Vec<a1code.SessionInfo>
+    delete_armed: bool
 }
 
 pub fn new_app(move session: a1code.events.State, model: str, api_base: str, api_key: str, provider: str) -> App {
@@ -118,6 +122,10 @@ pub fn new_app(move session: a1code.events.State, model: str, api_base: str, api
         models_open: false,
         models_items: [],
         models_sel: 0u64,
+        sessions_open: false,
+        sessions_sel: 0u64,
+        sessions_items: [],
+        delete_armed: false,
     }
 }
 
@@ -887,7 +895,7 @@ priv fn parse_seq_arg(arg: str) -> Option<u64> {
 /// réservée par ligne de notice), donc ce texte multi-lignes s'affiche en
 /// entier au lieu d'être tronqué sur une seule ligne sans retour à la ligne.
 pub fn help_text() -> str {
-    "/new nouvelle session (archive l'ancienne)\n/rewind <seq> revenir à l'événement <seq>\n/usage tours, historique, transcript\n/tools noms des outils\n/model <nom> modèle · /key … clé API · /base <url> base API\n/connect fournisseur · /models modèles du fournisseur\n/exit quitter · PgUp/PgDn défiler · y/n approuver"
+    "/new nouvelle session (archive l'ancienne)\n/rewind <seq> revenir à l'événement <seq>\n/usage tours, historique, transcript\n/tools noms des outils\n/model <nom> modèle · /key … clé API · /base <url> base API\n/connect fournisseur · /models modèles du fournisseur\n/sessions sessions · Entrée reprendre · Suppr/d supprimer\n/exit quitter · PgUp/PgDn défiler · y/n approuver"
 }
 
 /// Fenêtre `[start, end)` de `max_visible` lignes autour de `sel`
@@ -955,6 +963,7 @@ pub enum ConfigCmd {
     Disconnect
     Restore { arg: Option<str> }
     Models
+    Sessions
     New
     Rewind { seq: u64 }
     Usage
@@ -1002,6 +1011,9 @@ pub fn parse_config_cmd(trimmed: str) -> Option<a1code.tui.ConfigCmd> {
     }
     if cmd == "/models" {
         return .Some(.Models)
+    }
+    if cmd == "/sessions" {
+        return .Some(.Sessions)
     }
     if cmd == "/new" {
         return .Some(.New)
@@ -1370,6 +1382,8 @@ priv fn open_connect_panel(mut app: a1code.tui.App) -> tui.Action needs { std.sy
     app.key_mode = false
     app.palette_open = false
     app.models_open = false
+    app.sessions_open = false
+    app.delete_armed = false
     app.input = a1code.tui_input.clear(move app.input)
     app.notice = ""
     tui.Action.Redraw
@@ -1447,6 +1461,107 @@ priv fn connect_key(mut app: a1code.tui.App, code: u32, mods: u8) -> tui.Action 
         }
         tui.Action.None
     }
+}
+
+/// Touche pendant que le panneau `/sessions` est ouvert : ↑/↓ sélection
+/// bornée, Entrée reprend la session sélectionnée (ou confirme la suppression
+/// si armée), Suppr/'d' arme la suppression, Échap désarme puis ferme.
+priv fn sessions_key(mut app: a1code.tui.App, code: u32, mods: u8) -> tui.Action needs { std.sys.Fs } {
+    let _ = mods
+    if code == terminal.KEY_ESCAPE {
+        if app.delete_armed {
+            app.delete_armed = false
+            app.notice = ""
+        } else {
+            app.sessions_open = false
+        }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_UP {
+        if app.sessions_sel > 0u64 {
+            app.sessions_sel -= 1u64
+        }
+        app.delete_armed = false
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_DOWN {
+        if !app.sessions_items.is_empty() && app.sessions_sel + 1u64 < app.sessions_items.len() {
+            app.sessions_sel += 1u64
+        }
+        app.delete_armed = false
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_DELETE || code == 'd' || code == 'D' {
+        if !app.sessions_items.is_empty() {
+            app.delete_armed = true
+            app.notice = "confirmer la suppression ? Entrée"
+        }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        if app.sessions_sel >= app.sessions_items.len() {
+            return tui.Action.Redraw
+        }
+        let info = app.sessions_items[app.sessions_sel].clone()
+        if app.delete_armed {
+            if !a1code.delete_session(info.path.clone()) {
+                app.delete_armed = false
+                app.notice = "erreur : suppression impossible"
+                return tui.Action.Redraw
+            }
+            app.delete_armed = false
+            let was_current: bool = info.current
+            if was_current {
+                let load_outcome: Result<a1code.events.State, str> = try { Result<a1code.events.State, str>.Ok(a1code.load_or_start(app.model.clone())?.0) } catch {
+                    std.sys.IoError { .. } => Result<a1code.events.State, str>.Err("erreur : nouvelle session non chargée"),
+                    std.Malformed { .. } => Result<a1code.events.State, str>.Err("erreur : nouvelle session non chargée"),
+                }
+                match move load_outcome {
+                    .Ok(fresh) => {
+                        app.session = fresh
+                        app.scroll_back = 0u64
+                    }
+                    .Err(msg) => {
+                        app.notice = msg
+                        return tui.Action.Redraw
+                    }
+                }
+                app.sessions_items = a1code.list_sessions()
+                if app.sessions_sel >= app.sessions_items.len() {
+                    app.sessions_sel = if app.sessions_items.is_empty() { 0u64 } else { app.sessions_items.len() - 1u64 }
+                }
+                app.notice = "session supprimée (nouvelle session démarrée)"
+                return tui.Action.Redraw
+            }
+            app.sessions_items = a1code.list_sessions()
+            if app.sessions_sel >= app.sessions_items.len() {
+                app.sessions_sel = if app.sessions_items.is_empty() { 0u64 } else { app.sessions_items.len() - 1u64 }
+            }
+            app.notice = "session supprimée : ${info.path}"
+            return tui.Action.Redraw
+        }
+        let resume_outcome: Result<a1code.events.State, str> = try { Result<a1code.events.State, str>.Ok(a1code.resume_session(info.path.clone())?) } catch {
+            std.sys.IoError { .. } => Result<a1code.events.State, str>.Err("erreur : reprise impossible"),
+            std.Malformed { .. } => Result<a1code.events.State, str>.Err("erreur : reprise impossible"),
+        }
+        match move resume_outcome {
+            .Ok(state) => {
+                if !state.model.is_empty() {
+                    app.model = state.model.clone()
+                }
+                app.session = state
+                app.scroll_back = 0u64
+                app.sessions_open = false
+                app.delete_armed = false
+                app.notice = "session reprise : ${info.path}"
+            }
+            .Err(msg) => {
+                app.notice = msg
+            }
+        }
+        return tui.Action.Redraw
+    }
+    tui.Action.None
 }
 
 /// Touche pendant que le panneau `/models` est ouvert : Échap ferme,
@@ -1540,7 +1655,7 @@ priv fn queue_prompt(mut app: a1code.tui.App) -> tui.Action {
         return tui.Action.Redraw
     }
     let cmd_name = slash_name(trimmed)
-    if cmd_name == "/new" || cmd_name == "/rewind" {
+    if cmd_name == "/new" || cmd_name == "/rewind" || cmd_name == "/sessions" {
         app.input = a1code.tui_input.clear(move app.input)
         app.notice = "tour en cours : ${cmd_name} refusé"
         return tui.Action.Redraw
@@ -1581,7 +1696,7 @@ priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.Tu
         return tui.Action.Redraw
     }
     let cmd_name = slash_name(trimmed)
-    if app.busy && (cmd_name == "/new" || cmd_name == "/rewind") {
+    if app.busy && (cmd_name == "/new" || cmd_name == "/rewind" || cmd_name == "/sessions") {
         app.input = a1code.tui_input.clear(move app.input)
         app.notice = "tour en cours : ${cmd_name} refusé"
         return tui.Action.Redraw
@@ -1683,10 +1798,32 @@ priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.Tu
                         app.connect_open = false
                         app.key_mode = false
                         app.palette_open = false
+                        app.sessions_open = false
+                        app.delete_armed = false
                         app.notice = ""
                     }
                 }
             }
+            return tui.Action.Redraw
+        }
+        .Some(.Sessions) => {
+            app.input = a1code.tui_input.clear(move app.input)
+            let items_sess: Vec<a1code.SessionInfo> = a1code.list_sessions()
+            let mut_sel: u64 = 0u64
+            for i in 0..items_sess.len() {
+                if items_sess[i].current {
+                    mut_sel = i
+                }
+            }
+            app.sessions_items = items_sess
+            app.sessions_sel = mut_sel
+            app.delete_armed = false
+            app.sessions_open = true
+            app.palette_open = false
+            app.connect_open = false
+            app.key_mode = false
+            app.models_open = false
+            app.notice = if app.sessions_items.is_empty() { "aucune session" } else { "" }
             return tui.Action.Redraw
         }
         .Some(.New) => {
@@ -1773,7 +1910,7 @@ priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.Tu
 /// Commandes proposées par la palette (Ctrl+P) : les slash-commands de session,
 /// avec l'espace d'argument prêt à compléter pour celles qui en prennent un.
 priv fn palette_items() -> Vec<str> {
-    ["/new", "/rewind ", "/usage", "/tools", "/model ", "/key ", "/base ", "/connect", "/models", "/help", "/exit"]
+    ["/new", "/rewind ", "/usage", "/tools", "/model ", "/key ", "/base ", "/connect", "/models", "/sessions", "/help", "/exit"]
 }
 
 /// Items de la palette filtrés par le texte courant de la saisie (la requête).
@@ -1915,6 +2052,9 @@ pub fn handle_key(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std.
         // soumettre, et la commande Quitter (Échap/Ctrl-C) est avalée
         // (Redraw, la sortie se fait entre deux tours). L'approbation
         // en attente ci-dessus et PgUp/PgDn gardent la priorité.
+        if app.sessions_open {
+            return sessions_key(mut app, code, mods)
+        }
         if app.connect_open {
             return connect_key(mut app, code, mods)
         }
@@ -1938,6 +2078,8 @@ pub fn handle_key(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std.
                 app.connect_open = false
                 app.key_mode = false
                 app.models_open = false
+                app.sessions_open = false
+                app.delete_armed = false
                 app.input = a1code.tui_input.clear(move app.input)
                 tui.Action.Redraw
             }
@@ -2498,13 +2640,20 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
     }
     let models_visible: u64 = models_end - models_start
     let models_panel_h: u64 = if app.models_open { models_visible + 2u64 } else { 0u64 }
+    let (sessions_start, sessions_end): (u64, u64) = if app.sessions_open {
+        visible_range(app.sessions_items.len(), app.sessions_sel, 8u64)
+    } else {
+        (0u64, 0u64)
+    }
+    let sessions_visible: u64 = sessions_end - sessions_start
+    let sessions_panel_h: u64 = if app.sessions_open { sessions_visible + 1u64 + 2u64 } else { 0u64 }
     let now_ns: u64 = v.now()
     // La modale d'approbation est un overlay (hors flux) : elle ne
     // réserve aucune hauteur dans la colonne.
     // Réserve hors conversation : statut (1) + aide (1) + saisie + palette
     // + rangée de chargement (1 quand un tour tourne, voir ci-dessous).
     let loading_rows: u64 = if app.busy { 1u64 } else { 0u64 }
-    let base_reserved = 2u64 + input_panel_h + notice_rows + palette_panel_h + connect_panel_h + models_panel_h + loading_rows
+    let base_reserved = 2u64 + input_panel_h + notice_rows + palette_panel_h + connect_panel_h + models_panel_h + sessions_panel_h + loading_rows
     // Frais du panneau de conversation : bordure haut/bas (2) + titre
     // « Conversation » et divider dessinés dans le corps du panneau (2).
     // Au moins une ligne de contenu, même sur un écran minuscule
@@ -2717,6 +2866,28 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                             v.text_untrusted("  ${mline}", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
                         }
                         mi += 1u64
+                    }
+                }
+            }
+            if app.sessions_open {
+                v.col_keyed("sessions", width: .Fill, height: .fixed(sessions_panel_h.to_u16()), padding: .x(1), border: .Single, border_color: pal.border, background: pal.overlay, clip: true) { v =>
+                    if app.delete_armed {
+                        v.text_untrusted("confirmer la suppression ? (Entrée) / Échap annuler", .{ foreground: pal.danger.foreground, background: tui.Color.hex(0x1F070B), bold: true, wrap: false, width: .Fill })
+                    } else if app.sessions_items.is_empty() {
+                        v.text_untrusted("aucune session — Échap fermer", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                    } else {
+                        v.text_untrusted("sessions — ↑↓ Entrée reprendre · Suppr/d supprimer · Échap fermer", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                    }
+                    let si: u64 = sessions_start
+                    while si < sessions_end {
+                        let sinfo = app.sessions_items[si].clone()
+                        let sline: str = a1code.format_session_line(sinfo, si)
+                        if si == app.sessions_sel {
+                            v.text_untrusted("▸ ${sline}", .{ foreground: pal.title.foreground, background: pal.selected, bold: true, wrap: false, width: .Fill })
+                        } else {
+                            v.text_untrusted("  ${sline}", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                        }
+                        si += 1u64
                     }
                 }
             }
@@ -4980,4 +5151,103 @@ test "tui: la modale wrappe un diff très long sans perdre les boutons (TestApp)
     assert tui_app.contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
     assert tui_app.contains("Oui (y)")
     assert tui_app.contains("Non (n)")
+}
+
+test "tui: parse_config_cmd reconnaît /sessions" {
+    assert parse_config_cmd("/sessions") is .Some(.Sessions)
+    assert parse_config_cmd("/sessionsx") is .None
+}
+
+test "tui: /sessions ouvre le panneau, Entrée reprend, Suppr arme puis supprime, Échap désarme/ferme" {
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
+    provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
+        assert _made
+        let _r1 = a1code.store.append(a1code.SESSION_PATH, .SessionStarted { id: "local", model: "m-cur", workspace: "." })?
+        let _r2 = a1code.store.append(a1code.SESSION_PATH, .UserPrompt { text: "courante" })?
+        let _r3 = a1code.store.append(".a1code/session-0.jsonl", .SessionStarted { id: "old", model: "m-old", workspace: "." })?
+        let _r4 = a1code.store.append(".a1code/session-0.jsonl", .UserPrompt { text: "archive texte" })?
+        let app = new_app(sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+        app.input = a1code.tui_input.set_text(move app.input, "/sessions")
+        let act = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert act == tui.Action.Redraw
+        assert app.sessions_open
+        assert !app.palette_open
+        assert !app.connect_open
+        assert !app.models_open
+        assert !app.busy
+        assert a1code.tui_input.is_empty(app.input)
+        assert app.sessions_items.len() == 2u64
+        assert app.sessions_items[app.sessions_sel].current
+        let tui_app = tui.TestApp.new<a1code.tui.Msg>(100, 20)
+        tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+        assert tui_app.contains("sessions")
+        let arch_idx: u64 = 0u64
+        for i in 0..app.sessions_items.len() {
+            if !app.sessions_items[i].current {
+                arch_idx = i
+            }
+        }
+        app.sessions_sel = arch_idx
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert !app.sessions_open
+        assert app.notice.contains("session reprise")
+        assert app.model == "m-old"
+        assert app.session.model == "m-old"
+        app.input = a1code.tui_input.set_text(move app.input, "/sessions")
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert app.sessions_open
+        let arch2: u64 = 0u64
+        for i in 0..app.sessions_items.len() {
+            if app.sessions_items[i].path.contains("session-0") {
+                arch2 = i
+            }
+        }
+        app.sessions_sel = arch2
+        let _ = handle_key(mut app, key_ev(terminal.KEY_DELETE), prompt_sink, answer_sink)
+        assert app.delete_armed
+        assert app.notice.contains("confirmer la suppression")
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink)
+        assert !app.delete_armed
+        assert app.sessions_open
+        let _ = handle_key(mut app, key_ev('d'), prompt_sink, answer_sink)
+        assert app.delete_armed
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert !app.delete_armed
+        assert app.notice.contains("session supprimée")
+        let arch_text: str = try { std.sys.Fs.read_text(".a1code/session-0.jsonl")? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        assert arch_text.trim().is_empty()
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink)
+        assert !app.sessions_open
+    }
+    prompt_ch.close()
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
+}
+
+test "tui: /sessions sans fichier donne la notice aucune session" {
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
+    provide { std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let app = new_app(sample_session(), "m-test", "http://localhost:11434/v1", "test-key", "")
+        app.input = a1code.tui_input.set_text(move app.input, "/sessions")
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert app.sessions_open
+        assert app.sessions_items.is_empty()
+        assert app.notice == "aucune session"
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink)
+        assert !app.sessions_open
+    }
+    prompt_ch.close()
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
 }
