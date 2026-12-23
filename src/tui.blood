@@ -85,11 +85,27 @@ pub fn approval_text(tool: str, args_json: str) -> str {
 /// Lignes affichées : le transcript projeté, plus la ligne du prompt en cours
 /// (`pending_echo`, vide hors tour) pour un retour immédiat à l'envoi.
 pub fn display_lines(session: a1code.events.State, pending_echo: str) -> Vec<str> {
-    let lines = session.transcript.clone()
+    let lines: Vec<str> = []
+    for i in 0..session.transcript.len() {
+        push_physical_lines(mut lines, session.transcript[i].clone())
+    }
     if !pending_echo.is_empty() {
-        lines.push("user: ${pending_echo}")
+        push_physical_lines(mut lines, "user: ${pending_echo}")
     }
     lines
+}
+
+/// Étale une ligne de transcript pouvant contenir des `\n` (résumés d'outils
+/// avec diff) en lignes physiques, pour que `visible_window` compte et que
+/// `draw_app` rende exactement les lignes vues ; une ligne vide reste une ligne.
+priv fn push_physical_lines(mut lines: Vec<str>, line: str) {
+    if line.is_empty() {
+        lines.push("")
+        return
+    }
+    for part in line.lines() {
+        lines.push(part.clone())
+    }
 }
 
 /// Fenêtre visible du transcript : les `height` dernières lignes, reculées de
@@ -327,6 +343,7 @@ pub fn on_msg(mut app: a1code.tui.App, move msg: a1code.tui.Msg, answer_sink: st
             tui.Action.Redraw
         }
         .TurnDone { session, emitted } => {
+            let modified = a1code.agent.modified_files(emitted)
             app.session = session
             app.busy = false
             app.pending = false
@@ -342,6 +359,8 @@ pub fn on_msg(mut app: a1code.tui.App, move msg: a1code.tui.Msg, answer_sink: st
             }
             if persist_failed {
                 app.notice = "erreur : journal de session non persisté"
+            } else if !modified.is_empty() {
+                app.notice = "✎ modifiés : ${std.text.join(modified, ", ")}"
             }
             tui.Action.Redraw
         }
@@ -1347,4 +1366,53 @@ test "tui: la notice /help multiligne s'affiche ligne par ligne (TestApp)" {
     assert tui_app.contains("/rewind <seq> revenir")
     assert tui_app.contains("/usage tours")
     assert tui_app.contains("/exit quitter")
+}
+
+test "tui: display_lines étale les lignes multilignes (diff) et visible_window compte les lignes physiques" {
+    let s = a1code.events.State {
+        session_id: "local",
+        model: "m-test",
+        transcript: ["user: salut", "résultat e1 ok=true: édité: a.txt\n--- a.txt\n- ancien\n+ nouveau", ""],
+        turns: 1u64,
+        compactions: 0u64,
+        last_delta: false,
+        history: [],
+    }
+    let shown = display_lines(s, "")
+    assert shown == ["user: salut", "résultat e1 ok=true: édité: a.txt", "--- a.txt", "- ancien", "+ nouveau", ""]
+    assert visible_window(shown.clone(), 2u64, 0u64) == ["+ nouveau", ""]
+    assert visible_window(shown, 3u64, 1u64) == ["--- a.txt", "- ancien", "+ nouveau"]
+}
+
+test "tui: TurnDone avec écritures met la notice ✎ modifiés dédupliquée, effacée au prochain prompt" {
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<bool> = answer_ch.sink()
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
+        assert _made
+        let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+        let emitted: Vec<a1code.events.Event> = [
+            .ToolRequested { call_id: "w1", tool: "write_file", args_json: "{\"path\":\"a.txt\",\"content\":\"x\"}" },
+            .ToolCompleted { call_id: "w1", ok: true, summary: "écrit: a.txt" },
+            .ToolRequested { call_id: "e1", tool: "edit", args_json: "{\"path\":\"a.txt\",\"old\":\"x\",\"new\":\"y\"}" },
+            .ToolCompleted { call_id: "e1", ok: true, summary: "édité: a.txt" },
+            .ToolRequested { call_id: "r1", tool: "read_file", args_json: "{\"path\":\"b.txt\"}" },
+            .ToolCompleted { call_id: "r1", ok: true, summary: "contenu" },
+        ]
+        let act = on_msg(mut app, .TurnDone { session: sample_session(), emitted }, answer_sink)
+        assert act == tui.Action.Redraw
+        assert app.notice == "✎ modifiés : a.txt"
+        assert !app.busy
+        let _ = app.input.insert("question suivante")
+        let act2 = submit(mut app, prompt_sink)
+        assert act2 == tui.Action.Redraw
+        assert app.notice == ""
+        assert app.busy
+    }
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
 }

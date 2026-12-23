@@ -79,6 +79,104 @@ pub fn edit_file(path: str, old: str, new: str) -> u64 needs { std.sys.Fs } fail
     new.len()
 }
 
+
+/// Borne du diff unifié v1 : au plus 60 lignes affichées au total
+/// (2 en-têtes + corps + résumé de troncature éventuel).
+pub const DIFF_MAX_LINES: u64 = 60
+
+/// Borne de longueur du contenu d'une ligne de diff (préfixe "- "/"+ " exclu), en caractères.
+pub const DIFF_MAX_LINE_CHARS: u64 = 160
+
+/// Nombre de lignes de contexte commun montrées avant/après le changement.
+pub const DIFF_CONTEXT_LINES: u64 = 2
+
+/// Découpe `text` en lignes pour le diff : texte vide => aucune ligne ;
+/// un `\n` final ne crée pas de ligne vide surnuméraire.
+priv fn diff_lines_of(text: str) -> Vec<str> {
+    if text.is_empty() {
+        return []
+    }
+    let parts = text.split("\n")
+    let count: u64 = if text.ends_with("\n") { parts.len() - 1u64 } else { parts.len() }
+    let out: Vec<str> = []
+    for i in 0..count {
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+/// Tronque le contenu d'une ligne de diff à `DIFF_MAX_LINE_CHARS` caractères
+/// (frontière UTF-8 respectée, "…" ajouté si tronqué).
+priv fn truncate_diff_content(line: str) -> str {
+    if line.len() <= DIFF_MAX_LINE_CHARS {
+        return line.clone()
+    }
+    let cut = line[0..line.floor_char_boundary(DIFF_MAX_LINE_CHARS)].clone()
+    "${cut}…"
+}
+
+/// Diff unifié v1 entre `old` et `new` pour le fichier `path`, par élagage du
+/// préfixe et du suffixe communs (en lignes, O(n), pas de LCS) : en-têtes
+/// `--- <path>` / `+++ <path>`, jusqu'à 2 lignes de contexte commun (`"  "`),
+/// bloc supprimé (`"- "`) puis bloc ajouté (`"+ "`). Affichage borné à
+/// `DIFF_MAX_LINES` lignes au total (au-delà, résumé
+/// `… (diff tronqué : X lignes supprimées, Y ajoutées)` avec les comptes
+/// totaux) et chaque ligne tronquée à `DIFF_MAX_LINE_CHARS` caractères.
+/// `old` vide (création) => que des `"+ "` ; `new` vide => que des `"- "` ;
+/// textes identiques (ou lignes identiques) => `"(aucun changement)"`.
+pub fn unified_diff(old: str, new: str, path: str) -> str {
+    if old == new {
+        return "(aucun changement)"
+    }
+    let old_lines = diff_lines_of(old)
+    let new_lines = diff_lines_of(new)
+    let old_len = old_lines.len()
+    let new_len = new_lines.len()
+    let min_len = if old_len < new_len { old_len } else { new_len }
+    let prefix: u64 = 0
+    while prefix < min_len && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1
+    }
+    let suffix: u64 = 0
+    while suffix < min_len - prefix && old_lines[old_len - 1u64 - suffix] == new_lines[new_len - 1u64 - suffix] {
+        suffix += 1
+    }
+    let deleted_to = old_len - suffix
+    let added_to = new_len - suffix
+    if prefix >= deleted_to && prefix >= added_to {
+        return "(aucun changement)"
+    }
+    let body: Vec<str> = []
+    let ctx_before_from = if prefix > DIFF_CONTEXT_LINES { prefix - DIFF_CONTEXT_LINES } else { 0u64 }
+    for i in ctx_before_from..prefix {
+        let kept = truncate_diff_content(old_lines[i].clone())
+        body.push("  ${kept}")
+    }
+    for i in prefix..deleted_to {
+        let gone = truncate_diff_content(old_lines[i].clone())
+        body.push("- ${gone}")
+    }
+    for i in prefix..added_to {
+        let fresh = truncate_diff_content(new_lines[i].clone())
+        body.push("+ ${fresh}")
+    }
+    let ctx_after_count = if suffix > DIFF_CONTEXT_LINES { DIFF_CONTEXT_LINES } else { suffix }
+    for k in 0..ctx_after_count {
+        let kept = truncate_diff_content(old_lines[deleted_to + k].clone())
+        body.push("  ${kept}")
+    }
+    let truncated = body.len() + 2u64 > DIFF_MAX_LINES
+    let shown = if truncated { DIFF_MAX_LINES - 3u64 } else { body.len() }
+    let out: str = "--- ${path}\n+++ ${path}"
+    for i in 0..shown {
+        out.push("\n${body[i]}")
+    }
+    if truncated {
+        out.push("\n… (diff tronqué : ${deleted_to - prefix} lignes supprimées, ${added_to - prefix} ajoutées)")
+    }
+    out
+}
+
 /// Noms des entrées du répertoire `path`, triés croissant.
 pub fn list_dir(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let entries = std.sys.Fs.list(path)?
@@ -483,4 +581,65 @@ test "is_readonly_command suit l'allowlist" {
     assert !is_readonly_command(["rm", "x"])
     assert !is_readonly_command([])
     assert is_readonly_command(["grep", "mot", "f.txt"])
+}
+
+test "unified_diff création : que des lignes +" {
+    assert unified_diff("", "a\nb", "new.txt") == "--- new.txt\n+++ new.txt\n+ a\n+ b"
+}
+
+test "unified_diff modification localisée au milieu : contexte borné à 2 lignes" {
+    let d = unified_diff("ligne1\nligne2\nligne3\nligne4\nligne5\nligne6\nligne7", "ligne1\nligne2\nligne3\nLIGNE4-NOUVELLE\nligne5\nligne6\nligne7", "f.txt")
+    assert d.starts_with("--- f.txt\n+++ f.txt\n")
+    assert d.contains("- ligne4")
+    assert d.contains("+ LIGNE4-NOUVELLE")
+    assert d.contains("  ligne2")
+    assert d.contains("  ligne3")
+    assert d.contains("  ligne5")
+    assert d.contains("  ligne6")
+    assert !d.contains("ligne1")
+    assert !d.contains("ligne7")
+}
+
+test "unified_diff suppression de ligne et suppression totale" {
+    let d = unified_diff("un\ndeux\ntrois", "un\ntrois", "f.txt")
+    assert d.contains("- deux")
+    assert !d.contains("+ deux")
+    assert unified_diff("a\nb", "", "f.txt") == "--- f.txt\n+++ f.txt\n- a\n- b"
+}
+
+test "unified_diff identité" {
+    assert unified_diff("a\nb\n", "a\nb\n", "f.txt") == "(aucun changement)"
+    assert unified_diff("", "", "f.txt") == "(aucun changement)"
+}
+
+test "unified_diff tronque les lignes longues à 160 caractères" {
+    let long_old: str = ""
+    let i: u64 = 0
+    while i < 200 {
+        i += 1
+        long_old.push("x")
+    }
+    let d = unified_diff(long_old, "court", "f.txt")
+    let lines = d.split("\n")
+    assert lines.len() == 4u64
+    assert lines[2].len() <= 165u64
+    assert lines[2].starts_with("- xxx")
+    assert lines[3] == "+ court"
+}
+
+test "unified_diff fichier énorme : borné à 60 lignes au total avec résumé" {
+    let old_lines: Vec<str> = []
+    let new_lines: Vec<str> = []
+    let i: u64 = 0
+    while i < 200 {
+        i += 1
+        old_lines.push("ancien ${i}")
+        new_lines.push("nouveau ${i}")
+    }
+    let d = unified_diff(std.text.join(old_lines, "\n"), std.text.join(new_lines, "\n"), "gros.txt")
+    let shown = d.split("\n")
+    assert shown.len() == 60u64
+    assert shown[0] == "--- gros.txt"
+    assert shown[1] == "+++ gros.txt"
+    assert shown[59].contains("diff tronqué : 200 lignes supprimées, 200 ajoutées")
 }

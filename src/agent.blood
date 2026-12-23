@@ -103,6 +103,34 @@ priv fn emit(move s: a1code.events.State, move event: a1code.events.Event, mut e
     next
 }
 
+
+/// Avant-image d'un fichier pour le diff d'un résumé d'outil : `Some("")`
+/// si le fichier est absent (création), `Some(contenu)` s'il est lisible,
+/// `None` s'il est illisible — le résumé reste alors court, jamais d'échec du tour pour le diff.
+priv fn before_image(path: str) -> Option<str> needs { std.sys.Fs } {
+    let outcome: Option<str> = try {
+        if std.sys.Fs.exists(path)? {
+            .Some(std.sys.Fs.read_text(path)?)
+        } else {
+            .Some("")
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    outcome
+}
+
+/// Contenu d'un fichier déjà écrit, relu pour le diff après coup :
+/// `None` s'il est devenu illisible/absent (résumé court, sans échec du tour).
+priv fn read_image_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let outcome: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    outcome
+}
+
 /// Exécute un outil approuvé et rend `(ok, résumé)`.
 /// Tout échec (arguments invalides, I/O, UTF-8, outil inconnu) devient un texte d'erreur :
 /// un échec d'outil ne fait jamais échouer le tour.
@@ -116,12 +144,30 @@ priv fn execute_tool(name: str, args_json: str) -> (bool, str) needs { std.sys.F
             Result<str, str>.Ok(a1code.tools.read_file(args.path, 1, a1code.tools.DEFAULT_LINE_LIMIT)?)
         } else if name == "write_file" {
             let args = std.json.decode<WriteFileArgs>(args_json)?
+            let before = before_image(args.path)
             let n = a1code.tools.write_file(args.path, args.content)?
-            Result<str, str>.Ok("écrit: ${n} octets")
+            let text: str = match move before {
+                .Some(old) => "écrit: ${args.path} (${n} octets)\n${a1code.tools.unified_diff(old, args.content, args.path)}",
+                .None => "écrit: ${n} octets",
+            }
+            Result<str, str>.Ok(text)
         } else if name == "edit" {
             let args = std.json.decode<EditFileArgs>(args_json)?
+            let before = before_image(args.path)
             let n = a1code.tools.edit_file(args.path, args.old, args.new)?
-            Result<str, str>.Ok("édité: ${n} octets de nouveau texte")
+            let after = read_image_opt(args.path)
+            let both: Option<(str, str)> = match move before {
+                .Some(old) => match move after {
+                    .Some(new_text) => .Some((old, new_text)),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            let text: str = match move both {
+                .Some(pair) => "édité: ${args.path} (${n} octets de nouveau texte)\n${a1code.tools.unified_diff(pair.0, pair.1, args.path)}",
+                .None => "édité: ${n} octets de nouveau texte",
+            }
+            Result<str, str>.Ok(text)
         } else if name == "list_dir" {
             let args = std.json.decode<PathArgs>(args_json)?
             let names = a1code.tools.list_dir(args.path)?
@@ -241,6 +287,57 @@ priv fn tool_path(args_json: str) -> str {
     try { std.json.decode<PathArgs>(args_json)?.path } catch {
         std.json.Bad { .. } => ".",
     }
+}
+
+
+/// Fichiers modifiés par un tour : chemins des `write_file`/`edit` dont le
+/// `ToolRequested` a un `ToolCompleted` `ok=true` dans `emitted` (chemin
+/// extrait des `args_json` au mieux, ignoré si illisible), dédupliqués dans
+/// l'ordre d'apparition. Pur : partagé par la REPL et la TUI pour la mise en avant `✎`.
+pub fn modified_files(emitted: Vec<a1code.events.Event>) -> Vec<str> {
+    let req_ids: Vec<str> = []
+    let req_paths: Vec<str> = []
+    let out: Vec<str> = []
+    for i in 0..emitted.len() {
+        let ev = emitted[i].clone()
+        match move ev {
+            .ToolRequested { call_id, tool, args_json } => {
+                if tool == "write_file" || tool == "edit" {
+                    let p = tool_path(args_json)
+                    if p != "." {
+                        req_ids.push(call_id)
+                        req_paths.push(p)
+                    }
+                }
+            }
+            .ToolCompleted { call_id, ok, .. } => {
+                if ok {
+                    let hit: u64 = req_ids.len()
+                    let j: u64 = 0
+                    while j < req_ids.len() {
+                        if req_ids[j] == call_id && hit == req_ids.len() {
+                            hit = j
+                        }
+                        j += 1
+                    }
+                    if hit < req_ids.len() {
+                        let p = req_paths[hit].clone()
+                        let seen: bool = false
+                        for k in 0..out.len() {
+                            if out[k] == p {
+                                seen = true
+                            }
+                        }
+                        if !seen {
+                            out.push(p)
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Exécute un tour complet de la machine à états de l'agent :
@@ -613,4 +710,61 @@ test "agent: RecordingDeltaSink reçoit exactement les chunks du texte scripté"
     }
     let chunks: Vec<str> = std.sync.Mutex.into_inner(move recorded)
     assert chunks == ["bonjour le monde"]
+}
+
+test "agent: un edit approuvé produit un résumé contenant le diff -/+ exact" {
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "e1", name: "edit", args_json: "{\"path\":\"a.txt\",\"old\":\"ancien\",\"new\":\"nouveau\"}" }] },
+        .Text { text: "terminé" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        std.sys.write_text("a.txt", "début\nancien\nfin")?
+        let (s, _) = run_turn(move a1code.events.initial(), "remplace ancien par nouveau", default_limits())?
+        assert transcript_has(s, "édité: a.txt")
+        assert transcript_has(s, "- ancien")
+        assert transcript_has(s, "+ nouveau")
+        assert a1code.tools.read_file("a.txt", 1, 10)? == "début\nnouveau\nfin"
+    }
+}
+
+test "agent: un write_file de création produit un diff que des +" {
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"neuf.txt\",\"content\":\"bonjour\\nmonde\"}" }] },
+        .Text { text: "fait" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let (s, _) = run_turn(move a1code.events.initial(), "crée neuf.txt", default_limits())?
+        assert transcript_has(s, "écrit: neuf.txt (13 octets)")
+        assert transcript_has(s, "+ bonjour")
+        assert transcript_has(s, "+ monde")
+    }
+}
+
+test "agent: un write_file qui écrase montre -/+ depuis l'avant-image lue avant exécution" {
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"a.txt\",\"content\":\"début\\nnouveau\\nfin\"}" }] },
+        .Text { text: "fait" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        std.sys.write_text("a.txt", "début\nancien\nfin")?
+        let (s, _) = run_turn(move a1code.events.initial(), "réécris a.txt", default_limits())?
+        assert transcript_has(s, "- ancien")
+        assert transcript_has(s, "+ nouveau")
+        assert a1code.tools.read_file("a.txt", 1, 10)? == "début\nnouveau\nfin"
+    }
+}
+
+test "agent: modified_files extrait les écritures réussies, filtre les échecs et déduplique" {
+    let emitted: Vec<a1code.events.Event> = [
+        .ToolRequested { call_id: "c1", tool: "write_file", args_json: "{\"path\":\"a.txt\",\"content\":\"x\"}" },
+        .ToolCompleted { call_id: "c1", ok: true, summary: "écrit: a.txt" },
+        .ToolRequested { call_id: "c2", tool: "read_file", args_json: "{\"path\":\"b.txt\"}" },
+        .ToolCompleted { call_id: "c2", ok: true, summary: "contenu" },
+        .ToolRequested { call_id: "c3", tool: "edit", args_json: "{\"path\":\"a.txt\",\"old\":\"x\",\"new\":\"y\"}" },
+        .ToolCompleted { call_id: "c3", ok: true, summary: "édité: a.txt" },
+        .ToolRequested { call_id: "c4", tool: "edit", args_json: "{\"path\":\"c.txt\",\"old\":\"x\",\"new\":\"y\"}" },
+        .ToolCompleted { call_id: "c4", ok: false, summary: "refusé" },
+        .ToolRequested { call_id: "c5", tool: "edit", args_json: "{\"path\":\"d.txt\",\"old\":\"x\",\"new\":\"y\"}" },
+        .ToolCompleted { call_id: "c5", ok: true, summary: "édité: d.txt" },
+        .ToolCompleted { call_id: "c99", ok: true, summary: "sans demande" },
+    ]
+    assert modified_files(emitted) == ["a.txt", "d.txt"]
+    assert modified_files([]) == []
 }
