@@ -23,6 +23,7 @@ commandes de session (REPL) :
   /models          liste les modèles du fournisseur courant et en choisit un
   /key <valeur>    met à jour la clé API courante (jamais réaffichée)
   /rewind <seq>    revient à l'événement <seq> (tronque le journal après <seq>)
+  /simulate        démo éphémère dans le dossier courant (server.py + test*.txt, créés puis supprimés)
   /usage           affiche tours, compactages, historique et transcript
   /tools           liste les noms des outils du harness
   /help            cette aide
@@ -556,6 +557,100 @@ priv fn parse_seq_arg(arg: str) -> Option<u64> {
     .Some(n)
 }
 
+/// Contenu du mini serveur HTTP statique écrit par `/simulate` : sert le
+/// dossier courant sur 127.0.0.1 uniquement (port 8000 par défaut).
+pub const SIMULATE_SERVER_PY: str = """
+#!/usr/bin/env python3
+# Mini serveur HTTP statique accessible uniquement depuis cette machine.
+
+import argparse
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from functools import partial
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Serveur HTTP statique local")
+    parser.add_argument("--port", type=int, default=8000, help="port d'écoute (défaut : 8000)")
+    args = parser.parse_args()
+
+    handler = partial(SimpleHTTPRequestHandler, directory=".")
+    with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as server:
+        print(f"Serveur disponible sur http://127.0.0.1:{args.port}/ (Ctrl+C pour arrêter)")
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+/// Fichiers texte d'exercice écrits par `/simulate` : un mot-clé distinct
+/// par fichier pour les démos `grep` (`alpha`, `beta`, `gamma`).
+pub const SIMULATE_TEST1: str = "a1code simulate — fichier test 1 : alpha\nContenu de démonstration pour les tests d'outils.\n"
+pub const SIMULATE_TEST2: str = "a1code simulate — fichier test 2 : beta\nDeuxième fichier de test, lui aussi à lire et chercher.\n"
+pub const SIMULATE_TEST3: str = "a1code simulate — fichier test 3 : gamma\nTroisième fichier : alpha y est aussi cité pour grep.\n"
+
+/// Démo éphémère `/simulate` dans `workspace` (dossier courant de la
+/// session) : écrit `server.py` + `test1.txt`/`test2.txt`/`test3.txt`, puis
+/// **supprime aussitôt** les fichiers qu'elle vient de créer (`unlink`,
+/// repli troncature si le FS ne supprime pas) — le dossier repart propre.
+/// Un fichier déjà présent n'est jamais écrasé ni supprimé (« ignoré » au
+/// rapport). Rend le rapport ligne par ligne. `pub` : REPL et TUI.
+pub fn run_simulate(workspace: str) -> Vec<str> needs { std.sys.Fs, std.os.Libc } {
+    let report: Vec<str> = []
+    let ws: str = if workspace.is_empty() { ".".clone() } else { workspace.clone() }
+    if ws != "." {
+        let _made: bool = try { std.sys.Fs.make_dir_all(ws.clone())?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    let files: Vec<(str, str)> = [
+        ("server.py", SIMULATE_SERVER_PY),
+        ("test1.txt", SIMULATE_TEST1),
+        ("test2.txt", SIMULATE_TEST2),
+        ("test3.txt", SIMULATE_TEST3),
+    ]
+    let created_names: Vec<str> = []
+    let created_paths: Vec<str> = []
+    for i in 0..files.len() {
+        let (name, content): (str, str) = files[i].clone()
+        let path: str = if ws == "." { name.clone() } else { std.path.join(ws.clone(), name.clone()) }
+        let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if exists {
+            report.push("ignoré (existe déjà, jamais touché) : ${name}")
+        } else {
+            let ok: bool = try { std.sys.write_text(path.clone(), content.clone())?; true } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if ok {
+                report.push("créé : ${name}")
+                created_names.push(name.clone())
+                created_paths.push(path.clone())
+            } else {
+                report.push("erreur d'écriture : ${name}")
+            }
+        }
+    }
+    for i in 0..created_paths.len() {
+        let path: str = created_paths[i].clone()
+        let name: str = created_names[i].clone()
+        std.os.unlink_quiet(path.clone())
+        let still: bool = try { std.sys.Fs.exists(path.clone())? } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if still {
+            let _trunc: bool = try { std.sys.write_text(path.clone(), "")?; true } catch {
+                std.sys.IoError { .. } => false,
+            }
+            report.push("effacé (tronqué) : ${name}")
+        } else {
+            report.push("supprimé : ${name}")
+        }
+    }
+    report
+}
+
 /// Ligne `/usage` (pur) : tours, compactages, messages d'historique,
 /// caractères d'historique estimés (somme des `len` des `content`) et
 /// lignes de transcript de l'état projeté. `pub` : réutilisée par la TUI
@@ -1057,7 +1152,7 @@ pub struct ReplSettings {
     provider: str
 }
 
-priv fn repl_loop(settings: ReplSettings) -> u8 needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env , std.sys.Clock} fails { std.sys.IoError, std.Malformed } {
+priv fn repl_loop(settings: ReplSettings) -> u8 needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env , std.sys.Clock, std.os.Libc } fails { std.sys.IoError, std.Malformed } {
     std.sys.Fs.make_dir_all(".a1code")?
     let current_model: str = settings.model.clone()
     let current_key: str = settings.api_key.clone()
@@ -1420,6 +1515,14 @@ priv fn repl_loop(settings: ReplSettings) -> u8 needs { http.Client, std.sys.Fs,
                     .None => {
                         std.sys.Stdio.eprintln("usage : /rewind <seq>")
                     }
+                }
+                continue
+            }
+            if cmd == "/simulate" {
+                let report_s = run_simulate(session_workspace(state))
+                for line_s in report_s {
+                    std.sys.Stdio.write_out("${line_s}
+")?
                 }
                 continue
             }
@@ -1804,6 +1907,28 @@ test "insert_edit_headers place l'en-tête ✎ et une ligne vide avant le résul
         "résultat w1 ok=false: refusé",
         "assistant: terminé",
     ]
+}
+
+test "run_simulate : crée server.py et les test*.txt puis les efface, un fichier pré-existant n'est jamais touché" {
+    provide { std.sys.MemFs, std.os.Libc } {
+        let report = run_simulate(".")
+        assert report.len() == 8u64
+        assert report[0] == "créé : server.py"
+        assert std.sys.Fs.read_text("server.py")? == ""
+        assert std.sys.Fs.read_text("test2.txt")? == ""
+        std.sys.write_text("test1.txt", "IMPORTANT\n")?
+        let report2 = run_simulate(".")
+        assert std.sys.Fs.read_text("test1.txt")? == "IMPORTANT\n"
+        let ignored: bool = false
+        for line in report2 {
+            if line.contains("ignoré") && line.contains("test1.txt") {
+                ignored = true
+            }
+        }
+        assert ignored
+        assert SIMULATE_SERVER_PY.contains("ThreadingHTTPServer")
+        assert SIMULATE_TEST2.contains("beta")
+    }
 }
 
 test "usage_line compte tours, compactages, historique et transcript" {
