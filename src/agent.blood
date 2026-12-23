@@ -1,0 +1,442 @@
+namespace ewancode.agent
+
+/// Décision d'approbation préalable à l'exécution d'un outil demandé par le modèle.
+pub service Approvals {
+    fn approve(call_id: str, tool: str, args_json: str) -> bool;
+}
+
+/// Approuve systématiquement tout appel d'outil (tests, sessions de confiance explicite).
+pub layer AlwaysApprove: Approvals {
+    fn approve(_call_id: str, _tool: str, _args_json: str) -> bool { true }
+}
+
+/// Refuse systématiquement tout appel d'outil. L'outil n'est jamais exécuté.
+pub layer AlwaysDeny: Approvals {
+    fn approve(_call_id: str, _tool: str, _args_json: str) -> bool { false }
+}
+
+/// Bornes de la boucle agent : au plus `max_turns` allers-retours modèle par prompt.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    max_turns: u64
+}
+
+/// Limites par défaut : 25 tours.
+pub fn default_limits() -> Limits {
+    Limits { max_turns: 25 }
+}
+
+/// Seuil de compaction v1, en caractères : estimation grossière mais déterministe
+/// de la taille du contexte du tour courant (somme des longueurs des contenus).
+pub const CONTEXT_CHAR_LIMIT: u64 = 24_000
+
+/// Taille estimée du contexte : somme de `.len()` des contenus des messages.
+priv fn context_chars(messages: Vec<ewancode.chat.ApiMessage>) -> u64 {
+    let total: u64 = 0
+    for i in 0..messages.len() {
+        total += messages[i].content.len()
+    }
+    total
+}
+
+@derive(std.Json)
+priv struct PathArgs {
+    path: str
+}
+
+@derive(std.Json)
+priv struct WriteFileArgs {
+    path: str
+    content: str
+}
+
+@derive(std.Json)
+priv struct EditFileArgs {
+    path: str
+    old: str
+    new: str
+}
+
+@derive(std.Json)
+priv struct GrepArgs {
+    path: str
+    needle: str
+}
+
+@derive(std.Json)
+priv struct BashArgs {
+    argv: Vec<str>
+    cwd: Option<str>
+    timeout_s: Option<u64>
+}
+
+/// Applique un événement au state projeté avec un `seq` provisoire de 0 :
+/// les séquences définitives seront assignées par le store (H1-store).
+/// L'événement est ensuite déplacé (sans clone) dans `emitted`, dans l'ordre
+/// d'émission, pour que l'appelant puisse le journaliser via le store :
+/// l'application se fait par emprunt du `Record` temporaire, puis son champ
+/// `event` est récupéré par déplacement.
+priv fn emit(move s: ewancode.events.State, move event: ewancode.events.Event, mut emitted: Vec<ewancode.events.Event>) -> ewancode.events.State {
+    let rec: ewancode.events.Record = ewancode.events.Record { seq: 0, event: move event }
+    let next: ewancode.events.State = ewancode.events.apply(move s, rec)
+    emitted.push(rec.event)
+    next
+}
+
+/// Exécute un outil approuvé et rend `(ok, résumé)`.
+/// Tout échec (arguments invalides, I/O, UTF-8, outil inconnu) devient un texte d'erreur :
+/// un échec d'outil ne fait jamais échouer le tour.
+priv fn execute_tool(name: str, args_json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
+    if name != "read_file" && name != "write_file" && name != "edit" && name != "list_dir" && name != "grep" && name != "bash" {
+        return (false, "outil inconnu: ${name}")
+    }
+    let outcome: Result<str, str> = try {
+        if name == "read_file" {
+            let args = std.json.decode<PathArgs>(args_json)?
+            Result<str, str>.Ok(ewancode.tools.read_file(args.path, 1, ewancode.tools.DEFAULT_LINE_LIMIT)?)
+        } else if name == "write_file" {
+            let args = std.json.decode<WriteFileArgs>(args_json)?
+            let n = ewancode.tools.write_file(args.path, args.content)?
+            Result<str, str>.Ok("écrit: ${n} octets")
+        } else if name == "edit" {
+            let args = std.json.decode<EditFileArgs>(args_json)?
+            let n = ewancode.tools.edit_file(args.path, args.old, args.new)?
+            Result<str, str>.Ok("édité: ${n} octets de nouveau texte")
+        } else if name == "list_dir" {
+            let args = std.json.decode<PathArgs>(args_json)?
+            let names = ewancode.tools.list_dir(args.path)?
+            Result<str, str>.Ok(if names.is_empty() { "(dossier vide)" } else { std.text.join(names, "\n") })
+        } else if name == "grep" {
+            let args = std.json.decode<GrepArgs>(args_json)?
+            let hits = ewancode.tools.grep_text(args.path, args.needle)?
+            Result<str, str>.Ok(if hits.is_empty() { "(aucun résultat)" } else { std.text.join(hits, "\n") })
+        } else {
+            let args = std.json.decode<BashArgs>(args_json)?
+            let r = ewancode.tools.bash(args.argv, args.cwd ?? "", args.timeout_s ?? 0)?
+            if r.ok {
+                Result<str, str>.Ok(if r.stdout.is_empty() { r.stderr } else { r.stdout })
+            } else if r.stderr.is_empty() {
+                Result<str, str>.Err(if r.stdout.is_empty() { "exit non-zéro sans sortie" } else { r.stdout })
+            } else {
+                Result<str, str>.Err(r.stderr)
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => Result<str, str>.Err("arguments invalides pour ${name}: ${args_json}"),
+        std.sys.IoError { .. } => Result<str, str>.Err("échec d'entrée/sortie pour ${name}"),
+        std.Malformed { .. } => Result<str, str>.Err("fichier illisible (UTF-8 invalide)"),
+        ewancode.tools.EditError.NotFound { .. } => Result<str, str>.Err("edit impossible : texte d'origine introuvable"),
+        ewancode.tools.EditError.NotUnique { .. } => Result<str, str>.Err("edit impossible : texte d'origine ambigu"),
+    }
+    match move outcome {
+        .Ok(text) => (true, text),
+        .Err(msg) => (false, msg),
+    }
+}
+
+/// Classe d'effet d'un outil nommé, pour la policy (bash inconnu ici => Exec par prudence).
+priv fn tool_effect(name: str) -> ewancode.policy.Effect {
+    if name == "write_file" || name == "edit" {
+        return .Write
+    }
+    if name == "bash" {
+        return .Exec
+    }
+    .Read
+}
+
+/// Une commande `bash` de l'allowlist lecture-seule (`tools.is_readonly_command`)
+/// n'a pas besoin d'approbation : argv sans shell + programme en lecture = sûr par construction.
+priv fn bash_readonly(name: str, args_json: str) -> bool {
+    if name != "bash" {
+        return false
+    }
+    try { ewancode.tools.is_readonly_command(std.json.decode<BashArgs>(args_json)?.argv) } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// Chemin ciblé par un appel d'outil, extrait au mieux des arguments JSON ("" si illisible).
+priv fn tool_path(args_json: str) -> str {
+    try { std.json.decode<PathArgs>(args_json)?.path } catch {
+        std.json.Bad { .. } => "",
+    }
+}
+
+/// Exécute un tour complet de la machine à états de l'agent :
+/// journalise `UserPrompt`, puis boucle modèle/outils jusqu'à la réponse texte
+/// (`TurnFinished{stop}`) ou l'épuisement du budget (`TurnFinished{budget}`).
+/// Chaque appel d'outil suit le cycle `ToolRequested` -> approbation (`ApprovalDecided`)
+/// -> exécution ou refus -> `ToolCompleted`, et son résultat est renvoyé au modèle
+/// comme message de rôle `tool`. Un refus d'approbation ne lance pas l'outil.
+/// Mémoire inter-tours : après le `UserPrompt` courant, les messages du tour
+/// sont initialisés depuis `state.history` (projection des tours précédents,
+/// prompt courant inclus). Les résultats d'outils du tour restent locaux aux
+/// messages du tour et ne sont pas rejoués entre tours en v1.
+/// Compaction v1 : au début de chaque itération, si le contexte de ce tour
+/// dépasse `CONTEXT_CHAR_LIMIT` caractères (et compte plus de 3 messages), un
+/// `ContextCompacted` est journalisé et les messages sont tronqués (premier
+/// message + 2 derniers, sans appel modèle de résumé) ; l'événement tronque
+/// aussi l'historique projeté de la même façon. Le transcript projeté
+/// (`State`) conserve tout l'historique.
+/// Retourne `(state, emitted)` : `emitted` est la liste des événements produits
+/// par CE tour, dans l'ordre d'émission (leurs `seq` restent à assigner par le store).
+pub fn run_turn(move state: ewancode.events.State, prompt: str, limits: Limits) -> (ewancode.events.State, Vec<ewancode.events.Event>) needs { ewancode.model.StreamingModel, ewancode.agent.Approvals, std.sys.Fs, std.sys.Process } fails { ewancode.model.ModelError } {
+    let emitted: Vec<ewancode.events.Event> = []
+    state = emit(move state, .UserPrompt { text: prompt.clone() }, mut emitted)
+    let messages: Vec<ewancode.chat.ApiMessage> = state.history.clone()
+    let turn: u64 = 0
+    while turn < limits.max_turns {
+        turn += 1
+        if context_chars(messages) > CONTEXT_CHAR_LIMIT && messages.len() > 3 {
+            state = emit(move state, .ContextCompacted { summary: "contexte tronqué (v1)", covered_up_to: emitted.len() }, mut emitted)
+            let kept: Vec<ewancode.chat.ApiMessage> = [messages[0].clone(), messages[messages.len() - 2].clone(), messages[messages.len() - 1].clone()]
+            messages = kept
+        }
+        let (chunks, reply) = ewancode.model.StreamingModel.reply_streaming(messages)?
+        match move reply {
+            .Text { text } => {
+                // Deltas journalisés un par un (coalescés en une ligne par la
+                // projection) : aucun AssistantText en plus, sinon la réponse
+                // apparaîtrait en double. Sans chunk (flux purement bufferisé),
+                // repli sur le chemin classique AssistantText.
+                if chunks.is_empty() {
+                    state = emit(move state, .AssistantText { text }, mut emitted)
+                } else {
+                    for chunk in move chunks {
+                        state = emit(move state, .AssistantDelta { text: chunk }, mut emitted)
+                    }
+                }
+                state = emit(move state, .TurnFinished { reason: "stop" }, mut emitted)
+                return (state, emitted)
+            }
+            .ToolCalls { calls } => {
+                for call in move calls {
+                    state = emit(move state, .ToolRequested { call_id: call.id.clone(), tool: call.name.clone(), args_json: call.args_json.clone() }, mut emitted)
+                    let decision = ewancode.policy.decide(tool_effect(call.name), tool_path(call.args_json))
+                    match decision {
+                        .Deny { reason } => {
+                            state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved: false }, mut emitted)
+                            state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok: false, summary: reason.clone() }, mut emitted)
+                            messages.push(ewancode.chat.ApiMessage { role: "tool", content: reason })
+                        }
+                        _ => {
+                            let approved: bool = if bash_readonly(call.name, call.args_json) { true } else { ewancode.agent.Approvals.approve(call.id, call.name, call.args_json) }
+                            state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved }, mut emitted)
+                            let (ok, result): (bool, str) = if approved { execute_tool(call.name, call.args_json) } else { (false, "approbation refusée") }
+                            state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok, summary: result.clone() }, mut emitted)
+                            messages.push(ewancode.chat.ApiMessage { role: "tool", content: result })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    state = emit(move state, .TurnFinished { reason: "budget" }, mut emitted)
+    (state, emitted)
+}
+
+/// Le transcript projeté contient-il une ligne mentionnant `needle` ?
+priv fn transcript_has(s: ewancode.events.State, needle: str) -> bool {
+    for i in 0..s.transcript.len() {
+        if s.transcript[i].contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+test "agent: réponse texte directe, un seul tour" {
+    provide { ewancode.model.Scripted([.Text { text: "bonjour" }]), ewancode.agent.AlwaysApprove, std.sys.MemFs, std.sys.SystemProcess } {
+        let (s, emitted) = run_turn(move ewancode.events.initial(), "salut", default_limits())?
+        assert s.turns == 1
+        assert s.compactions == 0
+        assert transcript_has(s, "assistant: bonjour")
+        assert emitted.len() == 3
+    }
+}
+
+test "agent: les deltas ne doublent pas la réponse finale en AssistantText" {
+    provide { ewancode.model.Scripted([.Text { text: "bonjour" }]), ewancode.agent.AlwaysApprove, std.sys.MemFs, std.sys.SystemProcess } {
+        let (s, emitted) = run_turn(move ewancode.events.initial(), "salut", default_limits())?
+        let count: u64 = 0
+        for i in 0..s.transcript.len() {
+            if s.transcript[i] == "assistant: bonjour" {
+                count += 1
+            }
+        }
+        assert count == 1
+        let has_text: bool = false
+        let deltas: u64 = 0
+        for ev in move emitted {
+            match move ev {
+                .AssistantText { .. } => has_text = true,
+                .AssistantDelta { .. } => deltas += 1,
+                _ => {}
+            }
+        }
+        assert !has_text
+        assert deltas == 1
+    }
+}
+
+test "agent: read_file approuvé exécuté puis réponse finale" {
+    provide { ewancode.model.Scripted([
+        .ToolCalls { calls: [ewancode.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] },
+        .Text { text: "fichier lu" },
+    ]), ewancode.agent.AlwaysApprove, std.sys.MemFs, std.sys.SystemProcess } {
+        std.sys.write_text("data.txt", "CONTENU_SECRET_123\n")?
+        let (s, emitted) = run_turn(move ewancode.events.initial(), "lis data.txt", default_limits())?
+        assert s.turns == 1
+        assert transcript_has(s, "ok=true")
+        assert transcript_has(s, "CONTENU_SECRET_123")
+        assert transcript_has(s, "assistant: fichier lu")
+        let kinds: Vec<str> = []
+        for ev in move emitted {
+            let kind: str = match move ev {
+                .SessionStarted { .. } => "SessionStarted",
+                .UserPrompt { .. } => "UserPrompt",
+                .AssistantText { .. } => "AssistantText",
+                .AssistantDelta { .. } => "AssistantDelta",
+                .ToolRequested { .. } => "ToolRequested",
+                .ApprovalDecided { .. } => "ApprovalDecided",
+                .ToolCompleted { .. } => "ToolCompleted",
+                .ContextCompacted { .. } => "ContextCompacted",
+                .TurnFinished { .. } => "TurnFinished",
+            }
+            kinds.push(kind)
+        }
+        assert kinds == ["UserPrompt", "ToolRequested", "ApprovalDecided", "ToolCompleted", "AssistantDelta", "TurnFinished"]
+    }
+}
+
+test "agent: la policy refuse l'écriture sensible malgré AlwaysApprove" {
+    provide { ewancode.model.Scripted([
+        .ToolCalls { calls: [ewancode.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\".env\",\"content\":\"SECRET=1\"}" }] },
+        .Text { text: "compris" },
+    ]), ewancode.agent.AlwaysApprove, std.sys.MemFs, std.sys.SystemProcess } {
+        let (s, _) = run_turn(move ewancode.events.initial(), "écris .env", default_limits())?
+        assert transcript_has(s, "ok=false")
+        assert transcript_has(s, "sensible")
+        assert !std.sys.Fs.exists(".env")?
+    }
+}
+
+test "agent: write_file puis edit approuvés transforment le fichier" {
+    provide { ewancode.model.Scripted([
+        .ToolCalls { calls: [ewancode.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"a.txt\",\"content\":\"bonjour\"}" }] },
+        .ToolCalls { calls: [ewancode.model.ToolCallReq { id: "e1", name: "edit", args_json: "{\"path\":\"a.txt\",\"old\":\"bonjour\",\"new\":\"monde\"}" }] },
+        .Text { text: "terminé" },
+    ]), ewancode.agent.AlwaysApprove, std.sys.MemFs, std.sys.SystemProcess } {
+        let (s, _) = run_turn(move ewancode.events.initial(), "modifie a.txt", default_limits())?
+        assert transcript_has(s, "ok=true")
+        assert ewancode.tools.read_file("a.txt", 1, 10)? == "monde"
+    }
+}
+
+test "agent: approbation refusée, l'outil n'est jamais exécuté" {
+    provide { ewancode.model.Scripted([
+        .ToolCalls { calls: [ewancode.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] },
+        .Text { text: "terminé" },
+    ]), ewancode.agent.AlwaysDeny, std.sys.MemFs, std.sys.SystemProcess } {
+        std.sys.write_text("data.txt", "CONTENU_SECRET_123\n")?
+        let (s, _) = run_turn(move ewancode.events.initial(), "lis data.txt", default_limits())?
+        assert s.turns == 1
+        assert transcript_has(s, "ok=false")
+        assert transcript_has(s, "approbation refusée")
+        assert !transcript_has(s, "CONTENU_SECRET_123")
+        assert transcript_has(s, "assistant: terminé")
+    }
+}
+
+test "agent: bash en lecture seule est auto-approuvé malgré AlwaysDeny" {
+    provide { ewancode.model.Scripted([
+        .ToolCalls { calls: [ewancode.model.ToolCallReq { id: "b1", name: "bash", args_json: "{\"argv\":[\"echo\",\"bonjour-bash\"]}" }] },
+        .Text { text: "fait" },
+    ]), ewancode.agent.AlwaysDeny, std.sys.MemFs, std.sys.SystemProcess } {
+        let (s, _) = run_turn(move ewancode.events.initial(), "dis bonjour", default_limits())?
+        assert transcript_has(s, "ok=true")
+        assert transcript_has(s, "bonjour-bash")
+    }
+}
+
+test "agent: bash hors allowlist reste soumis à l'approbation" {
+    provide { ewancode.model.Scripted([
+        .ToolCalls { calls: [ewancode.model.ToolCallReq { id: "b1", name: "bash", args_json: "{\"argv\":[\"touch\",\"sentinel.txt\"]}" }] },
+        .Text { text: "fait" },
+    ]), ewancode.agent.AlwaysDeny, std.sys.MemFs, std.sys.SystemProcess } {
+        let (s, _) = run_turn(move ewancode.events.initial(), "touche", default_limits())?
+        assert transcript_has(s, "ok=false")
+        assert transcript_has(s, "approbation refusée")
+    }
+}
+
+test "agent: compaction v1 quand le contexte du tour dépasse le seuil" {
+    let pieces: Vec<str> = []
+    let i: u64 = 0
+    while i < 280 {
+        i += 1
+        pieces.push("0123456789")
+    }
+    let content: str = std.text.join(pieces, "")
+    assert content.len() == 2800
+    let script: Vec<ewancode.model.Reply> = []
+    let j: u64 = 0
+    while j < 15 {
+        j += 1
+        script.push(ewancode.model.Reply.ToolCalls { calls: [ewancode.model.ToolCallReq { id: "c${j}", name: "read_file", args_json: "{\"path\":\"gros.txt\"}" }] })
+    }
+    script.push(ewancode.model.Reply.Text { text: "fini" })
+    provide { ewancode.model.Scripted(move script), ewancode.agent.AlwaysApprove, std.sys.MemFs, std.sys.SystemProcess } {
+        std.sys.write_text("gros.txt", content)?
+        let (s, _) = run_turn(move ewancode.events.initial(), "lis gros.txt", default_limits())?
+        assert s.compactions == 1
+        assert transcript_has(s, "compacté jusqu'à 28: contexte tronqué (v1)")
+        assert transcript_has(s, "assistant: fini")
+        assert s.turns == 1
+    }
+}
+
+test "agent: mémoire inter-tours, deux tours cumulent user/assistant dans history" {
+    provide { ewancode.model.Scripted([.Text { text: "réponse un" }, .Text { text: "réponse deux" }]), ewancode.agent.AlwaysApprove, std.sys.MemFs, std.sys.SystemProcess } {
+        let (s1, _) = run_turn(move ewancode.events.initial(), "question un", default_limits())?
+        let (s2, _) = run_turn(move s1, "question deux", default_limits())?
+        assert s2.history.len() == 4
+        assert s2.history[0].role == "user"
+        assert s2.history[0].content == "question un"
+        assert s2.history[1].role == "assistant"
+        assert s2.history[1].content == "réponse un"
+        assert s2.history[2].role == "user"
+        assert s2.history[2].content == "question deux"
+        assert s2.history[3].role == "assistant"
+        assert s2.history[3].content == "réponse deux"
+    }
+}
+
+test "agent: un tool-call au tour 1 n'entre pas dans history au tour 2 (v1)" {
+    provide { ewancode.model.Scripted([
+        .ToolCalls { calls: [ewancode.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] },
+        .Text { text: "fichier lu" },
+        .Text { text: "deuxième réponse" },
+    ]), ewancode.agent.AlwaysApprove, std.sys.MemFs, std.sys.SystemProcess } {
+        std.sys.write_text("data.txt", "CONTENU\n")?
+        let (s1, _) = run_turn(move ewancode.events.initial(), "lis data.txt", default_limits())?
+        let (s2, _) = run_turn(move s1, "et ensuite ?", default_limits())?
+        assert s2.history.len() == 4
+        assert s2.history[0].role == "user"
+        assert s2.history[0].content == "lis data.txt"
+        assert s2.history[1].role == "assistant"
+        assert s2.history[1].content == "fichier lu"
+        assert s2.history[2].role == "user"
+        assert s2.history[2].content == "et ensuite ?"
+        assert s2.history[3].role == "assistant"
+        assert s2.history[3].content == "deuxième réponse"
+        let has_tool: bool = false
+        for i in 0..s2.history.len() {
+            if s2.history[i].role == "tool" {
+                has_tool = true
+            }
+        }
+        assert !has_tool
+    }
+}

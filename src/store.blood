@@ -1,0 +1,145 @@
+namespace ewancode.store
+
+// Journal de session persistant : un `Record` par ligne JSON dans un fichier texte.
+// `append` compte les lignes non vides sans les décoder, puis écrit la seule
+// nouvelle ligne en mode append (`OpenHow.Append`) : ni relecture décodée,
+// ni réécriture complète du fichier à chaque événement.
+
+priv fn decode_line(line: str) -> ewancode.events.Record fails { std.Malformed } {
+    try { std.json.decode<ewancode.events.Record>(line)? } catch {
+        std.json.Bad { at, .. } => fail std.Malformed { at: at },
+    }
+}
+
+/// Lit tous les records du journal `path`, dans l'ordre du fichier.
+/// Fichier absent ou vide : journal vide. Les lignes vides (notamment finales) sont ignorées.
+pub fn load(path: str) -> Vec<ewancode.events.Record> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(path)? {
+        return []
+    }
+    let text = std.sys.Fs.read_text(path)?
+    let records: Vec<ewancode.events.Record> = []
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        if line.trim().is_empty() {
+            continue
+        }
+        records.push(decode_line(line)?)
+    }
+    records
+}
+
+/// Compte les lignes non vides de `text` (celles que `load` décode) sans les
+/// décoder, et dit si le texte est non vide sans se terminer par '\n'
+/// (dernier record éventuel non terminé : l'append doit alors commencer par
+/// un '\n' pour ne pas le coller au nouveau record). Une ligne ne contenant
+/// que des blancs (espace, tabulation, '\r') est vide, comme dans `load`.
+priv fn count_records(text: str) -> (u64, bool) {
+    let bytes: [u8] = text
+    let count: u64 = 0
+    let line_has_content: bool = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '\n' {
+            if line_has_content {
+                count += 1
+            }
+            line_has_content = false
+        } else if b != ' ' && b != '\t' && b != '\r' {
+            line_has_content = true
+        }
+    }
+    if line_has_content {
+        count += 1
+    }
+    let needs_leading_newline = bytes.len() > 0 && bytes[bytes.len() - 1] != '\n'
+    (count, needs_leading_newline)
+}
+
+/// Ajoute `event` à la fin du journal `path` avec `seq` = nombre de records existants + 1,
+/// puis retourne le `Record` écrit. Le `seq` vient d'un comptage des lignes
+/// non vides, sans décodage : en revanche une ligne corrompue n'est détectée
+/// qu'au prochain `load`, pas à l'append. Seule la nouvelle ligne est écrite,
+/// en mode append ; un crash en pleine écriture peut laisser une dernière
+/// ligne partielle (là où l'ancienne réécriture complète était atomique).
+pub fn append(path: str, event: ewancode.events.Event) -> ewancode.events.Record needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let (count, needs_leading_newline) = if std.sys.Fs.exists(path)? {
+        count_records(std.sys.Fs.read_text(path)?)
+    } else {
+        (0u64, false)
+    }
+    let rec = ewancode.events.Record { seq: count + 1, event: event.clone() }
+    let line = std.json.encode(rec.clone())
+    let payload: str = if needs_leading_newline { "\n${line}\n" } else { "${line}\n" }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(payload))?
+    rec
+}
+
+/// Lit uniquement le préfixe du journal dont les `seq` sont `<= upto`.
+pub fn load_prefix(path: str, upto: u64) -> Vec<ewancode.events.Record> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let all = load(path)?
+    let kept: Vec<ewancode.events.Record> = []
+    for i in 0..all.len() {
+        let .Some(rec) = all.get_cloned(i) else { continue }
+        if rec.seq <= upto {
+            kept.push(rec)
+        }
+    }
+    kept
+}
+
+test "append deux événements puis load relit les seqs 1 et 2" {
+    provide { std.sys.MemFs } {
+        let r1 = append("journal.jsonl", .SessionStarted { id: "s1", model: "m1", workspace: "/ws" })?
+        let r2 = append("journal.jsonl", .UserPrompt { text: "salut" })?
+        assert r1.seq == 1
+        assert r2.seq == 2
+        assert load("journal.jsonl")? == [r1, r2]
+    }
+}
+
+test "un fichier absent ou vide donne un journal vide" {
+    provide { std.sys.MemFs } {
+        assert load("absent.jsonl")? == []
+        std.sys.write_text("vide.jsonl", "")?
+        assert load("vide.jsonl")? == []
+    }
+}
+
+test "load_prefix tronque aux seqs demandés" {
+    provide { std.sys.MemFs } {
+        let r1 = append("journal.jsonl", .SessionStarted { id: "s1", model: "m1", workspace: "/ws" })?
+        let r2 = append("journal.jsonl", .UserPrompt { text: "salut" })?
+        assert r2.seq == 2
+        assert load_prefix("journal.jsonl", 1)? == [r1]
+        assert load_prefix("journal.jsonl", 0)? == []
+    }
+}
+
+test "une ligne JSON invalide échoue en Malformed" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("journal.jsonl", "pas du json\n")?
+        let ok = try {
+            let _ = load("journal.jsonl")?
+            true
+        } catch {
+            std.Malformed { .. } => true,
+            std.sys.IoError { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "append après un fichier sans newline final ne colle pas les records" {
+    provide { std.sys.MemFs } {
+        let r1 = append("journal.jsonl", .UserPrompt { text: "un" })?
+        std.sys.write_text("journal.jsonl", std.json.encode(r1.clone()))?
+        let r2 = append("journal.jsonl", .UserPrompt { text: "deux" })?
+        assert r1.seq == 1
+        assert r2.seq == 2
+        assert load("journal.jsonl")? == [r1, r2]
+    }
+}

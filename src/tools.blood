@@ -4,11 +4,24 @@ namespace ewancode.tools
 pub const DEFAULT_LINE_LIMIT: u64 = 2000
 pub const MAX_READ_BYTES: u64 = 64_000
 
+/// borne du nombre de lignes rendues par `grep_text`.
+pub const MAX_GREP_LINES: u64 = 100
+
 /// Lit un fichier texte, lignes `offset` (1-indexé, inclus) à `offset + limit - 1` bornées.
 /// Échoue si le fichier est absent/illisible ou UTF-8 invalide (`read_text`).
+/// Chemin rapide : si tout le fichier tient dans la fenêtre (`offset <= 1`,
+/// nombre de lignes estimé par comptage des `\n` <= `limit`, taille <=
+/// `MAX_READ_BYTES`), le texte est rendu tel quel (déplacé, zéro copie de
+/// lignes) — équivalent au `join(split(...))` historique, y compris texte vide
+/// et `\n` final. Sinon les lignes sont déplacées hors du `Vec` (`mem.take`
+/// sur le slot, indice de boucle prouvé en bornes) au lieu d'être clonées,
+/// avec les mêmes bornes (limit lignes, budget octets).
 /// Phase 2 ajoutera l'approbation préalable pour les motifs sensibles (`.env`, clés…).
 pub fn read_file(path: str, offset: u64, limit: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let text = std.sys.Fs.read_text(path)?
+    if offset <= 1 && text.len() <= MAX_READ_BYTES && std.text.count(text, "\n") + 1 <= limit {
+        return text
+    }
     let lines = text.split("\n")
     let start = if offset == 0 { 0 } else { offset - 1 }
     let out: Vec<str> = []
@@ -18,27 +31,186 @@ pub fn read_file(path: str, offset: u64, limit: u64) -> str needs { std.sys.Fs }
         if emitted >= limit {
             break
         }
-        let line = lines[i].clone()
+        let line: str = std.mem.take(mut lines[i])
         if line.len() >= budget && emitted > 0 {
             break
         }
         budget = if line.len() >= budget { 0 } else { budget - line.len() }
-        out.push(line)
+        out.push(move line)
         emitted += 1
     }
     std.text.join(out, "\n")
+}
+
+/// Échec d'une édition exacte (`edit_file`) : occurrence absente ou ambiguë.
+@derive(Eq, Show)
+pub enum EditError {
+    NotFound { path: str }
+    NotUnique { path: str, count: u64 }
+}
+
+/// Écrit `content` dans `path` (crée ou écrase le fichier) et retourne
+/// la longueur en octets de `content`. La création des dossiers parents
+/// n'est pas assurée en v1 : si un parent manque, l'`IoError` remonte.
+pub fn write_file(path: str, content: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, content)?
+    content.len()
+}
+
+/// Remplace l'unique occurrence exacte de `old` (sous-chaîne fixe) par `new`
+/// dans le fichier `path`, réécrit le fichier et retourne `new.len()`.
+/// Zéro occurrence (ou `old` vide) => `.NotFound` ; plus d'une => `.NotUnique`
+/// avec le nombre d'occurrences non chevauchantes. Le fichier reste inchangé
+/// quand l'édition échoue.
+pub fn edit_file(path: str, old: str, new: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, EditError } {
+    if old.is_empty() {
+        fail .NotFound { path: path.clone() }
+    }
+    let text = std.sys.Fs.read_text(path)?
+    let count = std.text.count(text, old)
+    if count == 0 {
+        fail .NotFound { path: path.clone() }
+    }
+    if count > 1 {
+        fail .NotUnique { path: path.clone(), count }
+    }
+    let updated = text.replace(old, new)
+    std.sys.write_text(path, updated)?
+    new.len()
+}
+
+/// Noms des entrées du répertoire `path`, triés croissant.
+pub fn list_dir(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(path)?
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        names.push(entries[i].name.clone())
+    }
+    names.sort()
+    names
+}
+
+/// Recherche la sous-chaîne FIXE `needle` (pas de regex tant qu'aucune
+/// dépendance regex n'est ajoutée) dans `haystack_path` et retourne au plus
+/// `MAX_GREP_LINES` lignes au format `<path>:<ligne>:<contenu>`, ligne 1-indexée.
+pub fn grep_text(haystack_path: str, needle: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(haystack_path)?
+    let lines = text.split("\n")
+    let out: Vec<str> = []
+    for i in 0..lines.len() {
+        if out.len() >= MAX_GREP_LINES {
+            break
+        }
+        let line = lines[i].clone()
+        if line.contains(needle) {
+            out.push("${haystack_path}:${i + 1}:${line}")
+        }
+    }
+    out
+}
+
+/// Borne de sortie de l'outil `bash` : 32_000 caractères par flot (stdout, stderr).
+pub const MAX_BASH_OUTPUT: u64 = 32_000
+
+/// Résultat d'un appel `bash` : `ok` si le programme a exit 0, sorties capturées tronquées.
+@derive(Eq, Show)
+pub struct BashResult {
+    ok: bool
+    stdout: str
+    stderr: str
+}
+
+/// Tronque `s` à `MAX_BASH_OUTPUT` caractères, frontière UTF-8 respectée.
+priv fn truncate_bash_output(s: str) -> str {
+    if s.len() <= MAX_BASH_OUTPUT {
+        s.clone()
+    } else {
+        s[0..s.floor_char_boundary(MAX_BASH_OUTPUT)].clone()
+    }
+}
+
+/// Exécute `argv[0]` avec `argv[1..]` comme arguments, SANS shell : les arguments
+/// sont passés tels quels au programme. `cwd` vide = répertoire courant ;
+/// `timeout_s` converti en `timeout_ns` (`timeout_s * 1_000_000_000`, 0 = aucun budget).
+/// `argv` vide => `ok: false`, `stderr: "argv vide"` (pas d'échec).
+/// Exit 0 => `ok: true` ; exit non-zéro => `ok: false`, via l'erreur `Nonzero` de
+/// `std.sys.Process.run` attrapée ici — la fonction ne propage que `std.sys.IoError`
+/// (ex. timeout dépassé ou programme introuvable), auquel cas aucune sortie n'est rendue.
+/// `stdout`/`stderr` sont capturés (`Stream.Capture` via `std.sys.command`) et tronqués
+/// chacun à `MAX_BASH_OUTPUT` caractères.
+pub fn bash(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResult needs { std.sys.Process } fails { std.sys.IoError } {
+    if argv.is_empty() {
+        return BashResult { ok: false, stdout: "", stderr: "argv vide" }
+    }
+    let cmd: std.sys.Command = std.sys.command(argv[0].clone())
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i].clone())
+    }
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd.clone())
+    }
+    std.sys.timeout(mut cmd, timeout_s * 1_000_000_000)
+    try {
+        let output = std.sys.Process.run(cmd)?
+        BashResult { ok: true, stdout: truncate_bash_output(output.stdout), stderr: truncate_bash_output(output.stderr) }
+    } catch {
+        std.sys.Nonzero { output } => BashResult { ok: false, stdout: truncate_bash_output(output.stdout), stderr: truncate_bash_output(output.stderr) },
+        _ => ?
+    }
+}
+
+/// Allowlist conservatrice des commandes en lecture seule : `ls`, `cat`, `head`,
+/// `tail`, `wc`, `pwd`, `stat`, `file`, `rg`, `grep`, `echo`, et `git` seulement
+/// avec une sous-commande en lecture (`status`, `log`, `diff`, `show`, `blame`).
+/// `argv` vide ou programme hors allowlist => `false`.
+pub fn is_readonly_command(argv: Vec<str>) -> bool {
+    if argv.is_empty() {
+        return false
+    }
+    let prog = argv[0]
+    if prog == "ls" || prog == "cat" || prog == "head" || prog == "tail" || prog == "wc" || prog == "pwd" || prog == "stat" || prog == "file" || prog == "rg" || prog == "grep" || prog == "echo" {
+        return true
+    }
+    if prog == "git" && argv.len() >= 2 {
+        let sub = argv[1]
+        return sub == "status" || sub == "log" || sub == "diff" || sub == "show" || sub == "blame"
+    }
+    false
+}
+
+/// Descripteur d'un outil exposé au modèle : nom, description, schéma JSON
+/// de ses paramètres et classe d'effet consommée par la policy.
+@derive(Eq, Show)
+pub struct ToolSpec {
+    name: str
+    description: str
+    parameters_json: str
+    effect: ewancode.policy.Effect
+}
+
+/// Descripteurs des outils exécutables : `edit_file` est nommé
+/// `edit` côté modèle et `grep_text` est nommé `grep`.
+pub fn tool_specs() -> Vec<ToolSpec> {
+    [
+        ToolSpec { name: "read_file", description: "Lit un fichier texte", parameters_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"chemin du fichier à lire"}},"required":["path"],"additionalProperties":false}"#, effect: .Read },
+        ToolSpec { name: "write_file", description: "Écrit un fichier texte (crée ou écrase)", parameters_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"chemin du fichier à écrire"},"content":{"type":"string","description":"contenu complet à écrire"}},"required":["path","content"],"additionalProperties":false}"#, effect: .Write },
+        ToolSpec { name: "edit", description: "Remplace l'unique occurrence exacte de old par new dans un fichier", parameters_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"chemin du fichier à modifier"},"old":{"type":"string","description":"texte exact à remplacer, une seule occurrence"},"new":{"type":"string","description":"texte de remplacement"}},"required":["path","old","new"],"additionalProperties":false}"#, effect: .Write },
+        ToolSpec { name: "list_dir", description: "Liste les noms des entrées d'un répertoire, triés", parameters_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"chemin du répertoire à lister"}},"required":["path"],"additionalProperties":false}"#, effect: .Read },
+        ToolSpec { name: "grep", description: "Cherche une sous-chaîne fixe dans un fichier et rend les lignes numérotées", parameters_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"chemin du fichier à chercher"},"needle":{"type":"string","description":"sous-chaîne fixe cherchée (pas une regex)"}},"required":["path","needle"],"additionalProperties":false}"#, effect: .Read },
+        ToolSpec { name: "bash", description: "Exécute un programme sans shell : argv[0] est le programme, le reste ses arguments tels quels ; cwd et timeout_s optionnels", parameters_json: r#"{"type":"object","properties":{"argv":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"timeout_s":{"type":"integer"}},"required":["argv"],"additionalProperties":false}"#, effect: .Exec },
+    ]
 }
 
 /// Descripteurs d'outils exposés au modèle (phase 1 : branchement dans la boucle agent).
 /// Noms d'outils du harness, exposés tels quels au modèle.
 pub fn tool_names() -> Vec<str> {
     [
-        "read_file".clone(),
-        "write_file".clone(),
-        "edit".clone(),
-        "bash".clone(),
-        "grep".clone(),
-        "list_dir".clone(),
+        "read_file",
+        "write_file",
+        "edit",
+        "bash",
+        "grep",
+        "list_dir",
     ]
 }
 
@@ -56,7 +228,208 @@ test "read_file respecte offset et limit" {
     }
 }
 
+test "read_file chemin rapide : contenu exact avec newline final, vide et sans newline final" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt", "un\ndeux\ntrois\n")?
+        assert read_file("a.txt", 1, 2000)? == "un\ndeux\ntrois\n"
+        std.sys.write_text("b.txt", "")?
+        assert read_file("b.txt", 1, 2000)? == ""
+        std.sys.write_text("c.txt", "sans-newline-final")?
+        assert read_file("c.txt", 1, 2000)? == "sans-newline-final"
+        std.sys.write_text("d.txt", "a\n")?
+        assert read_file("d.txt", 0, 2000)? == "a\n"
+    }
+}
+
+test "read_file fenêtre partielle toujours correcte (offset+limit au milieu, limit tronquant)" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt", "un\ndeux\ntrois\nquatre\ncinq")?
+        assert read_file("a.txt", 3, 2)? == "trois\nquatre"
+        assert read_file("a.txt", 1, 2)? == "un\ndeux"
+        std.sys.write_text("b.txt", "un\ndeux\ntrois\n")?
+        assert read_file("b.txt", 2, 2)? == "deux\ntrois"
+    }
+}
+
 test "les noms d'outils du harness" {
     assert tool_names().len() == 6
     assert tool_names()[0] == "read_file"
+}
+
+test "write_file puis read_file retrouve le contenu" {
+    provide { std.sys.MemFs } {
+        assert write_file("nouveau.txt", "hello tools")? == 11
+        assert read_file("nouveau.txt", 1, 2000)? == "hello tools"
+        assert write_file("nouveau.txt", "court")? == 5
+        assert read_file("nouveau.txt", 1, 2000)? == "court"
+    }
+}
+
+test "edit_file remplace l'unique occurrence" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt", "bonjour le monde")?
+        assert edit_file("a.txt", "monde", "tools")? == 5
+        assert read_file("a.txt", 1, 2000)? == "bonjour le tools"
+    }
+}
+
+test "edit_file sans occurrence échoue en NotFound" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt", "bonjour")?
+        let ok = try {
+            let _ = edit_file("a.txt", "absent", "x")?
+            true
+        } catch {
+            EditError.NotFound { path } => path == "a.txt",
+            EditError.NotUnique { .. } => false,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert ok
+        assert read_file("a.txt", 1, 2000)? == "bonjour"
+    }
+}
+
+test "edit_file avec un old vide échoue en NotFound" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt", "bonjour")?
+        let ok = try {
+            let _ = edit_file("a.txt", "", "x")?
+            true
+        } catch {
+            EditError.NotFound { .. } => true,
+            EditError.NotUnique { .. } => false,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "edit_file ambigu échoue en NotUnique avec le compte" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt", "chat et chat")?
+        let ok = try {
+            let _ = edit_file("a.txt", "chat", "chien")?
+            true
+        } catch {
+            EditError.NotUnique { path, count } => path == "a.txt" && count == 2,
+            EditError.NotFound { .. } => false,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert ok
+        assert read_file("a.txt", 1, 2000)? == "chat et chat"
+    }
+}
+
+test "list_dir rend les noms triés" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("dir")?
+        let _ = write_file("dir/b.txt", "b")?
+        let _ = write_file("dir/a.txt", "a")?
+        let _ = write_file("dir/c.txt", "c")?
+        assert list_dir("dir")? == ["a.txt", "b.txt", "c.txt"]
+    }
+}
+
+test "grep_text rend les lignes numérotées" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt", "un\ndeux\ntrois\ndeux bis")?
+        assert grep_text("a.txt", "deux")? == ["a.txt:2:deux", "a.txt:4:deux bis"]
+        assert grep_text("a.txt", "absente")? == []
+    }
+}
+
+test "grep_text borne le résultat à 100 lignes" {
+    provide { std.sys.MemFs } {
+        let lines: Vec<str> = []
+        let i: u64 = 0
+        while i < 150 {
+            i += 1
+            lines.push("ligne commune ${i}")
+        }
+        std.sys.write_text("gros.txt", std.text.join(lines, "\n"))?
+        let hits = grep_text("gros.txt", "commune")?
+        assert hits.len() == 100
+        assert hits[0] == "gros.txt:1:ligne commune 1"
+        assert hits[99] == "gros.txt:100:ligne commune 100"
+    }
+}
+
+test "tool_specs décrit read_file, write_file, edit, list_dir et grep" {
+    let specs = tool_specs()
+    assert specs.len() == 6
+    assert specs[0].name == "read_file"
+    assert specs[0].effect is .Read
+    assert specs[0].parameters_json.contains("\"path\"")
+    assert specs[1].name == "write_file"
+    assert specs[1].effect is .Write
+    assert specs[1].parameters_json.contains("\"content\"")
+    assert specs[2].name == "edit"
+    assert specs[2].effect is .Write
+    assert specs[2].parameters_json.contains("\"old\"")
+    assert specs[2].parameters_json.contains("\"new\"")
+    assert specs[3].name == "list_dir"
+    assert specs[3].effect is .Read
+    assert specs[4].name == "grep"
+    assert specs[4].effect is .Read
+    assert specs[4].parameters_json.contains("\"needle\"")
+    assert specs[5].name == "bash"
+    assert specs[5].effect is .Exec
+    assert specs[5].parameters_json.contains("\"argv\"")
+    assert specs[5].parameters_json.contains("\"timeout_s\"")
+}
+
+test "bash echo rend ok et la sortie" {
+    provide { std.sys.SystemProcess } {
+        let r = bash(["echo", "bonjour"], "", 0)?
+        assert r.ok
+        assert r.stdout.contains("bonjour")
+    }
+}
+
+test "bash false rend ok false" {
+    provide { std.sys.SystemProcess } {
+        let r = bash(["false"], "", 0)?
+        assert !r.ok
+    }
+}
+
+test "bash avec argv vide rend argv vide sans échec" {
+    provide { std.sys.SystemProcess } {
+        let r = bash([], "", 0)?
+        assert !r.ok
+        assert r.stdout == ""
+        assert r.stderr == "argv vide"
+    }
+}
+
+test "bash pwd respecte cwd" {
+    provide { std.sys.SystemProcess } {
+        let r = bash(["pwd"], "/tmp", 0)?
+        assert r.ok
+        assert r.stdout.contains("/tmp")
+    }
+}
+
+test "bash timeout échoue en IoError" {
+    provide { std.sys.SystemProcess } {
+        let ok = try {
+            let _ = bash(["sleep", "5"], "", 1)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+        assert ok
+    }
+}
+
+test "is_readonly_command suit l'allowlist" {
+    assert is_readonly_command(["ls"])
+    assert is_readonly_command(["git", "status"])
+    assert !is_readonly_command(["git", "push"])
+    assert !is_readonly_command(["rm", "x"])
+    assert !is_readonly_command([])
+    assert is_readonly_command(["grep", "mot", "f.txt"])
 }

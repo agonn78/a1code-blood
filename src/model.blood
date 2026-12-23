@@ -1,0 +1,146 @@
+namespace ewancode.model
+
+/// Un appel d'outil demandé par le modèle, pas encore exécuté :
+/// `args_json` est le JSON brut des arguments, décodé par l'exécuteur d'outils.
+@derive(Eq, Show)
+pub struct ToolCallReq {
+    id: str
+    name: str
+    args_json: str
+}
+
+/// La réponse d'un tour de modèle : du texte seul, ou des demandes d'outils à exécuter.
+@derive(Eq, Show)
+pub enum Reply {
+    Text { text: str }
+    ToolCalls { calls: Vec<ToolCallReq> }
+}
+
+/// Échec d'un tour de modèle : service indisponible, ou réponse inexploitable.
+@derive(Eq, Show)
+pub enum ModelError {
+    Unavailable { detail: str }
+    BadResponse { detail: str }
+}
+
+/// Le modèle de langage : répond à une conversation complète, sans état entre les appels.
+pub service Model {
+    /// Répond au dernier tour de `messages`.
+    fn reply(messages: Vec<ewancode.chat.ApiMessage>) -> Reply fails { ModelError }
+}
+
+/// Le modèle en flux : même tour que [[Model]], consommé en streaming SSE.
+/// Les chunks de texte delta sont rendus dans l'ordre d'arrivée ; la réponse
+/// finale est le texte concaténé des deltas, ou les appels d'outils assemblés
+/// depuis leurs fragments indexés quand le modèle en a demandé.
+pub service StreamingModel {
+    /// Répond au dernier tour de `messages` en flux : `(deltas de texte, réponse finale)`.
+    fn reply_streaming(messages: Vec<ewancode.chat.ApiMessage>) -> (Vec<str>, ewancode.model.Reply) fails { ewancode.model.ModelError }
+}
+
+priv struct ScriptedState {
+    priv replies: Vec<Reply>
+    priv next: u64
+}
+
+priv fn scripted_new(move replies: Vec<Reply>) -> std.sync.Mutex<ScriptedState> {
+    std.sync.Mutex.new<ScriptedState>(ScriptedState { replies, next: 0u64 })
+}
+
+/// La réponse suivante du script, ou `Unavailable` quand il est épuisé.
+priv fn scripted_pop(mut st: ScriptedState) -> Result<Reply, ModelError> {
+    if st.next < st.replies.len() {
+        let idx: u64 = st.next
+        st.next = idx + 1u64
+        .Ok(st.replies[idx].clone())
+    } else {
+        .Err(ModelError.Unavailable { detail: "script épuisé : plus aucune réponse scriptée" })
+    }
+}
+
+/// Découpe une réponse scriptée pour [[StreamingModel]] : un `Text` devient
+/// un seul chunk (le texte entier, découplé en 1 chunk suffit pour les tests),
+/// des `ToolCalls` n'ont aucun chunk de texte. La `Reply` est inchangée.
+priv fn scripted_chunks(move reply: Reply) -> (Vec<str>, Reply) {
+    match move reply {
+        .Text { text } => ([text.clone()], .Text { text }),
+        .ToolCalls { calls } => ([], .ToolCalls { calls }),
+    }
+}
+
+/// Layer de test scripté pour [[Model]] et [[StreamingModel]] : chaque appel
+/// consomme la réponse suivante de `script`, dans l'ordre, les appels
+/// successifs d'un même `provide` inclus (`reply` et `reply_streaming`
+/// partagent le même script).
+/// Script épuisé : `ModelError.Unavailable`.
+/// Usage : `provide { ewancode.model.Scripted([.Text { text: "salut" }]) } { ... }`
+pub layer ewancode.model.Scripted(move script: Vec<Reply>): Model, StreamingModel {
+    let state: std.sync.Mutex<ScriptedState> = scripted_new(move script)
+
+    fn reply(_messages: Vec<ewancode.chat.ApiMessage>) -> Reply fails { ModelError } {
+        let resp = state.with(|mut st: ScriptedState| -> Result<Reply, ModelError> { scripted_pop(mut st) })
+        match resp {
+            .Ok(value) => value,
+            .Err(error) => fail error,
+        }
+    }
+
+    fn reply_streaming(_messages: Vec<ewancode.chat.ApiMessage>) -> (Vec<str>, Reply) fails { ModelError } {
+        let resp = state.with(|mut st: ScriptedState| -> Result<Reply, ModelError> { scripted_pop(mut st) })
+        match resp {
+            .Ok(value) => scripted_chunks(move value),
+            .Err(error) => fail error,
+        }
+    }
+}
+
+test "Scripted consomme les réponses dans l'ordre" {
+    provide { ewancode.model.Scripted([
+        .Text { text: "salut" },
+        .ToolCalls { calls: [ToolCallReq { id: "c1", name: "read_file", args_json: "{}" }] },
+    ]) } {
+        let messages: Vec<ewancode.chat.ApiMessage> = [ewancode.chat.ApiMessage { role: "user", content: "bonjour" }]
+        let first = ewancode.model.Model.reply(messages)?
+        assert first == .Text { text: "salut" }
+        let second = ewancode.model.Model.reply(messages)?
+        assert second == .ToolCalls { calls: [ToolCallReq { id: "c1", name: "read_file", args_json: "{}" }] }
+    }
+}
+
+test "Scripted streaming découpe Text en un chunk et ignore les ToolCalls" {
+    provide { ewancode.model.Scripted([
+        .Text { text: "salut" },
+        .ToolCalls { calls: [ToolCallReq { id: "c1", name: "read_file", args_json: "{}" }] },
+    ]) } {
+        let messages: Vec<ewancode.chat.ApiMessage> = [ewancode.chat.ApiMessage { role: "user", content: "bonjour" }]
+        let (chunks1, first) = ewancode.model.StreamingModel.reply_streaming(messages)?
+        assert chunks1 == ["salut"]
+        assert first == .Text { text: "salut" }
+        let (chunks2, second) = ewancode.model.StreamingModel.reply_streaming(messages)?
+        assert chunks2.is_empty()
+        assert second == .ToolCalls { calls: [ToolCallReq { id: "c1", name: "read_file", args_json: "{}" }] }
+    }
+}
+
+test "Scripted streaming partage le script avec reply et échoue Unavailable épuisé" {
+    provide { ewancode.model.Scripted([.Text { text: "un" }, .Text { text: "deux" }]) } {
+        let messages: Vec<ewancode.chat.ApiMessage> = [ewancode.chat.ApiMessage { role: "user", content: "bonjour" }]
+        let first = ewancode.model.Model.reply(messages)?
+        assert first == .Text { text: "un" }
+        let (chunks, second) = ewancode.model.StreamingModel.reply_streaming(messages)?
+        assert chunks == ["deux"]
+        assert second == .Text { text: "deux" }
+        let res: Result<(Vec<str>, Reply), ModelError> = try { .Ok(ewancode.model.StreamingModel.reply_streaming(messages)?) } catch { e => .Err(e) }
+        assert res == .Err(ModelError.Unavailable { detail: "script épuisé : plus aucune réponse scriptée" })
+    }
+}
+
+test "Scripted échoue Unavailable quand le script est épuisé" {
+    provide { ewancode.model.Scripted([.Text { text: "salut" }]) } {
+        let messages: Vec<ewancode.chat.ApiMessage> = [ewancode.chat.ApiMessage { role: "user", content: "bonjour" }]
+        let first = ewancode.model.Model.reply(messages)?
+        assert first == .Text { text: "salut" }
+        let res: Result<Reply, ModelError> = try { .Ok(ewancode.model.Model.reply(messages)?) } catch { e => .Err(e) }
+        assert res == .Err(ModelError.Unavailable { detail: "script épuisé : plus aucune réponse scriptée" })
+    }
+}

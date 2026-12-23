@@ -1,0 +1,248 @@
+namespace ewancode.events
+
+/// Événements du journal de session (H1 : source de vérité unique, append-only).
+/// L'état courant n'est jamais stocké ailleurs que dans ce journal :
+/// il se reconstruit par projection (`project`).
+@derive(std.Json, Eq, Show)
+pub enum Event {
+    SessionStarted { id: str, model: str, workspace: str }
+    UserPrompt { text: str }
+    AssistantText { text: str }
+    AssistantDelta { text: str }
+    ToolRequested { call_id: str, tool: str, args_json: str }
+    ApprovalDecided { call_id: str, approved: bool }
+    ToolCompleted { call_id: str, ok: bool, summary: str }
+    ContextCompacted { summary: str, covered_up_to: u64 }
+    TurnFinished { reason: str }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Record {
+    seq: u64
+    event: Event
+}
+
+/// État projeté d'une session : le fold pur du journal, zéro I/O.
+/// `last_delta` vaut vrai quand le dernier événement projeté était un
+/// `AssistantDelta` : le delta suivant se concatène alors à la dernière
+/// ligne du transcript au lieu d'en ouvrir une nouvelle.
+pub struct State {
+    session_id: str
+    model: str
+    transcript: Vec<str>
+    turns: u64
+    compactions: u64
+    last_delta: bool
+    history: Vec<ewancode.chat.ApiMessage>
+}
+
+pub fn initial() -> State {
+    State {
+        session_id: "",
+        model: "",
+        transcript: [],
+        turns: 0,
+        compactions: 0,
+        last_delta: false,
+        history: [],
+    }
+}
+
+/// Applique un événement à l'état projeté. Fonction totale : tout événement
+/// est accepté, les transitions illégales sont le travail de la machine à états (H3).
+/// `AssistantDelta` est coalescé : si l'événement précédent projeté était déjà
+/// un delta (`last_delta`), son texte se concatène à la dernière ligne ;
+/// sinon il ouvre une nouvelle ligne au même format qu'`AssistantText`.
+/// Tout autre événement remet `last_delta` à faux.
+/// `rec` est emprunté : seuls les champs réellement stockés dans l'état
+/// (`session_id`, `model`, contenus de `history`) sont clonés ; les lignes
+/// de transcript sont des chaînes formatées neuves. `history` est la mémoire
+/// inter-tours projetée (user/assistant uniquement en v1 : les résultats
+/// d'outils n'y entrent pas), tronquée lors d'une compaction.
+pub fn apply(move s: State, rec: Record) -> State {
+    match rec.event {
+        .SessionStarted { id, model, workspace } => {
+            s.session_id = id.clone()
+            s.model = model.clone()
+            s.last_delta = false
+            s.transcript.push("session ${s.session_id} dans ${workspace}")
+        }
+        .UserPrompt { text } => {
+            s.last_delta = false
+            s.transcript.push("user: ${text}")
+            s.history.push(ewancode.chat.ApiMessage { role: "user", content: text.clone() })
+        }
+        .AssistantText { text } => {
+            s.last_delta = false
+            s.transcript.push("assistant: ${text}")
+            s.history.push(ewancode.chat.ApiMessage { role: "assistant", content: text.clone() })
+        }
+        .AssistantDelta { text } => {
+            if s.last_delta && s.transcript.len() > 0 {
+                match s.transcript.try_pop() {
+                    .Some(line) => {
+                        line.push(text)
+                        s.transcript.push(move line)
+                    }
+                    .None => s.transcript.push("assistant: ${text}"),
+                }
+            } else {
+                s.transcript.push("assistant: ${text}")
+            }
+            if s.last_delta && s.history.len() > 0 {
+                match s.history.try_pop() {
+                    .Some(last) => {
+                        last.content.push(text)
+                        s.history.push(move last)
+                    }
+                    .None => s.history.push(ewancode.chat.ApiMessage { role: "assistant", content: text.clone() }),
+                }
+            } else {
+                s.history.push(ewancode.chat.ApiMessage { role: "assistant", content: text.clone() })
+            }
+            s.last_delta = true
+        }
+        .ToolRequested { call_id, tool, args_json } => {
+            s.last_delta = false
+            s.transcript.push("tool ${tool} (${call_id}): ${args_json}")
+        }
+        .ApprovalDecided { call_id, approved } => {
+            s.last_delta = false
+            s.transcript.push("approbation ${call_id}: ${approved}")
+        }
+        .ToolCompleted { call_id, ok, summary } => {
+            s.last_delta = false
+            s.transcript.push("résultat ${call_id} ok=${ok}: ${summary}")
+            // v1 : aucun message tool dans `history` (résultats d'outils non rejoués au modèle entre tours).
+        }
+        .ContextCompacted { summary, covered_up_to } => {
+            s.compactions += 1
+            s.last_delta = false
+            if s.history.len() > 3 {
+                s.history = [s.history[0].clone(), s.history[s.history.len() - 2].clone(), s.history[s.history.len() - 1].clone()]
+            }
+            s.transcript.push("compacté jusqu'à ${covered_up_to}: ${summary}")
+        }
+        .TurnFinished { reason } => {
+            s.turns += 1
+            s.last_delta = false
+            s.transcript.push("tour terminé (${reason})")
+        }
+    }
+    s
+}
+
+/// Projette un journal complet depuis le début.
+pub fn project(move records: Vec<Record>) -> State {
+    let s: State = initial()
+    for i in 0..records.len() {
+        let .Some(rec) = records.get_view(i) else { continue }
+        s = apply(move s, rec)
+    }
+    s
+}
+
+/// Rejoue uniquement le préfixe `seq <= upto` (rewind explicite = project d'un préfixe tronqué).
+pub fn project_until(records: Vec<Record>, upto: u64) -> State {
+    let s: State = initial()
+    for i in 0..records.len() {
+        let .Some(rec) = records.get_view(i) else { continue }
+        if rec.seq <= upto {
+            s = apply(move s, rec)
+        }
+    }
+    s
+}
+
+test "la projection reconstruit session, tours et transcript" {
+    let records: Vec<Record> = [
+        Record { seq: 1, event: .SessionStarted { id: "s1", model: "m1", workspace: "/ws" } },
+        Record { seq: 2, event: .UserPrompt { text: "salut" } },
+        Record { seq: 3, event: .AssistantText { text: "bonjour" } },
+        Record { seq: 4, event: .TurnFinished { reason: "stop" } },
+    ]
+    let s = project(move records)
+    assert s.session_id == "s1"
+    assert s.model == "m1"
+    assert s.turns == 1
+    assert s.transcript.len() == 4
+    assert s.transcript[1] == "user: salut"
+}
+
+test "rewind = projection d'un préfixe, identité de session préservée" {
+    let records: Vec<Record> = [
+        Record { seq: 1, event: .SessionStarted { id: "s1", model: "m1", workspace: "/ws" } },
+        Record { seq: 2, event: .ContextCompacted { summary: "résumé", covered_up_to: 9 } },
+        Record { seq: 3, event: .UserPrompt { text: "après" } },
+    ]
+    let full = project(records.clone())
+    let prefix = project_until(records, 2)
+    assert full.session_id == prefix.session_id
+    assert full.compactions == 1
+    assert prefix.transcript.len() == 2
+}
+
+test "des deltas consécutifs se coalescent en une seule ligne assistant" {
+    let records: Vec<Record> = [
+        Record { seq: 1, event: .UserPrompt { text: "salut" } },
+        Record { seq: 2, event: .AssistantDelta { text: "Bon" } },
+        Record { seq: 3, event: .AssistantDelta { text: "jour" } },
+        Record { seq: 4, event: .AssistantDelta { text: " !" } },
+        Record { seq: 5, event: .TurnFinished { reason: "stop" } },
+    ]
+    let s = project(move records)
+    assert s.transcript.len() == 3
+    assert s.transcript[1] == "assistant: Bonjour !"
+    assert s.last_delta == false
+}
+
+test "un delta après un événement non-delta ouvre une nouvelle ligne" {
+    let records: Vec<Record> = [
+        Record { seq: 1, event: .AssistantText { text: "entier" } },
+        Record { seq: 2, event: .AssistantDelta { text: "suite" } },
+        Record { seq: 3, event: .UserPrompt { text: "question" } },
+        Record { seq: 4, event: .AssistantDelta { text: "réponse" } },
+    ]
+    let s = project(move records)
+    assert s.transcript == ["assistant: entier", "assistant: suite", "user: question", "assistant: réponse"]
+    assert s.last_delta == true
+}
+
+test "history projetée : deltas coalescés, pas de tool, compaction = premier + 2 derniers" {
+    let records: Vec<Record> = [
+        Record { seq: 1, event: .UserPrompt { text: "q1" } },
+        Record { seq: 2, event: .AssistantDelta { text: "ré" } },
+        Record { seq: 3, event: .AssistantDelta { text: "ponse 1" } },
+        Record { seq: 4, event: .ToolRequested { call_id: "c1", tool: "read_file", args_json: "{}" } },
+        Record { seq: 5, event: .ToolCompleted { call_id: "c1", ok: true, summary: "contenu" } },
+        Record { seq: 6, event: .UserPrompt { text: "q2" } },
+        Record { seq: 7, event: .AssistantText { text: "réponse 2" } },
+        Record { seq: 8, event: .UserPrompt { text: "q3" } },
+    ]
+    let s = project(move records)
+    assert s.history.len() == 5
+    assert s.history[1].role == "assistant"
+    assert s.history[1].content == "réponse 1"
+    let with_compaction: Vec<Record> = [
+        Record { seq: 1, event: .UserPrompt { text: "q1" } },
+        Record { seq: 2, event: .AssistantText { text: "a1" } },
+        Record { seq: 3, event: .UserPrompt { text: "q2" } },
+        Record { seq: 4, event: .AssistantText { text: "a2" } },
+        Record { seq: 5, event: .UserPrompt { text: "q3" } },
+        Record { seq: 6, event: .ContextCompacted { summary: "résumé", covered_up_to: 5 } },
+    ]
+    let truncated = project(move with_compaction)
+    assert truncated.history.len() == 3
+    assert truncated.history[0].content == "q1"
+    assert truncated.history[1].content == "a2"
+    assert truncated.history[2].content == "q3"
+}
+
+test "un Record survit à l'aller-retour JSON du journal" {
+    let rec = Record {
+        seq: 7,
+        event: .ToolRequested { call_id: "c1", tool: "read_file", args_json: "{\"path\":\"a.txt\"}" },
+    }
+    let line = std.json.encode(rec.clone())
+    assert std.json.decode<Record>(line)? == rec
+}
