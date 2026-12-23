@@ -557,84 +557,33 @@ priv fn parse_seq_arg(arg: str) -> Option<u64> {
     .Some(n)
 }
 
-/// Contenu du mini serveur HTTP statique écrit par `/simulate` : sert le
-/// dossier courant sur 127.0.0.1 uniquement (port 8000 par défaut).
-pub const SIMULATE_SERVER_PY: str = """
-#!/usr/bin/env python3
-# Mini serveur HTTP statique accessible uniquement depuis cette machine.
-
-import argparse
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-from functools import partial
-
-
-def main():
-    parser = argparse.ArgumentParser(description="Serveur HTTP statique local")
-    parser.add_argument("--port", type=int, default=8000, help="port d'écoute (défaut : 8000)")
-    args = parser.parse_args()
-
-    handler = partial(SimpleHTTPRequestHandler, directory=".")
-    with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as server:
-        print(f"Serveur disponible sur http://127.0.0.1:{args.port}/ (Ctrl+C pour arrêter)")
-        server.serve_forever()
-
-
-if __name__ == "__main__":
-    main()
-"""
-
-/// Fichiers texte d'exercice écrits par `/simulate` : un mot-clé distinct
-/// par fichier pour les démos `grep` (`alpha`, `beta`, `gamma`).
-pub const SIMULATE_TEST1: str = "a1code simulate — fichier test 1 : alpha\nContenu de démonstration pour les tests d'outils.\n"
-pub const SIMULATE_TEST2: str = "a1code simulate — fichier test 2 : beta\nDeuxième fichier de test, lui aussi à lire et chercher.\n"
-pub const SIMULATE_TEST3: str = "a1code simulate — fichier test 3 : gamma\nTroisième fichier : alpha y est aussi cité pour grep.\n"
-
-/// Démo éphémère `/simulate` dans `workspace` (dossier courant de la
-/// session) : écrit `server.py` + `test1.txt`/`test2.txt`/`test3.txt`, puis
-/// **supprime aussitôt** les fichiers qu'elle vient de créer (`unlink`,
-/// repli troncature si le FS ne supprime pas) — le dossier repart propre.
-/// Un fichier déjà présent n'est jamais écrasé ni supprimé (« ignoré » au
-/// rapport). Rend le rapport ligne par ligne. `pub` : REPL et TUI.
-pub fn run_simulate(workspace: str) -> Vec<str> needs { std.sys.Fs, std.os.Libc } {
-    let report: Vec<str> = []
+/// Garde de `/simulate` : rend le nom du premier fichier cible déjà présent
+/// dans `workspace` (la simulation ne doit ni écraser ni supprimer un
+/// fichier pré-existant), `None` si la simulation peut jouer.
+pub fn simulate_precheck(workspace: str) -> Option<str> needs { std.sys.Fs } {
     let ws: str = if workspace.is_empty() { ".".clone() } else { workspace.clone() }
-    if ws != "." {
-        let _made: bool = try { std.sys.Fs.make_dir_all(ws.clone())?; true } catch {
-            std.sys.IoError { .. } => false,
-        }
-    }
-    let files: Vec<(str, str)> = [
-        ("server.py", SIMULATE_SERVER_PY),
-        ("test1.txt", SIMULATE_TEST1),
-        ("test2.txt", SIMULATE_TEST2),
-        ("test3.txt", SIMULATE_TEST3),
-    ]
-    let created_names: Vec<str> = []
-    let created_paths: Vec<str> = []
-    for i in 0..files.len() {
-        let (name, content): (str, str) = files[i].clone()
+    for name in a1code.agent.simulate_targets() {
         let path: str = if ws == "." { name.clone() } else { std.path.join(ws.clone(), name.clone()) }
-        let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch {
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch {
             std.sys.IoError { .. } => false,
         }
         if exists {
-            report.push("ignoré (existe déjà, jamais touché) : ${name}")
-        } else {
-            let ok: bool = try { std.sys.write_text(path.clone(), content.clone())?; true } catch {
-                std.sys.IoError { .. } => false,
-            }
-            if ok {
-                report.push("créé : ${name}")
-                created_names.push(name.clone())
-                created_paths.push(path.clone())
-            } else {
-                report.push("erreur d'écriture : ${name}")
-            }
+            return .Some(name.clone())
         }
     }
-    for i in 0..created_paths.len() {
-        let path: str = created_paths[i].clone()
-        let name: str = created_names[i].clone()
+    .None
+}
+
+/// Supprime les fichiers créés par la simulation (`/simulate`) dans
+/// `workspace` : `unlink` réel, repli troncature si le FS ne supprime pas
+/// (MemFs de test). Rend le rapport ligne par ligne. Ne touche jamais un
+/// fichier qui n'a pas été créé par la simulation (l'appelant a vérifié
+/// `simulate_precheck` avant le tour).
+pub fn delete_simulated(workspace: str) -> Vec<str> needs { std.sys.Fs, std.os.Libc } {
+    let report: Vec<str> = []
+    let ws: str = if workspace.is_empty() { ".".clone() } else { workspace.clone() }
+    for name in a1code.agent.simulate_targets() {
+        let path: str = if ws == "." { name.clone() } else { std.path.join(ws.clone(), name.clone()) }
         std.os.unlink_quiet(path.clone())
         let still: bool = try { std.sys.Fs.exists(path.clone())? } catch {
             std.sys.IoError { .. } => false,
@@ -1519,10 +1468,31 @@ priv fn repl_loop(settings: ReplSettings) -> u8 needs { http.Client, std.sys.Fs,
                 continue
             }
             if cmd == "/simulate" {
-                let report_s = run_simulate(session_workspace(state))
-                for line_s in report_s {
-                    std.sys.Stdio.write_out("${line_s}
-")?
+                let ws_sim: str = session_workspace(state)
+                match simulate_precheck(ws_sim.clone()) {
+                    .Some(existing_s) => {
+                        std.sys.Stdio.eprintln("simulation annulée : ${existing_s} existe déjà (rien n'est écrasé ni supprimé)")
+                    }
+                    .None => {
+                        let before_s: u64 = state.transcript.len()
+                        let sim_outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = try { .Ok(a1code.agent.simulate_turn(state.clone())?) } catch { e => .Err(e) }
+                        match sim_outcome {
+                            .Ok(pair_s) => {
+                                let (sim_state, emitted_s) = pair_s
+                                let fresh_s = printable_lines(insert_edit_headers(new_lines(sim_state, before_s), a1code.agent.edit_headers(emitted_s)), false)
+                                for fresh_line_s in fresh_s {
+                                    std.sys.Stdio.write_out("${fresh_line_s}\n")?
+                                }
+                            }
+                            .Err(err_s) => {
+                                std.sys.Stdio.eprintln("erreur de simulation : ${model_error_detail(err_s)}")
+                            }
+                        }
+                        let report_s = delete_simulated(ws_sim.clone())
+                        for line_s in report_s {
+                            std.sys.Stdio.write_out("${line_s}\n")?
+                        }
+                    }
                 }
                 continue
             }
@@ -1909,25 +1879,30 @@ test "insert_edit_headers place l'en-tête ✎ et une ligne vide avant le résul
     ]
 }
 
-test "run_simulate : crée server.py et les test*.txt puis les efface, un fichier pré-existant n'est jamais touché" {
-    provide { std.sys.MemFs, std.os.Libc } {
-        let report = run_simulate(".")
-        assert report.len() == 8u64
-        assert report[0] == "créé : server.py"
-        assert std.sys.Fs.read_text("server.py")? == ""
-        assert std.sys.Fs.read_text("test2.txt")? == ""
-        std.sys.write_text("test1.txt", "IMPORTANT\n")?
-        let report2 = run_simulate(".")
-        assert std.sys.Fs.read_text("test1.txt")? == "IMPORTANT\n"
-        let ignored: bool = false
-        for line in report2 {
-            if line.contains("ignoré") && line.contains("test1.txt") {
-                ignored = true
+test "simulate : le tour scripté crée les fichiers, delete_simulated les efface, un pré-existant bloque tout" {
+    provide { std.sys.MemFs, std.os.Libc, std.sys.SystemProcess, std.sys.Env.Empty } {
+        assert simulate_precheck(".") is .None
+        let (sim_state, emitted) = a1code.agent.simulate_turn(a1code.events.initial())?
+        assert std.sys.Fs.read_text("server.py")?.contains("ThreadingHTTPServer")
+        assert std.sys.Fs.read_text("test2.txt")?.contains("beta")
+        let wrote: bool = false
+        for ev in emitted {
+            match ev {
+                .ToolRequested { tool, .. } if tool == "write_file" => wrote = true,
+                _ => {}
             }
         }
-        assert ignored
-        assert SIMULATE_SERVER_PY.contains("ThreadingHTTPServer")
-        assert SIMULATE_TEST2.contains("beta")
+        assert wrote
+        let _ = sim_state
+        let report = delete_simulated(".")
+        assert report.len() == 4u64
+        assert std.sys.Fs.read_text("server.py")? == ""
+        assert std.sys.Fs.read_text("test1.txt")? == ""
+    }
+    provide { std.sys.MemFs, std.os.Libc, std.sys.SystemProcess, std.sys.Env.Empty } {
+        std.sys.write_text("test1.txt", "IMPORTANT\n")?
+        assert simulate_precheck(".") == .Some("test1.txt")
+        assert std.sys.Fs.read_text("test1.txt")? == "IMPORTANT\n"
     }
 }
 

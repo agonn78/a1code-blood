@@ -1229,7 +1229,7 @@ priv fn worker_loop(prompt_ch: std.sync.Channel<a1code.tui.TurnRequest>, done_si
 /// [[submit_text]] restaure alors l'état « prêt » avec sa notice). Appelant
 /// ([[on_msg]]) : boucler tant que la file n'est pas vide et que le drain
 /// n'a pas relancé de tour (`busy` faux = commande locale exécutée).
-priv fn drain_queued(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc } {
+priv fn drain_queued(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc, std.sys.Process } {
     if app.queue.is_empty() {
         return tui.Action.Redraw
     }
@@ -1245,7 +1245,7 @@ priv fn drain_queued(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.
 /// ne met jamais `busy` — sans cette boucle elle bloquerait la suite de la
 /// file jusqu'à un `TurnDone` qui ne viendrait jamais). S'arrête dès
 /// qu'un tour repart (`busy`) : le solde sera drainé à sa fin.
-priv fn drain_queue_loop(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc } {
+priv fn drain_queue_loop(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc, std.sys.Process } {
     let act: tui.Action = tui.Action.Redraw
     while !app.queue.is_empty() {
         act = drain_queued(mut app, prompt_sink)
@@ -1262,7 +1262,7 @@ priv fn drain_queue_loop(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1c
 /// (`queued`, tapé pendant le tour) est soumis automatiquement par
 /// [[drain_queued]] dès le tour terminé : l'écran repasse en occupation
 /// sur le nouveau tour sans intervention de l'utilisateur.
-pub fn on_msg(mut app: a1code.tui.App, move msg: a1code.tui.Msg, answer_sink: std.sync.Sink<u8>, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc } {
+pub fn on_msg(mut app: a1code.tui.App, move msg: a1code.tui.Msg, answer_sink: std.sync.Sink<u8>, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc, std.sys.Process } {
     match move msg {
         .ApprovalAsked { call_id, tool, args_json, diff_preview } => {
             app.pending = true
@@ -1815,7 +1815,7 @@ priv fn queue_prompt(mut app: a1code.tui.App) -> tui.Action {
 /// notice d'erreur et laisse l'état de l'écran inchangé. Sinon la demande
 /// part au worker avec la configuration courante et l'écran passe en
 /// occupation ; si le canal est fermé (worker parti), l'état est restauré.
-priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc } {
+priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc, std.sys.Process } {
     if a1code.tui_input.is_empty(app.input) {
         return tui.Action.Redraw
     }
@@ -2057,9 +2057,34 @@ priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.Tu
         }
         .Some(.Simulate) => {
             app.input = a1code.tui_input.clear(move app.input)
-            let report_sim = a1code.run_simulate(a1code.session_workspace(app.session))
-            app.notice = std.text.join(report_sim, "
-")
+            let ws_sim: str = a1code.session_workspace(app.session)
+            match a1code.simulate_precheck(ws_sim.clone()) {
+                .Some(existing_sim) => {
+                    app.notice = "simulation annulée : ${existing_sim} existe déjà (rien n'est écrasé ni supprimé)"
+                }
+                .None => {
+                    let sim_outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = try { .Ok(a1code.agent.simulate_turn(app.session.clone())?) } catch { e => .Err(e) }
+                    match sim_outcome {
+                        .Ok(pair_sim) => {
+                            let (sim_state, _) = pair_sim
+                            // Rendu de la conversation simulée injecté dans le
+                            // transcript écran (jamais journalisé : le journal
+                            // et l'historique modèle restent ceux de la session).
+                            app.session.transcript = sim_state.transcript
+                            app.scroll_back = 0u64
+                            let report_sim = a1code.delete_simulated(ws_sim.clone())
+                            app.notice = std.text.join(report_sim, "\n")
+                        }
+                        .Err(err_sim) => {
+                            let detail_sim: str = match err_sim {
+                                .Unavailable { detail } => detail,
+                                .BadResponse { detail } => detail,
+                            }
+                            app.notice = "erreur de simulation : ${detail_sim}"
+                        }
+                    }
+                }
+            }
             return tui.Action.Redraw
         }
         .Some(.Usage) => {
@@ -2366,7 +2391,7 @@ priv fn handle_paste(mut app: a1code.tui.App, text: str) -> tui.Action {
 /// le tampon d'entrée du runtime (`buf`, 3e paramètre de la closure
 /// `on_event` de `tui.run` — le `Span` y indexe les octets collés) puis
 /// inséré par [[handle_paste]] ; tout le reste suit [[handle_key_cancellable]].
-priv fn handle_event(mut app: a1code.tui.App, ev: terminal.Event, buf: [u8], prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc } {
+priv fn handle_event(mut app: a1code.tui.App, ev: terminal.Event, buf: [u8], prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc, std.sys.Process } {
     if ev is terminal.Event.Paste { span } {
         let start: u64 = span.off.to_u64()
         let end: u64 = start + span.len.to_u64()
@@ -2391,7 +2416,7 @@ priv fn handle_event(mut app: a1code.tui.App, ev: terminal.Event, buf: [u8], pro
 /// tours ; la molette reste active aussi. Enfin la saisie du prompt.
 /// `needs { std.sys.Fs }` :
 /// `submit` journalise `/model` et exécute `/new`/`/rewind` sur le journal.
-priv fn handle_key(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>, answer_sink: std.sync.Sink<u8>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc } {
+priv fn handle_key(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>, answer_sink: std.sync.Sink<u8>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc, std.sys.Process } {
     // Sans cellule partagée (tests directs) : cellule jetable créée pour
     // l'appel — Échap pendant un tour y écrit sans effet hors ce tour-ci.
     let cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
@@ -2405,7 +2430,7 @@ priv fn handle_key(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std
 /// La cellule ne peut pas vivre dans `App` (`Shared` linéaire, `App` doit
 /// rester `Discard` pour `tui.run`) : `run_loop` la capture dans la closure
 /// clavier du runtime.
-priv fn handle_key_cancellable(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc } {
+priv fn handle_key_cancellable(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc, std.sys.Process } {
     if ev is terminal.Event.Key { code, mods, kind, key: _, us_key: _ } {
         if kind == terminal.KEY_RELEASE {
             return tui.Action.None
@@ -3803,16 +3828,16 @@ test "tui: Shift Kitty seul n'insère rien, puis les lettres tapées arrivent vi
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
     let shift_ev = terminal.Event.Key { code: 57447u32, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS, key: 57447u32, us_key: Option.None }
-    let act_shift = provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, shift_ev, prompt_sink, answer_sink) }
+    let act_shift = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, shift_ev, prompt_sink, answer_sink) }
     assert act_shift == tui.Action.None
     assert a1code.tui_input.is_empty(app.input)
-    let _ = provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('s'), prompt_sink, answer_sink) }
-    let _ = provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('a'), prompt_sink, answer_sink) }
+    let _ = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('s'), prompt_sink, answer_sink) }
+    let _ = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('a'), prompt_sink, answer_sink) }
     assert a1code.tui_input.text(app.input) == "sa"
     let maj_ev = terminal.Event.Key { code: 'S', mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS, key: 's', us_key: Option.Some('S') }
-    let _ = provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, maj_ev, prompt_sink, answer_sink) }
+    let _ = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, maj_ev, prompt_sink, answer_sink) }
     assert a1code.tui_input.text(app.input) == "saS"
-    let _ = provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(233u32), prompt_sink, answer_sink) }
+    let _ = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(233u32), prompt_sink, answer_sink) }
     assert a1code.tui_input.text(app.input) == "saSé"
     std.sync.Sink.release(move prompt_sink)
     std.sync.Sink.release(move answer_sink)
@@ -3854,7 +3879,7 @@ test "tui: Entrée envoie le prompt au worker et passe en occupation" {
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
     app.input = a1code.tui_input.set_text(move app.input, "question test")
-    let act = provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act == tui.Action.Redraw
     assert app.busy
     assert app.pending_echo == "question test"
@@ -3882,13 +3907,13 @@ test "tui: /exit quitte, Échap quitte au repos mais est avalé en occupation" {
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
     app.input = a1code.tui_input.set_text(move app.input, "/exit")
-    let act_exit = provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act_exit = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_exit == tui.Action.Quit
     let app2 = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
-    let act_esc = provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app2, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink) }
+    let act_esc = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app2, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink) }
     assert act_esc == tui.Action.Quit
     app2.busy = true
-    let act_busy_esc = provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app2, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink) }
+    let act_busy_esc = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app2, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink) }
     assert act_busy_esc == tui.Action.Redraw
     std.sync.Sink.release(move prompt_sink)
     std.sync.Sink.release(move answer_sink)
@@ -3904,19 +3929,19 @@ test "tui: y approuve, a approuve toujours et n refuse pendant une approbation e
     let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
     app.pending = true
     app.pending_tool = "read_file"
-    let act_y = provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('y'), prompt_sink, answer_sink) }
+    let act_y = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('y'), prompt_sink, answer_sink) }
     assert act_y == tui.Action.Redraw
     assert !app.pending
     let ans_yes: u8 = try { answer_ch.recv()? } catch { std.sync.ChannelClosed { .. } => 0u8 }
     assert ans_yes == 1u8
     app.pending = true
-    let act_a = provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('a'), prompt_sink, answer_sink) }
+    let act_a = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('a'), prompt_sink, answer_sink) }
     assert act_a == tui.Action.Redraw
     assert !app.pending
     let ans_always: u8 = try { answer_ch.recv()? } catch { std.sync.ChannelClosed { .. } => 0u8 }
     assert ans_always == 2u8
     app.pending = true
-    let act_n = provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('n'), prompt_sink, answer_sink) }
+    let act_n = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('n'), prompt_sink, answer_sink) }
     assert act_n == tui.Action.Redraw
     assert !app.pending
     let ans_no: u8 = try { answer_ch.recv()? } catch { std.sync.ChannelClosed { .. } => 1u8 }
@@ -3933,11 +3958,11 @@ test "tui: PgUp/PgDn ajustent le recul de défilement sans saturation négative"
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
-    let _ = provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_PAGE_UP), prompt_sink, answer_sink) }
+    let _ = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_PAGE_UP), prompt_sink, answer_sink) }
     assert app.scroll_back == 5u64
-    let _ = provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_PAGE_DOWN), prompt_sink, answer_sink) }
+    let _ = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_PAGE_DOWN), prompt_sink, answer_sink) }
     assert app.scroll_back == 0u64
-    let _ = provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_PAGE_DOWN), prompt_sink, answer_sink) }
+    let _ = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_PAGE_DOWN), prompt_sink, answer_sink) }
     assert app.scroll_back == 0u64
     std.sync.Sink.release(move prompt_sink)
     std.sync.Sink.release(move answer_sink)
@@ -4320,7 +4345,7 @@ test "tui: deux Delta accumulent le live, TurnDone l'efface" {
     let answer_sink: std.sync.Sink<u8> = answers.sink()
     let prompts: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompts.sink()
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
         let _ = on_msg(mut app, .Delta { text: "annonce " }, answer_sink, prompt_sink)
         assert app.live == "annonce "
@@ -4397,7 +4422,7 @@ test "tui: Msg.Thinking lève l'indicateur, Delta/TurnDone/TurnFailed l'effacent
     let answer_sink: std.sync.Sink<u8> = answers.sink()
     let prompts: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompts.sink()
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
@@ -4544,7 +4569,7 @@ test "tui: /model, /key, /base et commande invalide mettent à jour l'écran san
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     let app = new_app(sample_session(), AppConfig { model: "", api_base: "http://localhost:11434/v1", api_key: "", provider: "" })
     app.input = a1code.tui_input.set_text(move app.input, "/model test-model")
-    let act_model = provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    let act_model = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let act = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
@@ -4565,7 +4590,7 @@ test "tui: /model, /key, /base et commande invalide mettent à jour l'écran san
     assert a1code.tui_input.is_empty(app.input)
     assert !app.busy
     app.input = a1code.tui_input.set_text(move app.input, "/key ma-cle-secrete")
-    let act_key = provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act_key = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_key == tui.Action.Redraw
     assert app.api_key == "ma-cle-secrete"
     assert app.notice == "clé API mise à jour"
@@ -4573,14 +4598,14 @@ test "tui: /model, /key, /base et commande invalide mettent à jour l'écran san
     assert a1code.tui_input.is_empty(app.input)
     assert !app.busy
     app.input = a1code.tui_input.set_text(move app.input, "/base http://localhost:9999/v1")
-    let act_base = provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act_base = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_base == tui.Action.Redraw
     assert app.api_base == "http://localhost:9999/v1"
     assert app.notice == "base API : http://localhost:9999/v1"
     assert a1code.tui_input.is_empty(app.input)
     assert !app.busy
     app.input = a1code.tui_input.set_text(move app.input, "/model")
-    let act_invalid = provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act_invalid = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_invalid == tui.Action.Redraw
     assert app.notice == "usage : /model <nom>"
     assert app.model == "test-model"
@@ -4603,7 +4628,7 @@ test "tui: /new archive le journal, remplace la session et ne sollicite pas le w
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let _app1: bool = try { a1code.store.append(a1code.SESSION_PATH, .SessionStarted { id: "s-old", model: "m-test", workspace: "." })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
@@ -4647,7 +4672,7 @@ test "tui: /new sans journal existant démarre une session vierge sans archive" 
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
@@ -4680,7 +4705,7 @@ test "tui: /rewind <seq> remplace la session et tronque le journal, sans tour" {
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let _app1: bool = try { a1code.store.append(a1code.SESSION_PATH, .SessionStarted { id: "s1", model: "m-test", workspace: "." })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
@@ -4718,7 +4743,7 @@ test "tui: /rewind sans seq valide est une notice d'erreur, session et journal i
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let _app1: bool = try { a1code.store.append(a1code.SESSION_PATH, .SessionStarted { id: "s1", model: "m-test", workspace: "." })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
@@ -4761,25 +4786,25 @@ test "tui: /usage, /tools, /help et commande '/' inconnue donnent des notices sa
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
     app.input = a1code.tui_input.set_text(move app.input, "/usage")
-    let act_usage = provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act_usage = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_usage == tui.Action.Redraw
     assert app.notice == "tours=1 compactages=0 historique=0 messages ≈0 caractères (0% du budget de compaction), transcript=2 lignes"
     assert !app.busy
     assert a1code.tui_input.is_empty(app.input)
     app.input = a1code.tui_input.set_text(move app.input, "/tools")
-    let act_tools = provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act_tools = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_tools == tui.Action.Redraw
     assert app.notice == "read_file, write_file, edit, bash, grep, list_dir"
     assert !app.busy
     assert a1code.tui_input.is_empty(app.input)
     app.input = a1code.tui_input.set_text(move app.input, "/bidon xyz")
-    let act_unknown = provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act_unknown = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_unknown == tui.Action.Redraw
     assert app.notice == "commande inconnue : /bidon — tapez /help"
     assert !app.busy
     assert a1code.tui_input.is_empty(app.input)
     app.input = a1code.tui_input.set_text(move app.input, "/help")
-    let act_help = provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act_help = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_help == tui.Action.Redraw
     assert app.notice == help_text()
     assert !app.busy
@@ -4801,7 +4826,7 @@ test "tui: /new et /rewind sont refusés pendant un tour (notice tour en cours)"
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
@@ -4872,7 +4897,7 @@ test "tui: TurnDone avec écritures met la notice ✎ modifiés dédupliquée, e
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
@@ -4959,7 +4984,7 @@ test "tui: submit /connect ouvre le panneau avec les statuts, Échap le ferme" {
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Fixed(env_map), http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Fixed(env_map), http.Client.Stub(.empty()) } {
         let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "https://opencode.ai/inference/openai/v1", api_key: "", provider: "" })
         app.input = a1code.tui_input.set_text(move app.input, "/connect")
         let act = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
@@ -5007,7 +5032,7 @@ test "tui: key_mode masque la clé au rendu, la persiste dans auth.toml et conne
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Fixed(env_map), http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Fixed(env_map), http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "https://opencode.ai/inference/openai/v1", api_key: "", provider: "" })
@@ -5069,7 +5094,7 @@ test "tui: /models liste via le Stub, kind non supporté refusé (panneau ouvert
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_get("/v1/models", 200, "{\"data\":[{\"id\":\"m1\",\"name\":\"Modele Un\",\"recommended_api\":\"chat-completions\",\"capabilities\":{\"tools\":{\"supported\":true}}},{\"id\":\"img\",\"name\":\"Image\",\"recommended_api\":\"images\"}]}")
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
@@ -5127,7 +5152,7 @@ test "tui: /models en erreur du Stub donne une notice erreur modèle sans ouvrir
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_get("/v1/models", 500, "{\"error\":\"boom\"}")
         let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
         app.input = a1code.tui_input.set_text(move app.input, "/models")
@@ -5230,7 +5255,7 @@ test "tui: PgUp répétés au-delà du haut gardent la première ligne (TestApp)
         history: [],
     }
     let app = new_app(move sess, AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let k: u64 = 0u64
         while k < 8u64 {
             let _ = handle_key(mut app, key_ev(terminal.KEY_PAGE_UP), prompt_sink, answer_sink)
@@ -5254,7 +5279,7 @@ test "tui: saisie pendant busy accumule dans le textarea sans lancer de tour" {
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
         app.busy = true
         let _ = handle_key(mut app, key_ev('b'), prompt_sink, answer_sink)
@@ -5287,7 +5312,7 @@ test "tui: Entrée pendant busy empile en file (FIFO bornée), /new refusé, Éc
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
         app.busy = true
         app.input = a1code.tui_input.set_text(move app.input, "premier prompt en file")
@@ -5331,7 +5356,7 @@ test "tui: TurnDone et TurnFailed soumettent le prompt en file automatiquement" 
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
         app.busy = true
         app.queue = ["prompt en attente"]
@@ -5369,7 +5394,7 @@ test "tui: drain de file — une commande locale drainée ne bloque pas les prom
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
         app.busy = true
         app.queue = ["/usage", "prompt après usage"]
@@ -5394,7 +5419,7 @@ test "tui: panneau de file Ctrl+Q — sélection, Entrée charge pour édition, 
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
         app.busy = true
         app.queue = ["premier en file", "second en file"]
@@ -5425,7 +5450,7 @@ test "tui: recherche Ctrl+F — requête séparée, sélection cyclique, Échap 
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
         app.input = a1code.tui_input.set_text(move app.input, "brouillon intact")
         let ctrl_f = terminal.Event.Key { code: 'f', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 'f', us_key: Option.None }
@@ -5461,7 +5486,7 @@ test "tui: Échap pendant une approbation refuse l'outil et annule le tour (gén
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     let cancel_cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
     defer std.sync.Shared.release_mutex(move cancel_cell)
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
         app.busy = true
         app.pending = true
@@ -5490,7 +5515,7 @@ test "tui: collage terminal (Paste) — saisie, recherche, ignoré pendant une a
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     let cancel_cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
     defer std.sync.Shared.release_mutex(move cancel_cell)
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
         app.input = a1code.tui_input.set_text(move app.input, "x")
         let buf: Vec<u8> = std.bytes.of_str("hello\nworld")
@@ -5694,7 +5719,7 @@ test "tui: clic sur une sortie repliée la déplie, second clic la replie (handl
     }
     let app = new_app(move sess, AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 24)
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
         assert tui_app.contains("cliquer pour déplier")
         assert !tui_app.contains("nom9")
@@ -5760,7 +5785,7 @@ test "tui: clic sur l'en-tête d'un groupe replié le déplie (handle_key + Test
     }
     let app = new_app(move sess, AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 24)
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
         assert tui_app.contains("2 lectures, 1 commande")
         let idx: u64 = 0u64
@@ -5805,7 +5830,7 @@ test "tui: chip bas de page présent remonté, clic revient en bas (TestApp + ha
     }
     let app = new_app(move sess, AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 18)
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
         assert !tui_app.contains("bas de page")
         app.scroll_back = 10u64
@@ -5875,7 +5900,7 @@ test "tui: /sessions ouvre le panneau, Entrée reprend, Suppr arme puis supprime
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let ok1: bool = try { a1code.store.append(a1code.SESSION_PATH, .SessionStarted { id: "local", model: "m-cur", workspace: "." })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
@@ -5954,7 +5979,7 @@ test "tui: /sessions sans fichier donne la notice aucune session" {
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
         app.input = a1code.tui_input.set_text(move app.input, "/sessions")
         let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
