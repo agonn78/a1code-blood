@@ -158,6 +158,294 @@ priv fn required_str(v: std.json.Value, key: str) -> str fails { a1code.model.Mo
     }
 }
 
+// ---------------------------------------------------------------------------
+// Extracteur tolérant de tool-calls émis en texte : certains serveurs/modèles
+// (llama-server + Qwen2.5-Coder, format « Content-only ») n'émettent jamais de
+// `tool_calls` natifs et produisent à la place un pseudo-appel dans le texte
+// du delta/content. Motifs reconnus, dans le texte final accumulé (stream) ou
+// le `content` bufferisé — uniquement quand aucun tool_call natif n'a été
+// assemblé : bloc ```json … ```, incises <tool_call>…</tool_call> et
+// <tools>…</tools> contenant un objet JSON {"name": …, "arguments": …}, et
+// balise <function name="X" arguments='…'/> (arguments en JSON entre quotes
+// simples). Garde-fou anti faux-positif : le `name` parsé doit être un outil
+// connu du harness (`a1code.tools.tool_specs()`).
+// ---------------------------------------------------------------------------
+
+/// Appel d'outil pressenti dans un texte : intervalle source [pos, end) dans le
+/// texte (pour trier par ordre d'apparition et dédupliquer deux motifs lisant
+/// le même appel), nom et arguments ré-encodés en chaîne JSON compacte.
+@derive(Eq, Show)
+priv struct TextCallCand {
+    priv pos: u64
+    priv end: u64
+    priv name: str
+    priv args_json: str
+}
+
+/// Vrai si `name` est un nom d'outil du harness (`tool_specs()`).
+priv fn known_tool_name(name: str) -> bool {
+    for spec in a1code.tools.tool_specs() {
+        if spec.name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// `find_from` en `Option` : `None` quand `needle` est absent à partir de `from`.
+priv fn find_from_opt(text: str, needle: str, from: u64) -> Option<u64> {
+    let found: Option<u64> = try { .Some(text.find_from(needle, from)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    found
+}
+
+/// Candidat depuis un objet JSON déjà parsé : `name` textuel et connu du
+/// harness, `arguments` présent (repli `parameters`) — chaîne telle quelle si
+/// textuelle, encodage compact sinon — et ré-encodage parsable en JSON.
+priv fn text_call_from_json_value(pos: u64, end: u64, value: std.json.Value) -> Option<TextCallCand> {
+    let name: str = match value.get_view("name") {
+        .Some(raw) => match raw.as_str_view() {
+            .Some(s) => s.to_owned(),
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    if !known_tool_name(name) {
+        return .None
+    }
+    let args_json: str = match value.get_view("arguments") {
+        .Some(raw) => match raw.as_str_view() {
+            .Some(s) => s.to_owned(),
+            .None => raw.encode(),
+        },
+        .None => match value.get_view("parameters") {
+            .Some(raw) => match raw.as_str_view() {
+                .Some(s) => s.to_owned(),
+                .None => raw.encode(),
+            },
+            .None => return .None,
+        },
+    }
+    if args_json.trim().clone().is_empty() {
+        return .None
+    }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(args_json.clone())?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some(_) => .Some(TextCallCand { pos, end, name, args_json }),
+        .None => .None,
+    }
+}
+
+/// Candidat depuis un texte JSON : `None` si le texte ne parse pas en JSON
+/// ou si l'objet ne porte pas un appel connu (voir [[text_call_from_json_value]]).
+priv fn text_call_from_json_text(pos: u64, end: u64, json_text: str) -> Option<TextCallCand> {
+    let value: Option<std.json.Value> = try { .Some(std.json.Value.parse(json_text)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match value {
+        .Some(v) => text_call_from_json_value(pos, end, v),
+        .None => .None,
+    }
+}
+
+/// Scanne les blocs `fence` … ``` (ex. ```json) et ajoute leurs candidats.
+priv fn scan_fenced_calls(text: str, fence: str, mut out: Vec<TextCallCand>) {
+    let cursor: u64 = 0u64
+    loop {
+        match find_from_opt(text, fence, cursor) {
+            .Some(start) => {
+                let content_start: u64 = start + fence.len()
+                match find_from_opt(text, "```", content_start) {
+                    .Some(close_pos) => {
+                        let inner: str = text[content_start..close_pos].clone()
+                        match text_call_from_json_text(start, close_pos + 3u64, inner) {
+                            .Some(cand) => out.push(cand),
+                            .None => {}
+                        }
+                        cursor = close_pos + 3u64
+                    }
+                    .None => break,
+                }
+            }
+            .None => break,
+        }
+    }
+}
+
+/// Scanne les incises `open_tag` … `close_tag` (<tool_call>, <tools>) et
+/// ajoute leurs candidats (le contenu doit être le JSON de l'appel).
+priv fn scan_enclosed_calls(text: str, open_tag: str, close_tag: str, mut out: Vec<TextCallCand>) {
+    let cursor: u64 = 0u64
+    loop {
+        match find_from_opt(text, open_tag, cursor) {
+            .Some(start) => {
+                let content_start: u64 = start + open_tag.len()
+                match find_from_opt(text, close_tag, content_start) {
+                    .Some(close_pos) => {
+                        let inner: str = text[content_start..close_pos].clone()
+                        match text_call_from_json_text(start, close_pos + close_tag.len(), inner) {
+                            .Some(cand) => out.push(cand),
+                            .None => {}
+                        }
+                        cursor = close_pos + close_tag.len()
+                    }
+                    .None => break,
+                }
+            }
+            .None => break,
+        }
+    }
+}
+
+/// Valeur d'un attribut `key="…"` / `key='…'` d'une balise déjà découpée :
+/// espaces autour de `=` tolérés, la quote fermante est celle d'ouverture.
+priv fn tag_attr(tag: str, key: str) -> Option<str> {
+    let .Some(key_pos) = find_from_opt(tag, key, 0u64) else {
+        return .None
+    }
+    let i: u64 = key_pos + key.len()
+    while i < tag.len() && (tag.byte(i) == ' ' || tag.byte(i) == '\t') {
+        i += 1
+    }
+    if i >= tag.len() || tag.byte(i) != '=' {
+        return .None
+    }
+    i += 1
+    while i < tag.len() && (tag.byte(i) == ' ' || tag.byte(i) == '\t') {
+        i += 1
+    }
+    if i >= tag.len() {
+        return .None
+    }
+    let quote: u8 = tag.byte(i)
+    if quote != '"' && quote != '\'' {
+        return .None
+    }
+    let value_start: u64 = i + 1u64
+    let j: u64 = value_start
+    while j < tag.len() && tag.byte(j) != quote {
+        j += 1
+    }
+    if j >= tag.len() {
+        return .None
+    }
+    .Some(tag[value_start..j].clone())
+}
+
+/// Indice du `>` fermant la balise ouverte en `start`, en ignorant les `>`
+/// dans les valeurs entre quotes (l'JSON d'`arguments` peut en contenir).
+priv fn find_tag_end(text: str, start: u64) -> Option<u64> {
+    let i: u64 = start
+    let quote: u8 = 0
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if quote != 0 {
+            if b == quote {
+                quote = 0
+            }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '>' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Ré-encodage compact d'un JSON d'attribut `arguments` : `None` si illisible.
+priv fn args_json_from_raw(raw: str) -> Option<str> {
+    let value: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match value {
+        .Some(v) => .Some(v.encode()),
+        .None => .None,
+    }
+}
+
+/// Scanne les balises `<function name="X" arguments='…'/>` et ajoute leurs
+/// candidats (nom connu du harness requis ; `arguments` absent vaut `{}`).
+priv fn scan_function_calls(text: str, mut out: Vec<TextCallCand>) {
+    let cursor: u64 = 0u64
+    loop {
+        match find_from_opt(text, "<function", cursor) {
+            .Some(start) => {
+                match find_tag_end(text, start) {
+                    .Some(gt) => {
+                        let tag: str = text[start..gt + 1u64].clone()
+                        match tag_attr(tag, "name") {
+                            .Some(name) => {
+                                if known_tool_name(name) {
+                                    match tag_attr(tag, "arguments") {
+                                        .Some(raw_args) => match args_json_from_raw(raw_args) {
+                                            .Some(encoded) => out.push(TextCallCand { pos: start, end: gt + 1u64, name, args_json: encoded }),
+                                            .None => {}
+                                        },
+                                        .None => out.push(TextCallCand { pos: start, end: gt + 1u64, name, args_json: "{}" }),
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                        cursor = gt + 1u64
+                    }
+                    .None => break,
+                }
+            }
+            .None => break,
+        }
+    }
+}
+
+/// Extrait les appels d'outils émis en texte dans `text` (voir l'en-tête de
+/// section) : candidats triés par position d'apparition, intervalles qui se
+/// chevauchent dédupliqués (le même appel lu par deux motifs ne compte qu'une
+/// fois), ids synthétiques déterministes `call_text_<n>` dans cet ordre.
+/// Vide quand le texte ne porte aucun appel reconnu.
+priv fn extract_text_tool_calls(text: str) -> Vec<a1code.model.ToolCallReq> {
+    let cands: Vec<TextCallCand> = []
+    scan_fenced_calls(text, "```json", mut cands)
+    scan_fenced_calls(text, "```JSON", mut cands)
+    scan_enclosed_calls(text, "<tool_call>", "</tool_call>", mut cands)
+    scan_enclosed_calls(text, "<tools>", "</tools>", mut cands)
+    scan_function_calls(text, mut cands)
+    let sorted: Vec<TextCallCand> = cands
+    let n: u64 = sorted.len()
+    if n > 1u64 {
+        for i in 0..n {
+            let limit: u64 = n - 1u64 - i
+            for j in 0..limit {
+                if sorted[j].pos > sorted[j + 1u64].pos {
+                    let first: TextCallCand = sorted[j].clone()
+                    let second: TextCallCand = sorted[j + 1u64].clone()
+                    sorted.set(j, move second) ?? ()
+                    sorted.set(j + 1u64, move first) ?? ()
+                }
+            }
+        }
+    }
+    let out: Vec<a1code.model.ToolCallReq> = []
+    let idx: u64 = 0u64
+    let last_end: u64 = 0u64
+    let have_kept: bool = false
+    for cand in move sorted {
+        if have_kept && cand.pos < last_end {
+            // Chevauche un candidat déjà retenu : même appel, ignoré.
+        } else {
+            let TextCallCand { pos: _, end, name, args_json } = move cand
+            out.push(a1code.model.ToolCallReq { id: "call_text_${idx}", name, args_json })
+            idx += 1
+            last_end = end
+            have_kept = true
+        }
+    }
+    out
+}
+
 /// Convertit le corps de réponse 2xx en [[a1code.model.Reply]].
 /// Priorité : `tool_calls` non vide, sinon `content` textuel ; tout le reste est `BadResponse`.
 priv fn reply_from_text(text: str) -> a1code.model.Reply fails { a1code.model.ModelError } {
@@ -203,7 +491,17 @@ priv fn reply_from_text(text: str) -> a1code.model.Reply fails { a1code.model.Mo
     }
     match message.get_view("content") {
         .Some(content) => match content.as_str_view() {
-            .Some(s) => a1code.model.Reply.Text { text: s.to_owned() },
+            .Some(s) => {
+                let text_content: str = s.to_owned()
+                let extracted: Vec<a1code.model.ToolCallReq> = extract_text_tool_calls(text_content.clone())
+                if !extracted.is_empty() {
+                    a1code.model.Reply.ToolCalls { calls: extracted }
+                } else {
+                    a1code.model.Reply.Text { text: text_content }
+                }
+            },
+            // `content: null` sans tool_calls natifs : réponse vide, BadResponse
+            // inchangé (l'extraction ne porte que sur un content textuel).
             .None => fail a1code.model.ModelError.BadResponse { detail: "content présent mais ni texte ni tool_calls" },
         },
         .None => fail a1code.model.ModelError.BadResponse { detail: "ni content ni tool_calls dans la réponse" },
@@ -316,7 +614,10 @@ priv fn delta_acc_apply_value(mut acc: DeltaAcc, chunk: std.json.Value) fails { 
         fail a1code.model.ModelError.BadResponse { detail: "delta présent mais non objet dans le flux" }
     }
     acc.seen_delta = true
+    // `content: null` (premier chunk de llama.cpp : {"role":"assistant","content":null})
+    // est un delta vide légitime ; seul un autre type présent reste un BadResponse.
     match delta.get_view("content") {
+        .Some(raw) if raw.is_null() => {}
         .Some(raw) => match raw.as_str_view() {
             .Some(s) => {
                 let piece: str = s.to_owned()
@@ -413,6 +714,10 @@ priv fn delta_acc_finish(move acc: DeltaAcc) -> (Vec<str>, a1code.model.Reply) f
     }
     if !seen_delta {
         fail a1code.model.ModelError.BadResponse { detail: "flux SSE terminé sans aucun delta exploitable" }
+    }
+    let extracted: Vec<a1code.model.ToolCallReq> = extract_text_tool_calls(text)
+    if !extracted.is_empty() {
+        return (chunks, a1code.model.Reply.ToolCalls { calls: extracted })
     }
     (chunks, a1code.model.Reply.Text { text })
 }
@@ -644,6 +949,92 @@ test "accumulateur SSE traite les lignes, [DONE] et le JSON invalide" {
         .Err(a1code.model.ModelError.BadResponse { .. }) => assert true,
         .Err(a1code.model.ModelError.Unavailable { .. }) => assert false,
         .Ok(_) => assert false,
+    }
+}
+
+test "accumulateur SSE : chunk initial llama.cpp avec content null est un delta vide" {
+    let acc: DeltaAcc = delta_acc_new()
+    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}}],\"created\":1798032982,\"id\":\"chatcmpl-zri4vapqIV3MPvUiMRFAribY6gRJ275l\",\"model\":\"/home/emas/models/qwen2.5-coder-7b-instruct-q4_k_m.gguf\",\"system_fingerprint\":\"b13656-0b144e87c\",\"object\":\"chat.completion.chunk\"}"))?
+    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"content\":\"Bonjour\"}}]}"))?
+    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"content\":\" !\"}}]}"))?
+    let (chunks, reply) = delta_acc_finish(move acc)?
+    assert chunks == ["Bonjour", " !"]
+    assert reply == a1code.model.Reply.Text { text: "Bonjour !" }
+}
+
+test "accumulateur SSE : content delta numérique reste BadResponse" {
+    let acc: DeltaAcc = delta_acc_new()
+    let res: Result<bool, a1code.model.ModelError> = try { delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"content\":42}}]}"))?; .Ok(true) } catch { e => .Err(e) }
+    match res {
+        .Err(a1code.model.ModelError.BadResponse { .. }) => assert true,
+        .Err(a1code.model.ModelError.Unavailable { .. }) => assert false,
+        .Ok(_) => assert false,
+    }
+}
+
+test "reply_from_text : content null sans tool_calls reste BadResponse" {
+    let res: Result<a1code.model.Reply, a1code.model.ModelError> = try { .Ok(reply_from_text("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null}}]}")?) } catch { e => .Err(e) }
+    match res {
+        .Err(a1code.model.ModelError.BadResponse { .. }) => assert true,
+        .Err(a1code.model.ModelError.Unavailable { .. }) => assert false,
+        .Ok(_) => assert false,
+    }
+}
+
+test "extracteur texte : fixture d, bloc json read_file" {
+    let calls = extract_text_tool_calls("```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"package.blood\"}}\n```")
+    assert calls == [a1code.model.ToolCallReq { id: "call_text_0", name: "read_file", args_json: "{\"path\":\"package.blood\"}" }]
+}
+
+test "extracteur texte : fixture d2, balise function dans un bloc xml" {
+    let calls = extract_text_tool_calls("```xml\n<function name=\"read_file\" arguments='{\"path\": \"package.blood\"}'/>\n```")
+    assert calls == [a1code.model.ToolCallReq { id: "call_text_0", name: "read_file", args_json: "{\"path\":\"package.blood\"}" }]
+}
+
+test "extracteur texte : fixture d6, incise tools" {
+    let calls = extract_text_tool_calls("<tools>\n  {\n    \"name\": \"read_file\",\n    \"arguments\": {\n      \"path\": \"package.blood\"\n    }\n  }\n</tools>")
+    assert calls == [a1code.model.ToolCallReq { id: "call_text_0", name: "read_file", args_json: "{\"path\":\"package.blood\"}" }]
+}
+
+test "extracteur texte : format cible tool_call" {
+    let calls = extract_text_tool_calls("<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"package.blood\"}}\n</tool_call>")
+    assert calls == [a1code.model.ToolCallReq { id: "call_text_0", name: "read_file", args_json: "{\"path\":\"package.blood\"}" }]
+}
+
+test "extracteur texte : nom inconnu ou JSON sans name/arguments ne produit aucun appel" {
+    assert extract_text_tool_calls("```json\n{\"name\": \"inconnu\", \"arguments\": {\"path\": \"x\"}}\n```").is_empty()
+    assert extract_text_tool_calls("```json\n{\"path\": \"x\"}\n```").is_empty()
+    assert extract_text_tool_calls("Bonjour, lis package.blood toi-même.").is_empty()
+}
+
+test "delta_acc_finish convertit la fixture d accumulée en ToolCalls" {
+    let text: str = "```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"package.blood\"}}\n```"
+    let acc = DeltaAcc { chunks: [text.clone()], text, calls: [], seen_delta: true }
+    let (_chunks, reply) = delta_acc_finish(move acc)?
+    assert reply == a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_text_0", name: "read_file", args_json: "{\"path\":\"package.blood\"}" }] }
+}
+
+test "reply_from_text convertit un content en bloc json (fixture d) en ToolCalls" {
+    let content: str = "```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"package.blood\"}}\n```"
+    let body: str = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":"
+    body.push(std.json.encode(content))
+    body.push("}}]}")
+    let reply = reply_from_text(body)?
+    assert reply == a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_text_0", name: "read_file", args_json: "{\"path\":\"package.blood\"}" }] }
+}
+
+test "HttpModel streaming : content null initial puis fixture d en texte deviennent des ToolCalls" {
+    provide { http.Client.Stub(.empty()), a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200,
+            "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"```json\\n{\\\"name\\\": \\\"read_file\\\", \\\"arguments\\\": {\\\"path\\\": \\\"package.blood\\\"}}\\n```\"}}]}\n\ndata: [DONE]\n\n",
+        )
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "lis package.blood" }]
+        let (chunks, reply) = a1code.model.StreamingModel.reply_streaming(messages)?
+        assert chunks == ["```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"package.blood\"}}\n```"]
+        assert reply == a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_text_0", name: "read_file", args_json: "{\"path\":\"package.blood\"}" }] }
+        assert http.ClientStubCtrl.open_body_count() == 0u64
     }
 }
 
