@@ -92,7 +92,7 @@ priv fn live_printed(emitted: Vec<a1code.events.Event>) -> bool {
 /// écritures/éditions et les entrées courtes restent intégrales.
 /// Pur.
 priv fn fold_printable_line(line: str) -> str {
-    if a1code.agent.result_call_id(line).is_none() {
+    if !line.starts_with("✓ ") && !line.starts_with("✗ ") {
         return line.clone()
     }
     let folded = a1code.tui_style.folded_first_line(line)
@@ -109,18 +109,95 @@ priv fn fold_printable_line(line: str) -> str {
 /// Les sorties d'outils longues sont repliées ([[fold_printable_line]]),
 /// dans les deux cas.
 priv fn printable_lines(fresh: Vec<str>, live: bool) -> Vec<str> {
+    // Corrélation locale par balayage des lignes fraîches (variante REPL du
+    // helper événements `edit_headers`, documentée : même parsing pur que
+    // la TUI sur le transcript) : call_id -> nom d'outil, et ids d'édition
+    // réussie dont la ligne tool générique est supprimée (l'en-tête ✎ de
+    // `insert_edit_headers` fait office de ligne d'appel).
+    let tool_ids: Vec<str> = []
+    let tool_names: Vec<str> = []
+    let edit_ok_ids: Vec<str> = []
+    for i in 0..fresh.len() {
+        let parsed = a1code.tui_style.parse_tool_line(fresh[i].clone())
+        match parsed {
+            .Some(triple) => {
+                let (tname, cid, _args) = triple
+                tool_ids.push(cid)
+                tool_names.push(tname)
+            }
+            .None => {}
+        }
+    }
+    for i in 0..fresh.len() {
+        let entry = fresh[i].clone()
+        let rparsed = a1code.tui_style.parse_result_line(entry)
+        match rparsed {
+            .Some(triple) => {
+                let (cid, ok, _summary) = triple
+                if ok {
+                    let tname = printable_tool_name(tool_ids.clone(), tool_names.clone(), cid.clone())
+                    if (tname == "write_file" || tname == "edit") && !edit_ok_ids.contains(cid.clone()) {
+                        edit_ok_ids.push(cid)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
     let kept: Vec<str> = []
     for i in 0..fresh.len() {
         let line = fresh[i].clone()
         if line.trim().starts_with("tour terminé") {
             continue
         }
+        if line.starts_with("approbation ") {
+            continue
+        }
         if live && line.starts_with("assistant: ") {
             continue
         }
-        kept.push(fold_printable_line(line))
+        let tparsed = a1code.tui_style.parse_tool_line(line.clone())
+        match tparsed {
+            .Some(triple) => {
+                let (_tname, cid, _args) = triple
+                if edit_ok_ids.contains(cid) {
+                    continue
+                }
+                let disp = a1code.tui_style.tool_call_display(line.clone())
+                match disp {
+                    .Some(d) => kept.push(d),
+                    .None => kept.push(line.clone()),
+                }
+                continue
+            }
+            .None => {}
+        }
+        let rparsed2 = a1code.tui_style.parse_result_line(line.clone())
+        match rparsed2 {
+            .Some(triple2) => {
+                let (cid2, _ok2, _s2) = triple2
+                let tname2 = printable_tool_name(tool_ids.clone(), tool_names.clone(), cid2)
+                let reform = a1code.tui_style.reformulated_result_entry(line.clone(), tname2)
+                match reform {
+                    .Some(r) => kept.push(fold_printable_line(r)),
+                    .None => kept.push(fold_printable_line(line.clone())),
+                }
+                continue
+            }
+            .None => {}
+        }
+        kept.push(line)
     }
-    kept
+    a1code.tui_style.separate_entries(kept)
+}
+
+priv fn printable_tool_name(ids: Vec<str>, names: Vec<str>, call_id: str) -> str {
+    for i in 0..ids.len() {
+        if ids[i] == call_id {
+            return names[i].clone()
+        }
+    }
+    ""
 }
 
 /// Insère les en-têtes des blocs d'édition (`headers`, voir
@@ -135,7 +212,9 @@ priv fn insert_edit_headers(lines: Vec<str>, headers: Vec<a1code.agent.EditHeade
         let line: str = lines[i].clone()
         match a1code.agent.edit_header_for_entry(headers, line) {
             .Some(header) => {
-                out.push("")
+                if !out.is_empty() && !out[out.len() - 1u64].is_empty() {
+                    out.push("")
+                }
                 out.push(header)
             }
             .None => {}
@@ -978,7 +1057,7 @@ priv fn repl_loop(model: str, api_key: str, api_base: str, provider: str) -> u8 
                 for ev in move emitted {
                     a1code.store.append(SESSION_PATH, ev)?
                 }
-                let fresh = insert_edit_headers(printable_lines(new_lines(state, before), live), edit_headers)
+                let fresh = printable_lines(insert_edit_headers(new_lines(state, before), edit_headers), live)
                 if live {
                     std.sys.Stdio.write_out("\n")?
                 }
@@ -1254,7 +1333,7 @@ test "live_printed détecte un AssistantDelta parmi les événements émis" {
 test "printable_lines saute la ligne assistant coalescée seulement si le live a été imprimé" {
     let fresh: Vec<str> = ["user: salut", "assistant: annonce faite", "tour terminé (stop)"]
     assert printable_lines(fresh, true) == ["user: salut"]
-    assert printable_lines(fresh, false) == ["user: salut", "assistant: annonce faite"]
+    assert printable_lines(fresh, false) == ["user: salut", "", "assistant: annonce faite"]
     assert printable_lines(fresh, true).len() == 1u64
 }
 
@@ -1381,19 +1460,19 @@ test "rewind_session tronque le fichier au préfixe et conserve la session" {
 
 test "printable_lines préserve les résumés multilignes (diff) tels quels en REPL" {
     let kept = printable_lines(["résultat e1 ok=true: édité: a.txt\n--- a.txt\n- ancien\n+ nouveau", "assistant: caché"], true)
-    assert kept == ["résultat e1 ok=true: édité: a.txt\n--- a.txt\n- ancien\n+ nouveau"]
+    assert kept == ["✓ — édité: a.txt\n--- a.txt\n- ancien\n+ nouveau"]
     let all = printable_lines(["résultat x ok=true: a\nb"], false)
-    assert all == ["résultat x ok=true: a\nb"]
+    assert all == ["✓ — a\nb"]
 }
 
 test "printable_lines replie les sorties longues, jamais les écritures" {
     let long_read = "résultat r1 ok=true: ligne1\nligne2\nligne3\nligne4\nligne5\nligne6\nligne7\nligne8"
-    assert printable_lines([long_read.clone()], false) == ["résultat r1 ok=true: ligne1 … (+7 lignes, sortie complète dans le journal)"]
-    assert printable_lines([long_read.clone()], true) == ["résultat r1 ok=true: ligne1 … (+7 lignes, sortie complète dans le journal)"]
+    assert printable_lines([long_read.clone()], false) == ["✓ — ligne1 … (+7 lignes, sortie complète dans le journal)"]
+    assert printable_lines([long_read.clone()], true) == ["✓ — ligne1 … (+7 lignes, sortie complète dans le journal)"]
     let long_edit = "résultat e1 ok=true: édité: a.txt\nl2\nl3\nl4\nl5\nl6\nl7\nl8"
-    assert printable_lines([long_edit.clone()], false) == [long_edit]
+    assert printable_lines([long_edit], false) == ["✓ — édité: a.txt\nl2\nl3\nl4\nl5\nl6\nl7\nl8"]
     let short = "résultat r2 ok=true: a\nb\nc"
-    assert printable_lines([short.clone()], false) == [short]
+    assert printable_lines([short], false) == ["✓ — a\nb\nc"]
 }
 
 test "modified_files repéré depuis les events d'un tour (helper REPL)" {

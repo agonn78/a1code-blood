@@ -210,6 +210,83 @@ priv struct LogicalLine {
     text: str
     call_id: str
     own_fold: bool
+    nature: a1code.tui_style.EntryNature
+}
+
+/// Corrélation call_id -> nom d'outil (reformulation des résultats).
+priv struct CallTool {
+    call_id: str
+    tool: str
+}
+
+/// Table call_id -> outil : `session.history` (messages assistant
+/// `tool_calls{id,name}`) d'abord, complétée par les lignes `tool …` du
+/// transcript (historique compacté). Construite une fois par frame.
+priv fn call_tools_table(session: a1code.events.State) -> Vec<CallTool> {
+    let table: Vec<CallTool> = []
+    for i in 0..session.history.len() {
+        let calls_opt = session.history[i].tool_calls.clone()
+        match move calls_opt {
+            .Some(calls) => {
+                for j in 0..calls.len() {
+                    table.push(CallTool { call_id: calls[j].id.clone(), tool: calls[j].function.name.clone() })
+                }
+            }
+            .None => {}
+        }
+    }
+    for i in 0..session.transcript.len() {
+        let parsed = a1code.tui_style.parse_tool_line(session.transcript[i].clone())
+        match parsed {
+            .Some(triple) => {
+                let (tool, cid, _args) = triple
+                if call_tool_name(table.clone(), cid.clone()).is_empty() {
+                    table.push(CallTool { call_id: cid, tool })
+                }
+            }
+            .None => {}
+        }
+    }
+    table
+}
+
+priv fn call_tool_name(table: Vec<CallTool>, call_id: str) -> str {
+    for i in 0..table.len() {
+        if table[i].call_id == call_id {
+            return table[i].tool.clone()
+        }
+    }
+    ""
+}
+
+/// Séparateurs d'entrées : ligne vide entre lignes logiques
+/// de natures différentes (jamais dans un groupe d'outils : tool/
+/// approbation/résultat/en-tête ✎ partagent la nature Tool), jamais avant
+/// la première, jamais deux vides de suite. Idempotent.
+priv fn with_entry_separators(lines: Vec<LogicalLine>) -> Vec<LogicalLine> {
+    let out: Vec<LogicalLine> = []
+    let mut_prev: a1code.tui_style.EntryNature = .Other
+    let mut_seen: bool = false
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        if mut_seen && line.nature != mut_prev && !line.text.is_empty() && !out.is_empty() && !out[out.len() - 1u64].text.is_empty() {
+            out.push(LogicalLine { text: "", call_id: "", own_fold: false, nature: line.nature })
+        }
+        out.push(line.clone())
+        mut_prev = line.nature
+        mut_seen = true
+    }
+    out
+}
+
+/// Largeur de la colonne de lecture : min(utile - gouttière droite 2, 100),
+/// plus le padding gauche de centrage sur terminal large. Pur.
+pub fn reading_layout(term_w: u64) -> (u64, u64) {
+    let inner: u64 = if term_w > 4u64 { term_w - 4u64 } else { 1u64 }
+    let avail: u64 = if inner > 2u64 { inner - 2u64 } else { 1u64 }
+    let col: u64 = if avail > 100u64 { 100u64 } else { avail }
+    let left: u64 = if inner > col { (inner - col) / 2u64 } else { 0u64 }
+    (col, left)
 }
 
 /// Lignes affichées : le transcript projeté, plus la ligne du prompt en cours
@@ -270,6 +347,7 @@ priv fn logical_texts(lines: Vec<LogicalLine>) -> Vec<str> {
 /// concernés par ces filtres.
 priv fn display_logical(session: a1code.events.State, pending_echo: str, expanded: Vec<str>, trailing_reasoning: str) -> Vec<LogicalLine> {
     let headers: Vec<a1code.agent.EditHeader> = a1code.agent.transcript_edit_headers(session.transcript)
+    let table = call_tools_table(session.clone())
     let lines: Vec<LogicalLine> = []
     let buf: Vec<LogicalLine> = []
     let tools: Vec<str> = []
@@ -279,6 +357,11 @@ priv fn display_logical(session: a1code.events.State, pending_echo: str, expande
         if entry.trim().starts_with("tour terminé") {
             flush_tool_group(mut lines, mut buf, mut tools, first_id, expanded, "")
             first_id = ""
+            continue
+        }
+        // Approbations : jamais affichées (journal inchangé), le groupe
+        // d'outils en cours reste ouvert/collé.
+        if entry.starts_with("approbation ") {
             continue
         }
         let call = tool_request_call(entry)
@@ -291,38 +374,66 @@ priv fn display_logical(session: a1code.events.State, pending_echo: str, expande
                 first_id = tid.clone()
             }
             tools.push(tname)
-            push_logical_entry(mut buf, entry, expanded)
+            // Édition réussie : l'en-tête ✎ corrélé (headers) fait office
+            // de ligne d'appel — pas de doublon avec la ligne tool.
+            let has_header: bool = headers_has_call(headers, tid.clone())
+            if !has_header {
+                push_logical_entry(mut buf, entry, expanded, table)
+            }
             continue
         }
         let is_result: bool = result_call_id_any(entry).is_some()
-        if !tools.is_empty() && (is_result || entry.starts_with("approbation ")) {
+        if !tools.is_empty() && is_result {
             match a1code.agent.edit_header_for_entry(headers, entry) {
-                .Some(header) => buf.push(LogicalLine { text: header, call_id: "", own_fold: false }),
+                .Some(header) => buf.push(LogicalLine { text: header, call_id: "", own_fold: false, nature: .Tool }),
                 .None => {}
             }
-            push_logical_entry(mut buf, entry, expanded)
+            push_logical_entry(mut buf, entry, expanded, table)
             continue
         }
         flush_tool_group(mut lines, mut buf, mut tools, first_id, expanded, "")
         first_id = ""
         match a1code.agent.edit_header_for_entry(headers, entry) {
-            .Some(header) => lines.push(LogicalLine { text: header, call_id: "", own_fold: false }),
+            .Some(header) => lines.push(LogicalLine { text: header, call_id: "", own_fold: false, nature: .Tool }),
             .None => {}
         }
-        push_logical_entry(mut lines, entry, expanded)
+        push_logical_entry(mut lines, entry, expanded, table)
     }
     flush_tool_group(mut lines, mut buf, mut tools, first_id, expanded, trailing_reasoning)
     if !pending_echo.is_empty() {
-        push_physical_logical(mut lines, "user: ${pending_echo}", "")
+        push_physical_logical(mut lines, "user: ${pending_echo}", "", .User)
     }
-    lines
+    with_entry_separators(lines)
+}
+
+priv fn headers_has_call(headers: Vec<a1code.agent.EditHeader>, call_id: str) -> bool {
+    for i in 0..headers.len() {
+        if headers[i].call_id == call_id {
+            return true
+        }
+    }
+    false
 }
 
 /// Étale une entrée de transcript en lignes logiques (voir
 /// [[display_logical]] pour le repli) ; une entrée vide reste une ligne.
-priv fn push_logical_entry(mut lines: Vec<LogicalLine>, entry: str, expanded: Vec<str>) {
-    let call_opt = result_call_id_any(entry)
-    let folded = a1code.tui_style.folded_first_line(entry)
+priv fn push_logical_entry(mut lines: Vec<LogicalLine>, entry: str, expanded: Vec<str>, table: Vec<CallTool>) {
+    // Reformulation d'affichage (format stocké inchangé) : résultat
+    // ✓/✗ corrélé par call_id, appel d'outil lisible ; le repli des
+    // longues sorties s'applique APRÈS reformulation.
+    let nature = a1code.tui_style.entry_nature(entry.clone())
+    let call_opt = result_call_id_any(entry.clone())
+    let display_entry: str = match call_opt.clone() {
+        .Some(id) => match a1code.tui_style.reformulated_result_entry(entry.clone(), call_tool_name(table, id)) {
+            .Some(r) => r,
+            .None => entry.clone(),
+        },
+        .None => match a1code.tui_style.tool_call_display(entry.clone()) {
+            .Some(d) => d,
+            .None => entry.clone(),
+        },
+    }
+    let folded = a1code.tui_style.folded_first_line(display_entry.clone())
     if call_opt.is_some() && folded.is_some() {
         let id: str = match call_opt {
             .Some(v) => v,
@@ -333,13 +444,13 @@ priv fn push_logical_entry(mut lines: Vec<LogicalLine>, entry: str, expanded: Ve
                 .Some(pair) => pair,
                 .None => ("", 0u64),
             }
-            lines.push(LogicalLine { text: "${first} … (+${extra} lignes — cliquer pour déplier)", call_id: id, own_fold: true })
+            lines.push(LogicalLine { text: "${first} … (+${extra} lignes — cliquer pour déplier)", call_id: id, own_fold: true, nature })
             return
         }
-        push_physical_logical(mut lines, entry, id)
+        push_physical_logical(mut lines, display_entry, id, nature)
         return
     }
-    push_physical_logical(mut lines, entry, "")
+    push_physical_logical(mut lines, display_entry, "", nature)
 }
 
 /// Vrai si `key` est dans la liste des clés dépliées.
@@ -492,7 +603,7 @@ priv fn flush_tool_group(mut lines: Vec<LogicalLine>, mut buf: Vec<LogicalLine>,
                 lines.push(entry_line)
             }
         } else {
-            lines.push(LogicalLine { text: group_summary(tools, buf.len(), reasoning), call_id: key, own_fold: false })
+            lines.push(LogicalLine { text: group_summary(tools, buf.len(), reasoning), call_id: key, own_fold: false, nature: .Tool })
         }
     } else {
         for i in 0..buf.len() {
@@ -506,13 +617,13 @@ priv fn flush_tool_group(mut lines: Vec<LogicalLine>, mut buf: Vec<LogicalLine>,
 /// Étale une ligne pouvant contenir des `\n` (résumés d'outils avec diff)
 /// en lignes logiques, toutes rattachées à `call_id` ; une ligne vide
 /// reste une ligne. La fenêtre/l'hauteur comptent ces lignes/rangées.
-priv fn push_physical_logical(mut lines: Vec<LogicalLine>, line: str, call_id: str) {
+priv fn push_physical_logical(mut lines: Vec<LogicalLine>, line: str, call_id: str, nature: a1code.tui_style.EntryNature) {
     if line.is_empty() {
-        lines.push(LogicalLine { text: "", call_id: call_id.clone(), own_fold: false })
+        lines.push(LogicalLine { text: "", call_id: call_id.clone(), own_fold: false, nature })
         return
     }
     for part in line.lines() {
-        lines.push(LogicalLine { text: part.clone(), call_id: call_id.clone(), own_fold: false })
+        lines.push(LogicalLine { text: part.clone(), call_id: call_id.clone(), own_fold: false, nature })
     }
 }
 
@@ -649,7 +760,7 @@ priv fn display_rows(lines: Vec<LogicalLine>, width: u64, live_last: bool) -> Ve
 priv fn plain_logical(lines: Vec<str>) -> Vec<LogicalLine> {
     let out: Vec<LogicalLine> = []
     for i in 0..lines.len() {
-        out.push(LogicalLine { text: lines[i].clone(), call_id: "", own_fold: false })
+        out.push(LogicalLine { text: lines[i].clone(), call_id: "", own_fold: false, nature: .Other })
     }
     out
 }
@@ -1913,7 +2024,13 @@ pub fn line_kind(line: str) -> a1code.tui.LineKind {
     if line.starts_with("assistant:") {
         return .Assistant
     }
-    if line.starts_with("tool ") {
+    if line.starts_with("✓ ") {
+        return .ToolResult
+    }
+    if line.starts_with("✗ ") {
+        return .ToolError
+    }
+    if line.starts_with("tool ") || line.starts_with("read_file —") || line.starts_with("write_file —") || line.starts_with("edit —") || line.starts_with("list_dir —") || line.starts_with("grep —") || line.starts_with("bash —") || line.starts_with("shell —") {
         return .ToolHead
     }
     if line.starts_with("résultat ") {
@@ -1960,18 +2077,18 @@ pub fn notice_kind(line: str) -> a1code.tui.NoticeKind {
 /// Style d'un ton de coloration (cf. `a1code.tui_style`) dans la palette
 /// a1code : texte plein sur fond noir, diffs sur fonds teintés (vert
 /// très foncé / rouge sang très foncé), code en accent rouge sang.
-priv fn tone_style(tone: a1code.tui_style.Tone, pal: tui.Theme) -> tui.Style {
+priv fn tone_style(tone: a1code.tui_style.Tone, pal: tui.Theme, bg: tui.Color) -> tui.Style {
     match tone {
-        .Plain => tui.Style { foreground: pal.text.foreground },
+        .Plain => tui.Style { foreground: pal.text.foreground, background: bg },
         .DiffAdd => tui.Style { foreground: tui.Color.hex(0xDCF2D2), background: tui.Color.hex(0x0E2A12) },
         .DiffDel => tui.Style { foreground: tui.Color.hex(0xF2DCDD), background: tui.Color.hex(0x2E0D12) },
-        .DiffHeader => tui.Style { foreground: pal.quiet.foreground, bold: true },
-        .Dim => tui.Style { foreground: pal.quiet.foreground },
-        .Keyword => tui.Style { foreground: pal.danger.foreground, bold: true },
-        .Str => tui.Style { foreground: pal.text.foreground, italic: true },
-        .Comment => tui.Style { foreground: pal.faint.foreground, italic: true },
-        .Number => tui.Style { foreground: pal.title.foreground, bold: true },
-        .TypeName => tui.Style { foreground: pal.title.foreground, bold: true, underline: true },
+        .DiffHeader => tui.Style { foreground: pal.quiet.foreground, bold: true, background: bg },
+        .Dim => tui.Style { foreground: pal.quiet.foreground, background: bg },
+        .Keyword => tui.Style { foreground: pal.danger.foreground, bold: true, background: bg },
+        .Str => tui.Style { foreground: pal.text.foreground, italic: true, background: bg },
+        .Comment => tui.Style { foreground: pal.faint.foreground, italic: true, background: bg },
+        .Number => tui.Style { foreground: pal.title.foreground, bold: true, background: bg },
+        .TypeName => tui.Style { foreground: pal.title.foreground, bold: true, underline: true, background: bg },
     }
 }
 
@@ -1985,7 +2102,7 @@ priv fn tone_style(tone: a1code.tui_style.Tone, pal: tui.Theme) -> tui.Style {
 /// devant, la concaténation des cellules contient toujours la ligne).
 priv fn draw_styled_line_kind(mut v: tui.View<a1code.tui.Msg>, line: str, pal: tui.Theme, kind: a1code.tui.LineKind, live: bool) {
     let spans: Vec<a1code.tui_style.Span> = a1code.tui_style.styled_line(line)
-    draw_styled_spans_kind(mut v, spans, line, pal, kind, live, true)
+    draw_styled_spans_kind(mut v, spans, line, pal, pal.base, kind, live, true)
 }
 
 /// Rend UNE rangée physique déjà wrappée (par [[display_rows]] pour le
@@ -2000,60 +2117,62 @@ priv fn draw_styled_line_kind(mut v: tui.View<a1code.tui.Msg>, line: str, pal: t
 /// ligne si la coupure tombe dans le nom — les rangées suivantes sont
 /// rendues dim pleines). Le texte affiché par rangée reste exactement
 /// `plain` (les préfixes sont des spans ajoutés devant).
-priv fn draw_styled_spans_kind(mut v: tui.View<a1code.tui.Msg>, spans: Vec<a1code.tui_style.Span>, plain: str, pal: tui.Theme, kind: a1code.tui.LineKind, live: bool, first: bool) {
+priv fn draw_styled_spans_kind(mut v: tui.View<a1code.tui.Msg>, spans: Vec<a1code.tui_style.Span>, plain: str, pal: tui.Theme, bg: tui.Color, kind: a1code.tui.LineKind, live: bool, first: bool) {
     match kind {
         .User => {
-            v.rich(.{ wrap: false, width: .Fill }) { v =>
+            v.rich(.{ wrap: false, width: .Fill, background: bg }) { v =>
                 if first {
-                    v.span("❯ ", tui.Style { foreground: pal.danger.foreground, bold: true })
+                    v.span("❯ ", tui.Style { foreground: pal.danger.foreground, bold: true, background: bg })
                 }
                 for span in spans {
                     let st: tui.Style = if span.tone == .Plain {
-                        tui.Style { foreground: pal.text.foreground, bold: true }
+                        tui.Style { foreground: pal.text.foreground, bold: true, background: bg }
                     } else {
-                        tone_style(span.tone, pal)
+                        tone_style(span.tone, pal, bg)
                     }
                     v.span(span.text, st)
                 }
             }
         }
         .Assistant => {
-            v.rich(.{ wrap: false, width: .Fill }) { v =>
+            v.rich(.{ wrap: false, width: .Fill, background: bg }) { v =>
                 if live && first {
-                    v.span("▸ ", tui.Style { foreground: pal.danger.foreground, italic: true })
+                    v.span("▸ ", tui.Style { foreground: pal.danger.foreground, italic: true, background: bg })
                 }
                 for span in spans {
                     let st: tui.Style = if live {
                         if span.tone == .Plain {
-                            tui.Style { foreground: pal.quiet.foreground, italic: true }
+                            tui.Style { foreground: pal.quiet.foreground, italic: true, background: bg }
                         } else {
-                            let base: tui.Style = tone_style(span.tone, pal)
+                            let base: tui.Style = tone_style(span.tone, pal, bg)
                             tui.Style { italic: true, ..base }
                         }
                     } else {
-                        tone_style(span.tone, pal)
+                        tone_style(span.tone, pal, bg)
                     }
                     v.span(span.text, st)
                 }
             }
         }
         .ToolHead => {
-            if first {
+            if first && plain.starts_with("tool ") {
                 let (name, rest): (str, str) = tool_head_parts(plain)
-                v.rich(.{ wrap: false, width: .Fill }) { v =>
-                    v.span("tool ", tui.Style { foreground: pal.quiet.foreground })
+                v.rich(.{ wrap: false, width: .Fill, background: bg }) { v =>
+                    v.span("tool ", tui.Style { foreground: pal.quiet.foreground, background: bg })
                     v.span(name, tui.Style { foreground: pal.title.foreground, background: pal.sunken, bold: true })
-                    v.span(rest, tui.Style { foreground: pal.quiet.foreground })
+                    v.span(rest, tui.Style { foreground: pal.quiet.foreground, background: bg })
                 }
+            } else if first {
+                v.text_untrusted(plain, .{ foreground: pal.title.foreground, background: bg, bold: true, wrap: false, width: .Fill })
             } else {
-                v.text_untrusted(plain, .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                v.text_untrusted(plain, .{ foreground: pal.quiet.foreground, background: bg, wrap: false, width: .Fill })
             }
         }
         .EditHead => {
             v.text_untrusted(plain, .{ foreground: pal.danger.foreground, background: pal.sunken, bold: true, wrap: false, width: .Fill })
         }
         .ToolResult => {
-            v.text_untrusted(plain, .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+            v.text_untrusted(plain, .{ foreground: pal.quiet.foreground, background: bg, wrap: false, width: .Fill })
         }
         .ToolError => {
             v.text_untrusted(plain, .{ foreground: pal.danger.foreground, background: tui.Color.hex(0x1F070B), bold: true, wrap: false, width: .Fill })
@@ -2062,13 +2181,13 @@ priv fn draw_styled_spans_kind(mut v: tui.View<a1code.tui.Msg>, spans: Vec<a1cod
             if spans.len() <= 1 {
                 let single_plain: bool = if spans.is_empty() { true } else { spans[0].tone == .Plain }
                 if single_plain {
-                    v.text_untrusted(plain, .{ wrap: false, width: .Fill })
+                    v.text_untrusted(plain, .{ background: bg, wrap: false, width: .Fill })
                     return
                 }
             }
-            v.rich(.{ wrap: false, width: .Fill }) { v =>
+            v.rich(.{ wrap: false, width: .Fill, background: bg }) { v =>
                 for span in spans {
-                    v.span(span.text, tone_style(span.tone, pal))
+                    v.span(span.text, tone_style(span.tone, pal, bg))
                 }
             }
         }
@@ -2365,7 +2484,8 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
     let trailing_reasoning: str = if app.thinking { "thinking" } else if app.thought_this_turn { "thought" } else { "" }
     let logical = display_logical(app.session, app.pending_echo, app.expanded.clone(), trailing_reasoning)
     if !app.live.is_empty() {
-        logical.push(LogicalLine { text: live_line.clone(), call_id: "", own_fold: false })
+        logical.push(LogicalLine { text: live_line.clone(), call_id: "", own_fold: false, nature: .Assistant })
+        logical = with_entry_separators(logical.clone())
     }
     let all_texts = display_lines_expanded(app.session, app.pending_echo, app.expanded.clone())
     if !app.live.is_empty() {
@@ -2376,7 +2496,7 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
     // (bordure 2 + padding x du kit.panel 2) : la fenêtre et le rendu
     // comptent des rangées, jamais des lignes logiques — plus aucun
     // débordement du wrap du kit dans la hauteur fixe du panneau.
-    let content_w: u64 = if term_w > 4u64 { term_w - 4u64 } else { 1u64 }
+    let (content_w, col_left_pad): (u64, u64) = reading_layout(term_w)
     let all_rows = display_rows(logical, content_w, !app.live.is_empty())
     // Chip « ↓ bas de page » : visible quand le recul effectif est > 0,
     // sa rangée est réservée dans la hauteur (avail réduit d'1) — le
@@ -2458,7 +2578,14 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                     }
                     for i in 0..visible.len() {
                         let .Some(vrow) = visible.get_view(i) else { continue }
-                        draw_styled_spans_kind(mut v, vrow.spans, vrow.text, pal, vrow.kind, vrow.live, vrow.first)
+                        if col_left_pad > 0u64 {
+                            v.row(width: .Fill, height: .fixed(1)) { v =>
+                                v.spacer(.fixed(col_left_pad.to_u16()), .fixed(1))
+                                draw_styled_spans_kind(mut v, vrow.spans.clone(), vrow.text.clone(), pal, pal.base, vrow.kind, vrow.live, vrow.first)
+                            }
+                        } else {
+                            draw_styled_spans_kind(mut v, vrow.spans.clone(), vrow.text.clone(), pal, pal.base, vrow.kind, vrow.live, vrow.first)
+                        }
                     }
                     if jump_chip {
                         v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { v =>
@@ -2490,8 +2617,8 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                 // le keymap) reste exactement inchangé ; les boutons
                 // restent activables au clic/Entrée du runtime.
                 tui.kit.modal(mut v, "approbation", "Approbation requise", tui.Overlay { width: .fixed(modal_w.to_u16()), background: pal.overlay, border_color: pal.danger.foreground, border: .Single, padding: .all(1), backdrop: true, trap_focus: false }) { v =>
-                    v.rich(.{ wrap: true, width: .Fill }) { v =>
-                        v.span("outil ", tui.Style { foreground: pal.quiet.foreground })
+                    v.rich(.{ wrap: true, width: .Fill, background: pal.overlay }) { v =>
+                        v.span("outil ", tui.Style { foreground: pal.quiet.foreground, background: pal.overlay })
                         v.span(pend_tool, tui.Style { foreground: pal.title.foreground, bold: true })
                         v.span(" args=", tui.Style { foreground: pal.quiet.foreground })
                         v.span(pend_args, tui.Style { foreground: pal.quiet.foreground, italic: true })
@@ -2499,7 +2626,7 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                     }
                     for i in 0..diff_rows.len() {
                         let .Some(drow) = diff_rows.get_view(i) else { continue }
-                        draw_styled_spans_kind(mut v, drow.spans, drow.text, pal, .Other, false, drow.first)
+                        draw_styled_spans_kind(mut v, drow.spans, drow.text, pal, pal.overlay, .Other, false, drow.first)
                     }
                     v.row(gap: 1) { v =>
                         v.button("oui", "Oui (y)", .Answer { choice: 1u8 }, .{ foreground: tui.Color.hex(0xFFFFFF), background: pal.danger.foreground, bold: true, emphasis: .Primary, border: .Single, border_color: pal.danger.foreground })
@@ -2752,15 +2879,16 @@ test "tui: theme_palette surcharge noir profond, rouge sang et gris" {
 
 test "tui: tone_style fonds diff et accents de la palette" {
     let pal = theme_palette()
-    assert tone_style(.Plain, pal).foreground == pal.text.foreground
-    assert tone_style(.DiffAdd, pal).background == tui.Color.hex(0x0E2A12)
-    assert tone_style(.DiffAdd, pal).foreground == tui.Color.hex(0xDCF2D2)
-    assert tone_style(.DiffDel, pal).background == tui.Color.hex(0x2E0D12)
-    assert tone_style(.Keyword, pal).foreground == pal.danger.foreground
-    assert tone_style(.Keyword, pal).bold
-    assert tone_style(.Dim, pal).foreground == pal.quiet.foreground
-    assert tone_style(.Comment, pal).italic
-    assert tone_style(.TypeName, pal).underline
+    assert tone_style(.Plain, pal, pal.base).foreground == pal.text.foreground
+    assert tone_style(.Plain, pal, pal.base).background == pal.base
+    assert tone_style(.DiffAdd, pal, pal.base).background == tui.Color.hex(0x0E2A12)
+    assert tone_style(.DiffAdd, pal, pal.base).foreground == tui.Color.hex(0xDCF2D2)
+    assert tone_style(.DiffDel, pal, pal.base).background == tui.Color.hex(0x2E0D12)
+    assert tone_style(.Keyword, pal, pal.base).foreground == pal.danger.foreground
+    assert tone_style(.Keyword, pal, pal.base).bold
+    assert tone_style(.Dim, pal, pal.base).foreground == pal.quiet.foreground
+    assert tone_style(.Comment, pal, pal.base).italic
+    assert tone_style(.TypeName, pal, pal.base).underline
 }
 
 test "tui: line_kind et tool_head_parts sur les formats réels du journal" {
@@ -2810,9 +2938,45 @@ test "tui: hiérarchie transcript ❯/outils/erreurs à l'écran (TestApp)" {
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 14)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert tui_app.contains("❯ user: salut")
-    assert tui_app.contains("tool read_file (c1): {}")
-    assert tui_app.contains("résultat c1 ok=true: contenu")
-    assert tui_app.contains("résultat c2 ok=false: boum")
+    assert tui_app.contains("read_file — {}")
+    assert tui_app.contains("✓ read_file — contenu")
+    assert tui_app.contains("✗ — boum")
+    assert !tui_app.contains("(c1)")
+}
+
+test "tui: reformulation list_dir masque call_id, approbation et JSON brut (TestApp)" {
+    let sess = a1code.events.State {
+        session_id: "local",
+        model: "m-test",
+        transcript: ["user: liste", "tool list_dir (call_text_0): {\"path\":\".\"}", "approbation call_text_0: true", "résultat call_text_0 ok=true: .a1code\n.blood", "assistant: voilà TypeName"],
+        turns: 1u64,
+        compactions: 0u64,
+        last_delta: false,
+        history: [],
+    }
+    let shown = display_lines_expanded(sess.clone(), "", [])
+    let joined = std.text.join(shown, "\n")
+    assert !joined.contains("call_text_0")
+    assert !joined.contains("approbation")
+    assert !joined.contains("{\"path\"")
+    assert joined.contains("list_dir — .")
+    assert joined.contains("✓ list_dir — .a1code")
+    let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "")
+    let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 18)
+    tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+    assert !tui_app.contains("call_text_0")
+    assert !tui_app.contains("approbation")
+    assert !tui_app.contains("{\"path\"")
+    assert tui_app.contains("list_dir")
+    assert tui_app.contains(".a1code")
+}
+
+test "tui: reading_layout plafonne à 100, gouttière 2 et centre sur large" {
+    assert reading_layout(90u64) == (84u64, 1u64)
+    assert reading_layout(140u64) == (100u64, 18u64)
+    assert reading_layout(200u64) == (100u64, 48u64)
+    assert reading_layout(4u64) == (1u64, 0u64)
+    assert reading_layout(0u64) == (1u64, 0u64)
 }
 
 test "tui: palette Ctrl+P en panneau bordé avec sélection (TestApp)" {
@@ -2893,8 +3057,8 @@ test "tui: visible_window suit la fin et recule par scroll_back" {
 
 test "tui: display_lines ajoute l'écho du prompt en cours" {
     let s = sample_session()
-    assert display_lines_expanded(s.clone(), "", []) == ["user: salut", "assistant: bonjour"]
-    assert display_lines_expanded(s, "et ensuite ?", []) == ["user: salut", "assistant: bonjour", "user: et ensuite ?"]
+    assert display_lines_expanded(s.clone(), "", []) == ["user: salut", "", "assistant: bonjour"]
+    assert display_lines_expanded(s, "et ensuite ?", []) == ["user: salut", "", "assistant: bonjour", "", "user: et ensuite ?"]
 }
 
 test "tui: Entrée envoie le prompt au worker et passe en occupation" {
@@ -3497,10 +3661,10 @@ test "tui: en-tête de bloc d'édition ✎ présent pour un edit réussi, absent
     // Les trois appels consécutifs forment un groupe replié par défaut ;
     // l'en-tête ✎ et le diff réapparaissent groupe déplié.
     let shown: Vec<str> = display_lines_expanded(sess.clone(), "", [])
-    assert shown[1].starts_with("1 modification, 1 lecture, 1 écriture")
+    assert shown[2].starts_with("1 modification, 1 lecture, 1 écriture")
     let shown_open: Vec<str> = display_lines_expanded(sess.clone(), "", ["tool-group:e1"])
     assert shown_open[2] == "✎ edit — a.txt"
-    assert shown_open[3] == "résultat e1 ok=true: édité: a.txt"
+    assert shown_open[3] == "✓ edit — édité: a.txt"
     let app = new_app(move sess, "m-test", "http://localhost:11434/v1", "test-key", "")
     app.expanded = ["tool-group:e1"]
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 24)
@@ -3906,7 +4070,7 @@ test "tui: display_lines étale les lignes multilignes (diff) et visible_window 
         history: [],
     }
     let shown = display_lines_expanded(s, "", [])
-    assert shown == ["user: salut", "résultat e1 ok=true: édité: a.txt", "--- a.txt", "- ancien", "+ nouveau", ""]
+    assert shown == ["user: salut", "", "✓ — édité: a.txt", "--- a.txt", "- ancien", "+ nouveau", ""]
     assert visible_window(shown.clone(), 2u64, 0u64) == ["+ nouveau", ""]
     assert visible_window(shown, 3u64, 1u64) == ["--- a.txt", "- ancien", "+ nouveau"]
 }
@@ -4443,12 +4607,12 @@ test "tui: repli par entrée d'une longue sortie, écritures jamais repliées (d
         last_delta: false,
         history: [],
     }
-    assert display_lines_expanded(s.clone(), "", []) == ["user: liste", "tool list_dir (c1): {}", "résultat c1 ok=true: nom1 … (+8 lignes — cliquer pour déplier)", "assistant: fini"]
+    assert display_lines_expanded(s.clone(), "", []) == ["user: liste", "", "list_dir — {}", "✓ list_dir — nom1 … (+8 lignes — cliquer pour déplier)", "", "assistant: fini"]
     let expanded_lines = display_lines_expanded(s.clone(), "", ["c1"])
-    assert expanded_lines.len() == 12u64
-    assert expanded_lines[2] == "résultat c1 ok=true: nom1"
-    assert expanded_lines[10] == "nom9"
-    assert expanded_lines[11] == "assistant: fini"
+    assert expanded_lines.len() == 14u64
+    assert expanded_lines[3] == "✓ list_dir — nom1"
+    assert expanded_lines[11] == "nom9"
+    assert expanded_lines[13] == "assistant: fini"
     let s_edit = a1code.events.State {
         session_id: "local",
         model: "m-test",
@@ -4469,7 +4633,7 @@ test "tui: repli par entrée d'une longue sortie, écritures jamais repliées (d
         }
     }
     assert has_l9
-    assert edit_lines.len() == 11u64
+    assert edit_lines.len() == 10u64
 }
 
 test "tui: groupe d'outils consécutifs replié en un en-tête compté, déplié sinon" {
@@ -4491,11 +4655,11 @@ test "tui: groupe d'outils consécutifs replié en un en-tête compté, déplié
         last_delta: false,
         history: [],
     }
-    assert display_lines_expanded(s.clone(), "", []) == ["user: lis", "2 lectures, 1 commande … (+6 lignes — cliquer pour déplier)", "assistant: voilà"]
+    assert display_lines_expanded(s.clone(), "", []) == ["user: lis", "", "2 lectures, 1 commande … (+6 lignes — cliquer pour déplier)", "", "assistant: voilà"]
     let unfolded = display_lines_expanded(s.clone(), "", ["tool-group:a1"])
-    assert unfolded.len() == 8u64
-    assert unfolded[1] == "tool read_file (a1): {\"path\":\"2\"}".replace("2", "1")
-    assert unfolded[6] == "résultat b1 ok=true: sortie"
+    assert unfolded.len() == 10u64
+    assert unfolded[2] == "read_file — 1"
+    assert unfolded[7] == "✓ bash — sortie"
     let s_live = a1code.events.State {
         session_id: "local",
         model: "m-test",
@@ -4515,7 +4679,7 @@ test "tui: groupe d'outils consécutifs replié en un en-tête compté, déplié
     }
     let thought_lines = display_logical(s_live, "", [], "thought")
     let thought_texts = logical_texts(thought_lines)
-    assert thought_texts[1] == "2 lectures, 1 commande, thought … (+6 lignes — cliquer pour déplier)"
+    assert thought_texts[2] == "2 lectures, 1 commande, thought … (+6 lignes — cliquer pour déplier)"
     let two_turns = a1code.events.State {
         session_id: "local",
         model: "m-test",
@@ -4642,7 +4806,7 @@ test "tui: clic sur l'en-tête d'un groupe replié le déplie (handle_key + Test
         assert act == tui.Action.Redraw
         assert app.expanded == ["tool-group:a1"]
         tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
-        assert tui_app.contains("résultat b1 ok=true: sortie")
+        assert tui_app.contains("✓ bash — sortie")
         assert !tui_app.contains("2 lectures, 1 commande")
     }
     std.sync.Sink.release(move prompt_sink)
@@ -4704,8 +4868,8 @@ test "tui: les lignes « tour terminé » ne s'affichent jamais (display_lines +
         last_delta: false,
         history: [],
     }
-    assert display_lines_expanded(s.clone(), "", []) == ["user: salut", "assistant: bonjour"]
-    assert display_lines_expanded(s.clone(), "tour terminé ?", []) == ["user: salut", "assistant: bonjour", "user: tour terminé ?"]
+    assert display_lines_expanded(s.clone(), "", []) == ["user: salut", "", "assistant: bonjour"]
+    assert display_lines_expanded(s.clone(), "tour terminé ?", []) == ["user: salut", "", "assistant: bonjour", "", "user: tour terminé ?"]
     let app = new_app(move s, "m-test", "http://localhost:11434/v1", "test-key", "")
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 14)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }

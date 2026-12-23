@@ -254,18 +254,14 @@ pub fn highlight_code(line: str) -> Vec<Span> {
 }
 
 /// Ligne complète d'un transcript, tons de diff + code combinés.
-/// Sémantique v1 tranchée (un seul ton par span, pas deux canaux) :
-/// - DiffHeader et Dim : un seul span sur toute la ligne (pas de
-///   surlignage de code dans un chemin ou un résumé) ;
+/// Sémantique tranchée (lisibilité d'abord) :
+/// - DiffHeader et Dim : un seul span sur toute la ligne ;
 /// - DiffAdd / DiffDel : le marqueur `+ `/`- ` garde le ton diff, le reste
-///   est surligné par `highlight_code`, mais ses spans Plain sont ramenés
-///   au ton diff (DiffAdd/DiffDel) tandis que Keyword/Str/Comment/Number/
-///   TypeName gardent leur ton de code. Ainsi la ligne se lit d'abord
-///   comme ajoutée/supprimée (le gros du texte porte la couleur diff) et
-///   les tokens saillants restent distinguables — tout rabattre au ton
-///   diff perdrait le code, ne garder que le marqueur perdrait le diff ;
-/// - sinon (contexte `  …`, prose, `(aucun changement)`, pièges comme
-///   `+x`) : `highlight_code` tel quel, ligne vide incluse (`[]`).
+///   est surligné par `highlight_code`, ses spans Plain ramenés au ton diff ;
+/// - TOUTE autre ligne (prose assistant/user, résultats non-diff, notices,
+///   contexte) : un seul span Plain sur toute la ligne — la prose n'est
+///   JAMAIS lexée comme du code (les mots-clés/TypeName d'une phrase
+///   restaient soulignés/bloqués : illisible). Ligne vide => `[]`.
 /// Invariant : `plain_concat(styled_line(l)) == l`, toujours.
 pub fn styled_line(line: str) -> Vec<Span> {
     let tone = classify_line(line)
@@ -281,7 +277,244 @@ pub fn styled_line(line: str) -> Vec<Span> {
         }
         return spans
     }
-    highlight_code(line)
+    if line.is_empty() {
+        return []
+    }
+    [Span { text: line.clone(), tone: .Plain }]
+}
+
+/// Nature d'une ENTRÉE de transcript pour les séparateurs d'affichage
+/// (ligne vide entre natures différentes, jamais dans un groupe d'outils).
+@derive(Copy, Eq, Show)
+pub enum EntryNature {
+    User
+    Assistant
+    Tool
+    Other
+}
+
+/// Nature d'une entrée brute par son préfixe (`user:`, `assistant:`,
+/// `tool `/`approbation `/`résultat `/`✎ `/`✓ `/`✗ ` = Tool, reste Other).
+pub fn entry_nature(entry: str) -> EntryNature {
+    if entry.starts_with("user:") {
+        return .User
+    }
+    if entry.starts_with("assistant:") {
+        return .Assistant
+    }
+    if entry.starts_with("tool ") || entry.starts_with("approbation ") || entry.starts_with("résultat ") || entry.starts_with("✎ ") || entry.starts_with("✓ ") || entry.starts_with("✗ ") {
+        return .Tool
+    }
+    .Other
+}
+
+/// Insère une ligne vide entre entrées de natures différentes (REPL :
+/// entrées entières, multilignes comprises ; la 1re n'a pas de séparateur
+/// avant elle, jamais deux vides de suite). Pur, partagé TUI/REPL pour la
+/// notion de nature.
+pub fn separate_entries(lines: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let mut_prev: EntryNature = .Other
+    let mut_seen: bool = false
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        if line.is_empty() {
+            out.push(line)
+            continue
+        }
+        let nat = entry_nature(line.clone())
+        if mut_seen && nat != mut_prev && plat_last_nonempty(out.clone()) {
+            out.push("")
+        }
+        out.push(line)
+        mut_prev = nat
+        mut_seen = true
+    }
+    out
+}
+
+priv fn plat_last_nonempty(lines: Vec<str>) -> bool {
+    if lines.is_empty() {
+        return false
+    }
+    if lines[lines.len() - 1u64].is_empty() {
+        return false
+    }
+    true
+}
+
+/// Arguments d'outil lisibles en JSON (décodage défensif, champs absents
+/// retombent sur `None`).
+@derive(std.Json)
+pub struct ToolArgs {
+    path: Option<str> = Option.None
+    argv: Option<Vec<str>> = Option.None
+    needle: Option<str> = Option.None
+}
+
+/// Args tronqués à `max` points de code (+ « … » si coupé), repli générique.
+priv fn trunc_ellipsis(s: str, max: u64) -> str {
+    let total: u64 = 0u64
+    for _cp in s.chars() {
+        total += 1u64
+    }
+    let core = truncate_codepoints(s.clone(), max)
+    if total > max {
+        "${core}…"
+    } else {
+        core
+    }
+}
+
+/// Résumé lisible des arguments d'un outil : `path` (read/write/edit/list),
+/// `argv` joint (bash), `<needle> dans <path>` (grep), sinon args tronqués
+/// à 60 points de code. Jamais d'échec : décodage KO => repli tronqué.
+pub fn tool_args_summary(tool: str, args_json: str) -> str {
+    let decoded: Result<ToolArgs, std.json.Bad> = try { Result<ToolArgs, std.json.Bad>.Ok(std.json.decode<ToolArgs>(args_json)?) } catch { e => Result<ToolArgs, std.json.Bad>.Err(e) }
+    let args: ToolArgs = match move decoded {
+        .Ok(a) => a,
+        .Err(_) => ToolArgs { path: Option.None, argv: Option.None, needle: Option.None },
+    }
+    let fallback = trunc_ellipsis(args_json.clone(), 60u64)
+    if tool == "read_file" || tool == "write_file" || tool == "edit" || tool == "list_dir" {
+        let p: str = match args.path.clone() {
+            .Some(v) => v,
+            .None => "",
+        }
+        if p.is_empty() {
+            return fallback
+        }
+        return p
+    }
+    if tool == "bash" || tool == "shell" {
+        let words: Vec<str> = match args.argv.clone() {
+            .Some(v) => v,
+            .None => [],
+        }
+        if words.is_empty() {
+            return fallback
+        }
+        return std.text.join(words, " ")
+    }
+    if tool == "grep" {
+        let n: str = match args.needle.clone() {
+            .Some(v) => v,
+            .None => "",
+        }
+        if n.is_empty() {
+            return fallback
+        }
+        let p2: str = match args.path.clone() {
+            .Some(v) => v,
+            .None => "",
+        }
+        if p2.is_empty() {
+            return n
+        }
+        return "${n} dans ${p2}"
+    }
+    fallback
+}
+
+/// Parse `tool <nom> (<id>): <args>` => (nom, call_id, args_json), ou None.
+pub fn parse_tool_line(entry: str) -> Option<(str, str, str)> {
+    if !entry.starts_with("tool ") {
+        return .None
+    }
+    let rest: str = entry[5..entry.len()].clone()
+    let n: u64 = 0u64
+    while n < rest.len() && rest.byte(n) != ' ' {
+        n += 1u64
+    }
+    if n == 0u64 {
+        return .None
+    }
+    let after: str = rest[n..rest.len()].clone()
+    if !after.starts_with(" (") {
+        return .None
+    }
+    let inside: str = after[2..after.len()].clone()
+    let m: u64 = 0u64
+    while m < inside.len() && inside.byte(m) != ')' {
+        m += 1u64
+    }
+    if m == 0u64 || m >= inside.len() {
+        return .None
+    }
+    let tail: str = inside[m + 1u64..inside.len()].clone()
+    let args_json: str = if tail.starts_with(": ") {
+        tail[2..tail.len()].clone()
+    } else if tail.starts_with(":") {
+        tail[1..tail.len()].trim().clone()
+    } else {
+        return .None
+    }
+    .Some((rest[0..n].clone(), inside[0..m].clone(), args_json))
+}
+
+/// Ligne d'appel reformulée : `<nom> — <résumé lisible>` (sans call_id ni
+/// JSON brut pour les outils connus). `None` si pas une ligne `tool …`.
+pub fn tool_call_display(entry: str) -> Option<str> {
+    let parsed = parse_tool_line(entry)
+    let (tool, _id, args_json) = match parsed {
+        .Some(triple) => triple,
+        .None => return .None,
+    }
+    let summary = tool_args_summary(tool.clone(), args_json)
+    if summary.is_empty() {
+        .Some(tool)
+    } else {
+        .Some("${tool} — ${summary}")
+    }
+}
+
+/// Parse `résultat <id> ok=<bool>: <résumé>` => (call_id, ok, résumé).
+pub fn parse_result_line(entry: str) -> Option<(str, bool, str)> {
+    if !entry.starts_with("résultat ") {
+        return .None
+    }
+    let rest: str = entry["résultat ".len()..entry.len()].clone()
+    let n: u64 = 0u64
+    while n < rest.len() && rest.byte(n) != ' ' {
+        n += 1u64
+    }
+    if n == 0u64 || n >= rest.len() {
+        return .None
+    }
+    let tail: str = rest[n..rest.len()].clone()
+    let (ok, summary): (bool, str) = if tail.starts_with(" ok=true: ") {
+        (true, tail[" ok=true: ".len()..tail.len()].clone())
+    } else if tail.starts_with(" ok=false: ") {
+        (false, tail[" ok=false: ".len()..tail.len()].clone())
+    } else if tail.starts_with(" ok=true:") {
+        (true, tail[" ok=true:".len()..tail.len()].trim().clone())
+    } else if tail.starts_with(" ok=false:") {
+        (false, tail[" ok=false:".len()..tail.len()].trim().clone())
+    } else {
+        return .None
+    }
+    .Some((rest[0..n].clone(), ok, summary))
+}
+
+/// Entrée résultat reformulée complète : `✓ <outil> — <1re ligne tronquée>`
+/// (ou `✗ …` si échec ; outil vide => `✓ — …`), lignes suivantes du résumé
+/// conservées telles quelles. `None` si pas une ligne `résultat …`.
+pub fn reformulated_result_entry(entry: str, tool: str) -> Option<str> {
+    let parsed = parse_result_line(entry)
+    let (_id, ok, summary) = match parsed {
+        .Some(triple) => triple,
+        .None => return .None,
+    }
+    let mark = if ok { "✓" } else { "✗" }
+    let slines = summary.lines()
+    let first_raw: str = if slines.is_empty() { "" } else { slines[0].clone() }
+    let first = trunc_ellipsis(first_raw, 100u64)
+    let head: str = if tool.is_empty() { "${mark} — ${first}" } else { "${mark} ${tool} — ${first}" }
+    if slines.len() <= 1u64 {
+        return .Some(head)
+    }
+    let rest: Vec<str> = slines.slice(1u64, slines.len())
+    .Some("${head}\n${std.text.join(rest, "\n")}")
 }
 
 /// Un point de code aplati avec son ton et l'indice du span source :
@@ -555,7 +788,37 @@ test "tui_style: styled_line diff réel au format unified_diff" {
 test "tui_style: styled_line compromis diff+code tranché" {
     assert styled_line("+ let s = \"hi\" // note") == [Span { text: "+ ", tone: .DiffAdd }, Span { text: "let", tone: .Keyword }, Span { text: " ", tone: .DiffAdd }, Span { text: "s", tone: .DiffAdd }, Span { text: " = ", tone: .DiffAdd }, Span { text: "\"hi\"", tone: .Str }, Span { text: " ", tone: .DiffAdd }, Span { text: "// note", tone: .Comment }]
     assert styled_line("- return 42") == [Span { text: "- ", tone: .DiffDel }, Span { text: "return", tone: .Keyword }, Span { text: " ", tone: .DiffDel }, Span { text: "42", tone: .Number }]
-    assert styled_line("  let x = 1") == [Span { text: "  ", tone: .Plain }, Span { text: "let", tone: .Keyword }, Span { text: " ", tone: .Plain }, Span { text: "x", tone: .Plain }, Span { text: " = ", tone: .Plain }, Span { text: "1", tone: .Number }]
+    assert styled_line("  let x = 1") == [Span { text: "  let x = 1", tone: .Plain }]
+}
+
+test "tui_style: styled_line prose jamais lexée (mots-clés, guillemets, TypeName = Plain)" {
+    assert styled_line("Si TypeName vaut True, on boucle avec for et if dans la phrase.") == [Span { text: "Si TypeName vaut True, on boucle avec for et if dans la phrase.", tone: .Plain }]
+    assert styled_line("Il a dit \"bonjour\" et 42 fois : c'est fini.") == [Span { text: "Il a dit \"bonjour\" et 42 fois : c'est fini.", tone: .Plain }]
+    assert styled_line("assistant: Vec9 FooBar — Plain.") == [Span { text: "assistant: Vec9 FooBar — Plain.", tone: .Plain }]
+}
+
+test "tui_style: reformulation tool/résultat + résumé d'args par outil" {
+    assert parse_tool_line("tool list_dir (call_text_0): {\"path\":\".\"}") == .Some(("list_dir", "call_text_0", "{\"path\":\".\"}"))
+    assert tool_call_display("tool list_dir (call_text_0): {\"path\":\".\"}") == .Some("list_dir — .")
+    assert tool_call_display("tool bash (b1): {\"argv\":[\"echo\",\"salut\"]}") == .Some("bash — echo salut")
+    assert tool_call_display("tool grep (g1): {\"needle\":\"TODO\",\"path\":\"src\"}") == .Some("grep — TODO dans src")
+    assert tool_call_display("tool inconnu (x1): pas du json") == .Some("inconnu — pas du json")
+    assert tool_args_summary("read_file", "{\"path\":\"a.txt\"}") == "a.txt"
+    assert tool_args_summary("read_file", "pas-json{") == "pas-json{"
+    assert reformulated_result_entry("résultat c1 ok=true: .a1code\n.blood\nxx", "list_dir") == .Some("✓ list_dir — .a1code\n.blood\nxx")
+    assert reformulated_result_entry("résultat c2 ok=false: boum erreur", "bash") == .Some("✗ bash — boum erreur")
+    assert reformulated_result_entry("résultat c3 ok=true: seul", "") == .Some("✓ — seul")
+    assert reformulated_result_entry("user: salut", "x").is_none()
+}
+
+test "tui_style: separate_entries entre natures différentes seulement" {
+    assert separate_entries(["user: a", "assistant: b"]) == ["user: a", "", "assistant: b"]
+    assert separate_entries(["tool t (c1): {}", "résultat c1 ok=true: x", "assistant: fin"]) == ["tool t (c1): {}", "résultat c1 ok=true: x", "", "assistant: fin"]
+    assert separate_entries(["assistant: seul"]) == ["assistant: seul"]
+    assert separate_entries(["user: a", "user: b", "assistant: c"]) == ["user: a", "user: b", "", "assistant: c"]
+    assert entry_nature("approbation c1: true") == .Tool
+    assert entry_nature("✎ edit — a.txt") == .Tool
+    assert entry_nature("session local dans .") == .Other
 }
 
 test "tui_style: plain_concat recolle les spans" {
