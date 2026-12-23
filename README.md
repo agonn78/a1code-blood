@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/logo.png" alt="a1code" width="360">
+
 # a1code
 
 **Un harness d'agent de code en [Blood](https://github.com/anomalyco/blood), conçu from scratch.**
@@ -37,6 +39,8 @@ un seul binaire, zéro dépendance runtime autre que le compilateur Blood.
   messages sont tronqués et l'opération est journalisée (le transcript complet est conservé).
 - **Mémoire inter-tours** — l'historique question/réponse est reprojeté dans le contexte
   envoyé au modèle d'un prompt à l'autre.
+- **Deux interfaces** — REPL texte (`run`) et TUI plein écran (`tui`, via `pkg/tui`) :
+  conversation, approbations en modale, ligne de statut, même journal de session.
 
 ## Démarrage rapide
 
@@ -67,6 +71,7 @@ export A1CODE_API_BASE="https://…/v1"      # défaut : http://localhost:11434/
 
 ./a1code chat "résume ce projet en trois phrases"
 ./a1code run                               # REPL interactive, session reprise automatiquement
+./a1code tui                                 # même session, en plein écran (tty requis)
 ```
 
 > Travaillez dans le système de fichiers Linux (`~/…`) : le store Blood ne se construit
@@ -77,6 +82,7 @@ export A1CODE_API_BASE="https://…/v1"      # défaut : http://localhost:11434/
 | Commande | Effet |
 |---|---|
 | `a1code run` | REPL interactive (historique + approbations console) ; `/help`, `/exit` dans la REPL |
+| `a1code tui` | TUI plein écran (conversation, approbations en modale, statut) ; tty requis |
 | `a1code chat <prompt…>` | Question unique, réponse affichée (sans outils) |
 | `a1code read <fichier>` | Affiche un fichier via l'outil `read_file` |
 | `a1code --help` / `--version` | Aide / version |
@@ -127,6 +133,7 @@ remplacent par des doublures (`Scripted`, `MemFs`, `Env.Empty`, Stub HTTP) :
 ```
 src/
   main.blood       CLI + REPL (approbations console, reprise de session)
+  tui.blood        TUI plein écran (pkg/tui) : conversation, modale d'approbation, statut
   agent.blood      machine à états, dispatch des outils, compaction
   events.blood     journal événementiel + projection d'état (transcript, historique)
   model.blood      ports Model / StreamingModel (+ doublure Scripted)
@@ -158,7 +165,7 @@ réécriture complète initiale. En REPL réelle, la latence reste dominée par 
 ## État et limites connues
 
 **Fait** : boucle agent streaming, 6 outils sous permissions, journal persistant avec
-reprise, compaction v1, mémoire inter-tours, CI verte.
+reprise, compaction v1, mémoire inter-tours, REPL + TUI v1, CI verte.
 
 **Limites assumées** :
 
@@ -168,7 +175,8 @@ reprise, compaction v1, mémoire inter-tours, CI verte.
 - les sous-processus `bash` héritent de l'environnement du parent (la clé API n'est pas
   filtrée de leur env) — évitez de lancer des commandes non approuvées ;
 - le transcript projeté reste entièrement en mémoire sur les très longues sessions ;
-- l'historique reproposé au modèle exclut les résultats d'outils des tours précédents.
+- l'historique reproposé au modèle exclut les résultats d'outils des tours précédents ;
+- la TUI rend les tours par batch (pas de token-par-token) et la sortie se fait entre deux tours.
 
 ## Licence
 

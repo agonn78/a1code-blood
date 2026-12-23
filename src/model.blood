@@ -38,13 +38,39 @@ pub service StreamingModel {
     fn reply_streaming(messages: Vec<a1code.chat.ApiMessage>) -> (Vec<str>, a1code.model.Reply) fails { a1code.model.ModelError }
 }
 
+/// Streaming « pull » : l'appelant pilote la consommation chunk par chunk.
+/// `open` démarre un flux et rend un id > 0 ; `next_chunk` rend le prochain
+/// delta de texte (`None` = plus de texte, le stream reste ouvert pour
+/// `finish`) ; `finish` rend la réponse finale assemblée et libère le
+/// stream. `finish` (et `next_chunk`) sur un id inconnu ou fermé est un
+/// `ModelError.BadResponse` ; `next_chunk` répété après épuisement rend
+/// `None`, sans erreur.
+pub service StreamingPull {
+    /// Démarre un flux pour `messages`, rend son id (> 0).
+    fn open(messages: Vec<a1code.chat.ApiMessage>) -> u64 fails { a1code.model.ModelError }
+    /// Prochain delta de texte du flux `id`, ou `None` s'il est épuisé.
+    fn next_chunk(id: u64) -> Option<str> fails { a1code.model.ModelError }
+    /// Réponse finale du flux `id` ; libère le stream.
+    fn finish(id: u64) -> a1code.model.Reply fails { a1code.model.ModelError }
+}
+
+/// État d'un flux pull scripté : chunks restant à rendre (dans l'ordre) et
+/// réponse finale rendue par `finish`.
+priv struct ScriptedPull {
+    priv chunks: Vec<str>
+    priv next_chunk_idx: u64
+    priv reply: Reply
+}
+
 priv struct ScriptedState {
     priv replies: Vec<Reply>
     priv next: u64
+    priv pulls: Map<u64, ScriptedPull>
+    priv next_pull_id: u64
 }
 
 priv fn scripted_new(move replies: Vec<Reply>) -> std.sync.Mutex<ScriptedState> {
-    std.sync.Mutex.new<ScriptedState>(ScriptedState { replies, next: 0u64 })
+    std.sync.Mutex.new<ScriptedState>(ScriptedState { replies, next: 0u64, pulls: Map.new(), next_pull_id: 0u64 })
 }
 
 /// La réponse suivante du script, ou `Unavailable` quand il est épuisé.
@@ -68,13 +94,57 @@ priv fn scripted_chunks(move reply: Reply) -> (Vec<str>, Reply) {
     }
 }
 
-/// Layer de test scripté pour [[Model]] et [[StreamingModel]] : chaque appel
-/// consomme la réponse suivante de `script`, dans l'ordre, les appels
-/// successifs d'un même `provide` inclus (`reply` et `reply_streaming`
-/// partagent le même script).
+/// Ouvre un flux pull scripté : consomme l'entrée suivante du script (même
+/// consommation que `reply`/`reply_streaming` : une entrée par `open`), la
+/// découpe avec [[scripted_chunks]] (un `Text` = le texte entier en 1 chunk,
+/// suffisant et déterministe pour les tests ; des `ToolCalls` = 0 chunk) et
+/// range le flux sous un nouvel id > 0.
+priv fn scripted_pull_open(mut st: ScriptedState) -> Result<u64, ModelError> {
+    let reply: Reply = match scripted_pop(mut st) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    let (chunks, final_reply) = scripted_chunks(move reply)
+    let id: u64 = st.next_pull_id + 1u64
+    st.next_pull_id = id
+    st.pulls.insert(id, ScriptedPull { chunks, next_chunk_idx: 0u64, reply: final_reply })
+    .Ok(id)
+}
+
+/// Prochain chunk du flux `id` : `None` quand ils sont épuisés (répéter
+/// `next_chunk` reste `None`, sans erreur) ; `BadResponse` si l'id est
+/// inconnu ou déjà fermé par `finish`.
+priv fn scripted_pull_next(mut st: ScriptedState, id: u64) -> Result<Option<str>, ModelError> {
+    let .Some(pull) = st.pulls.remove(id) else {
+        return .Err(ModelError.BadResponse { detail: "stream pull inconnu ou fermé : ${id}" })
+    }
+    let chunk: Option<str> = if pull.next_chunk_idx < pull.chunks.len() {
+        let text: str = pull.chunks[pull.next_chunk_idx].clone()
+        pull.next_chunk_idx = pull.next_chunk_idx + 1u64
+        .Some(text)
+    } else {
+        .None
+    }
+    st.pulls.insert(id, move pull)
+    .Ok(chunk)
+}
+
+/// Termine le flux `id` : retire le stream et rend sa réponse finale.
+/// Id inconnu ou déjà fermé : `BadResponse`.
+priv fn scripted_pull_finish(mut st: ScriptedState, id: u64) -> Result<Reply, ModelError> {
+    let .Some(pull) = st.pulls.remove(id) else {
+        return .Err(ModelError.BadResponse { detail: "stream pull inconnu ou fermé : ${id}" })
+    }
+    .Ok(pull.reply)
+}
+
+/// Layer de test scripté pour [[Model]], [[StreamingModel]] et [[StreamingPull]] :
+/// chaque appel (ou chaque `open`) consomme la réponse suivante de `script`,
+/// dans l'ordre, les appels successifs d'un même `provide` inclus (`reply`,
+/// `reply_streaming` et `open` partagent le même script).
 /// Script épuisé : `ModelError.Unavailable`.
 /// Usage : `provide { a1code.model.Scripted([.Text { text: "salut" }]) } { ... }`
-pub layer a1code.model.Scripted(move script: Vec<Reply>): Model, StreamingModel {
+pub layer a1code.model.Scripted(move script: Vec<Reply>): Model, StreamingModel, StreamingPull {
     let state: std.sync.Mutex<ScriptedState> = scripted_new(move script)
 
     fn reply(_messages: Vec<a1code.chat.ApiMessage>) -> Reply fails { ModelError } {
@@ -89,6 +159,30 @@ pub layer a1code.model.Scripted(move script: Vec<Reply>): Model, StreamingModel 
         let resp = state.with(|mut st: ScriptedState| -> Result<Reply, ModelError> { scripted_pop(mut st) })
         match resp {
             .Ok(value) => scripted_chunks(move value),
+            .Err(error) => fail error,
+        }
+    }
+
+    fn open(_messages: Vec<a1code.chat.ApiMessage>) -> u64 fails { ModelError } {
+        let resp = state.with(|mut st: ScriptedState| -> Result<u64, ModelError> { scripted_pull_open(mut st) })
+        match resp {
+            .Ok(id) => id,
+            .Err(error) => fail error,
+        }
+    }
+
+    fn next_chunk(id: u64) -> Option<str> fails { ModelError } {
+        let resp = state.with(|mut st: ScriptedState| -> Result<Option<str>, ModelError> { scripted_pull_next(mut st, id) })
+        match resp {
+            .Ok(chunk) => chunk,
+            .Err(error) => fail error,
+        }
+    }
+
+    fn finish(id: u64) -> Reply fails { ModelError } {
+        let resp = state.with(|mut st: ScriptedState| -> Result<Reply, ModelError> { scripted_pull_finish(mut st, id) })
+        match resp {
+            .Ok(value) => value,
             .Err(error) => fail error,
         }
     }
@@ -141,6 +235,87 @@ test "Scripted échoue Unavailable quand le script est épuisé" {
         let first = a1code.model.Model.reply(messages)?
         assert first == .Text { text: "salut" }
         let res: Result<Reply, ModelError> = try { .Ok(a1code.model.Model.reply(messages)?) } catch { e => .Err(e) }
+        assert res == .Err(ModelError.Unavailable { detail: "script épuisé : plus aucune réponse scriptée" })
+    }
+}
+
+test "Scripted pull rend les chunks dans l'ordre puis finish Text, épuisement en None répété" {
+    provide { a1code.model.Scripted([.Text { text: "salut" }]) } {
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "bonjour" }]
+        let id: u64 = a1code.model.StreamingPull.open(messages)?
+        assert id > 0u64
+        assert a1code.model.StreamingPull.next_chunk(id)? == .Some("salut")
+        assert a1code.model.StreamingPull.next_chunk(id)? == .None
+        assert a1code.model.StreamingPull.next_chunk(id)? == .None
+        let reply = a1code.model.StreamingPull.finish(id)?
+        assert reply == .Text { text: "salut" }
+    }
+}
+
+test "Scripted pull sur ToolCalls : aucun chunk, finish rend les ToolCalls" {
+    provide { a1code.model.Scripted([.ToolCalls { calls: [ToolCallReq { id: "c1", name: "read_file", args_json: "{}" }] }]) } {
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "bonjour" }]
+        let id: u64 = a1code.model.StreamingPull.open(messages)?
+        assert id > 0u64
+        assert a1code.model.StreamingPull.next_chunk(id)? == .None
+        let reply = a1code.model.StreamingPull.finish(id)?
+        assert reply == .ToolCalls { calls: [ToolCallReq { id: "c1", name: "read_file", args_json: "{}" }] }
+    }
+}
+
+test "Scripted pull : deux flux entrelacés, ids distincts, script consommé à l'open" {
+    provide { a1code.model.Scripted([.Text { text: "un" }, .Text { text: "deux" }]) } {
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "bonjour" }]
+        let first_id: u64 = a1code.model.StreamingPull.open(messages)?
+        let second_id: u64 = a1code.model.StreamingPull.open(messages)?
+        assert first_id != second_id
+        assert a1code.model.StreamingPull.next_chunk(second_id)? == .Some("deux")
+        assert a1code.model.StreamingPull.next_chunk(first_id)? == .Some("un")
+        assert a1code.model.StreamingPull.finish(first_id)? == .Text { text: "un" }
+        assert a1code.model.StreamingPull.finish(second_id)? == .Text { text: "deux" }
+    }
+}
+
+test "Scripted pull : finish sur id inconnu est BadResponse" {
+    provide { a1code.model.Scripted([.Text { text: "salut" }]) } {
+        let res: Result<Reply, ModelError> = try { .Ok(a1code.model.StreamingPull.finish(999u64)?) } catch { e => .Err(e) }
+        match res {
+            .Err(ModelError.BadResponse { .. }) => assert true,
+            .Err(ModelError.Unavailable { .. }) => assert false,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "Scripted pull : next_chunk et finish après finish sont BadResponse" {
+    provide { a1code.model.Scripted([.Text { text: "salut" }]) } {
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "bonjour" }]
+        let id: u64 = a1code.model.StreamingPull.open(messages)?
+        assert a1code.model.StreamingPull.finish(id)? == .Text { text: "salut" }
+        let next_res: Result<Option<str>, ModelError> = try { .Ok(a1code.model.StreamingPull.next_chunk(id)?) } catch { e => .Err(e) }
+        match next_res {
+            .Err(ModelError.BadResponse { .. }) => assert true,
+            .Err(ModelError.Unavailable { .. }) => assert false,
+            .Ok(_) => assert false,
+        }
+        let finish_res: Result<Reply, ModelError> = try { .Ok(a1code.model.StreamingPull.finish(id)?) } catch { e => .Err(e) }
+        match finish_res {
+            .Err(ModelError.BadResponse { .. }) => assert true,
+            .Err(ModelError.Unavailable { .. }) => assert false,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "Scripted pull : open épuisé est Unavailable, script partagé avec reply" {
+    provide { a1code.model.Scripted([.Text { text: "un" }, .Text { text: "deux" }]) } {
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "bonjour" }]
+        let first = a1code.model.Model.reply(messages)?
+        assert first == .Text { text: "un" }
+        let id: u64 = a1code.model.StreamingPull.open(messages)?
+        assert a1code.model.StreamingPull.next_chunk(id)? == .Some("deux")
+        assert a1code.model.StreamingPull.finish(id)? == .Text { text: "deux" }
+        let res: Result<u64, ModelError> = try { .Ok(a1code.model.StreamingPull.open(messages)?) } catch { e => .Err(e) }
         assert res == .Err(ModelError.Unavailable { detail: "script épuisé : plus aucune réponse scriptée" })
     }
 }

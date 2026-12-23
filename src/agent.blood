@@ -193,7 +193,7 @@ priv fn tool_path(args_json: str) -> str {
 /// (`State`) conserve tout l'historique.
 /// Retourne `(state, emitted)` : `emitted` est la liste des événements produits
 /// par CE tour, dans l'ordre d'émission (leurs `seq` restent à assigner par le store).
-pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingModel, a1code.agent.Approvals, std.sys.Fs, std.sys.Process, std.sys.Env } fails { a1code.model.ModelError } {
+pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, std.sys.Fs, std.sys.Process, std.sys.Env } fails { a1code.model.ModelError } {
     let emitted: Vec<a1code.events.Event> = []
     state = emit(move state, .UserPrompt { text: prompt.clone() }, mut emitted)
     let messages: Vec<a1code.chat.ApiMessage> = state.history.clone()
@@ -205,19 +205,24 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
             let kept: Vec<a1code.chat.ApiMessage> = [messages[0].clone(), messages[messages.len() - 2].clone(), messages[messages.len() - 1].clone()]
             messages = kept
         }
-        let (chunks, reply) = a1code.model.StreamingModel.reply_streaming(messages)?
+        // Streaming pull : chaque delta est journalisé dès sa réception
+        // (coalescé en une ligne par la projection), avant même la réponse
+        // finale — c'est ce qui rend l'affichage live possible côté appelant.
+        let stream_id: u64 = a1code.model.StreamingPull.open(messages)?
+        let saw_chunk: bool = false
+        loop {
+            let .Some(chunk) = a1code.model.StreamingPull.next_chunk(stream_id)? else { break }
+            saw_chunk = true
+            state = emit(move state, .AssistantDelta { text: chunk }, mut emitted)
+        }
+        let reply = a1code.model.StreamingPull.finish(stream_id)?
         match move reply {
             .Text { text } => {
-                // Deltas journalisés un par un (coalescés en une ligne par la
-                // projection) : aucun AssistantText en plus, sinon la réponse
-                // apparaîtrait en double. Sans chunk (flux purement bufferisé),
-                // repli sur le chemin classique AssistantText.
-                if chunks.is_empty() {
+                // Aucun AssistantText en plus des deltas déjà journalisés,
+                // sinon la réponse apparaîtrait en double. Sans aucun chunk
+                // (réponse purement bufferisée), repli sur AssistantText.
+                if !saw_chunk {
                     state = emit(move state, .AssistantText { text }, mut emitted)
-                } else {
-                    for chunk in move chunks {
-                        state = emit(move state, .AssistantDelta { text: chunk }, mut emitted)
-                    }
                 }
                 state = emit(move state, .TurnFinished { reason: "stop" }, mut emitted)
                 return (state, emitted)

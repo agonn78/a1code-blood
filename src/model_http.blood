@@ -404,6 +404,169 @@ priv fn sse_line_text(bytes: Vec<u8>) -> str fails { a1code.model.ModelError } {
     text
 }
 
+/// État d'un flux pull HTTP ouvert : le handle de corps en cours, l'accumulateur
+/// de deltas déjà lus, les octets de la ligne SSE partielle en attente, le fait
+/// que la fin de flux (`[DONE]` ou EOF) soit atteinte, et l'indice du prochain
+/// chunk de texte de `acc.chunks` à rendre à l'appelant.
+priv struct PullHttpStream {
+    priv id: u64
+    priv handle: http.BodyHandle
+    priv acc: DeltaAcc
+    priv pending: Vec<u8>
+    priv done: bool
+    priv handed: u64
+}
+
+/// État partagé des flux pull ouverts par un même `HttpModel` : les streams
+/// ouverts (chacun porte son id), sous `Mutex` dans le layer (jamais tenu
+/// pendant un `read_body` : le stream est retiré, lu hors verrou, puis remis).
+/// `Vec` linéaire (`new_linear`/`try_remove`) plutôt que `Map` : les valeurs
+/// sont linéaires (`BodyHandle`), ce que `Map<K, V>` refuse (`V: Discard`).
+priv struct PullHttpState {
+    priv streams: Vec<PullHttpStream>
+    priv next_id: u64
+}
+
+/// Applique les lignes SSE complètes de `pending` à l'accumulateur (et la ligne
+/// finale partielle si `body_done`), rendant `(acc, reste, terminé)` : `terminé`
+/// si `[DONE]` a été vu ou si le corps est épuisé. Le reste est la ligne
+/// partielle en attente du prochain `read_body` (vide si terminé). Pur : aucun
+/// accès au transport, les erreurs sont rendues à l'appelant qui ferme le handle.
+priv fn pull_http_process_lines(move acc: DeltaAcc, move pending: Vec<u8>, body_done: bool) -> Result<(DeltaAcc, Vec<u8>, bool), a1code.model.ModelError> {
+    loop (start: u64 = 0u64) {
+        let nl: u64 = start
+        while nl < pending.len() && pending[nl] != '\n' {
+            nl += 1u64
+        }
+        if nl >= pending.len() {
+            if body_done && start < pending.len() {
+                let line_res: Result<str, a1code.model.ModelError> = try { .Ok(sse_line_text(pending.slice(start, pending.len()))?) } catch { e => .Err(e) }
+                let last_line: str = match line_res {
+                    .Ok(line) => line,
+                    .Err(error) => return .Err(error),
+                }
+                let apply_res: Result<bool, a1code.model.ModelError> = try { .Ok(delta_acc_apply_line(mut acc, last_line)?) } catch { e => .Err(e) }
+                match apply_res {
+                    .Ok(_) => {}
+                    .Err(error) => return .Err(error),
+                }
+            }
+            if body_done {
+                return .Ok((acc, [], true))
+            }
+            if start > 0u64 {
+                return .Ok((acc, pending.slice(start, pending.len()), false))
+            }
+            return .Ok((acc, pending, false))
+        }
+        let line_res: Result<str, a1code.model.ModelError> = try { .Ok(sse_line_text(pending.slice(start, nl))?) } catch { e => .Err(e) }
+        let line: str = match line_res {
+            .Ok(text) => text,
+            .Err(error) => return .Err(error),
+        }
+        let apply_res: Result<bool, a1code.model.ModelError> = try { .Ok(delta_acc_apply_line(mut acc, line)?) } catch { e => .Err(e) }
+        let keep_going: bool = match apply_res {
+            .Ok(keep) => keep,
+            .Err(error) => return .Err(error),
+        }
+        if !keep_going {
+            if nl + 1u64 < pending.len() {
+                return .Ok((acc, pending.slice(nl + 1u64, pending.len()), true))
+            }
+            return .Ok((acc, [], true))
+        }
+        continue(nl + 1u64)
+    }
+    .Ok((acc, pending, false))
+}
+
+/// Lit (hors tout verrou) jusqu'au prochain chunk de texte du flux, rendant
+/// `(flux, chunk)` : les fragments de tool_call sont accumulés en coulisse dans
+/// l'accumulateur et ne sont jamais rendus comme chunks texte ; `None` quand
+/// le flux est terminé sans nouveau texte (le flux reste ouvert pour `finish`).
+/// Sur erreur de transport ou de parsing, le handle est fermé avant l'échec
+/// (`Unavailable`/`BadResponse`, mêmes mappings que `reply_streaming`) et le
+/// flux est perdu (l'appelant l'a déjà retiré de l'état partagé).
+priv fn pull_http_next_one(move stream: PullHttpStream) -> (PullHttpStream, Option<str>) needs { http.Client } fails { a1code.model.ModelError } {
+    let PullHttpStream { id, handle, acc, pending, done, handed } = move stream
+    loop {
+        if handed < acc.chunks.len() {
+            let text: str = acc.chunks[handed].clone()
+            return (PullHttpStream { id, handle, acc, pending, done, handed: handed + 1u64 }, .Some(text))
+        }
+        if done {
+            return (PullHttpStream { id, handle, acc, pending, done, handed }, .None)
+        }
+        let read_res: Result<http.ClientBodyChunk, http.ClientError> = try { .Ok(http.Client.read_body(mut handle, 16384u64)?) } catch { e => .Err(e) }
+        let chunk: http.ClientBodyChunk = match read_res {
+            .Ok(value) => value,
+            .Err(error) => {
+                http.Client.close_body_quiet(move handle)
+                fail a1code.model.ModelError.Unavailable { detail: client_error_detail(error) }
+            }
+        }
+        let body_done: bool = chunk.done
+        pending.push_bytes(chunk.data.view_of())
+        let processed: Result<(DeltaAcc, Vec<u8>, bool), a1code.model.ModelError> = pull_http_process_lines(move acc, move pending, body_done)
+        let (next_acc, next_pending, finished): (DeltaAcc, Vec<u8>, bool) = match processed {
+            .Ok(triple) => triple,
+            .Err(error) => {
+                http.Client.close_body_quiet(move handle)
+                fail error
+            }
+        }
+        acc = next_acc
+        pending = next_pending
+        done = finished
+    }
+}
+
+/// Termine un flux pull HTTP : draine les chunks restants (accumulés en
+/// coulisse), ferme le handle, puis assemble la réponse finale via
+/// [[delta_acc_finish]]. Sur erreur, le handle est déjà fermé par
+/// [[pull_http_next_one]] ou par la fermeture ci-dessous avant le `fail`
+/// de parsing final.
+priv fn pull_http_finish_stream(move stream: PullHttpStream) -> a1code.model.Reply needs { http.Client } fails { a1code.model.ModelError } {
+    let current: PullHttpStream = stream
+    loop {
+        let (next_stream, chunk): (PullHttpStream, Option<str>) = pull_http_next_one(move current)?
+        current = next_stream
+        match chunk {
+            .Some(_) => {}
+            .None => break,
+        }
+    }
+    let PullHttpStream { id: _, handle, acc, pending: _, done: _, handed: _ } = move current
+    http.Client.close_body_quiet(move handle)
+    let (_chunks, reply) = delta_acc_finish(move acc)?
+    reply
+}
+
+/// Consomme l'état partagé en fermant chaque handle restant (flux jamais
+/// terminés par l'appelant) : différée à la sortie du scope du layer, c'est
+/// ce qui permet au `Mutex` d'un état contenant des valeurs linéaires
+/// (`BodyHandle`) d'être consommé exactement une fois.
+priv fn pull_http_state_drop(move st: std.sync.Mutex<PullHttpState>) needs { http.Client } {
+    let PullHttpState { streams, next_id: _ } = std.sync.Mutex.into_inner(move st)
+    for stream in move streams {
+        let PullHttpStream { id: _, handle, acc: _, pending: _, done: _, handed: _ } = move stream
+        http.Client.close_body_quiet(move handle)
+    }
+}
+
+/// Retire le stream d'`id` de l'état partagé (pour le lire hors verrou, ou le
+/// terminer) : `None` si aucun stream ouvert ne porte cet id.
+priv fn pull_http_take(mut st: PullHttpState, id: u64) -> Option<PullHttpStream> {
+    let idx: u64 = 0
+    while idx < st.streams.len() {
+        if st.streams[idx].id == id {
+            return st.streams.try_remove(idx)
+        }
+        idx += 1u64
+    }
+    .None
+}
+
 /// Parse une fixture JSON de test (échec = `Null`, les assertions tombent alors).
 priv fn parse_fixture(text: str) -> std.json.Value {
     let value: std.json.Value = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => std.json.Value.Null }
@@ -457,12 +620,20 @@ test "accumulateur SSE traite les lignes, [DONE] et le JSON invalide" {
     }
 }
 
-/// Adapter HTTP de [[a1code.model.Model]] et [[a1code.model.StreamingModel]] :
+/// Adapter HTTP de [[a1code.model.Model]], [[a1code.model.StreamingModel]] et
+/// [[a1code.model.StreamingPull]] :
 /// `reply` reste un POST bufferisé sans streaming (comportement inchangé pour l'agent),
 /// `reply_streaming` est un POST `stream:true` consommé en SSE ligne à ligne via
-/// `http.Client.open`/`read_body`. La clé API ne sert qu'à l'en-tête Bearer de chaque
-/// requête et n'apparaît dans aucun détail d'erreur.
-pub layer a1code.model_http.HttpModel(move cfg: a1code.config.Config, move api_key: str): a1code.model.Model, a1code.model.StreamingModel needs { http.Client } {
+/// `http.Client.open`/`read_body`, et le pull réutilise le même transport par
+/// morceaux : `open` lance le POST et range le handle dans l'état partagé du
+/// layer (`Mutex<Vec<PullHttpStream>>` linéaire, retiré pendant chaque lecture),
+/// `next_chunk` lit jusqu'au prochain delta de texte, `finish` draine jusqu'à
+/// `[DONE]`, ferme le handle et assemble la réponse. La clé API ne sert qu'à
+/// l'en-tête Bearer de chaque requête et n'apparaît dans aucun détail d'erreur.
+pub layer a1code.model_http.HttpModel(move cfg: a1code.config.Config, move api_key: str): a1code.model.Model, a1code.model.StreamingModel, a1code.model.StreamingPull needs { http.Client } {
+    let pull_state: std.sync.Mutex<PullHttpState> = std.sync.Mutex.new<PullHttpState>(PullHttpState { streams: Vec.new_linear<PullHttpStream>(), next_id: 0u64 })
+    defer pull_http_state_drop(move pull_state)
+
     fn reply(messages: Vec<a1code.chat.ApiMessage>) -> a1code.model.Reply fails { a1code.model.ModelError } {
         let body: str = request_body(cfg, messages, false)
         let req: http.ClientRequest = try {
@@ -557,6 +728,69 @@ pub layer a1code.model_http.HttpModel(move cfg: a1code.config.Config, move api_k
             }
         }
         delta_acc_finish(move acc)?
+    }
+
+    fn open(messages: Vec<a1code.chat.ApiMessage>) -> u64 fails { a1code.model.ModelError } {
+        let body: str = request_body(cfg, messages, true)
+        let req: http.ClientRequest = try {
+            http.ClientRequest.post("${cfg.api_base}/chat/completions").with_bearer(api_key)?.with_json_body(body).with_timeout(http.ClientTimeout.streaming())
+        } catch {
+            e => fail a1code.model.ModelError.Unavailable { detail: invalid_header_detail(e) },
+        }
+        let opened: http.OpenedResponse = try { http.Client.open(req)? } catch {
+            e => fail a1code.model.ModelError.Unavailable { detail: client_error_detail(e) },
+        }
+        let (status, _, handle): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+        if status < 200u16 || status >= 300u16 {
+            // Statut non-2xx : extrait borné du corps pour le détail, fermeture
+            // explicite du handle, jamais la clé API. Aucun stream n'est rangé.
+            let excerpt: Vec<u8> = []
+            loop {
+                let read_res: Result<http.ClientBodyChunk, http.ClientError> = try { .Ok(http.Client.read_body(mut handle, 4096u64)?) } catch { e => .Err(e) }
+                let err_chunk: http.ClientBodyChunk = match read_res {
+                    .Ok(value) => value,
+                    .Err(error) => {
+                        http.Client.close_body_quiet(move handle)
+                        fail a1code.model.ModelError.Unavailable { detail: client_error_detail(error) }
+                    }
+                }
+                let err_done: bool = err_chunk.done
+                excerpt.push_bytes(err_chunk.data.view_of())
+                if err_done || excerpt.len() >= 4096u64 {
+                    break
+                }
+            }
+            http.Client.close_body_quiet(move handle)
+            fail a1code.model.ModelError.Unavailable { detail: "HTTP ${status} : ${body_excerpt(excerpt)}" }
+        }
+        let id: u64 = pull_state.with(|mut st: PullHttpState| -> u64 {
+            let new_id: u64 = st.next_id + 1u64
+            st.next_id = new_id
+            new_id
+        })
+        let stream: PullHttpStream = PullHttpStream { id, handle, acc: delta_acc_new(), pending: [], done: false, handed: 0u64 }
+        pull_state.with(|mut st: PullHttpState| -> () { st.streams.push_linear(move stream) })
+        id
+    }
+
+    fn next_chunk(id: u64) -> Option<str> fails { a1code.model.ModelError } {
+        let taken: Option<PullHttpStream> = pull_state.with(|mut st: PullHttpState| -> Option<PullHttpStream> { pull_http_take(mut st, id) })
+        let stream: PullHttpStream = match taken {
+            .Some(value) => value,
+            .None => fail a1code.model.ModelError.BadResponse { detail: "stream pull inconnu ou fermé : ${id}" },
+        }
+        let (next_stream, chunk): (PullHttpStream, Option<str>) = pull_http_next_one(move stream)?
+        pull_state.with(|mut st: PullHttpState| -> () { st.streams.push_linear(move next_stream) })
+        chunk
+    }
+
+    fn finish(id: u64) -> a1code.model.Reply fails { a1code.model.ModelError } {
+        let taken: Option<PullHttpStream> = pull_state.with(|mut st: PullHttpState| -> Option<PullHttpStream> { pull_http_take(mut st, id) })
+        let stream: PullHttpStream = match taken {
+            .Some(value) => value,
+            .None => fail a1code.model.ModelError.BadResponse { detail: "stream pull inconnu ou fermé : ${id}" },
+        }
+        pull_http_finish_stream(move stream)?
     }
 }
 
@@ -663,5 +897,136 @@ test "HttpModel streaming échoue BadResponse sur un chunk JSON invalide" {
             .Ok(_) => assert false,
         }
         assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "HttpModel pull rend les deltas texte dans l'ordre en petits morceaux puis finish Text" {
+    provide { http.Client.Stub(.empty()), a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200,
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"caf\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"é 🦀\"}}]}\n\ndata: [DONE]\n\n",
+        )
+        http.ClientStubCtrl.set_chunk_size(7u64)
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
+        let id: u64 = a1code.model.StreamingPull.open(messages)?
+        assert id > 0u64
+        assert http.ClientStubCtrl.open_body_count() == 1u64
+        assert a1code.model.StreamingPull.next_chunk(id)? == .Some("caf")
+        assert a1code.model.StreamingPull.next_chunk(id)? == .Some("é 🦀")
+        assert a1code.model.StreamingPull.next_chunk(id)? == .None
+        assert a1code.model.StreamingPull.next_chunk(id)? == .None
+        let reply = a1code.model.StreamingPull.finish(id)?
+        assert reply == a1code.model.Reply.Text { text: "café 🦀" }
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "HttpModel pull : finish sans tout consommer draine le reste et assemble le texte" {
+    provide { http.Client.Stub(.empty()), a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Bon\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"jour\"}}]}\n\ndata: [DONE]\n\n",
+        )
+        http.ClientStubCtrl.set_chunk_size(5u64)
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
+        let id: u64 = a1code.model.StreamingPull.open(messages)?
+        assert a1code.model.StreamingPull.next_chunk(id)? == .Some("Bon")
+        let reply = a1code.model.StreamingPull.finish(id)?
+        assert reply == a1code.model.Reply.Text { text: "Bonjour" }
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "HttpModel pull sur tool_calls : aucun chunk texte, finish assemble les fragments" {
+    provide { http.Client.Stub(.empty()), a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200,
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"data.txt\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n",
+        )
+        http.ClientStubCtrl.set_chunk_size(5u64)
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "lis data.txt" }]
+        let id: u64 = a1code.model.StreamingPull.open(messages)?
+        assert a1code.model.StreamingPull.next_chunk(id)? == .None
+        let reply = a1code.model.StreamingPull.finish(id)?
+        assert reply == a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] }
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "HttpModel pull : next_chunk et finish après finish sont BadResponse" {
+    provide { http.Client.Stub(.empty()), a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"salut\"}}]}\n\ndata: [DONE]\n\n",
+        )
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
+        let id: u64 = a1code.model.StreamingPull.open(messages)?
+        assert a1code.model.StreamingPull.finish(id)? == a1code.model.Reply.Text { text: "salut" }
+        let next_res: Result<Option<str>, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.next_chunk(id)?) } catch { e => .Err(e) }
+        match next_res {
+            .Err(a1code.model.ModelError.BadResponse { .. }) => assert true,
+            .Err(a1code.model.ModelError.Unavailable { .. }) => assert false,
+            .Ok(_) => assert false,
+        }
+        let finish_res: Result<a1code.model.Reply, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.finish(id)?) } catch { e => .Err(e) }
+        match finish_res {
+            .Err(a1code.model.ModelError.BadResponse { .. }) => assert true,
+            .Err(a1code.model.ModelError.Unavailable { .. }) => assert false,
+            .Ok(_) => assert false,
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "HttpModel pull : finish sur id inconnu est BadResponse" {
+    provide { http.Client.Stub(.empty()), a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
+        let res: Result<a1code.model.Reply, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.finish(999u64)?) } catch { e => .Err(e) }
+        match res {
+            .Err(a1code.model.ModelError.BadResponse { .. }) => assert true,
+            .Err(a1code.model.ModelError.Unavailable { .. }) => assert false,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "HttpModel pull : open échoue Unavailable sur un statut 500, sans fuiter la clé API" {
+    provide { http.Client.Stub(.empty()), a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 500, "{\"error\":\"boom\"}")
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
+        let res: Result<u64, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.open(messages)?) } catch { e => .Err(e) }
+        match res {
+            .Err(a1code.model.ModelError.Unavailable { detail }) => {
+                assert detail.contains("500")
+                assert !detail.contains("test-key")
+            }
+            .Err(a1code.model.ModelError.BadResponse { detail }) => assert false,
+            .Ok(_) => assert false,
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "HttpModel pull : chunk JSON invalide en next_chunk est BadResponse et ferme le flux" {
+    provide { http.Client.Stub(.empty()), a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "data: {oops}\n\ndata: [DONE]\n\n")
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
+        let id: u64 = a1code.model.StreamingPull.open(messages)?
+        let res: Result<Option<str>, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.next_chunk(id)?) } catch { e => .Err(e) }
+        match res {
+            .Err(a1code.model.ModelError.BadResponse { detail }) => assert detail.contains("JSON invalide"),
+            .Err(a1code.model.ModelError.Unavailable { detail }) => assert false,
+            .Ok(_) => assert false,
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+        let after: Result<Option<str>, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.next_chunk(id)?) } catch { e => .Err(e) }
+        match after {
+            .Err(a1code.model.ModelError.BadResponse { .. }) => assert true,
+            .Err(a1code.model.ModelError.Unavailable { .. }) => assert false,
+            .Ok(_) => assert false,
+        }
     }
 }
