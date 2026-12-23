@@ -86,7 +86,7 @@ priv fn emit(move s: a1code.events.State, move event: a1code.events.Event, mut e
 /// Exécute un outil approuvé et rend `(ok, résumé)`.
 /// Tout échec (arguments invalides, I/O, UTF-8, outil inconnu) devient un texte d'erreur :
 /// un échec d'outil ne fait jamais échouer le tour.
-priv fn execute_tool(name: str, args_json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
+priv fn execute_tool(name: str, args_json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if name != "read_file" && name != "write_file" && name != "edit" && name != "list_dir" && name != "grep" && name != "bash" {
         return (false, "outil inconnu: ${name}")
     }
@@ -146,12 +146,24 @@ priv fn tool_effect(name: str) -> a1code.policy.Effect {
 }
 
 /// Une commande `bash` de l'allowlist lecture-seule (`tools.is_readonly_command`)
-/// n'a pas besoin d'approbation : argv sans shell + programme en lecture = sûr par construction.
+/// n'a pas besoin d'approbation : argv sans shell + programme en lecture = sûr par
+/// construction — à condition que ses arguments-chemins restent dans le workspace.
 priv fn bash_readonly(name: str, args_json: str) -> bool {
     if name != "bash" {
         return false
     }
-    try { a1code.tools.is_readonly_command(std.json.decode<BashArgs>(args_json)?.argv) } catch {
+    try {
+        let argv = std.json.decode<BashArgs>(args_json)?.argv
+        if !a1code.tools.is_readonly_command(argv.clone()) {
+            return false
+        }
+        for arg in argv {
+            if arg.contains("/") && !a1code.policy.is_inside_workspace(arg, ".") {
+                return false
+            }
+        }
+        true
+    } catch {
         std.json.Bad { .. } => false,
     }
 }
@@ -181,7 +193,7 @@ priv fn tool_path(args_json: str) -> str {
 /// (`State`) conserve tout l'historique.
 /// Retourne `(state, emitted)` : `emitted` est la liste des événements produits
 /// par CE tour, dans l'ordre d'émission (leurs `seq` restent à assigner par le store).
-pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingModel, a1code.agent.Approvals, std.sys.Fs, std.sys.Process } fails { a1code.model.ModelError } {
+pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingModel, a1code.agent.Approvals, std.sys.Fs, std.sys.Process, std.sys.Env } fails { a1code.model.ModelError } {
     let emitted: Vec<a1code.events.Event> = []
     state = emit(move state, .UserPrompt { text: prompt.clone() }, mut emitted)
     let messages: Vec<a1code.chat.ApiMessage> = state.history.clone()
@@ -213,7 +225,7 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
             .ToolCalls { calls } => {
                 for call in move calls {
                     state = emit(move state, .ToolRequested { call_id: call.id.clone(), tool: call.name.clone(), args_json: call.args_json.clone() }, mut emitted)
-                    let decision = a1code.policy.decide(tool_effect(call.name), tool_path(call.args_json))
+                    let decision = a1code.policy.decide_in(tool_effect(call.name), tool_path(call.args_json), ".")
                     match decision {
                         .Deny { reason } => {
                             state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved: false }, mut emitted)
@@ -247,7 +259,7 @@ priv fn transcript_has(s: a1code.events.State, needle: str) -> bool {
 }
 
 test "agent: réponse texte directe, un seul tour" {
-    provide { a1code.model.Scripted([.Text { text: "bonjour" }]), a1code.agent.AlwaysApprove, std.sys.MemFs, std.sys.SystemProcess } {
+    provide { a1code.model.Scripted([.Text { text: "bonjour" }]), a1code.agent.AlwaysApprove, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, emitted) = run_turn(move a1code.events.initial(), "salut", default_limits())?
         assert s.turns == 1
         assert s.compactions == 0
@@ -257,7 +269,7 @@ test "agent: réponse texte directe, un seul tour" {
 }
 
 test "agent: les deltas ne doublent pas la réponse finale en AssistantText" {
-    provide { a1code.model.Scripted([.Text { text: "bonjour" }]), a1code.agent.AlwaysApprove, std.sys.MemFs, std.sys.SystemProcess } {
+    provide { a1code.model.Scripted([.Text { text: "bonjour" }]), a1code.agent.AlwaysApprove, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, emitted) = run_turn(move a1code.events.initial(), "salut", default_limits())?
         let count: u64 = 0
         for i in 0..s.transcript.len() {
@@ -284,7 +296,7 @@ test "agent: read_file approuvé exécuté puis réponse finale" {
     provide { a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] },
         .Text { text: "fichier lu" },
-    ]), a1code.agent.AlwaysApprove, std.sys.MemFs, std.sys.SystemProcess } {
+    ]), a1code.agent.AlwaysApprove, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         std.sys.write_text("data.txt", "CONTENU_SECRET_123\n")?
         let (s, emitted) = run_turn(move a1code.events.initial(), "lis data.txt", default_limits())?
         assert s.turns == 1
@@ -314,7 +326,7 @@ test "agent: la policy refuse l'écriture sensible malgré AlwaysApprove" {
     provide { a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\".env\",\"content\":\"SECRET=1\"}" }] },
         .Text { text: "compris" },
-    ]), a1code.agent.AlwaysApprove, std.sys.MemFs, std.sys.SystemProcess } {
+    ]), a1code.agent.AlwaysApprove, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, _) = run_turn(move a1code.events.initial(), "écris .env", default_limits())?
         assert transcript_has(s, "ok=false")
         assert transcript_has(s, "sensible")
@@ -327,7 +339,7 @@ test "agent: write_file puis edit approuvés transforment le fichier" {
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"a.txt\",\"content\":\"bonjour\"}" }] },
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "e1", name: "edit", args_json: "{\"path\":\"a.txt\",\"old\":\"bonjour\",\"new\":\"monde\"}" }] },
         .Text { text: "terminé" },
-    ]), a1code.agent.AlwaysApprove, std.sys.MemFs, std.sys.SystemProcess } {
+    ]), a1code.agent.AlwaysApprove, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, _) = run_turn(move a1code.events.initial(), "modifie a.txt", default_limits())?
         assert transcript_has(s, "ok=true")
         assert a1code.tools.read_file("a.txt", 1, 10)? == "monde"
@@ -338,7 +350,7 @@ test "agent: approbation refusée, l'outil n'est jamais exécuté" {
     provide { a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] },
         .Text { text: "terminé" },
-    ]), a1code.agent.AlwaysDeny, std.sys.MemFs, std.sys.SystemProcess } {
+    ]), a1code.agent.AlwaysDeny, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         std.sys.write_text("data.txt", "CONTENU_SECRET_123\n")?
         let (s, _) = run_turn(move a1code.events.initial(), "lis data.txt", default_limits())?
         assert s.turns == 1
@@ -353,7 +365,7 @@ test "agent: bash en lecture seule est auto-approuvé malgré AlwaysDeny" {
     provide { a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "b1", name: "bash", args_json: "{\"argv\":[\"echo\",\"bonjour-bash\"]}" }] },
         .Text { text: "fait" },
-    ]), a1code.agent.AlwaysDeny, std.sys.MemFs, std.sys.SystemProcess } {
+    ]), a1code.agent.AlwaysDeny, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, _) = run_turn(move a1code.events.initial(), "dis bonjour", default_limits())?
         assert transcript_has(s, "ok=true")
         assert transcript_has(s, "bonjour-bash")
@@ -364,7 +376,7 @@ test "agent: bash hors allowlist reste soumis à l'approbation" {
     provide { a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "b1", name: "bash", args_json: "{\"argv\":[\"touch\",\"sentinel.txt\"]}" }] },
         .Text { text: "fait" },
-    ]), a1code.agent.AlwaysDeny, std.sys.MemFs, std.sys.SystemProcess } {
+    ]), a1code.agent.AlwaysDeny, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, _) = run_turn(move a1code.events.initial(), "touche", default_limits())?
         assert transcript_has(s, "ok=false")
         assert transcript_has(s, "approbation refusée")
@@ -387,7 +399,7 @@ test "agent: compaction v1 quand le contexte du tour dépasse le seuil" {
         script.push(a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "c${j}", name: "read_file", args_json: "{\"path\":\"gros.txt\"}" }] })
     }
     script.push(a1code.model.Reply.Text { text: "fini" })
-    provide { a1code.model.Scripted(move script), a1code.agent.AlwaysApprove, std.sys.MemFs, std.sys.SystemProcess } {
+    provide { a1code.model.Scripted(move script), a1code.agent.AlwaysApprove, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         std.sys.write_text("gros.txt", content)?
         let (s, _) = run_turn(move a1code.events.initial(), "lis gros.txt", default_limits())?
         assert s.compactions == 1
@@ -398,7 +410,7 @@ test "agent: compaction v1 quand le contexte du tour dépasse le seuil" {
 }
 
 test "agent: mémoire inter-tours, deux tours cumulent user/assistant dans history" {
-    provide { a1code.model.Scripted([.Text { text: "réponse un" }, .Text { text: "réponse deux" }]), a1code.agent.AlwaysApprove, std.sys.MemFs, std.sys.SystemProcess } {
+    provide { a1code.model.Scripted([.Text { text: "réponse un" }, .Text { text: "réponse deux" }]), a1code.agent.AlwaysApprove, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s1, _) = run_turn(move a1code.events.initial(), "question un", default_limits())?
         let (s2, _) = run_turn(move s1, "question deux", default_limits())?
         assert s2.history.len() == 4
@@ -418,7 +430,7 @@ test "agent: un tool-call au tour 1 n'entre pas dans history au tour 2 (v1)" {
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] },
         .Text { text: "fichier lu" },
         .Text { text: "deuxième réponse" },
-    ]), a1code.agent.AlwaysApprove, std.sys.MemFs, std.sys.SystemProcess } {
+    ]), a1code.agent.AlwaysApprove, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         std.sys.write_text("data.txt", "CONTENU\n")?
         let (s1, _) = run_turn(move a1code.events.initial(), "lis data.txt", default_limits())?
         let (s2, _) = run_turn(move s1, "et ensuite ?", default_limits())?

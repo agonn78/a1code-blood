@@ -129,6 +129,29 @@ priv fn truncate_bash_output(s: str) -> str {
     }
 }
 
+/// Clé d'environnement sensible, jamais transmise à un sous-processus `bash` :
+/// exactement "A1CODE_API_KEY", plus toute clé se terminant par le suffixe
+/// "_API_KEY" (OPENAI_API_KEY, FOO_API_KEY, …). Le cas exact est déjà couvert
+/// par le suffixe, mais la règle est écrite en toutes lettres pour que la clé
+/// du harness reste identifiable dans le code.
+priv fn is_sensitive_env_key(key: str) -> bool {
+    key == "A1CODE_API_KEY" || key.ends_with("_API_KEY")
+}
+
+/// Entrées "K=V" de l'environnement courant (`std.sys.Env.vars()`), filtrées
+/// des clés sensibles (`is_sensitive_env_key`). Les entrées non UTF-8 sont
+/// déjà écartées par `vars()`.
+priv fn sanitized_env_entries() -> Vec<str> needs { std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    let entries: Vec<str> = []
+    for i in 0..vars.len() {
+        if !is_sensitive_env_key(vars[i].0) {
+            entries.push("${vars[i].0}=${vars[i].1}")
+        }
+    }
+    entries
+}
+
 /// Exécute `argv[0]` avec `argv[1..]` comme arguments, SANS shell : les arguments
 /// sont passés tels quels au programme. `cwd` vide = répertoire courant ;
 /// `timeout_s` converti en `timeout_ns` (`timeout_s * 1_000_000_000`, 0 = aucun budget).
@@ -138,18 +161,27 @@ priv fn truncate_bash_output(s: str) -> str {
 /// (ex. timeout dépassé ou programme introuvable), auquel cas aucune sortie n'est rendue.
 /// `stdout`/`stderr` sont capturés (`Stream.Capture` via `std.sys.command`) et tronqués
 /// chacun à `MAX_BASH_OUTPUT` caractères.
-pub fn bash(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResult needs { std.sys.Process } fails { std.sys.IoError } {
+/// Environnement du sous-processus : ASSAINI. Le champ `env` du
+/// `std.sys.Command` est fixé à `.Some(entrées)` — il n'existe pas de builder
+/// `std.sys.env(...)` en 0.0.19, l'affectation directe du champ public est le
+/// mécanisme ; `.Some` remplace tout l'environnement hérité par exactement
+/// ces entrées "K=V" (les entrées restantes de `std.sys.Env.vars()`, clés
+/// `*_API_KEY` filtrées, voir `is_sensitive_env_key`). Conséquence : les
+/// appelants doivent fournir un provider `std.sys.Env` (en test, ex.
+/// `std.sys.Env.Fixed(EnvMap.from([("PATH", "...")])?)`).
+pub fn bash(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResult needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     if argv.is_empty() {
         return BashResult { ok: false, stdout: "", stderr: "argv vide" }
     }
     let cmd: std.sys.Command = std.sys.command(argv[0].clone())
     for i in 1..argv.len() {
-        std.sys.arg(mut cmd, argv[i].clone())
+        std.sys.arg(mut cmd, argv[i])
     }
     if !cwd.is_empty() {
         std.sys.in_dir(mut cmd, cwd.clone())
     }
     std.sys.timeout(mut cmd, timeout_s * 1_000_000_000)
+    cmd.env = .Some(sanitized_env_entries())
     try {
         let output = std.sys.Process.run(cmd)?
         BashResult { ok: true, stdout: truncate_bash_output(output.stdout), stderr: truncate_bash_output(output.stderr) }
@@ -382,7 +414,8 @@ test "tool_specs décrit read_file, write_file, edit, list_dir et grep" {
 }
 
 test "bash echo rend ok et la sortie" {
-    provide { std.sys.SystemProcess } {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.Env.Fixed(env_map), std.sys.SystemProcess } {
         let r = bash(["echo", "bonjour"], "", 0)?
         assert r.ok
         assert r.stdout.contains("bonjour")
@@ -390,14 +423,16 @@ test "bash echo rend ok et la sortie" {
 }
 
 test "bash false rend ok false" {
-    provide { std.sys.SystemProcess } {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.Env.Fixed(env_map), std.sys.SystemProcess } {
         let r = bash(["false"], "", 0)?
         assert !r.ok
     }
 }
 
 test "bash avec argv vide rend argv vide sans échec" {
-    provide { std.sys.SystemProcess } {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.Env.Fixed(env_map), std.sys.SystemProcess } {
         let r = bash([], "", 0)?
         assert !r.ok
         assert r.stdout == ""
@@ -406,7 +441,8 @@ test "bash avec argv vide rend argv vide sans échec" {
 }
 
 test "bash pwd respecte cwd" {
-    provide { std.sys.SystemProcess } {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.Env.Fixed(env_map), std.sys.SystemProcess } {
         let r = bash(["pwd"], "/tmp", 0)?
         assert r.ok
         assert r.stdout.contains("/tmp")
@@ -414,7 +450,8 @@ test "bash pwd respecte cwd" {
 }
 
 test "bash timeout échoue en IoError" {
-    provide { std.sys.SystemProcess } {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.Env.Fixed(env_map), std.sys.SystemProcess } {
         let ok = try {
             let _ = bash(["sleep", "5"], "", 1)?
             false
@@ -422,6 +459,20 @@ test "bash timeout échoue en IoError" {
             std.sys.IoError { .. } => true
         }
         assert ok
+    }
+}
+
+test "bash transmet un environnement assaini sans les clés API" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_API_KEY", "secret-harness"), ("OPENAI_API_KEY", "secret-openai"), ("PATH", "/usr/bin:/bin"), ("A1CODE_MODELE", "test")])?
+    provide { std.sys.Env.Fixed(env_map), std.sys.SystemProcess } {
+        let r = bash(["env"], "", 0)?
+        assert r.ok
+        assert !r.stdout.contains("A1CODE_API_KEY")
+        assert !r.stdout.contains("secret-harness")
+        assert !r.stdout.contains("OPENAI_API_KEY")
+        assert !r.stdout.contains("secret-openai")
+        assert r.stdout.contains("PATH=/usr/bin:/bin")
+        assert r.stdout.contains("A1CODE_MODELE=test")
     }
 }
 

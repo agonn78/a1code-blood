@@ -32,6 +32,98 @@ pub fn is_sensitive(path: str) -> bool {
         || path.contains(".ssh/")
 }
 
+/// Résout lexicalement les segments d'un chemin découpé sur '/' : les
+/// segments vides (slash initial, répétés ou final) et "." sont écartés ;
+/// ".." annule le segment précédent normal quand il existe, et est conservé
+/// comme marqueur d'échappement quand il remonte au-delà de la racine
+/// relative (premier segment de la pile, ou pile ne contenant que des "..").
+/// Aucun accès disque : purement lexical, donc symlinks non résolus.
+priv fn resolve_segments(raw: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        let seg = raw[i].clone()
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if !out.is_empty() && out[out.len() - 1] != ".." {
+                let _ = out.pop() ?? ""
+            } else {
+                out.push("..")
+            }
+        } else {
+            out.push(move seg)
+        }
+    }
+    out
+}
+
+/// Segments normalisés d'un chemin (voir `resolve_segments`) : séparateur
+/// unique '/', "." écarté, ".." résolu lexicalement ou conservé en tête
+/// quand il échappe à la racine relative.
+priv fn normalized_segments(path: str) -> Vec<str> {
+    resolve_segments(path.split("/"))
+}
+
+priv fn has_segment_prefix(segs: Vec<str>, prefix: Vec<str>) -> bool {
+    if prefix.len() > segs.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if segs[i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn concat_segments(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..a.len() {
+        out.push(a[i].clone())
+    }
+    for i in 0..b.len() {
+        out.push(b[i].clone())
+    }
+    out
+}
+
+/// Vrai si `path`, résolu contre `workspace`, reste dans le workspace.
+/// - `workspace` vide, "." (segments normalisés vides, relatif) : un chemin
+///   relatif est dedans ssi ses segments normalisés ne commencent pas par
+///   ".." ; un chemin absolu (commence par '/') est DEHORS.
+/// - `workspace` absolu : le chemin absolu, ou relatif résolu contre le
+///   workspace (les ".." relatifs peuvent donc en sortir), doit porter le
+///   préfixe de segments du workspace ; workspace "/" contient tout.
+/// - `workspace` relatif non vide : même règle de préfixe sur le chemin
+///   résolu contre lui ; un chemin absolu est toujours dehors.
+/// Limite Windows : le segment drive ("C:") est traité comme un segment
+/// normal et '\\' n'est PAS un séparateur — "C:/a" vu depuis workspace "."
+/// est un chemin relatif ordinaire (premier segment "C:"), donc dedans.
+/// Cette fonction ne forme donc pas une jail Windows fiable : ne pas s'en
+/// servir comme confinement sur Windows sans parser de drive dédié.
+pub fn is_inside_workspace(path: str, workspace: str) -> bool {
+    let ws_abs = workspace.starts_with("/")
+    let ws_segs = normalized_segments(workspace)
+    let path_abs = path.starts_with("/")
+    let path_segs = normalized_segments(path)
+    if ws_segs.is_empty() && !ws_abs {
+        return !path_abs && (path_segs.is_empty() || path_segs[0] != "..")
+    }
+    if ws_abs {
+        if path_abs {
+            return has_segment_prefix(path_segs, ws_segs)
+        }
+        let resolved = resolve_segments(concat_segments(ws_segs, path_segs))
+        return has_segment_prefix(resolved, ws_segs)
+    }
+    if path_abs {
+        return false
+    }
+    let resolved = resolve_segments(concat_segments(ws_segs, path_segs))
+    has_segment_prefix(resolved, ws_segs)
+}
+
 /// Décision de politique v1. Les grants de session (H2+) pourront transformer
 /// certains `Ask` en `Allow` bornés (préfixe de chemin + classe d'effet).
 pub fn decide(effect: Effect, path: str) -> Decision {
@@ -47,6 +139,25 @@ pub fn decide(effect: Effect, path: str) -> Decision {
         .Exec => .Ask,
         .Net => .Ask,
     }
+}
+
+/// `decide` confiné au `workspace` : d'abord la décision de `decide` (les
+/// `Deny` sensibles restent prioritaires, inchangés), puis si le chemin est
+/// HORS workspace (`is_inside_workspace`), la décision est forcée à `Ask` —
+/// lecture hors workspace comprise (au lieu du `Allow` de `decide`) ; pour
+/// Write/Exec/Net c'est déjà `Ask`, donc le renforcement reste un `Ask`
+/// ordinaire que l'approbation console tranche. L'agent qui veut distinguer
+/// "hors workspace" de "dans le workspace" doit tester
+/// `is_inside_workspace` séparément : `decide_in` ne porte pas la raison.
+pub fn decide_in(effect: Effect, path: str, workspace: str) -> Decision {
+    let decision = decide(effect, path)
+    if decision is .Deny { .. } {
+        return decision
+    }
+    if !is_inside_workspace(path, workspace) {
+        return .Ask
+    }
+    decision
 }
 
 test "lecture ordinaire libre, écriture et exécution demandent confirmation" {
@@ -67,4 +178,40 @@ test "les secrets ne se lisent qu'après demande et ne s'écrivent jamais" {
 test "un chemin ordinaire n'est pas sensible" {
     assert !is_sensitive("src/events.blood")
     assert !is_sensitive("README.md")
+}
+
+test "un relatif simple est dedans, une échappée par .. est dehors" {
+    assert is_inside_workspace("src/x.blood", ".")
+    assert is_inside_workspace("src/x.blood", "")
+    assert !is_inside_workspace("../secret", ".")
+    assert !is_inside_workspace("a/../../secret", ".")
+    assert is_inside_workspace("a/../b", ".")
+    assert normalized_segments("a/../b") == ["b"]
+    assert normalized_segments("../secret") == ["..", "secret"]
+    assert normalized_segments("/a/./b/") == ["a", "b"]
+}
+
+test "un chemin absolu est dehors quand le workspace est . ou vide" {
+    assert !is_inside_workspace("/etc/passwd", ".")
+    assert !is_inside_workspace("/etc/passwd", "")
+}
+
+test "un workspace absolu exige son préfixe de segments" {
+    assert is_inside_workspace("/ws/projet/src/x.blood", "/ws/projet")
+    assert is_inside_workspace("/ws/projet", "/ws/projet")
+    assert !is_inside_workspace("/ws/autre/x", "/ws/projet")
+    assert !is_inside_workspace("/ws/projet2/x", "/ws/projet")
+    assert is_inside_workspace("src/x.blood", "/ws/projet")
+    assert !is_inside_workspace("../secret", "/ws/projet")
+    assert !is_inside_workspace("/etc/passwd", "/ws/projet")
+}
+
+test "decide_in force Ask hors workspace mais garde Allow dedans et les Deny" {
+    assert decide_in(.Read, "/etc/passwd", ".") is .Ask
+    assert decide_in(.Read, "src/x.blood", ".") is .Allow
+    assert decide_in(.Write, ".env", ".") is .Deny { .. }
+    assert decide_in(.Write, "src/nouveau.blood", ".") is .Ask
+    assert decide_in(.Read, "~/.ssh/id_rsa", ".") is .Ask
+    assert decide_in(.Read, "/ws/projet/src/x.blood", "/ws/projet") is .Allow
+    assert decide_in(.Read, "/etc/passwd", "/ws/projet") is .Ask
 }

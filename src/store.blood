@@ -13,6 +13,13 @@ priv fn decode_line(line: str) -> a1code.events.Record fails { std.Malformed } {
 
 /// Lit tous les records du journal `path`, dans l'ordre du fichier.
 /// Fichier absent ou vide : journal vide. Les lignes vides (notamment finales) sont ignorées.
+/// Tolérance crash : si le DÉCODAGE de la dernière ligne non vide échoue ET
+/// que le fichier ne se termine pas par '\n', cette ligne est ignorée comme
+/// fragment tronqué d'une écriture interrompue (`append` écrit en mode
+/// append non atomique) au lieu de faire échouer tout le journal — les
+/// records précédents restent lisibles. Toute autre ligne corrompue (au
+/// milieu, ou dernière ligne suivie d'un '\n') reste `Malformed` : seule la
+/// ligne finale sans newline peut être un crash en pleine écriture.
 pub fn load(path: str) -> Vec<a1code.events.Record> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     if !std.sys.Fs.exists(path)? {
         return []
@@ -20,12 +27,30 @@ pub fn load(path: str) -> Vec<a1code.events.Record> needs { std.sys.Fs } fails {
     let text = std.sys.Fs.read_text(path)?
     let records: Vec<a1code.events.Record> = []
     let lines = text.split("\n")
+    let last_content: u64 = 0
+    let has_content: bool = false
+    for i in 0..lines.len() {
+        if !lines[i].trim().is_empty() {
+            last_content = i
+            has_content = true
+        }
+    }
+    let truncated_last = has_content && !text.ends_with("\n")
     for i in 0..lines.len() {
         let line = lines[i].clone()
         if line.trim().is_empty() {
             continue
         }
-        records.push(decode_line(line)?)
+        if truncated_last && i == last_content {
+            let decoded: Option<a1code.events.Record> = try { .Some(decode_line(line)?) } catch {
+                std.Malformed { .. } => .None,
+            }
+            if decoded is .Some(rec) {
+                records.push(rec)
+            }
+        } else {
+            records.push(decode_line(line)?)
+        }
     }
     records
 }
@@ -122,6 +147,45 @@ test "load_prefix tronque aux seqs demandés" {
 test "une ligne JSON invalide échoue en Malformed" {
     provide { std.sys.MemFs } {
         std.sys.write_text("journal.jsonl", "pas du json\n")?
+        let ok = try {
+            let _ = load("journal.jsonl")?
+            true
+        } catch {
+            std.Malformed { .. } => true,
+            std.sys.IoError { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "load ignore un fragment final tronqué sans newline" {
+    provide { std.sys.MemFs } {
+        let r1 = append("journal.jsonl", .UserPrompt { text: "un" })?
+        let r2 = append("journal.jsonl", .UserPrompt { text: "deux" })?
+        std.sys.write_text("journal.jsonl", "${std.json.encode(r1.clone())}\n${std.json.encode(r2.clone())}\n{\"seq\":3,\"event\":{\"UserP")?
+        assert load("journal.jsonl")? == [r1, r2]
+    }
+}
+
+test "load échoue sur une ligne corrompue suivie d'une ligne valide" {
+    provide { std.sys.MemFs } {
+        let r1 = append("journal.jsonl", .UserPrompt { text: "un" })?
+        std.sys.write_text("journal.jsonl", "pas du json\n${std.json.encode(r1.clone())}\n")?
+        let ok = try {
+            let _ = load("journal.jsonl")?
+            true
+        } catch {
+            std.Malformed { .. } => true,
+            std.sys.IoError { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "load échoue sur une dernière ligne corrompue terminée par newline" {
+    provide { std.sys.MemFs } {
+        let r1 = append("journal.jsonl", .UserPrompt { text: "un" })?
+        std.sys.write_text("journal.jsonl", "${std.json.encode(r1.clone())}\n{\"seq\":2,\"event\":\n")?
         let ok = try {
             let _ = load("journal.jsonl")?
             true
