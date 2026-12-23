@@ -120,7 +120,20 @@ pub const CONTEXT_CHAR_LIMIT: u64 = 24_000
 /// du reste). Peut dépasser 100 entre deux tours (la compaction n'est
 /// évaluée qu'en tête d'itération de tour). Pur : jauge des UI.
 pub fn context_percent(chars: u64) -> u64 {
-    (chars / CONTEXT_CHAR_LIMIT) * 100u64 + ((chars % CONTEXT_CHAR_LIMIT) * 100u64) / CONTEXT_CHAR_LIMIT
+    context_percent_of(chars, CONTEXT_CHAR_LIMIT)
+}
+
+/// Budget de compaction en tokens prompt rapportés par le fournisseur
+/// (v1 : même ordre de grandeur que le budget caractères — les deux
+/// déclencheurs coexistent, le premier atteint l'emporte).
+pub const TOKEN_CONTEXT_LIMIT: u64 = 24_000
+
+/// `amount * 100 / limit` sans débordement (division avant reste).
+pub fn context_percent_of(amount: u64, limit: u64) -> u64 {
+    if limit == 0u64 {
+        return 0u64
+    }
+    (amount / limit) * 100u64 + ((amount % limit) * 100u64) / limit
 }
 
 priv fn context_chars(messages: Vec<a1code.chat.ApiMessage>) -> u64 {
@@ -256,16 +269,16 @@ priv fn expand_mentions(prompt: str, workspace: str) -> str needs { std.sys.Fs }
     let out: str = prompt.clone()
     let budget: u64 = MAX_MENTION_CHARS
     for path in paths {
-        let resolved: str = resolve_tool_path(workspace, path.clone())
-        if a1code.policy.is_sensitive(path.clone()) || a1code.policy.is_sensitive(resolved.clone()) {
+        let resolved: str = resolve_tool_path(workspace, path)
+        if a1code.policy.is_sensitive(path) || a1code.policy.is_sensitive(resolved) {
             out.push("\n\n[@${path} non inclus : chemin sensible]")
             continue
         }
-        if !a1code.policy.is_inside_workspace(resolved.clone(), workspace) {
+        if !a1code.policy.is_inside_workspace(resolved, workspace) {
             out.push("\n\n[@${path} non inclus : hors du répertoire de travail]")
             continue
         }
-        let content: Option<str> = try { .Some(a1code.tools.read_file(resolved.clone(), 1, a1code.tools.DEFAULT_LINE_LIMIT)?) } catch {
+        let content: Option<str> = try { .Some(a1code.tools.read_file(resolved, 1, a1code.tools.DEFAULT_LINE_LIMIT)?) } catch {
             std.sys.IoError { .. } => .None,
             std.Malformed { .. } => .None,
         }
@@ -308,11 +321,11 @@ priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: 
     let outcome: Result<str, str> = try {
         if name == "read_file" {
             let args = std.json.decode<PathArgs>(args_json)?
-            args.path = resolve_tool_path(workspace, args.path.clone())
+            args.path = resolve_tool_path(workspace, args.path)
             Result<str, str>.Ok(a1code.tools.read_file(args.path, 1, a1code.tools.DEFAULT_LINE_LIMIT)?)
         } else if name == "write_file" {
             let args = std.json.decode<WriteFileArgs>(args_json)?
-            args.path = resolve_tool_path(workspace, args.path.clone())
+            args.path = resolve_tool_path(workspace, args.path)
             let state: Option<Option<str>> = match move before_hint {
                 .Some(hint_state) => .Some(hint_state),
                 .None => before_state(args.path),
@@ -340,7 +353,7 @@ priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: 
             Result<str, str>.Ok(text)
         } else if name == "edit" {
             let args = std.json.decode<EditFileArgs>(args_json)?
-            args.path = resolve_tool_path(workspace, args.path.clone())
+            args.path = resolve_tool_path(workspace, args.path)
             let state: Option<Option<str>> = match move before_hint {
                 .Some(hint_state) => .Some(hint_state),
                 .None => before_state(args.path),
@@ -376,19 +389,19 @@ priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: 
             Result<str, str>.Ok(text)
         } else if name == "list_dir" {
             let args = std.json.decode<PathArgs>(args_json)?
-            args.path = resolve_tool_path(workspace, args.path.clone())
+            args.path = resolve_tool_path(workspace, args.path)
             let names = a1code.tools.list_dir(args.path)?
             Result<str, str>.Ok(if names.is_empty() { "(dossier vide)" } else { std.text.join(names, "\n") })
         } else if name == "grep" {
             let args = std.json.decode<GrepArgs>(args_json)?
-            args.path = resolve_tool_path(workspace, args.path.clone())
+            args.path = resolve_tool_path(workspace, args.path)
             let hits = a1code.tools.grep_text(args.path, args.needle)?
             Result<str, str>.Ok(if hits.is_empty() { "(aucun résultat)" } else { std.text.join(hits, "\n") })
         } else {
             let args = std.json.decode<BashArgs>(args_json)?
             let cwd: str = match args.cwd.clone() {
                 .Some(c) => resolve_tool_path(workspace, c),
-                .None => if workspace == "." { "".clone() } else { workspace.clone() },
+                .None => if workspace == "." { "" } else { workspace.clone() },
             }
             let r = a1code.tools.bash(args.argv, cwd, args.timeout_s ?? 0)?
             if r.ok {
@@ -429,7 +442,7 @@ priv fn tool_effect(name: str) -> a1code.policy.Effect {
 /// `pub` : partagé par la boucle agent (arguments JSON du modèle) et la REPL
 /// pour les commandes `!cmd` directes de l'utilisateur (`argv` déjà découpé).
 pub fn bash_readonly_argv(argv: Vec<str>) -> bool {
-    if !a1code.tools.is_readonly_command(argv.clone()) {
+    if !a1code.tools.is_readonly_command(argv) {
         return false
     }
     for arg in argv {
@@ -496,6 +509,8 @@ priv fn summarize(messages: Vec<a1code.chat.ApiMessage>) -> SummaryOutcome needs
             match a1code.model.StreamingPull.next_chunk(id)? {
                 .Text { .. } => {}
                 .Thinking => {}
+                .Usage { .. } => {}
+                .Cancelled => return .Cancelled,
                 .Done => break,
             }
         }
@@ -549,7 +564,7 @@ priv fn approval_diff_preview(name: str, args_json: str, workspace: str) -> (str
     if name == "write_file" {
         let outcome: Option<(str, Option<Option<str>>)> = try {
             let args = std.json.decode<WriteFileArgs>(args_json)?
-            args.path = resolve_tool_path(workspace, args.path.clone())
+            args.path = resolve_tool_path(workspace, args.path)
             let before = before_state(args.path)
             let preview: str = match before.clone() {
                 .Some(inner) => match move inner {
@@ -570,7 +585,7 @@ priv fn approval_diff_preview(name: str, args_json: str, workspace: str) -> (str
     if name == "edit" {
         let outcome: Option<str> = try {
             let args = std.json.decode<EditFileArgs>(args_json)?
-            args.path = resolve_tool_path(workspace, args.path.clone())
+            args.path = resolve_tool_path(workspace, args.path)
             let preview: str = match before_image(args.path) {
                 .Some(old) => {
                     if args.old.is_empty() || !old.contains(args.old) {
@@ -846,12 +861,16 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
     // policy, résolution des chemins d'outils, cwd bash par défaut et
     // section environnement du prompt système en dépendent. `"."` (défaut)
     // préserve le comportement historique (répertoire de lancement).
-    let workspace: str = if state.workspace.is_empty() { ".".clone() } else { state.workspace.clone() }
+    let workspace: str = if state.workspace.is_empty() { "." } else { state.workspace.clone() }
     // Mentions `@fichier` : le texte développé est journalisé et envoyé.
-    let expanded_prompt: str = expand_mentions(prompt, workspace.clone())
+    let expanded_prompt: str = expand_mentions(prompt, workspace)
     state = emit(move state, .UserPrompt { text: expanded_prompt.clone() }, mut emitted)
     let messages: Vec<a1code.chat.ApiMessage> = state.history.clone()
-    let skills_text: str = a1code.prompt.system_prompt_in(workspace.clone())
+    let skills_text: str = if workspace == "." {
+        a1code.prompt.system_prompt()
+    } else {
+        a1code.prompt.system_prompt_in(workspace)
+    }
     if !skills_text.is_empty() {
         let shifted: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "system", content: skills_text }]
         for m in move messages {
@@ -862,6 +881,9 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
     let turn: u64 = 0
     let fail_key: str = ""
     let fail_count: u64 = 0
+    // Tokens prompt du dernier usage rapporté (jauge + déclencheur de
+    // compaction) : état projeté au départ, rafraîchi à chaque `Usage`.
+    let last_prompt_tokens: u64 = state.last_prompt_tokens
     while turn < limits.max_turns {
         turn += 1
         // Annulation demandée entre deux itérations (Échap TUI) : le tour
@@ -871,7 +893,7 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
             return (state, emitted)
         }
         let pending_reply: Option<a1code.model.Reply> = .None
-        if context_chars(messages) > CONTEXT_CHAR_LIMIT && messages.len() > 3 {
+        if (context_chars(messages) > CONTEXT_CHAR_LIMIT || last_prompt_tokens > TOKEN_CONTEXT_LIMIT) && messages.len() > 3 {
             match summarize(messages) {
                 .Summarized { summary } => {
                     state = emit(move state, .ContextCompacted { summary: summary.clone(), covered_up_to: emitted.len() }, mut emitted)
@@ -899,6 +921,9 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
         // (branche `.Text` ci-dessous). Pour des tool-calls, le buffer est
         // abandonné : le JSON brut des pseudo-tool-calls textuels ne double
         // plus le transcript.
+        let usage_prompt: u64 = 0u64
+        let usage_completion: u64 = 0u64
+        let usage_seen_turn: bool = false
         let (reply, buffered): (a1code.model.Reply, Vec<str>) = match pending_reply {
             .Some(r) => (r, []),
             .None => {
@@ -917,6 +942,23 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                         return (state, emitted)
                     }
                     match a1code.model.StreamingPull.next_chunk(stream_id)? {
+                        .Usage { prompt_tokens, completion_tokens } => {
+                            usage_prompt = prompt_tokens
+                            usage_completion = completion_tokens
+                            usage_seen_turn = true
+                        }
+                        .Cancelled => {
+                            // Timeout d'inactivité du transport (read_body
+                            // bloqué borné par l'idle timeout du flux) : si
+                            // l'utilisateur a annulé, tour annulé propre ;
+                            // sinon échec du tour, sans réponse inventée.
+                            let _closed: Result<(), a1code.model.ModelError> = try { a1code.model.StreamingPull.close(stream_id)?; .Ok(()) } catch { e => .Err(e) }
+                            if a1code.agent.CancelToken.cancelled() {
+                                state = emit(move state, .TurnFinished { reason: "annulé" }, mut emitted)
+                                return (state, emitted)
+                            }
+                            fail a1code.model.ModelError.Unavailable { detail: "flux interrompu : délai d'inactivité du transport dépassé" }
+                        }
                         .Text { text } => {
                             a1code.agent.DeltaSink.delta(text)
                             chunks.push(text)
@@ -932,6 +974,10 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                 }
                 (a1code.model.StreamingPull.finish(stream_id)?, chunks)
             }
+        }
+        if usage_seen_turn {
+            last_prompt_tokens = usage_prompt
+            state = emit(move state, .UsageRecorded { prompt_tokens: usage_prompt, completion_tokens: usage_completion }, mut emitted)
         }
         match move reply {
             .Text { text } => {
@@ -964,8 +1010,8 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                         return (state, emitted)
                     }
                     state = emit(move state, .ToolRequested { call_id: call.id.clone(), tool: call.name.clone(), args_json: call.args_json.clone() }, mut emitted)
-                    let tpath: str = resolve_tool_path(workspace.clone(), tool_path(call.args_json))
-                    let decision = a1code.policy.decide_in(tool_effect(call.name), tpath.clone(), workspace.clone())
+                    let tpath: str = resolve_tool_path(workspace, tool_path(call.args_json))
+                    let decision = a1code.policy.decide_in(tool_effect(call.name), tpath, workspace)
                     match decision {
                         .Deny { reason } => {
                             state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved: false }, mut emitted)
@@ -980,14 +1026,14 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                             }
                         }
                         _ => {
-                            let (diff_preview, before_hint) = approval_diff_preview(call.name, call.args_json, workspace.clone())
+                            let (diff_preview, before_hint) = approval_diff_preview(call.name, call.args_json, workspace)
                             // Path du grant : celui de la policy, "" si aucun
                             // ("." = illisible ou racine : le grant retombe
                             // alors sur l'`args_json` exact, jamais plus large).
-                            let grant_path: str = if tpath == "." { "" } else { tpath.clone() }
+                            let grant_path: str = if tpath == "." { "" } else { tpath }
                             let approved: bool = if bash_readonly(call.name, call.args_json) { true } else { a1code.agent.Approvals.approve(call.id, call.name, grant_path, call.args_json, diff_preview) }
                             state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved }, mut emitted)
-                            let (ok, result): (bool, str) = if approved { execute_tool(call.name, call.args_json, call.id, before_hint, workspace.clone()) } else { (false, "approbation refusée") }
+                            let (ok, result): (bool, str) = if approved { execute_tool(call.name, call.args_json, call.id, before_hint, workspace) } else { (false, "approbation refusée") }
                             state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok, summary: result.clone() }, mut emitted)
                             messages.push(a1code.chat.tool_result(call.id, result))
                             let (next_key, next_count) = fail_streak(fail_key, fail_count, ok, "${call.name}\n${call.args_json}\n${result}")
@@ -1069,6 +1115,20 @@ priv fn chunked_pull_next(mut st: ChunkedState, id: u64) -> Result<a1code.model.
         pull.next_chunk_idx = pull.next_chunk_idx + 1u64
         if text == CHUNKED_THINKING_MARKER {
             .Thinking
+        } else if text.starts_with("<<USAGE:") && text.ends_with(">>") {
+            let inner: str = text[8..text.len() - 2u64].clone()
+            let parts: Vec<str> = inner.split(",")
+            let p_tok: u64 = if parts.len() == 2u64 {
+                try { std.num.parse_u64(parts[0].clone())? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+            } else {
+                0u64
+            }
+            let c_tok: u64 = if parts.len() == 2u64 {
+                try { std.num.parse_u64(parts[1].clone())? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+            } else {
+                0u64
+            }
+            .Usage { prompt_tokens: p_tok, completion_tokens: c_tok }
         } else {
             .Text { text }
         }
@@ -1157,6 +1217,7 @@ test "agent: les deltas ne doublent pas la réponse finale en AssistantText" {
                 .TurnFinished { .. } => "TurnFinished",
                 .SessionTitled { .. } => "SessionTitled",
                 .WorkspaceChanged { .. } => "WorkspaceChanged",
+                .UsageRecorded { .. } => "UsageRecorded",
                 _ => "autre",
             }
             kinds.push(kind)
@@ -1199,6 +1260,7 @@ test "agent: chunks avant un finish ToolCalls jamais journalisés, deltas du tex
                 .TurnFinished { .. } => "TurnFinished",
                 .SessionTitled { .. } => "SessionTitled",
                 .WorkspaceChanged { .. } => "WorkspaceChanged",
+                .UsageRecorded { .. } => "UsageRecorded",
                 _ => "autre",
             }
             kinds.push(kind)
@@ -1237,6 +1299,7 @@ test "agent: read_file approuvé exécuté puis réponse finale" {
                 .TurnFinished { .. } => "TurnFinished",
                 .SessionTitled { .. } => "SessionTitled",
                 .WorkspaceChanged { .. } => "WorkspaceChanged",
+                .UsageRecorded { .. } => "UsageRecorded",
             }
             kinds.push(kind)
         }
@@ -1492,6 +1555,7 @@ test "agent: Thinking signalé une fois par fetch au DeltaSink, jamais journalis
                 .TurnFinished { .. } => "TurnFinished",
                 .SessionTitled { .. } => "SessionTitled",
                 .WorkspaceChanged { .. } => "WorkspaceChanged",
+                .UsageRecorded { .. } => "UsageRecorded",
                 _ => "autre",
             }
             kinds.push(kind)
@@ -1722,6 +1786,7 @@ test "agent: annulation entre chunks — tour annulé, deltas bufferisés non jo
                 .TurnFinished { .. } => "TurnFinished",
                 .SessionTitled { .. } => "SessionTitled",
                 .WorkspaceChanged { .. } => "WorkspaceChanged",
+                .UsageRecorded { .. } => "UsageRecorded",
             }
             kinds.push(kind)
         }
@@ -1768,6 +1833,36 @@ test "agent: workspace de session — un chemin relatif d'outil est résolu cont
         let (s, _) = run_turn(move st, "lis data.txt", default_limits())?
         assert transcript_has(s, "CONTENU_WORKSPACE")
         assert transcript_has(s, "ok=true")
+    }
+}
+
+test "agent: usage rapporté journalisé (UsageRecorded) et projeté dans l'état" {
+    provide { ChunkedPull([["<<USAGE:30000,10>>", "réponse un"]], [.Text { text: "réponse un" }]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let (s, emitted) = run_turn(move a1code.events.initial(), "salut", default_limits())?
+        assert s.tokens_prompt == 30000u64
+        assert s.tokens_completion == 10u64
+        assert s.last_prompt_tokens == 30000u64
+        let usages: u64 = 0
+        for ev in move emitted {
+            match ev {
+                .UsageRecorded { .. } => usages += 1u64,
+                _ => {}
+            }
+        }
+        assert usages == 1u64
+    }
+}
+
+test "agent: compaction déclenchée par le budget tokens (usage du tour précédent)" {
+    let state0 = a1code.events.initial()
+    provide { ChunkedPull([["<<USAGE:30000,10>>", "réponse un"]], [.Text { text: "réponse un" }]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let (s1, _) = run_turn(move state0, "premier prompt", default_limits())?
+        state0 = s1
+    }
+    provide { a1code.model.Scripted([.Text { text: "résumé du contexte" }, .Text { text: "réponse finale" }]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let (s2, _) = run_turn(move state0, "second prompt", default_limits())?
+        assert transcript_has(s2, "compacté")
+        assert transcript_has(s2, "assistant: réponse finale")
     }
 }
 

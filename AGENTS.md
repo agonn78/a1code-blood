@@ -126,7 +126,12 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, Stub 
 
 ## Reste à faire (ordre indicatif)
 
-1. Nettoyage des advice lint restants (clones superflus).
-2. Adaptateur Responses pour les modèles `responses` du catalogue Zen.
-3. Annulation couvrant aussi l'attente d'approbation et un `read_body` bloqué.
-4. Jauge/compaction sur budget tokens réel (aujourd'hui estimation en caractères).
+1. Interruption immédiate d'un `read_body` bloqué (aujourd'hui bornée par
+   l'idle timeout du flux, 15 s — voir `streaming_timeout` dans
+   `model_http.blood` et le chunk `Cancelled`) si le transport expose une
+   lecture non bloquante.
+2. Validation en réel des endpoints Responses (`/v1/responses` Zen et
+   OpenAI) et du champ `stream_options.include_usage` sur les serveurs
+   locaux (Ollama/llama-server peuvent l'ignorer ou le rejeter).
+3. Advice lint restant : `unused_needs` sur `run_loop` (faux positif —
+   retirer `std.tasks.Tasks` de la ligne casse le `provide` interne).
