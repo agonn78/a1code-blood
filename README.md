@@ -43,6 +43,9 @@ un seul binaire, zéro dépendance runtime autre que le compilateur Blood.
   est reprojeté dans le contexte envoyé au modèle d'un prompt à l'autre.
 - **Commandes de session (REPL)** — `/new` (archive + nouvelle session), `/model`,
   `/rewind <seq>`, `/usage`, `/tools`, `/help`.
+- **Skills** — les `SKILL.md` de `.a1code/skills/` (projet) et
+  `~/.config/a1code/skills/` (utilisateur) sont indexés dans le prompt système ;
+  le modèle lit le détail à la demande via `read_file`.
 - **Deux interfaces** — REPL texte (`run`) et TUI plein écran (`tui`, via `pkg/tui`) :
   conversation, approbations en modale, ligne de statut, même journal de session.
 

@@ -5,7 +5,7 @@ namespace a1code.tui
 /// en croissance pendant le tour) et résultats de tour. Le transcript
 /// projeté n'est relu que sur `TurnDone`/`TurnFailed`, qui effacent le live.
 pub enum Msg {
-    ApprovalAsked { call_id: str, tool: str, args_json: str }
+    ApprovalAsked { call_id: str, tool: str, args_json: str, diff_preview: str }
     Answer { approved: bool }
     Delta { text: str }
     TurnDone { session: a1code.events.State, emitted: Vec<a1code.events.Event> }
@@ -41,6 +41,7 @@ pub struct App {
     pending_call_id: str
     pending_tool: str
     pending_args: str
+    pending_diff: str
     scroll_back: u64
     notice: str
     pending_echo: str
@@ -59,6 +60,7 @@ pub fn new_app(move session: a1code.events.State, model: str, api_base: str, api
         pending_call_id: "",
         pending_tool: "",
         pending_args: "",
+        pending_diff: "",
         scroll_back: 0u64,
         notice: "",
         pending_echo: "",
@@ -80,6 +82,25 @@ pub fn status_line(session: a1code.events.State, busy: bool, model: str) -> str 
 /// Texte de la demande d'approbation affichée à l'écran.
 pub fn approval_text(tool: str, args_json: str) -> str {
     "outil ${tool} args=${args_json} — approuver ? [y/N]"
+}
+
+/// Lignes de l'aperçu de diff à montrer dans la boîte d'approbation,
+/// bornées à `max_lines` : au-delà, les `max_lines - 1` premières lignes
+/// plus une ligne de troncature. Pur (testable sans écran).
+pub fn approval_diff_lines(diff_preview: str, max_lines: u64) -> Vec<str> {
+    if diff_preview.is_empty() || max_lines == 0u64 {
+        return []
+    }
+    let lines = diff_preview.lines()
+    if lines.len() <= max_lines {
+        return lines
+    }
+    let kept: Vec<str> = []
+    for i in 0..max_lines - 1u64 {
+        kept.push(lines[i].clone())
+    }
+    kept.push("… (diff tronqué)")
+    kept
 }
 
 /// Lignes affichées : le transcript projeté, plus la ligne du prompt en cours
@@ -254,8 +275,8 @@ pub fn parse_config_cmd(trimmed: str) -> Option<a1code.tui.ConfigCmd> {
 /// de l'appelant (empruntés ici, libérés par lui) : un layer ne peut pas
 /// consommer d'état linéaire.
 priv layer TuiApprovals(req_sink: std.sync.Sink<a1code.tui.Msg>, reply_ch: std.sync.Channel<bool>, waker: terminal.Waker): a1code.agent.Approvals needs { terminal.TermWakeSys } {
-    fn approve(call_id: str, tool: str, args_json: str) -> bool {
-        let _ = req_sink.send(.ApprovalAsked { call_id: call_id.clone(), tool: tool.clone(), args_json: args_json.clone() })
+    fn approve(call_id: str, tool: str, args_json: str, diff_preview: str) -> bool {
+        let _ = req_sink.send(.ApprovalAsked { call_id: call_id.clone(), tool: tool.clone(), args_json: args_json.clone(), diff_preview: diff_preview.clone() })
         let _ = waker.wake()
         let ans: bool = try { reply_ch.recv()? } catch { std.sync.ChannelClosed { .. } => false }
         ans
@@ -322,11 +343,12 @@ priv fn worker_loop(prompt_ch: std.sync.Channel<a1code.tui.TurnRequest>, done_si
 /// `TurnDone` persiste les événements émis dans le même journal que la REPL.
 pub fn on_msg(mut app: a1code.tui.App, move msg: a1code.tui.Msg, answer_sink: std.sync.Sink<bool>) -> tui.Action needs { std.sys.Fs } {
     match move msg {
-        .ApprovalAsked { call_id, tool, args_json } => {
+        .ApprovalAsked { call_id, tool, args_json, diff_preview } => {
             app.pending = true
             app.pending_call_id = call_id
             app.pending_tool = tool
             app.pending_args = args_json
+            app.pending_diff = diff_preview
             app.notice = ""
             tui.Action.Redraw
         }
@@ -336,6 +358,7 @@ pub fn on_msg(mut app: a1code.tui.App, move msg: a1code.tui.Msg, answer_sink: st
             app.pending_call_id = ""
             app.pending_tool = ""
             app.pending_args = ""
+            app.pending_diff = ""
             tui.Action.Redraw
         }
         .Delta { text } => {
@@ -383,17 +406,20 @@ priv fn approval_key(mut app: a1code.tui.App, code: u32, mods: u8, answer_sink: 
     if code == 'y' || code == 'Y' {
         let _ = answer_sink.send(true)
         app.pending = false
+        app.pending_diff = ""
         return tui.Action.Redraw
     }
     if code == 'n' || code == 'N' || code == terminal.KEY_ESCAPE {
         let _ = answer_sink.send(false)
         app.pending = false
+        app.pending_diff = ""
         return tui.Action.Redraw
     }
     let ctrl_c = (mods & terminal.MOD_CTRL) != 0u8 && (code == 'c' || code == 'C' || code == 3u32)
     if ctrl_c || code == 3u32 {
         let _ = answer_sink.send(false)
         app.pending = false
+        app.pending_diff = ""
         return tui.Action.None
     }
     tui.Action.Redraw
@@ -617,7 +643,8 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>) {
     // notice, rendue ligne par ligne ci-dessous (adaptation minimale du rendu).
     let notice_lines: Vec<str> = if app.notice.is_empty() { [] } else { app.notice.lines() }
     let notice_rows: u64 = notice_lines.len()
-    let pending_rows: u64 = if app.pending { 4u64 } else { 0u64 }
+    let diff_lines: Vec<str> = if app.pending { a1code.tui.approval_diff_lines(app.pending_diff.clone(), 10u64) } else { [] }
+    let pending_rows: u64 = if app.pending { 6u64 + diff_lines.len() } else { 0u64 }
     let reserved = 3u64 + notice_rows + pending_rows
     let avail = if rows > reserved { rows - reserved } else { 1u64 }
     let all_lines = a1code.tui.display_lines(app.session, app.pending_echo)
@@ -646,6 +673,10 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>) {
         if pending {
             v.col_keyed("approbation", width: .Fill, padding: .all(1), border: .Single, clip: true) { v =>
                 v.text_untrusted(pending_text.clone(), .{ bold: true, wrap: true, width: .Fill })
+                for i in 0..diff_lines.len() {
+                    let .Some(dline) = diff_lines.get_view(i) else { continue }
+                    v.text_untrusted(dline, .{ wrap: false, width: .Fill })
+                }
                 v.row(gap: 1) { v =>
                     v.button("oui", "Oui (y)", .Answer { approved: true })
                     v.button("non", "Non (n)", .Answer { approved: false })
@@ -866,7 +897,7 @@ test "tui: le layer TuiApprovals demande à l'UI et bloque jusqu'à la réponse"
         let waker: terminal.Waker = wch.waker()
         let req_sink: std.sync.Sink<a1code.tui.Msg> = inbox.sink()
         let approved: bool = provide { TuiApprovals(req_sink, answers, waker) } {
-            a1code.agent.Approvals.approve("c1", "read_file", "{}")
+            a1code.agent.Approvals.approve("c1", "read_file", "{}", "- ancien\n+ nouveau")
         }
         std.sync.Sink.release(move req_sink)
         let _ = std.sync.Channel.into_vec(move answers)
@@ -879,11 +910,17 @@ test "tui: le layer TuiApprovals demande à l'UI et bloque jusqu'à la réponse"
         .Ok(m) => m,
         .Err(_) => a1code.tui.Msg.Answer { approved: false },
     }
-    let asked_tool: str = match move asked {
+    let asked_tool: str = match move asked.clone() {
         .ApprovalAsked { tool, .. } => tool,
         _ => "autre",
     }
     assert asked_tool == "read_file"
+    let asked_diff: str = match move asked {
+        .ApprovalAsked { diff_preview, .. } => diff_preview,
+        _ => "autre",
+    }
+    assert asked_diff.contains("- ancien")
+    assert asked_diff.contains("+ nouveau")
     let _ = std.sync.Channel.into_vec(move inbox)
 }
 
@@ -1415,4 +1452,31 @@ test "tui: TurnDone avec écritures met la notice ✎ modifiés dédupliquée, e
     std.sync.Sink.release(move answer_sink)
     let _ = std.sync.Channel.into_vec(move prompt_ch)
     let _ = std.sync.Channel.into_vec(move answer_ch)
+}
+
+test "tui: la modale d'approbation affiche le diff (TestApp)" {
+    let app = new_app(move sample_session(), "m-test", "http://localhost:11434/v1", "test-key")
+    app.pending = true
+    app.pending_tool = "edit"
+    app.pending_args = "{\"path\":\"a.txt\"}"
+    app.pending_diff = "--- a.txt\n+++ a.txt\n- ancien\n+ nouveau"
+    let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 24)
+    tui_app.draw { mut v => draw_app(mut app, mut v) }
+    assert tui_app.contains("- ancien")
+    assert tui_app.contains("+ nouveau")
+    assert tui_app.contains("Oui (y)")
+}
+
+test "tui: approval_diff_lines borne l'aperçu et marque la troncature" {
+    assert approval_diff_lines("", 10u64).is_empty()
+    assert approval_diff_lines("- ancien\n+ nouveau", 10u64) == ["- ancien", "+ nouveau"]
+    let many: str = ""
+    let i: u64 = 0u64
+    while i < 20u64 {
+        many.push("ligne ${i}\n")
+        i += 1u64
+    }
+    let shown = approval_diff_lines(many, 5u64)
+    assert shown.len() == 5u64
+    assert shown[4] == "… (diff tronqué)"
 }

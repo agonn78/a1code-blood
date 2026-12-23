@@ -2,7 +2,7 @@ namespace a1code.agent
 
 /// Décision d'approbation préalable à l'exécution d'un outil demandé par le modèle.
 pub service Approvals {
-    fn approve(call_id: str, tool: str, args_json: str) -> bool;
+    fn approve(call_id: str, tool: str, args_json: str, diff_preview: str) -> bool;
 }
 
 /// Réception des deltas de texte en direct d'un tour (affichage live) :
@@ -27,12 +27,23 @@ pub layer RecordingDeltaSink(recorded: view std.sync.Mutex<Vec<str>>): DeltaSink
 
 /// Approuve systématiquement tout appel d'outil (tests, sessions de confiance explicite).
 pub layer AlwaysApprove: Approvals {
-    fn approve(_call_id: str, _tool: str, _args_json: str) -> bool { true }
+    fn approve(_call_id: str, _tool: str, _args_json: str, _diff_preview: str) -> bool { true }
 }
 
 /// Refuse systématiquement tout appel d'outil. L'outil n'est jamais exécuté.
 pub layer AlwaysDeny: Approvals {
-    fn approve(_call_id: str, _tool: str, _args_json: str) -> bool { false }
+    fn approve(_call_id: str, _tool: str, _args_json: str, _diff_preview: str) -> bool { false }
+}
+
+/// Approbations de test (miroir de `RecordingDeltaSink`) : chaque
+/// `diff_preview` reçu est poussé dans le `Mutex` passé en argument
+/// (emprunté), que le test relit après le tour pour vérifier exactement
+/// l'aperçu de diff vu avant l'exécution. Approuve toujours.
+pub layer RecordingApprovals(recorded: view std.sync.Mutex<Vec<str>>): Approvals {
+    fn approve(_call_id: str, _tool: str, _args_json: str, diff_preview: str) -> bool {
+        recorded.with(|mut v: Vec<str>| -> () { v.push(diff_preview.clone()) })
+        true
+    }
 }
 
 /// Bornes de la boucle agent : au plus `max_turns` allers-retours modèle par prompt.
@@ -134,7 +145,7 @@ priv fn read_image_opt(path: str) -> Option<str> needs { std.sys.Fs } {
 /// Exécute un outil approuvé et rend `(ok, résumé)`.
 /// Tout échec (arguments invalides, I/O, UTF-8, outil inconnu) devient un texte d'erreur :
 /// un échec d'outil ne fait jamais échouer le tour.
-priv fn execute_tool(name: str, args_json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+priv fn execute_tool(name: str, args_json: str, move before_hint: Option<str>) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if name != "read_file" && name != "write_file" && name != "edit" && name != "list_dir" && name != "grep" && name != "bash" {
         return (false, "outil inconnu: ${name}")
     }
@@ -144,7 +155,10 @@ priv fn execute_tool(name: str, args_json: str) -> (bool, str) needs { std.sys.F
             Result<str, str>.Ok(a1code.tools.read_file(args.path, 1, a1code.tools.DEFAULT_LINE_LIMIT)?)
         } else if name == "write_file" {
             let args = std.json.decode<WriteFileArgs>(args_json)?
-            let before = before_image(args.path)
+            let before: Option<str> = match move before_hint {
+                .Some(hint) => .Some(hint),
+                .None => before_image(args.path),
+            }
             let n = a1code.tools.write_file(args.path, args.content)?
             let text: str = match move before {
                 .Some(old) => "écrit: ${args.path} (${n} octets)\n${a1code.tools.unified_diff(old, args.content, args.path)}",
@@ -281,6 +295,82 @@ priv fn summarize(messages: Vec<a1code.chat.ApiMessage>) -> SummaryOutcome needs
     }
 }
 
+/// Remplace la première occurrence de `needle` dans `text` par
+/// `replacement` ; `text` inchangé si `needle` est absent ou vide.
+priv fn replace_first(text: str, needle: str, replacement: str) -> str {
+    if needle.is_empty() {
+        return text.clone()
+    }
+    let outcome: Option<str> = try {
+        let idx = text.find(needle)?
+        let out: str = ""
+        out.push(text[0..idx].clone())
+        out.push(replacement)
+        out.push(text[idx + needle.len()..text.len()].clone())
+        .Some(out)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    match move outcome {
+        .Some(s) => s,
+        .None => text.clone(),
+    }
+}
+
+/// Aperçu de diff montré AVANT l'approbation, pour `write_file`/`edit`
+/// uniquement ("" pour les autres outils) : pour `write_file`, diff entre
+/// l'avant-image (`before_image` : fichier absent => "", illisible =>
+/// aperçu vide) et `args.content` ; pour `edit`, diff entre l'avant-image
+/// et celle-ci avec `old -> new` appliqué une fois à la première
+/// occurrence, ou ligne explicative si `old` est introuvable. Aperçu
+/// tronqué à ~3000 caractères. Le second élément rend l'avant-image
+/// relue pour un `write_file` (réutilisée par `execute_tool`, évitant une
+/// double lecture) ; `.None` pour `edit` (l'exécution relit déjà, la
+/// cohérence prime) et les autres outils.
+priv fn approval_diff_preview(name: str, args_json: str) -> (str, Option<str>) needs { std.sys.Fs } {
+    if name == "write_file" {
+        let outcome: Option<(str, Option<str>)> = try {
+            let args = std.json.decode<WriteFileArgs>(args_json)?
+            let before = before_image(args.path)
+            let preview: str = match before.clone() {
+                .Some(old) => truncate_chars(a1code.tools.unified_diff(old, args.content, args.path), 3000),
+                .None => "",
+            }
+            .Some((preview, before))
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        return match move outcome {
+            .Some(pair) => pair,
+            .None => ("", .None),
+        }
+    }
+    if name == "edit" {
+        let outcome: Option<str> = try {
+            let args = std.json.decode<EditFileArgs>(args_json)?
+            let preview: str = match before_image(args.path) {
+                .Some(old) => {
+                    if args.old.is_empty() || !old.contains(args.old) {
+                        "(edit inapplicable : texte d'origine introuvable)"
+                    } else {
+                        let proposed = replace_first(old, args.old, args.new)
+                        truncate_chars(a1code.tools.unified_diff(old, proposed, args.path), 3000)
+                    }
+                }
+                .None => "",
+            }
+            .Some(preview)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        return (match move outcome {
+            .Some(p) => p,
+            .None => "",
+        }, .None)
+    }
+    ("", .None)
+}
+
 /// Chemin ciblé par un appel d'outil, extrait au mieux des arguments JSON
 /// ("." — racine du workspace — si illisible : la policy reste alors dans le périmètre courant).
 priv fn tool_path(args_json: str) -> str {
@@ -368,6 +458,14 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
     let emitted: Vec<a1code.events.Event> = []
     state = emit(move state, .UserPrompt { text: prompt.clone() }, mut emitted)
     let messages: Vec<a1code.chat.ApiMessage> = state.history.clone()
+    let skills_text: str = a1code.skills.skills_prompt(a1code.skills.load_skills())
+    if !skills_text.is_empty() {
+        let shifted: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "system", content: skills_text }]
+        for m in move messages {
+            shifted.push(m)
+        }
+        messages = shifted
+    }
     let turn: u64 = 0
     while turn < limits.max_turns {
         turn += 1
@@ -435,9 +533,10 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                             messages.push(a1code.chat.tool_result(call.id, reason))
                         }
                         _ => {
-                            let approved: bool = if bash_readonly(call.name, call.args_json) { true } else { a1code.agent.Approvals.approve(call.id, call.name, call.args_json) }
+                            let (diff_preview, before_hint) = approval_diff_preview(call.name, call.args_json)
+                            let approved: bool = if bash_readonly(call.name, call.args_json) { true } else { a1code.agent.Approvals.approve(call.id, call.name, call.args_json, diff_preview) }
                             state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved }, mut emitted)
-                            let (ok, result): (bool, str) = if approved { execute_tool(call.name, call.args_json) } else { (false, "approbation refusée") }
+                            let (ok, result): (bool, str) = if approved { execute_tool(call.name, call.args_json, before_hint) } else { (false, "approbation refusée") }
                             state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok, summary: result.clone() }, mut emitted)
                             messages.push(a1code.chat.tool_result(call.id, result))
                         }
@@ -767,4 +866,38 @@ test "agent: modified_files extrait les écritures réussies, filtre les échecs
     ]
     assert modified_files(emitted) == ["a.txt", "d.txt"]
     assert modified_files([]) == []
+}
+
+test "agent: RecordingApprovals reçoit le diff avant exécution pour un edit scripté" {
+    let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "e1", name: "edit", args_json: "{\"path\":\"a.txt\",\"old\":\"ancien\",\"new\":\"nouveau\"}" }] },
+        .Text { text: "terminé" },
+    ]), RecordingApprovals(recorded), a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let written: bool = try { std.sys.write_text("a.txt", "début\nancien\nfin")?; true } catch { std.sys.IoError { .. } => false }
+        assert written
+        let outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = try { Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(run_turn(move a1code.events.initial(), "remplace ancien par nouveau", default_limits())?) } catch { e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e) }
+        match move outcome {
+            .Ok(pair) => {
+                assert transcript_has(pair.0, "ok=true")
+                let content: bool = try { a1code.tools.read_file("a.txt", 1, 10)? == "début\nnouveau\nfin" } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+                assert content
+            }
+            .Err(_) => assert false,
+        }
+    }
+    let diffs: Vec<str> = std.sync.Mutex.into_inner(move recorded)
+    assert diffs.len() == 1u64
+    assert diffs[0].contains("- ancien")
+    assert diffs[0].contains("+ nouveau")
+}
+
+test "agent: un tour avec une compétence projet détecte l'index sans échouer" {
+    provide { a1code.model.Scripted([.Text { text: "vu" }]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all(".a1code/skills/demo")?
+        std.sys.write_text(".a1code/skills/demo/SKILL.md", "---\nname: demo\ndescription: Démo de compétence\n---\nCorps\n")?
+        let (s, _) = run_turn(move a1code.events.initial(), "salut", default_limits())?
+        assert s.turns == 1
+        assert transcript_has(s, "assistant: vu")
+    }
 }

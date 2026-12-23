@@ -1,0 +1,342 @@
+namespace a1code.skills
+
+// Chargement des COMPÉTENCES (skills) du harness : un dossier par skill,
+// contenant un `SKILL.md` avec frontmatter YAML-like entre `---`
+// (`name:` / `description:`), suivi du corps markdown. Ce module découvre
+// les dossiers, lit les `SKILL.md` (bornes : 32 Ko par fichier, jamais
+// d'échec global) et rend un bloc texte borné (~4000 caractères) destiné
+// au message système — voir skills_prompt.
+//
+// Branchement côté agent (à faire par l'intégration) :
+// `a1code.skills.skills_prompt(a1code.skills.load_skills())`, sous les
+// providers `std.sys.Env` et `std.sys.Fs`, à concaténer au prompt système.
+
+/// Nombre maximal de skills servis après le tri par chemin.
+pub const MAX_SKILLS: u64 = 16
+/// Taille maximale d'un `SKILL.md` lu (32 Ko) : au-delà, le skill est ignoré.
+pub const MAX_SKILL_FILE_BYTES: u64 = 32_768
+/// Borne du bloc rendu par [[skills_prompt]], en octets (`str.len()`).
+pub const MAX_PROMPT_CHARS: u64 = 4000
+
+/// Variable d'environnement qui, si elle est définie (non vide), désigne
+/// l'UNIQUE dossier de skills (aucun repli projet ni utilisateur).
+pub const SKILLS_DIR_ENV: str = "A1CODE_SKILLS_DIR"
+/// Variable XDG du dossier de configuration utilisateur.
+pub const XDG_CONFIG_HOME_ENV: str = "XDG_CONFIG_HOME"
+/// Variable du répertoire personnel, repli de [[XDG_CONFIG_HOME_ENV]].
+pub const HOME_ENV: str = "HOME"
+/// Dossier de skills du projet, relatif au répertoire courant.
+pub const PROJECT_SKILLS_DIR: str = ".a1code/skills"
+
+/// Un skill découvert : nom affiché, description d'aiguillage (frontmatter,
+/// "" si absente) et chemin complet du `SKILL.md` à lire avant application.
+@derive(Eq, Show)
+pub struct SkillInfo {
+    name: str
+    description: str
+    path: str
+}
+
+/// La valeur de `name` dans l'environnement, `None` si absente ou vide.
+priv fn env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var(name) else { return .None }
+    if v.is_empty() { .None } else { .Some(v) }
+}
+
+/// Les dossiers de skills cherchés, dédupliqués, dans l'ordre :
+/// `$A1CODE_SKILLS_DIR` si défini (un seul dossier, aucun autre cherché),
+/// sinon le projet `.a1code/skills` (relatif au répertoire courant) puis
+/// l'utilisateur — `$XDG_CONFIG_HOME/a1code/skills` si `XDG_CONFIG_HOME`
+/// est défini, sinon `$HOME/.config/a1code/skills`. Replis : une variable
+/// définie mais vide vaut une absence ; `HOME` absent (et `XDG_CONFIG_HOME`
+/// absent) => seul le dossier projet est rendu.
+pub fn skill_dirs() -> Vec<str> needs { std.sys.Env } {
+    let direct = env_nonempty(SKILLS_DIR_ENV)
+    if direct is .Some(p) {
+        return [p]
+    }
+    let dirs: Vec<str> = [PROJECT_SKILLS_DIR.clone()]
+    let xdg = env_nonempty(XDG_CONFIG_HOME_ENV)
+    let user_dir: Option<str> = match xdg {
+        .Some(dir) => .Some(std.path.join(dir, "a1code/skills")),
+        .None => match env_nonempty(HOME_ENV) {
+            .Some(h) => .Some(std.path.join(std.path.join(h, ".config"), "a1code/skills")),
+            .None => .None,
+        },
+    }
+    if user_dir is .Some(u) && !dirs.contains(u.clone()) {
+        dirs.push(u)
+    }
+    dirs
+}
+
+/// Lit le `SKILL.md` de `path` borné à [[MAX_SKILL_FILE_BYTES]], `None` sur
+/// toute erreur (absent, > 32 Ko, non régulier, illisible, UTF-8 invalide).
+priv fn read_skill_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded(path, MAX_SKILL_FILE_BYTES)?
+        .Some(bytes.to_str()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    text
+}
+
+/// Extrait `name` / `description` du frontmatter de `text`.
+/// Défauts : `name` = `fallback_name` (nom du dossier), `description` = "".
+/// Sans frontmatter (première ligne non `---`), tout reste au défaut.
+/// Les clés inconnues sont ignorées ; une valeur vide vaut le défaut pour
+/// `name`.
+priv fn parse_frontmatter(text: str, fallback_name: str) -> (str, str) {
+    let name: str = fallback_name.clone()
+    let description: str = ""
+    let lines = text.lines()
+    if lines.is_empty() || lines[0].trim() != "---" {
+        return (name, description)
+    }
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        if line.trim() == "---" {
+            break
+        }
+        let colon: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound { .. } => .None }
+        let .Some(idx) = colon else { continue }
+        let key = line[0..idx].trim()
+        let value = line[idx + 1u64..].trim().clone()
+        if key == "name" {
+            if !value.is_empty() {
+                name = value.clone()
+            }
+        } else if key == "description" {
+            description = value.clone()
+        }
+    }
+    (name, description)
+}
+
+/// Découvre les skills des dossiers de [[skill_dirs]] : pour chaque
+/// dossier parent existant, chaque sous-dossier contenant un `SKILL.md`
+/// lisible (<= 32 Ko) donne un [[SkillInfo]]. Tout dossier parent absent,
+/// toute erreur de lecture unitaire (dont fichier > 32 Ko) est ignoré —
+/// jamais d'échec global. Résultat trié par `path`, tronqué à
+/// [[MAX_SKILLS]] skills.
+pub fn load_skills() -> Vec<SkillInfo> needs { std.sys.Env, std.sys.Fs } {
+    let skills: Vec<SkillInfo> = []
+    let dirs = skill_dirs()
+    for d in 0..dirs.len() {
+        let dir = dirs[d].clone()
+        let present: bool = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
+        if !present {
+            continue
+        }
+        let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(entries) = entries else { continue }
+        for e in 0..entries.len() {
+            if entries[e].kind != .Dir {
+                continue
+            }
+            let entry_name = entries[e].name.clone()
+            let skill_path = std.path.join(std.path.join(dir, entry_name), "SKILL.md")
+            let .Some(text) = read_skill_text(skill_path) else { continue }
+            let (name, description) = parse_frontmatter(text, entry_name)
+            skills.push(SkillInfo { name, description, path: skill_path })
+        }
+    }
+    skills.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    if skills.len() > MAX_SKILLS {
+        skills = skills.slice(0, MAX_SKILLS)
+    }
+    skills
+}
+
+/// Mention de troncature ajoutee quand la liste ne tient pas dans la borne.
+priv const TRUNCATED_SUFFIX: str = "\n… (liste tronquée)"
+
+/// Une ligne de [[skills_prompt]] pour un skill : `- nom : description
+/// (chemin)`, ou `- nom (chemin)` si la description est vide. Les sauts de
+/// ligne des champs sont aplanis en espaces (une ligne par skill).
+priv fn skill_line(skill: SkillInfo) -> str {
+    let name = skill.name.replace("\n", " ").replace("\r", " ")
+    let description = skill.description.replace("\n", " ").replace("\r", " ")
+    let path = skill.path.replace("\n", " ").replace("\r", " ")
+    if description.is_empty() {
+        "- ${name} (${path})"
+    } else {
+        "- ${name} : ${description} (${path})"
+    }
+}
+
+/// Bloc système des compétences disponibles (PURE, emprunte sa liste) :
+/// "" si la liste est vide, sinon l'en-tête et une ligne par skill :
+/// ```
+/// ## Compétences disponibles
+/// Si une tâche correspond à la description d'une compétence, lis son fichier avec read_file avant de l'appliquer.
+/// - <name> : <description> (<path>)
+/// ```
+/// Borne a [[MAX_PROMPT_CHARS]] octets : la liste est tronquée proprement
+/// (aucune ligne coupée, sauf cas pathologique ou la mention elle-même ne
+/// tiendrait pas) avec la mention `… (liste tronquée)`.
+pub fn skills_prompt(skills: Vec<SkillInfo>) -> str {
+    if skills.is_empty() {
+        return ""
+    }
+    let out: str = "## Compétences disponibles\nSi une tâche correspond à la description d'une compétence, lis son fichier avec read_file avant de l'appliquer."
+    let truncated: bool = for i in 0..skills.len() {
+        let line = skill_line(skills[i].clone())
+        let reserve: u64 = if i + 1u64 < skills.len() { TRUNCATED_SUFFIX.len() } else { 0 }
+        if out.len() + 1u64 + line.len() + reserve > MAX_PROMPT_CHARS {
+            break true
+        }
+        out.push("\n${line}")
+    } else {
+        false
+    }
+    if truncated {
+        if out.len() + TRUNCATED_SUFFIX.len() > MAX_PROMPT_CHARS {
+            out = out[0..out.floor_char_boundary(MAX_PROMPT_CHARS - TRUNCATED_SUFFIX.len())].clone()
+        }
+        out.push(TRUNCATED_SUFFIX)
+    }
+    out
+}
+
+test "skill_dirs : projet puis utilisateur (~/.config), HOME absent => projet seul" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(env_map) } {
+        assert skill_dirs() == [".a1code/skills", "/home/u/.config/a1code/skills"]
+    }
+    provide { std.sys.Env.Empty } {
+        assert skill_dirs() == [".a1code/skills"]
+    }
+}
+
+test "skill_dirs : XDG_CONFIG_HOME prime sur HOME, vide vaut absent" {
+    let env_map = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/xdg"), ("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(env_map) } {
+        assert skill_dirs() == [".a1code/skills", "/xdg/a1code/skills"]
+    }
+    let env_map2 = std.sys.EnvMap.from([("XDG_CONFIG_HOME", ""), ("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(env_map2) } {
+        assert skill_dirs() == [".a1code/skills", "/home/u/.config/a1code/skills"]
+    }
+}
+
+test "skill_dirs : A1CODE_SKILLS_DIR seul, prioritaire sur tout" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_SKILLS_DIR", "/custom/skills"), ("XDG_CONFIG_HOME", "/xdg"), ("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(env_map) } {
+        assert skill_dirs() == ["/custom/skills"]
+    }
+}
+
+test "load_skills : découverte projet et utilisateur, frontmatter complet" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all(".a1code/skills/demo")?
+        std.sys.write_text(".a1code/skills/demo/SKILL.md", "---\nname: demo\ndescription: Quand utiliser demo\n---\n# Demo\ncorps\n")?
+        std.sys.Fs.make_dir_all("/home/u/.config/a1code/skills/blood")?
+        std.sys.write_text("/home/u/.config/a1code/skills/blood/SKILL.md", "---\nname: blood\ndescription: Skills Blood\n---\n# Blood\n")?
+        let skills = load_skills()
+        assert skills.len() == 2
+        assert skills[0] == SkillInfo { name: "demo", description: "Quand utiliser demo", path: ".a1code/skills/demo/SKILL.md" }
+        assert skills[1] == SkillInfo { name: "blood", description: "Skills Blood", path: "/home/u/.config/a1code/skills/blood/SKILL.md" }
+    }
+}
+
+test "load_skills : frontmatter absent ou partiel => défauts (nom du dossier, description vide)" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all(".a1code/skills/plain")?
+        std.sys.write_text(".a1code/skills/plain/SKILL.md", "# Sans frontmatter\n")?
+        std.sys.Fs.make_dir_all(".a1code/skills/named")?
+        std.sys.write_text(".a1code/skills/named/SKILL.md", "---\nname: renomme\n---\ncorps\n")?
+        std.sys.Fs.make_dir_all(".a1code/skills/described")?
+        std.sys.write_text(".a1code/skills/described/SKILL.md", "---\ndescription: juste la description\n---\ncorps\n")?
+        let skills = load_skills()
+        assert skills.len() == 3
+        assert skills[0].name == "described"
+        assert skills[0].description == "juste la description"
+        assert skills[1].name == "renomme"
+        assert skills[1].description == ""
+        assert skills[2].name == "plain"
+        assert skills[2].description == ""
+    }
+}
+
+test "load_skills : dossier sans SKILL.md et fichier ordinaire ignorés" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all(".a1code/skills/vide")?
+        std.sys.Fs.make_dir_all(".a1code/skills/reel")?
+        std.sys.write_text(".a1code/skills/reel/SKILL.md", "---\nname: reel\ndescription: le seul\n---\n")?
+        std.sys.write_text(".a1code/skills/rand.txt", "pas un skill")?
+        let skills = load_skills()
+        assert skills.len() == 1
+        assert skills[0].name == "reel"
+    }
+}
+
+test "load_skills : dossiers parents absents => liste vide, pas d'échec" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        assert load_skills() == []
+    }
+}
+
+test "load_skills : SKILL.md de plus de 32 Ko ignoré" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all(".a1code/skills/gros")?
+        std.sys.write_text(".a1code/skills/gros/SKILL.md", "---\nname: gros\ndescription: trop gros\n---\n${std.text.repeat("x", 33_000)}")?
+        std.sys.Fs.make_dir_all(".a1code/skills/petit")?
+        std.sys.write_text(".a1code/skills/petit/SKILL.md", "---\nname: petit\ndescription: ok\n---\n")?
+        let skills = load_skills()
+        assert skills.len() == 1
+        assert skills[0].name == "petit"
+    }
+}
+
+test "load_skills : trié par path et plafonné à 16 skills" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let i: u64 = 0
+        while i < 17 {
+            std.sys.Fs.make_dir_all(".a1code/skills/s${i}")?
+            std.sys.write_text(".a1code/skills/s${i}/SKILL.md", "---\nname: s${i}\ndescription: skill ${i}\n---\n")?
+            i += 1
+        }
+        let skills = load_skills()
+        assert skills.len() == 16
+        assert skills[0].path == ".a1code/skills/s0/SKILL.md"
+        assert skills[15].path == ".a1code/skills/s8/SKILL.md"
+        let j: u64 = 0
+        while j + 1u64 < skills.len() {
+            assert skills[j].path < skills[j + 1u64].path
+            j += 1
+        }
+    }
+}
+
+test "skills_prompt : format exact, liste vide => chaîne vide" {
+    assert skills_prompt([]) == ""
+    let skills: Vec<SkillInfo> = [
+        SkillInfo { name: "demo", description: "Quand utiliser demo", path: ".a1code/skills/demo/SKILL.md" },
+        SkillInfo { name: "plain", description: "", path: "/x/plain/SKILL.md" },
+    ]
+    let expected = "## Compétences disponibles\nSi une tâche correspond à la description d'une compétence, lis son fichier avec read_file avant de l'appliquer.\n- demo : Quand utiliser demo (.a1code/skills/demo/SKILL.md)\n- plain (/x/plain/SKILL.md)"
+    assert skills_prompt(skills) == expected
+}
+
+test "skills_prompt : tronquée proprement sous 4000 caractères avec mention" {
+    let skills: Vec<SkillInfo> = []
+    let i: u64 = 0
+    while i < 16 {
+        skills.push(SkillInfo { name: "s${i}", description: std.text.repeat("d", 500), path: "/skills/s${i}/SKILL.md" })
+        i += 1
+    }
+    let prompt = skills_prompt(skills)
+    assert prompt.len() <= 4000
+    assert prompt.starts_with("## Compétences disponibles\n")
+    assert prompt.contains("lis son fichier avec read_file")
+    assert prompt.contains("- s0 : ")
+    assert !prompt.contains("- s15 : ")
+    assert prompt.ends_with("… (liste tronquée)")
+    assert !prompt.contains("\n\n")
+}
