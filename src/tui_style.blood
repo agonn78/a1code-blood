@@ -1,0 +1,407 @@
+namespace a1code.tui_style
+
+/// Ton d'un span de la TUI : tons de diff (premiers) ou tons de code v1.
+/// Le modèle est à un seul ton par span (pas de fond diff + avant-plan code
+/// simultanés) : voir le compromis documenté sur `styled_line`.
+@derive(Copy, Eq, Show)
+pub enum Tone {
+    Plain
+    DiffAdd
+    DiffDel
+    DiffHeader
+    Dim
+    Keyword
+    Str
+    Comment
+    Number
+    TypeName
+}
+
+/// Fragment de ligne coloré. `text` est un découpage exact de la ligne
+/// d'entrée : la concaténation des `text` redonne toujours la ligne.
+@derive(Eq, Show)
+pub struct Span {
+    text: str
+    tone: Tone
+}
+
+/// Concatène les textes des spans, dans l'ordre. Pour le test d'invariant
+/// central : `plain_concat(highlight_code(l)) == l` pour toute ligne `l`.
+priv fn plain_concat(spans: Vec<Span>) -> str {
+    let out: str = ""
+    for i in 0..spans.len() {
+        out.push(spans[i].text.clone())
+    }
+    out
+}
+
+/// Classifie une ligne de transcript au format exact de
+/// `a1code.tools.unified_diff` (relire `tools.blood` avant de toucher) :
+/// en-têtes `--- <path>` / `+++ <path>`, lignes supprimées `- …`, lignes
+/// ajoutées `+ …`, contexte `  …` (deux espaces), et ligne de résumé de
+/// troncature `… (diff tronqué : X lignes supprimées, Y ajoutées)`.
+/// `a1code.tui.approval_diff_lines` produit aussi `… (diff tronqué)`.
+/// Ordre et pièges tranchés (testés) :
+/// - `+++ ` / `--- ` (avec l'espace) d'abord => DiffHeader ; `+++` seul,
+///   `---` seul (séparateur markdown), `---- x`, `+++x`, `---x` => Plain :
+///   sans l'espace + chemin, ce n'est pas un en-tête de diff certain.
+/// - `… (diff tronqué` (préfixe commun aux deux formats réels ci-dessus)
+///   ou la ligne exactement `…` => Dim. Tout autre `…` en tête => Plain.
+/// - `+ ` / `- ` (symbole + espace) => DiffAdd / DiffDel. `+x`, `-x`, `+`
+///   ou `-` seuls => Plain : contenu ordinaire, pas un marqueur.
+/// - `  …` (contexte), `(aucun changement)`, le vide et tout le reste
+///   => Plain.
+pub fn classify_line(line: str) -> Tone {
+    if line.starts_with("+++ ") || line.starts_with("--- ") {
+        return .DiffHeader
+    }
+    if line.starts_with("… (diff tronqué") || line == "…" {
+        return .Dim
+    }
+    if line.starts_with("+ ") {
+        return .DiffAdd
+    }
+    if line.starts_with("- ") {
+        return .DiffDel
+    }
+    .Plain
+}
+
+/// Vrai si `b` est un chiffre ASCII.
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Vrai si `b` est un chiffre hexadécimal ASCII.
+priv fn is_hex_digit(b: u8) -> bool {
+    is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Vrai si `b` est une lettre ASCII.
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// Mots-clés v1, ensemble fixe multi-langages (Rust/Blood, Python, JS/TS,
+/// shell à peu près) : fn pub let mut if else for while loop return struct
+/// enum impl trait match use import from def class elif in not and or true
+/// false True False None nil null. Volontairement fermé en v1 : pas de
+/// `var`/`const`/`function`/`new`/etc. (à étendre d'un bloc, ici).
+priv fn is_keyword(word: str) -> bool {
+    word == "fn" || word == "pub" || word == "let" || word == "mut" || word == "if" || word == "else" || word == "for" || word == "while" || word == "loop" || word == "return" || word == "struct" || word == "enum" || word == "impl" || word == "trait" || word == "match" || word == "use" || word == "import" || word == "from" || word == "def" || word == "class" || word == "elif" || word == "in" || word == "not" || word == "and" || word == "or" || word == "true" || word == "false" || word == "True" || word == "False" || word == "None" || word == "nil" || word == "null"
+}
+
+/// Heuristique TypeName v1 : première lettre majuscule ASCII suivie d'une
+/// minuscule ou d'un chiffre (`Foo`, `FooBar`, `Vec9`, `A1`). Conséquences
+/// assumées : `A` seul et `AB`/`MAX_VALUE` (acronymes/constantes) ne sont
+/// pas des TypeName ; les mots-clés (`True`, `None`) priment sur ce test.
+priv fn is_type_name(word: str) -> bool {
+    if word.len() < 2u64 {
+        return false
+    }
+    let first = word.byte(0u64)
+    if first < 'A' || first > 'Z' {
+        return false
+    }
+    let second = word.byte(1u64)
+    (second >= 'a' && second <= 'z') || is_digit(second)
+}
+
+/// Un `#` ouvre un commentaire v1 seulement en tête de ligne ou juste
+/// après une espace/tabulation. Tranché contre le `#` collé à un token
+/// (`a#b`, fragment d'URL, couleur) qui reste Plain : en shell, `#` n'est
+/// un commentaire qu'en début de mot ; en Python le `#` collé commenterait
+/// aussi, mais ce faux positif coûte plus cher à l'écran que ce cas rare.
+/// Limite : `x=1#comment` ou après `;`/`(` ne sont pas des commentaires.
+priv fn is_hash_comment(line: str, idx: u64) -> bool {
+    idx == 0u64 || line.byte(idx - 1u64) == ' ' || line.byte(idx - 1u64) == '\t'
+}
+
+/// Vrai si un token spécial (commentaire, chaîne, nombre, identifiant)
+/// commence en `idx` : borne les runs Plain. Les octets >= 0x80 (UTF-8
+/// multi-octets) ne commencent jamais un token spécial, donc les runs
+/// Plain gardent les caractères entiers et les découpes restent sur des
+/// frontières UTF-8 (ASCII ou début/fin de ligne).
+priv fn is_special_start(line: str, idx: u64) -> bool {
+    let b = line.byte(idx)
+    if b == '"' || b == '\'' || is_digit(b) || is_alpha(b) || b == '_' {
+        return true
+    }
+    if b == '/' && idx + 1u64 < line.len() && line.byte(idx + 1u64) == '/' {
+        return true
+    }
+    if b == '#' && is_hash_comment(line, idx) {
+        return true
+    }
+    false
+}
+
+/// Surlignage de code v1, ligne à ligne, sans état entre les lignes.
+/// Lexeur minimal :
+/// - commentaires `//…` jusqu'à la fin, et `#…` selon `is_hash_comment` ;
+///   un commentaire prime sur tout ce qu'il contient (chaînes incluses) ;
+/// - chaînes `"…"` et `'…'`, fermées par le même quote, `\<quote>` et
+///   `\\` internes gérés par un drapeau d'échappement (une barre seule
+///   avant n'importe quel octet le neutralise pour ce pas) ; une chaîne
+///   non fermée court jusqu'à la fin de la ligne (le lexeur v1 ne suit
+///   pas les chaînes multi-lignes) ;
+/// - nombres : chiffres, `.` et `_` mélangés (`1.2.3`, `1_000`, et par
+///   construction `1..10` entier), préfixe hexadécimal `0x…`, exposant
+///   `e`/`E` seulement s'il est suivi de chiffres (signe optionnel), donc
+///   `1e5` est un nombre mais `1e` se coupe après `1` ; un identifiant
+///   collé à un nombre (`2fast`, suffixe `u8`) est un token séparé ;
+/// - identifiants `[A-Za-z_][A-Za-z0-9_]*` (ASCII seulement : les lettres
+///   accentuées et autres scripts tombent en Plain) classés Keyword
+///   (`is_keyword`), TypeName (`is_type_name`) ou Plain ;
+/// - tout le reste (espaces, opérateurs, ponctuation, UTF-8) en runs
+///   Plain maximaux.
+///
+/// Invariant central, testé sur tout un corpus tordu : la concaténation
+/// des spans est toujours exactement la ligne d'entrée — quotes non
+/// fermées, commentaires dans les chaînes, chaînes dans les commentaires,
+/// apostrophes de prose (`don't` devient une chaîne depuis `'`, limite v1
+/// documentée), URLs (`//` y ouvre un commentaire, limite v1), nombres
+/// collés aux identifiants, échappements en fin de ligne.
+///
+/// Ligne vide => `[]` (choix v1), ce qui respecte aussi l'invariant.
+pub fn highlight_code(line: str) -> Vec<Span> {
+    if line.is_empty() {
+        return []
+    }
+    let spans: Vec<Span> = []
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if b == '/' && i + 1u64 < n && line.byte(i + 1u64) == '/' {
+            spans.push(Span { text: line[i..n].clone(), tone: .Comment })
+            i = n
+        } else if b == '#' && is_hash_comment(line, i) {
+            spans.push(Span { text: line[i..n].clone(), tone: .Comment })
+            i = n
+        } else if b == '"' || b == '\'' {
+            let j: u64 = i + 1u64
+            let closed: bool = false
+            let escaped: bool = false
+            while j < n && !closed {
+                let c = line.byte(j)
+                if escaped {
+                    escaped = false
+                    j += 1
+                } else if c == '\\' {
+                    escaped = true
+                    j += 1
+                } else if c == b {
+                    closed = true
+                    j += 1
+                } else {
+                    j += 1
+                }
+            }
+            spans.push(Span { text: line[i..j].clone(), tone: .Str })
+            i = j
+        } else if is_digit(b) {
+            let j: u64 = i
+            if b == '0' && i + 1u64 < n && (line.byte(i + 1u64) == 'x' || line.byte(i + 1u64) == 'X') {
+                j = i + 2u64
+                while j < n && is_hex_digit(line.byte(j)) {
+                    j += 1
+                }
+            } else {
+                while j < n && (is_digit(line.byte(j)) || line.byte(j) == '.' || line.byte(j) == '_') {
+                    j += 1
+                }
+                if j < n && (line.byte(j) == 'e' || line.byte(j) == 'E') {
+                    let k: u64 = j + 1u64
+                    if k < n && (line.byte(k) == '+' || line.byte(k) == '-') {
+                        k += 1
+                    }
+                    if k < n && is_digit(line.byte(k)) {
+                        j = k
+                        while j < n && (is_digit(line.byte(j)) || line.byte(j) == '_') {
+                            j += 1
+                        }
+                    }
+                }
+            }
+            spans.push(Span { text: line[i..j].clone(), tone: .Number })
+            i = j
+        } else if is_alpha(b) || b == '_' {
+            let j: u64 = i
+            while j < n && (is_alpha(line.byte(j)) || is_digit(line.byte(j)) || line.byte(j) == '_') {
+                j += 1
+            }
+            let word = line[i..j].clone()
+            let tone: Tone = if is_keyword(word) {
+                .Keyword
+            } else if is_type_name(word) {
+                .TypeName
+            } else {
+                .Plain
+            }
+            spans.push(Span { text: word, tone })
+            i = j
+        } else {
+            let j: u64 = i + 1u64
+            while j < n && !is_special_start(line, j) {
+                j += 1
+            }
+            spans.push(Span { text: line[i..j].clone(), tone: .Plain })
+            i = j
+        }
+    }
+    spans
+}
+
+/// Ligne complète d'un transcript, tons de diff + code combinés.
+/// Sémantique v1 tranchée (un seul ton par span, pas deux canaux) :
+/// - DiffHeader et Dim : un seul span sur toute la ligne (pas de
+///   surlignage de code dans un chemin ou un résumé) ;
+/// - DiffAdd / DiffDel : le marqueur `+ `/`- ` garde le ton diff, le reste
+///   est surligné par `highlight_code`, mais ses spans Plain sont ramenés
+///   au ton diff (DiffAdd/DiffDel) tandis que Keyword/Str/Comment/Number/
+///   TypeName gardent leur ton de code. Ainsi la ligne se lit d'abord
+///   comme ajoutée/supprimée (le gros du texte porte la couleur diff) et
+///   les tokens saillants restent distinguables — tout rabattre au ton
+///   diff perdrait le code, ne garder que le marqueur perdrait le diff ;
+/// - sinon (contexte `  …`, prose, `(aucun changement)`, pièges comme
+///   `+x`) : `highlight_code` tel quel, ligne vide incluse (`[]`).
+/// Invariant : `plain_concat(styled_line(l)) == l`, toujours.
+pub fn styled_line(line: str) -> Vec<Span> {
+    let tone = classify_line(line)
+    if tone == .DiffHeader || tone == .Dim {
+        return [Span { text: line.clone(), tone }]
+    }
+    if tone == .DiffAdd || tone == .DiffDel {
+        let spans: Vec<Span> = [Span { text: line[0..2].clone(), tone }]
+        let rest = highlight_code(line[2..line.len()].clone())
+        for i in 0..rest.len() {
+            let inner: Tone = if rest[i].tone == .Plain { tone } else { rest[i].tone }
+            spans.push(Span { text: rest[i].text.clone(), tone: inner })
+        }
+        return spans
+    }
+    highlight_code(line)
+}
+
+/// Vérifie l'invariant central sur une ligne : ni `highlight_code` ni
+/// `styled_line` ne perdent ni n'inventent le moindre octet.
+priv fn check_concat(line: str) {
+    assert plain_concat(highlight_code(line)) == line
+    assert plain_concat(styled_line(line)) == line
+}
+
+test "tui_style: classify_line en-têtes, ajouts, suppressions, contexte réels" {
+    assert classify_line("--- src/tui.blood") == .DiffHeader
+    assert classify_line("+++ src/tui.blood") == .DiffHeader
+    assert classify_line("--- ") == .DiffHeader
+    assert classify_line("+++ ") == .DiffHeader
+    assert classify_line("+ nouveau texte") == .DiffAdd
+    assert classify_line("+ ") == .DiffAdd
+    assert classify_line("+  indenté (contenu = \" indenté\")") == .DiffAdd
+    assert classify_line("- ancien texte") == .DiffDel
+    assert classify_line("- ") == .DiffDel
+    assert classify_line("  contexte commun") == .Plain
+    assert classify_line("  ") == .Plain
+    assert classify_line("") == .Plain
+    assert classify_line("abc") == .Plain
+    assert classify_line("(aucun changement)") == .Plain
+}
+
+test "tui_style: classify_line troncature aux formats réels de tools et tui" {
+    assert classify_line("… (diff tronqué : 200 lignes supprimées, 200 ajoutées)") == .Dim
+    assert classify_line("… (diff tronqué)") == .Dim
+    assert classify_line("…") == .Dim
+    assert classify_line("… suite quelconque") == .Plain
+}
+
+test "tui_style: classify_line pièges tranchés" {
+    assert classify_line("+x") == .Plain
+    assert classify_line("-x") == .Plain
+    assert classify_line("+") == .Plain
+    assert classify_line("-") == .Plain
+    assert classify_line("---") == .Plain
+    assert classify_line("+++") == .Plain
+    assert classify_line("---- x") == .Plain
+    assert classify_line("+++x") == .Plain
+    assert classify_line("---x") == .Plain
+    assert classify_line("-- x") == .Plain
+    assert classify_line("++ x") == .Plain
+    assert classify_line(" + x") == .Plain
+    assert classify_line("\t+ x") == .Plain
+}
+
+test "tui_style: highlight_code vide et mots-clés de la liste fixe" {
+    assert highlight_code("") == []
+    let keywords = ["fn", "pub", "let", "mut", "if", "else", "for", "while", "loop", "return", "struct", "enum", "impl", "trait", "match", "use", "import", "from", "def", "class", "elif", "in", "not", "and", "or", "true", "false", "True", "False", "None", "nil", "null"]
+    for i in 0..keywords.len() {
+        assert highlight_code(keywords[i].clone()) == [Span { text: keywords[i].clone(), tone: .Keyword }]
+    }
+}
+
+test "tui_style: highlight_code lignes blood, python et shell" {
+    assert highlight_code("fn x") == [Span { text: "fn", tone: .Keyword }, Span { text: " ", tone: .Plain }, Span { text: "x", tone: .Plain }]
+    assert highlight_code("return 42") == [Span { text: "return", tone: .Keyword }, Span { text: " ", tone: .Plain }, Span { text: "42", tone: .Number }]
+    assert highlight_code("let s = \"hi\" // c") == [Span { text: "let", tone: .Keyword }, Span { text: " ", tone: .Plain }, Span { text: "s", tone: .Plain }, Span { text: " = ", tone: .Plain }, Span { text: "\"hi\"", tone: .Str }, Span { text: " ", tone: .Plain }, Span { text: "// c", tone: .Comment }]
+    assert highlight_code("def f(): return True # ok") == [Span { text: "def", tone: .Keyword }, Span { text: " ", tone: .Plain }, Span { text: "f", tone: .Plain }, Span { text: "(): ", tone: .Plain }, Span { text: "return", tone: .Keyword }, Span { text: " ", tone: .Plain }, Span { text: "True", tone: .Keyword }, Span { text: " ", tone: .Plain }, Span { text: "# ok", tone: .Comment }]
+    assert highlight_code("# commentaire") == [Span { text: "# commentaire", tone: .Comment }]
+    assert highlight_code("x = 1 # suite") == [Span { text: "x", tone: .Plain }, Span { text: " = ", tone: .Plain }, Span { text: "1", tone: .Number }, Span { text: " ", tone: .Plain }, Span { text: "# suite", tone: .Comment }]
+}
+
+test "tui_style: highlight_code TypeName heuristique simple" {
+    assert highlight_code("Foo") == [Span { text: "Foo", tone: .TypeName }]
+    assert highlight_code("FooBar") == [Span { text: "FooBar", tone: .TypeName }]
+    assert highlight_code("Vec9") == [Span { text: "Vec9", tone: .TypeName }]
+    assert highlight_code("A1") == [Span { text: "A1", tone: .TypeName }]
+    assert highlight_code("A") == [Span { text: "A", tone: .Plain }]
+    assert highlight_code("AB") == [Span { text: "AB", tone: .Plain }]
+    assert highlight_code("_Foo") == [Span { text: "_Foo", tone: .Plain }]
+    assert highlight_code("x1") == [Span { text: "x1", tone: .Plain }]
+}
+
+test "tui_style: highlight_code nombres, hex et exposants" {
+    assert highlight_code("1e5") == [Span { text: "1e5", tone: .Number }]
+    assert highlight_code("1.5e-3") == [Span { text: "1.5e-3", tone: .Number }]
+    assert highlight_code("0xFF") == [Span { text: "0xFF", tone: .Number }]
+    assert highlight_code("1_000.5") == [Span { text: "1_000.5", tone: .Number }]
+    assert highlight_code("1.2.3") == [Span { text: "1.2.3", tone: .Number }]
+}
+
+test "tui_style: highlight_code chaînes, échappements et commentaires imbriqués" {
+    assert highlight_code("\"a\\\"b\" x") == [Span { text: "\"a\\\"b\"", tone: .Str }, Span { text: " ", tone: .Plain }, Span { text: "x", tone: .Plain }]
+    assert highlight_code("'it\\'s'") == [Span { text: "'it\\'s'", tone: .Str }]
+    assert highlight_code("\"// pas un commentaire\"") == [Span { text: "\"// pas un commentaire\"", tone: .Str }]
+    assert highlight_code("'# pas un commentaire'") == [Span { text: "'# pas un commentaire'", tone: .Str }]
+    assert highlight_code("// \"pas une chaîne\"") == [Span { text: "// \"pas une chaîne\"", tone: .Comment }]
+    assert highlight_code("\"non fermée") == [Span { text: "\"non fermée", tone: .Str }]
+    assert highlight_code("don't") == [Span { text: "don", tone: .Plain }, Span { text: "'t", tone: .Str }]
+    assert highlight_code("a#b") == [Span { text: "a", tone: .Plain }, Span { text: "#", tone: .Plain }, Span { text: "b", tone: .Plain }]
+}
+
+test "tui_style: invariant concat sur corpus tordu" {
+    let corpus = ["", "   ", "\t", "fn main() { return 42 }", "pub let x: Vec<str> = \"hello // pas un commentaire\"", "let s = 'a # dedans' # vrai commentaire", "// commentaire avec \"quote\" et fn", "# commentaire python/shell", "x = 1 # commentaire", "url = http://exemple/#ancre", "\"chaîne non fermée fn", "'simple'", "\"échappée \\\" dedans\" suite", "don't panic", "x1 = 1e5 + 0xFF + 1_000.5e-3", "1e + 2fast + 0x", "Foo Bar A AB A1 _Foo Vec9 MAX_VALUE", "if a and not b or c in d: return None", "def f(): return True # ok", "\"abc\\", "café 🦀 + résumé", "let café = 1", "a#b #c", "x=1#pas un commentaire v1", "0x 123abc 1..10 1.2.3 10u8", "struct Point { x: u64 }", "\"# pas commentaire\" // vrai", "'// pas commentaire'", "\"non fermée // encore chaîne", "// 'quote dans commentaire", "e = mc2 // E", "\tlet\tx = 1\t# commentaire tab", "\"a\\\\\" + \"b\"", "… (diff tronqué : 3 lignes supprimées, 4 ajoutées)", "…", "--- src/tui.blood", "+++ src/tui.blood", "- pub fn old() // bye", "+ let s = \"hi\" # note", "  contexte fn \"x\" 42", "(aucun changement)", "+x -y --- +++", "***"]
+    for i in 0..corpus.len() {
+        check_concat(corpus[i].clone())
+    }
+}
+
+test "tui_style: styled_line diff réel au format unified_diff" {
+    assert styled_line("--- src/tui.blood") == [Span { text: "--- src/tui.blood", tone: .DiffHeader }]
+    assert styled_line("+++ fn.txt") == [Span { text: "+++ fn.txt", tone: .DiffHeader }]
+    assert styled_line("… (diff tronqué : 3 lignes supprimées, 4 ajoutées)") == [Span { text: "… (diff tronqué : 3 lignes supprimées, 4 ajoutées)", tone: .Dim }]
+    assert styled_line("…") == [Span { text: "…", tone: .Dim }]
+    assert styled_line("+ ") == [Span { text: "+ ", tone: .DiffAdd }]
+    assert styled_line("- ") == [Span { text: "- ", tone: .DiffDel }]
+    assert styled_line("") == []
+}
+
+test "tui_style: styled_line compromis diff+code tranché" {
+    assert styled_line("+ let s = \"hi\" // note") == [Span { text: "+ ", tone: .DiffAdd }, Span { text: "let", tone: .Keyword }, Span { text: " ", tone: .DiffAdd }, Span { text: "s", tone: .DiffAdd }, Span { text: " = ", tone: .DiffAdd }, Span { text: "\"hi\"", tone: .Str }, Span { text: " ", tone: .DiffAdd }, Span { text: "// note", tone: .Comment }]
+    assert styled_line("- return 42") == [Span { text: "- ", tone: .DiffDel }, Span { text: "return", tone: .Keyword }, Span { text: " ", tone: .DiffDel }, Span { text: "42", tone: .Number }]
+    assert styled_line("  let x = 1") == [Span { text: "  ", tone: .Plain }, Span { text: "let", tone: .Keyword }, Span { text: " ", tone: .Plain }, Span { text: "x", tone: .Plain }, Span { text: " = ", tone: .Plain }, Span { text: "1", tone: .Number }]
+}
+
+test "tui_style: plain_concat recolle les spans" {
+    assert plain_concat([]) == ""
+    assert plain_concat([Span { text: "ab", tone: .Plain }, Span { text: "cd", tone: .Keyword }]) == "abcd"
+}

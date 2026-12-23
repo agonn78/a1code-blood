@@ -48,6 +48,8 @@ un seul binaire, zéro dépendance runtime autre que le compilateur Blood.
   le modèle lit le détail à la demande via `read_file`.
 - **Deux interfaces** — REPL texte (`run`) et TUI plein écran (`tui`, via `pkg/tui`) :
   conversation, approbations en modale, ligne de statut, même journal de session.
+  La TUI ajoute : saisie multiligne avec historique, palette de commandes (`Ctrl+P`),
+  molette de défilement, et coloration des diffs et du code dans le transcript.
 
 ## Démarrage rapide
 
@@ -167,7 +169,7 @@ src/
 ## Développement
 
 ```sh
-blood test                 # 117 tests, aucun réseau requis (services doublés)
+blood test                 # 218 tests, aucun réseau requis (services doublés)
 blood check                # types, ownership, effets
 blood lint                 # gate bloquant (warnings) ; les advice restent affichés
 blood build a1code.main -o a1code
@@ -197,7 +199,7 @@ et release binaire à chaque tag `v*`.
   filtrée de leur env) — évitez de lancer des commandes non approuvées ;
 - le transcript projeté reste entièrement en mémoire sur les très longues sessions ;
 - les résultats d'outils sont rejoués entre tours sans le message assistant `tool_calls` d'origine (choix v1) ;
-- la TUI rend les tours par batch (pas de token-par-token) et la sortie se fait entre deux tours.
+- pas d'annulation d'un tour en cours (la sortie se fait entre deux tours) ;
 
 ## Licence
 

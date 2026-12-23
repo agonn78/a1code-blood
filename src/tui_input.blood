@@ -1,0 +1,1150 @@
+namespace a1code.tui_input
+
+// Saisie multiligne pure de la TUI (aucune entrée/sortie) : un `TextArea`
+// dont l'intégration branche les touches, un keymap chord -> `Command`
+// et un filtre de palette flou. Inspirés des mécanismes OpenTUI
+// (textarea multiligne, keymap), réimplémentés en Blood pur.
+//
+// Invariant de `TextArea` : `lines` non vide (au moins `[""]`), aucune
+// ligne ne contient de `\n`, `row` désigne une ligne existante et `col`
+// est un indice en points de code (scalaires Unicode) dans cette ligne,
+// borné par [0, nombre de caractères de la ligne]. Les fonctions publiques
+// normalisent défensivement un état construit à la main hors invariant
+// (lignes vides ou curseur trop loin) avant d'opérer.
+//
+// Soumission : `apply_key` insère toujours une nouvelle ligne sur
+// `Key.Enter` — il ne soumet jamais. L'appelant décide de soumettre
+// (typiquement via le keymap : `enter` -> `Command.Submit`,
+// `shift+enter` -> `Command.Newline`), lit alors `text(a)`, pousse
+// l'entrée avec `push_history`, puis appelle `clear`.
+//
+// Ownership : les fonctions qui consomment et rendent un `TextArea`
+// (`apply_key`, `push_history`, `clear`) prennent `move a` — le
+// compilateur refuse de rendre un paramètre `mut a` emprunté
+// (view escapes) ; l'appelant réassigne donc `a = apply_key(move a, k)`.
+
+/// Touche abstraite pour `TextArea`. L'intégration mappe
+/// `terminal.Event` -> `Key` (les combinaisons ctrl utiles seulement).
+@derive(Copy, Eq, Show)
+pub enum Key {
+    Char(u32)
+    Enter
+    Backspace
+    Delete
+    Left
+    Right
+    Up
+    Down
+    Home
+    End
+    CtrlU
+    CtrlK
+    CtrlW
+    Tab
+}
+
+/// État du textarea multiligne : lignes logiques, curseur (row, col en
+/// points de code), historique des soumissions (ordre chronologique, la
+/// plus récente en dernier), position de navigation dans l'historique
+/// (`None` = saisie en cours, pas de rappel) et tampon de suppression
+/// (kill buffer de CtrlU/CtrlK/CtrlW).
+@derive(Eq, Show)
+pub struct TextArea {
+    lines: Vec<str>
+    row: u64
+    col: u64
+    history: Vec<str>
+    hist_pos: Option<u64>
+    kill: str
+}
+
+/// Nouvelle zone vide : une ligne vide, curseur en (0, 0), historique et
+/// kill buffer vides.
+pub fn new() -> TextArea {
+    TextArea { lines: [""], row: 0u64, col: 0u64, history: [], hist_pos: Option.None, kill: "" }
+}
+
+/// Contenu complet joint par "\n" (une entrée soumise peut donc être
+/// multiligne ; `push_history` la stocke telle quelle).
+pub fn text(a: TextArea) -> str {
+    if a.lines.is_empty() {
+        return ""
+    }
+    std.text.join(a.lines, "\n")
+}
+
+/// Vrai si toutes les lignes sont vides (une zone à plusieurs lignes
+/// vides est donc vide, alors que `text` vaut alors "\n").
+pub fn is_empty(a: TextArea) -> bool {
+    let ok: bool = true
+    for i in 0..a.lines.len() {
+        if !a.lines[i].is_empty() {
+            ok = false
+        }
+    }
+    ok
+}
+
+/// Remplace tout le contenu (sélection de palette, tests) : lignes issues
+/// de `text` découpé sur '\n', curseur en fin de dernière ligne,
+/// navigation d'historique réarmée. L'historique est conservé.
+pub fn set_text(move a: TextArea, text: str) -> TextArea {
+    let parts: Vec<str> = text.split("\n")
+    if parts.is_empty() {
+        a.lines = [""]
+        a.row = 0u64
+        a.col = 0u64
+    } else {
+        let last_row: u64 = parts.len() - 1u64
+        let mut_count: u64 = 0u64
+        for _c in parts[last_row].chars() {
+            mut_count += 1u64
+        }
+        a.lines = parts
+        a.row = last_row
+        a.col = mut_count
+    }
+    a.hist_pos = Option.None
+    a
+}
+
+/// Vide les lignes et le curseur, réarme la navigation d'historique.
+/// L'historique et le kill buffer sont conservés (appelé après une
+/// soumission, juste après `push_history`).
+pub fn clear(move a: TextArea) -> TextArea {
+    a.lines = [""]
+    a.row = 0u64
+    a.col = 0u64
+    a.hist_pos = Option.None
+    a
+}
+
+/// Ajoute une entrée à l'historique des soumissions : entrée vide
+/// ignorée, doublon consécutif ignoré, plafond de 100 entrées (les plus
+/// anciennes sont retirées, FIFO). Réarme `hist_pos` (navigation coupée).
+pub fn push_history(move a: TextArea, entry: str) -> TextArea {
+    a = normalized(move a)
+    if entry.is_empty() {
+        return a
+    }
+    if !a.history.is_empty() {
+        let last: str = a.history[a.history.len() - 1u64].clone()
+        if last == entry {
+            return a
+        }
+    }
+    a.history.push(entry.clone())
+    while a.history.len() > 100u64 {
+        a.history = a.history.slice(1u64, a.history.len())
+    }
+    a.hist_pos = Option.None
+    a
+}
+
+/// Applique une touche au textarea et rend le nouvel état.
+///
+/// - `Char(cp)` insère le scalaire Unicode `cp` (les scalaires invalides,
+///   les contrôles < 32 et DEL sont ignorés sans effet) ; `Tab` insère
+///   deux espaces (pas d'autocomplétion ici).
+/// - `Enter` insère toujours un saut de ligne (voir l'en-tête : la
+///   soumission est à la charge de l'appelant).
+/// - `Backspace`/`Delete` suppriment un caractère, et fusionnent avec
+///   la ligne précédente/suivante aux bornes.
+/// - `Left`/`Right`/`Home`/`End` naviguent ; `Left` en début de ligne
+///   passe en fin de ligne précédente (et `Right` symétriquement).
+/// - `Up`/`Down` naviguent d'abord dans les lignes du texte ; sur la
+///   première/dernière ligne, ils rappellent l'entrée d'historique
+///   précédente/suivante (`hist_pos`), le contenu rappelé remplaçant le
+///   contenu courant et le curseur allant en fin de texte rappelé.
+///   `Down` au-delà de l'entrée la plus récente vide la zone
+///   (`hist_pos` réarmé) : le brouillon d'avant le rappel n'est pas
+///   conservé (aucun champ de brouillon en v1).
+/// - `CtrlU` vide la ligne courante dans le kill buffer, `CtrlK` tue de
+///   la position à la fin de ligne (en fin de ligne, fusionne la ligne
+///   suivante dans la courante), `CtrlW` efface le mot en arrière
+///   (espaces puis non-espaces ; sans effet en colonne 0). Le kill
+///   buffer n'est remplacé que si quelque chose a été tué.
+/// - Toute touche qui modifie le contenu coupe la navigation
+///   d'historique (`hist_pos` réarmé) ; l'entrée rappelée n'est jamais
+///   mutée dans `history`.
+pub fn apply_key(move a: TextArea, k: Key) -> TextArea {
+    a = normalized(move a)
+    let cur: str = a.lines[a.row].clone()
+    let clen: u64 = std.text.char_count(cur)
+    match k {
+        .Char(cp) => {
+            if !is_insertable(cp) {
+                return a
+            }
+            let inserted: str = insert_text_at(cur, a.col, std.text.from_scalar(cp))
+            let new_lines: Vec<str> = replaced_line(a.lines, a.row, inserted)
+            a.lines = new_lines
+            a.col = a.col + 1u64
+            a.hist_pos = Option.None
+            a
+        }
+        .Enter => {
+            let before: str = slice_chars(cur, 0u64, a.col)
+            let after: str = slice_chars(cur, a.col, clen)
+            let step: Vec<str> = replaced_line(a.lines, a.row, before)
+            let new_lines: Vec<str> = inserted_line(step, a.row + 1u64, after)
+            a.lines = new_lines
+            a.row = a.row + 1u64
+            a.col = 0u64
+            a.hist_pos = Option.None
+            a
+        }
+        .Backspace => {
+            if a.col > 0u64 {
+                let kept: str = delete_chars(cur, a.col - 1u64, a.col)
+                let new_lines: Vec<str> = replaced_line(a.lines, a.row, kept)
+                a.lines = new_lines
+                a.col = a.col - 1u64
+                a.hist_pos = Option.None
+                a
+            } else if a.row > 0u64 {
+                let prev: str = a.lines[a.row - 1u64].clone()
+                let prev_len: u64 = std.text.char_count(prev)
+                let merged: str = prev
+                merged.push(cur)
+                let step: Vec<str> = replaced_line(a.lines, a.row - 1u64, merged)
+                let new_lines: Vec<str> = removed_line(step, a.row)
+                a.lines = new_lines
+                a.row = a.row - 1u64
+                a.col = prev_len
+                a.hist_pos = Option.None
+                a
+            } else {
+                a
+            }
+        }
+        .Delete => {
+            if a.col < clen {
+                let kept: str = delete_chars(cur, a.col, a.col + 1u64)
+                let new_lines: Vec<str> = replaced_line(a.lines, a.row, kept)
+                a.lines = new_lines
+                a.hist_pos = Option.None
+                a
+            } else if a.row + 1u64 < a.lines.len() {
+                let nxt: str = a.lines[a.row + 1u64].clone()
+                let merged: str = cur
+                merged.push(nxt)
+                let step: Vec<str> = replaced_line(a.lines, a.row, merged)
+                let new_lines: Vec<str> = removed_line(step, a.row + 1u64)
+                a.lines = new_lines
+                a.hist_pos = Option.None
+                a
+            } else {
+                a
+            }
+        }
+        .Left => {
+            if a.col > 0u64 {
+                a.col = a.col - 1u64
+                a
+            } else if a.row > 0u64 {
+                a.row = a.row - 1u64
+                let prev: str = a.lines[a.row].clone()
+                a.col = std.text.char_count(prev)
+                a
+            } else {
+                a
+            }
+        }
+        .Right => {
+            if a.col < clen {
+                a.col = a.col + 1u64
+                a
+            } else if a.row + 1u64 < a.lines.len() {
+                a.row = a.row + 1u64
+                a.col = 0u64
+                a
+            } else {
+                a
+            }
+        }
+        .Home => {
+            a.col = 0u64
+            a
+        }
+        .End => {
+            a.col = clen
+            a
+        }
+        .Up => {
+            if a.row > 0u64 {
+                a.row = a.row - 1u64
+                let upto: str = a.lines[a.row].clone()
+                let uplen: u64 = std.text.char_count(upto)
+                if a.col > uplen {
+                    a.col = uplen
+                }
+                a
+            } else {
+                match a.hist_pos {
+                    .Some(pos) => {
+                        if pos == 0u64 {
+                            a
+                        } else {
+                            recall(move a, pos - 1u64)
+                        }
+                    }
+                    .None => {
+                        if a.history.is_empty() {
+                            a
+                        } else {
+                            let idx: u64 = a.history.len() - 1u64
+                            recall(move a, idx)
+                        }
+                    }
+                }
+            }
+        }
+        .Down => {
+            if a.row + 1u64 < a.lines.len() {
+                a.row = a.row + 1u64
+                let dnto: str = a.lines[a.row].clone()
+                let dnlen: u64 = std.text.char_count(dnto)
+                if a.col > dnlen {
+                    a.col = dnlen
+                }
+                a
+            } else {
+                match a.hist_pos {
+                    .Some(pos) => {
+                        if pos + 1u64 < a.history.len() {
+                            recall(move a, pos + 1u64)
+                        } else {
+                            a.lines = [""]
+                            a.row = 0u64
+                            a.col = 0u64
+                            a.hist_pos = Option.None
+                            a
+                        }
+                    }
+                    .None => a,
+                }
+            }
+        }
+        .CtrlU => {
+            if cur.is_empty() {
+                a
+            } else {
+                a.kill = cur.clone()
+                let new_lines: Vec<str> = replaced_line(a.lines, a.row, "")
+                a.lines = new_lines
+                a.col = 0u64
+                a.hist_pos = Option.None
+                a
+            }
+        }
+        .CtrlK => {
+            if a.col < clen {
+                a.kill = slice_chars(cur, a.col, clen)
+                let kept: str = slice_chars(cur, 0u64, a.col)
+                let new_lines: Vec<str> = replaced_line(a.lines, a.row, kept)
+                a.lines = new_lines
+                a.hist_pos = Option.None
+                a
+            } else if a.row + 1u64 < a.lines.len() {
+                let nxt: str = a.lines[a.row + 1u64].clone()
+                a.kill = nxt.clone()
+                let merged: str = cur
+                merged.push(nxt)
+                let step: Vec<str> = replaced_line(a.lines, a.row, merged)
+                let new_lines: Vec<str> = removed_line(step, a.row + 1u64)
+                a.lines = new_lines
+                a.hist_pos = Option.None
+                a
+            } else {
+                a
+            }
+        }
+        .CtrlW => {
+            let v: Vec<u32> = scalars_of(cur)
+            let end: u64 = a.col
+            while end > 0u64 && is_space_cp(v[end - 1u64]) {
+                end = end - 1u64
+            }
+            while end > 0u64 && !is_space_cp(v[end - 1u64]) {
+                end = end - 1u64
+            }
+            if end < a.col {
+                a.kill = slice_chars(cur, end, a.col)
+                let kept: str = delete_chars(cur, end, a.col)
+                let new_lines: Vec<str> = replaced_line(a.lines, a.row, kept)
+                a.lines = new_lines
+                a.col = end
+                a.hist_pos = Option.None
+                a
+            } else {
+                a
+            }
+        }
+        .Tab => {
+            let inserted: str = insert_text_at(cur, a.col, "  ")
+            let new_lines: Vec<str> = replaced_line(a.lines, a.row, inserted)
+            a.lines = new_lines
+            a.col = a.col + 2u64
+            a.hist_pos = Option.None
+            a
+        }
+    }
+}
+
+/// Lignes logiques découpées en lignes visuelles de `width` caractères
+/// au plus (comptés en points de code — limite v1 documentée : pas de
+/// largeur double CJK ni de graphemes). `width = 0` rend les lignes
+/// logiques telles quelles. Une ligne logique vide rend une ligne
+/// visuelle vide.
+pub fn visual_rows(a: TextArea, width: u64) -> Vec<str> {
+    let src: Vec<str> = if a.lines.is_empty() { [""] } else { a.lines.clone() }
+    if width == 0u64 {
+        return src
+    }
+    let out: Vec<str> = []
+    for li in 0..src.len() {
+        let line: str = src[li].clone()
+        let clen: u64 = std.text.char_count(line)
+        if clen == 0u64 {
+            out.push("")
+        } else {
+            let start: u64 = 0u64
+            while start < clen {
+                let end_raw: u64 = start + width
+                let end: u64 = if end_raw > clen { clen } else { end_raw }
+                out.push(slice_chars(line, start, end))
+                start = end
+            }
+        }
+    }
+    out
+}
+
+/// Commande logique désignée par un chord (cf. `default_bindings`).
+/// `HistoryUp`/`HistoryDown` désignent la touche haut/bas (le `TextArea`
+/// navigue d'abord dans ses lignes) ; `ScrollUp`/`ScrollDown` sont
+/// réservées à l'intégration (molette, variantes shift) et ne sont pas
+/// liées par défaut.
+@derive(Copy, Eq, Show)
+pub enum Command {
+    Quit
+    Submit
+    Newline
+    ScrollUp
+    ScrollDown
+    PageUp
+    PageDown
+    TogglePalette
+    Approve
+    Deny
+    HistoryUp
+    HistoryDown
+}
+
+/// Liaison d'un chord normalisé à une commande. Le chord stocké est
+/// normalisé : minuscules, sans espaces (ex. "ctrl+p", "pgup",
+/// "shift+enter", "enter", "esc", "y", "n").
+@derive(Eq, Show)
+pub struct Binding {
+    chord: str
+    command: Command
+}
+
+/// Liaison par défaut, alignée sur le `handle_key` actuel de la TUI :
+/// Échap et Ctrl-C quittent (annulation de `TextInputState` au repos),
+/// Entrée soumet, PgUp/PgDn font défiler (PageUp/PageDown), y/n
+/// approuvent/refusent, haut/bas naviguent dans l'historique. Nouveautés :
+/// `shift+enter` insère un saut de ligne et `ctrl+p` ouvre la palette.
+/// Pendant une approbation en attente, l'intégration garde la priorité
+/// sur y/n/Échap (approuver/refuser) avant de consulter ce keymap.
+pub fn default_bindings() -> Vec<Binding> {
+    [
+        Binding { chord: "esc", command: Command.Quit }
+        Binding { chord: "ctrl+c", command: Command.Quit }
+        Binding { chord: "enter", command: Command.Submit }
+        Binding { chord: "shift+enter", command: Command.Newline }
+        Binding { chord: "pgup", command: Command.PageUp }
+        Binding { chord: "pgdn", command: Command.PageDown }
+        Binding { chord: "ctrl+p", command: Command.TogglePalette }
+        Binding { chord: "y", command: Command.Approve }
+        Binding { chord: "n", command: Command.Deny }
+        Binding { chord: "up", command: Command.HistoryUp }
+        Binding { chord: "down", command: Command.HistoryDown }
+    ]
+}
+
+/// Commande liée à `chord` dans `bindings` (première liaison gagnante),
+/// après normalisation de l'entrée (trim + minuscules + espaces retirés).
+/// `None` si aucun chord ne correspond.
+pub fn command_for(bindings: Vec<Binding>, chord: str) -> Option<Command> {
+    let want: str = normalize_chord(chord)
+    if want.is_empty() {
+        return Option.None
+    }
+    for i in 0..bindings.len() {
+        if normalize_chord(bindings[i].chord) == want {
+            return Option.Some(bindings[i].command)
+        }
+    }
+    Option.None
+}
+
+/// Nom normalisé d'un chord depuis un événement clavier brut, pour
+/// l'intégration. `code` est le code de `terminal.Event` (scalaire
+/// Unicode du caractère typé, `A` pour shift+a, ou code `KEY_*` de
+/// `ui.tokens`/`terminal` : esc 27, enter 13, tab 9, backspace 127,
+/// space 32, delete 57349, left/right/up/down 57350..57353, pgup/pgdn
+/// 57354/57355, home/end 57356/57357, insert 57348).
+///
+/// Règles : préfixes "ctrl+" puis "alt+" selon les drapeaux ; "shift+"
+/// seulement pour les touches nommées non imprimables (le shift d'une
+/// lettre est déjà dans le scalaire : 'Y' donne "y") ; un code de
+/// contrôle 1..26 sous ctrl donne la lettre correspondante ("ctrl+c"
+/// pour le code 3 comme pour 'c'). Les caractères sont rendus tels
+/// quels, en minuscules. Renvoie "" si le code ne nomme aucun chord
+/// (scalaire invalide ou contrôle sans ctrl).
+pub fn chord_name(code: u32, ctrl: bool, shift: bool, alt: bool) -> str {
+    let base: str = base_name(code, ctrl)
+    if base.is_empty() {
+        return ""
+    }
+    let out: str = ""
+    if ctrl {
+        out.push("ctrl+")
+    }
+    if alt {
+        out.push("alt+")
+    }
+    if shift && is_named_code(code) {
+        out.push("shift+")
+    }
+    out.push(base)
+    out
+}
+
+/// Filtre flou de palette : sous-séquence insensible à la casse, trié par
+/// pertinence décroissante. Query vide (ou blanche) : `items` tels quels,
+/// dans l'ordre d'origine. Aucun match : vec vide.
+///
+/// Choix documenté : le package `fuzzy` de Blood est retenu (ajouté en
+/// dépendance directe, `Dep { name: "fuzzy", source: .Blood }`, caps
+/// minimaux : fuzzy n'exige rien) plutôt que le repli local par
+/// sous-séquence. `fuzzy.Matcher.rank_lines` (mode `Insensitive`, mode de
+/// requête `Fuzzy`) donne un score optimal éprouvé (préfixe et bornes de
+/// mots avant l'épars), là où le repli local n'aurait qu'un score maison.
+/// La syntaxe étendue fzf de la query (termes, préfixes) est héritée de
+/// `rank_lines`.
+pub fn palette_filter(query: str, items: Vec<str>) -> Vec<str> {
+    if query.trim().is_empty() {
+        return items.clone()
+    }
+    let m: fuzzy.Matcher = fuzzy.Matcher.new(fuzzy.CaseMode.Insensitive)
+    let ranked: Vec<fuzzy.Ranked> = m.rank_lines(query, items.view_of(), 0u64, fuzzy.QueryMode.Fuzzy)
+    let out: Vec<str> = []
+    for i in 0..ranked.len() {
+        let r: fuzzy.Ranked = ranked[i]
+        out.push(items[r.index].clone())
+    }
+    out
+}
+
+priv fn normalize_chord(chord: str) -> str {
+    let lowered: str = std.text.lower(chord.trim())
+    let no_spaces: str = std.text.join(lowered.split(" "), "")
+    std.text.join(no_spaces.split("\t"), "")
+}
+
+priv fn is_named_code(code: u32) -> bool {
+    code == 27u32 || code == 13u32 || code == 10u32 || code == 9u32 || code == 127u32 || code == 32u32 || (code >= 57348u32 && code <= 57357u32)
+}
+
+priv fn base_name(code: u32, ctrl: bool) -> str {
+    if code == 27u32 {
+        return "esc"
+    }
+    if code == 13u32 || code == 10u32 {
+        return "enter"
+    }
+    if code == 9u32 {
+        return "tab"
+    }
+    if code == 127u32 {
+        return "backspace"
+    }
+    if code == 32u32 {
+        return "space"
+    }
+    if code == 57348u32 {
+        return "insert"
+    }
+    if code == 57349u32 {
+        return "delete"
+    }
+    if code == 57350u32 {
+        return "left"
+    }
+    if code == 57351u32 {
+        return "right"
+    }
+    if code == 57352u32 {
+        return "up"
+    }
+    if code == 57353u32 {
+        return "down"
+    }
+    if code == 57354u32 {
+        return "pgup"
+    }
+    if code == 57355u32 {
+        return "pgdn"
+    }
+    if code == 57356u32 {
+        return "home"
+    }
+    if code == 57357u32 {
+        return "end"
+    }
+    if ctrl && code >= 1u32 && code <= 26u32 {
+        return std.text.from_scalar(code + 96u32)
+    }
+    if is_insertable(code) {
+        return std.text.lower(std.text.from_scalar(code))
+    }
+    ""
+}
+
+priv fn is_insertable(cp: u32) -> bool {
+    cp >= 32u32 && cp != 127u32 && cp < 1114112u32 && !(cp >= 55296u32 && cp <= 57343u32)
+}
+
+priv fn is_space_cp(cp: u32) -> bool {
+    cp == 32u32 || cp == 9u32
+}
+
+/// État normalisé : lignes non vides, curseur borné. Ne touche ni à
+/// l'historique, ni au kill buffer, ni à `hist_pos`.
+priv fn normalized(move a: TextArea) -> TextArea {
+    if a.lines.is_empty() {
+        a.lines = [""]
+        a.row = 0u64
+        a.col = 0u64
+        return a
+    }
+    if a.row >= a.lines.len() {
+        a.row = a.lines.len() - 1u64
+    }
+    let cur: str = a.lines[a.row].clone()
+    let clen: u64 = std.text.char_count(cur)
+    if a.col > clen {
+        a.col = clen
+    }
+    a
+}
+
+/// Rappelle l'entrée d'historique `idx` (bornée par l'appelant) :
+/// contenu remplacé, curseur en fin de texte rappelé.
+priv fn recall(move a: TextArea, idx: u64) -> TextArea {
+    if idx >= a.history.len() {
+        return a
+    }
+    let entry: str = a.history[idx].clone()
+    a.lines = split_entry(entry)
+    a.hist_pos = Option.Some(idx)
+    a.row = a.lines.len() - 1u64
+    let last: str = a.lines[a.row].clone()
+    a.col = std.text.char_count(last)
+    a
+}
+
+priv fn split_entry(entry: str) -> Vec<str> {
+    if entry.is_empty() {
+        return [""]
+    }
+    entry.split("\n")
+}
+
+priv fn scalars_of(s: str) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for cp in s.chars() {
+        v.push(cp + 0u32)
+    }
+    v
+}
+
+priv fn string_of(v: Vec<u32>) -> str {
+    let s: str = ""
+    for i in 0..v.len() {
+        s.push(std.text.from_scalar(v[i]))
+    }
+    s
+}
+
+priv fn slice_chars(s: str, from: u64, to: u64) -> str {
+    let v: Vec<u32> = scalars_of(s)
+    let lo: u64 = if from > v.len() { v.len() } else { from }
+    let hi_raw: u64 = if to > v.len() { v.len() } else { to }
+    let hi: u64 = if hi_raw < lo { lo } else { hi_raw }
+    let out: Vec<u32> = []
+    for i in lo..hi {
+        out.push(v[i])
+    }
+    string_of(out)
+}
+
+priv fn insert_text_at(line: str, col: u64, ins: str) -> str {
+    let clen: u64 = std.text.char_count(line)
+    let out: str = slice_chars(line, 0u64, col)
+    out.push(ins)
+    out.push(slice_chars(line, col, clen))
+    out
+}
+
+priv fn delete_chars(line: str, from: u64, to: u64) -> str {
+    let clen: u64 = std.text.char_count(line)
+    let out: str = slice_chars(line, 0u64, from)
+    out.push(slice_chars(line, to, clen))
+    out
+}
+
+priv fn replaced_line(lines: Vec<str>, row: u64, new_line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..lines.len() {
+        if i == row {
+            out.push(new_line.clone())
+        } else {
+            out.push(lines[i].clone())
+        }
+    }
+    out
+}
+
+priv fn inserted_line(lines: Vec<str>, at: u64, new_line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..lines.len() {
+        if i == at {
+            out.push(new_line.clone())
+        }
+        out.push(lines[i].clone())
+    }
+    if at >= lines.len() {
+        out.push(new_line.clone())
+    }
+    out
+}
+
+priv fn removed_line(lines: Vec<str>, row: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..lines.len() {
+        if i != row {
+            out.push(lines[i].clone())
+        }
+    }
+    if out.is_empty() {
+        out.push("")
+    }
+    out
+}
+
+priv fn typed_text(text: str) -> TextArea {
+    let a: TextArea = new()
+    for cp in text.chars() {
+        a = apply_key(move a, Key.Char(cp + 0u32))
+    }
+    a
+}
+
+priv fn append_text(move a: TextArea, text: str) -> TextArea {
+    for cp in text.chars() {
+        a = apply_key(move a, Key.Char(cp + 0u32))
+    }
+    a
+}
+
+priv fn assert_invariants(a: TextArea) {
+    assert !a.lines.is_empty()
+    assert a.row < a.lines.len()
+    let cur: str = a.lines[a.row].clone()
+    assert a.col <= std.text.char_count(cur)
+    for i in 0..a.lines.len() {
+        assert !a.lines[i].contains("\n")
+    }
+}
+
+test "textarea: insertion multiligne, curseur et text joint" {
+    let a: TextArea = typed_text("bonjour")
+    assert text(a) == "bonjour"
+    assert a.row == 0u64 && a.col == 7u64
+    let a: TextArea = apply_key(move a, Key.Enter)
+    let a: TextArea = append_text(move a, "monde")
+    assert text(a) == "bonjour\nmonde"
+    assert a.lines.len() == 2u64
+    assert a.row == 1u64 && a.col == 5u64
+    let a: TextArea = apply_key(move a, Key.Left)
+    let a: TextArea = apply_key(move a, Key.Char('!'))
+    assert text(a) == "bonjour\nmond!e"
+    assert a.col == 5u64
+    assert_invariants(a)
+}
+
+test "textarea: états initiaux new, is_empty, clear" {
+    let a: TextArea = new()
+    assert a.lines == [""]
+    assert a.row == 0u64 && a.col == 0u64
+    assert is_empty(a)
+    assert text(a) == ""
+    let a: TextArea = typed_text("abc")
+    assert !is_empty(a)
+    let a: TextArea = clear(move a)
+    assert is_empty(a)
+    assert text(a) == ""
+    assert a.lines == [""]
+    assert_invariants(a)
+}
+
+test "textarea: Backspace et Delete fusionnent les lignes aux bornes" {
+    let a: TextArea = typed_text("ab")
+    let a: TextArea = apply_key(move a, Key.Enter)
+    let a: TextArea = append_text(move a, "cd")
+    let a: TextArea = apply_key(move a, Key.Enter)
+    let a: TextArea = apply_key(move a, Key.Char('e'))
+    let a: TextArea = apply_key(move a, Key.Char('f'))
+    assert text(a) == "ab\ncd\nef"
+    let a: TextArea = apply_key(move a, Key.Home)
+    let a: TextArea = apply_key(move a, Key.Backspace)
+    assert text(a) == "ab\ncdef"
+    assert a.row == 1u64 && a.col == 2u64
+    let a: TextArea = apply_key(move a, Key.End)
+    let a: TextArea = apply_key(move a, Key.Delete)
+    assert text(a) == "ab\ncdef"
+    let a: TextArea = apply_key(move a, Key.Enter)
+    let a: TextArea = apply_key(move a, Key.Delete)
+    assert text(a) == "ab\ncdef\n"
+    assert a.row == 2u64 && a.col == 0u64
+    let a: TextArea = apply_key(move a, Key.Backspace)
+    let a: TextArea = apply_key(move a, Key.Backspace)
+    assert text(a) == "ab\ncde"
+    assert a.row == 1u64 && a.col == 3u64
+    let a: TextArea = apply_key(move a, Key.Home)
+    let a: TextArea = apply_key(move a, Key.Backspace)
+    assert text(a) == "abcde"
+    assert a.row == 0u64 && a.col == 2u64
+    let a: TextArea = apply_key(move a, Key.Home)
+    let a: TextArea = apply_key(move a, Key.Backspace)
+    assert text(a) == "abcde"
+    assert a.col == 0u64
+    assert_invariants(a)
+}
+
+test "textarea: Left en début de ligne passe en fin de précédente, Home/End bornent" {
+    let a: TextArea = typed_text("ab")
+    let a: TextArea = apply_key(move a, Key.Enter)
+    let a: TextArea = apply_key(move a, Key.Char('c'))
+    let a: TextArea = apply_key(move a, Key.Home)
+    let a: TextArea = apply_key(move a, Key.Left)
+    assert a.row == 0u64 && a.col == 2u64
+    let a: TextArea = apply_key(move a, Key.Right)
+    assert a.row == 1u64 && a.col == 0u64
+    let a: TextArea = apply_key(move a, Key.End)
+    assert a.row == 1u64 && a.col == 1u64
+    let a: TextArea = apply_key(move a, Key.Left)
+    let a: TextArea = apply_key(move a, Key.Left)
+    let a: TextArea = apply_key(move a, Key.Left)
+    assert a.row == 0u64 && a.col == 1u64
+    let a: TextArea = apply_key(move a, Key.Up)
+    assert a.row == 0u64 && a.col == 1u64
+    let a: TextArea = apply_key(move a, Key.Down)
+    assert a.row == 1u64 && a.col == 1u64
+    assert_invariants(a)
+}
+
+test "textarea: CtrlU vide la ligne dans le kill buffer, CtrlK tue jusqu'en fin puis fusionne" {
+    let a: TextArea = typed_text("garde")
+    let a: TextArea = apply_key(move a, Key.Enter)
+    let a: TextArea = append_text(move a, "abcdef")
+    let a: TextArea = apply_key(move a, Key.Left)
+    let a: TextArea = apply_key(move a, Key.Left)
+    let a: TextArea = apply_key(move a, Key.Left)
+    let a: TextArea = apply_key(move a, Key.CtrlK)
+    assert text(a) == "garde\nabc"
+    assert a.kill == "def"
+    assert a.col == 3u64
+    let a: TextArea = apply_key(move a, Key.CtrlU)
+    assert text(a) == "garde\n"
+    assert a.kill == "abc"
+    assert a.col == 0u64
+    let a: TextArea = append_text(move a, "xy")
+    let a: TextArea = apply_key(move a, Key.CtrlK)
+    assert text(a) == "garde\nxy"
+    assert a.kill == "abc"
+    let b: TextArea = typed_text("ab")
+    let b: TextArea = apply_key(move b, Key.Enter)
+    let b: TextArea = append_text(move b, "cd")
+    let b: TextArea = apply_key(move b, Key.Up)
+    let b: TextArea = apply_key(move b, Key.End)
+    let b: TextArea = apply_key(move b, Key.CtrlK)
+    assert text(b) == "abcd"
+    assert b.kill == "cd"
+    assert b.lines.len() == 1u64
+    assert_invariants(a)
+    assert_invariants(b)
+}
+
+test "textarea: CtrlW efface espaces puis mot en arrière" {
+    let a: TextArea = typed_text("un  deux   ")
+    let a: TextArea = apply_key(move a, Key.CtrlW)
+    assert text(a) == "un  "
+    assert a.kill == "deux   "
+    assert a.col == 4u64
+    let a: TextArea = apply_key(move a, Key.CtrlW)
+    assert text(a) == ""
+    assert a.kill == "un  "
+    let a: TextArea = apply_key(move a, Key.CtrlW)
+    assert text(a) == ""
+    assert a.kill == "un  "
+    let b: TextArea = typed_text("ab")
+    let b: TextArea = apply_key(move b, Key.Enter)
+    let b: TextArea = append_text(move b, "  mot")
+    let b: TextArea = apply_key(move b, Key.CtrlW)
+    assert text(b) == "ab\n  "
+    assert b.kill == "mot"
+    let b: TextArea = apply_key(move b, Key.CtrlW)
+    assert text(b) == "ab\n"
+    assert b.kill == "  "
+    let b: TextArea = apply_key(move b, Key.CtrlW)
+    assert text(b) == "ab\n"
+    assert_invariants(a)
+    assert_invariants(b)
+}
+
+test "textarea: Tab insère deux espaces" {
+    let a: TextArea = typed_text("a")
+    let a: TextArea = apply_key(move a, Key.Tab)
+    let a: TextArea = apply_key(move a, Key.Char('b'))
+    assert text(a) == "a  b"
+    assert a.col == 4u64
+    assert_invariants(a)
+}
+
+test "textarea: l'unicode se compte en points de code" {
+    let a: TextArea = typed_text("é€x")
+    assert a.col == 3u64
+    let a: TextArea = apply_key(move a, Key.Left)
+    let a: TextArea = apply_key(move a, Key.Backspace)
+    assert text(a) == "éx"
+    assert a.col == 1u64
+    assert_invariants(a)
+}
+
+test "textarea: historique up deux fois puis down, bornes incluses" {
+    let a: TextArea = typed_text("première")
+    let submitted: str = text(a)
+    let a: TextArea = push_history(move a, submitted)
+    let a: TextArea = clear(move a)
+    let a: TextArea = append_text(move a, "deuxième")
+    let submitted: str = text(a)
+    let a: TextArea = push_history(move a, submitted)
+    let a: TextArea = clear(move a)
+    let a: TextArea = append_text(move a, "troisième")
+    let submitted: str = text(a)
+    let a: TextArea = push_history(move a, submitted)
+    let a: TextArea = clear(move a)
+    assert a.history.len() == 3u64
+    let a: TextArea = push_history(move a, "")
+    let a: TextArea = push_history(move a, "troisième")
+    assert a.history.len() == 3u64
+    let a: TextArea = apply_key(move a, Key.Up)
+    assert text(a) == "troisième"
+    assert a.hist_pos == Option.Some(2u64)
+    let a: TextArea = apply_key(move a, Key.Up)
+    assert text(a) == "deuxième"
+    assert a.hist_pos == Option.Some(1u64)
+    let a: TextArea = apply_key(move a, Key.Up)
+    assert text(a) == "première"
+    assert a.hist_pos == Option.Some(0u64)
+    let a: TextArea = apply_key(move a, Key.Up)
+    assert text(a) == "première"
+    let a: TextArea = apply_key(move a, Key.Down)
+    assert text(a) == "deuxième"
+    let a: TextArea = apply_key(move a, Key.Down)
+    assert text(a) == "troisième"
+    let a: TextArea = apply_key(move a, Key.Down)
+    assert text(a) == ""
+    assert a.hist_pos == Option.None
+    assert is_empty(a)
+    assert_invariants(a)
+}
+
+test "textarea: Up/Down navigue d'abord dans les lignes rappelées, édition coupe la navigation" {
+    let a: TextArea = typed_text("une")
+    let a: TextArea = apply_key(move a, Key.Enter)
+    let a: TextArea = apply_key(move a, Key.Char('d'))
+    let a: TextArea = apply_key(move a, Key.Char('e'))
+    let a: TextArea = apply_key(move a, Key.Char('u'))
+    let a: TextArea = apply_key(move a, Key.Char('x'))
+    let submitted: str = text(a)
+    let a: TextArea = push_history(move a, submitted)
+    let a: TextArea = clear(move a)
+    let a: TextArea = apply_key(move a, Key.Up)
+    assert text(a) == "une\ndeux"
+    assert a.row == 1u64
+    let a: TextArea = apply_key(move a, Key.Up)
+    assert a.row == 0u64
+    assert text(a) == "une\ndeux"
+    assert a.hist_pos == Option.Some(0u64)
+    let a: TextArea = apply_key(move a, Key.Char('!'))
+    assert text(a) == "une!\ndeux"
+    assert a.hist_pos == Option.None
+    assert a.history == ["une\ndeux"]
+    assert_invariants(a)
+}
+
+test "textarea: push_history plafonne à 100 entrées FIFO" {
+    let a: TextArea = new()
+    for i in 0..105u64 {
+        a = push_history(move a, "e${i}")
+    }
+    assert a.history.len() == 100u64
+    assert a.history[0u64] == "e5"
+    assert a.history[99u64] == "e104"
+    assert_invariants(a)
+}
+
+test "textarea: séquence fabriquée longue garde l'invariant du curseur" {
+    let keys: Vec<Key> = [
+        Key.Char('a')
+        Key.Char('b')
+        Key.Enter
+        Key.Char('c')
+        Key.Left
+        Key.Backspace
+        Key.Right
+        Key.Delete
+        Key.Home
+        Key.End
+        Key.Up
+        Key.Down
+        Key.Tab
+        Key.CtrlW
+        Key.CtrlK
+        Key.CtrlU
+        Key.Enter
+        Key.Char('z')
+        Key.Backspace
+        Key.Left
+        Key.Left
+        Key.Delete
+    ]
+    let a: TextArea = new()
+    for round in 0..6u64 {
+        for i in 0..keys.len() {
+            let k: Key = keys[i]
+            a = apply_key(move a, k)
+            assert_invariants(a)
+        }
+        let submitted: str = text(a)
+        a = push_history(move a, submitted)
+        a = clear(move a)
+        assert_invariants(a)
+        let _ = round
+    }
+    assert_invariants(a)
+}
+
+test "textarea: visual_rows wrap en points de code, width 0 et 1" {
+    let a: TextArea = typed_text("abcde")
+    let a: TextArea = apply_key(move a, Key.Enter)
+    let a: TextArea = apply_key(move a, Key.Enter)
+    let a: TextArea = apply_key(move a, Key.Char('x'))
+    assert visual_rows(a, 0u64) == ["abcde", "", "x"]
+    assert visual_rows(a, 2u64) == ["ab", "cd", "e", "", "x"]
+    assert visual_rows(a, 100u64) == ["abcde", "", "x"]
+    assert visual_rows(a, 1u64) == ["a", "b", "c", "d", "e", "", "x"]
+    let b: TextArea = typed_text("ééé")
+    assert visual_rows(b, 2u64) == ["éé", "é"]
+    assert visual_rows(new(), 3u64) == [""]
+    assert visual_rows(new(), 0u64) == [""]
+}
+
+test "keymap: default_bindings aligné sur handle_key actuel" {
+    let bs: Vec<Binding> = default_bindings()
+    assert command_for(bs, "esc") == Option.Some(Command.Quit)
+    assert command_for(bs, "ctrl+c") == Option.Some(Command.Quit)
+    assert command_for(bs, "enter") == Option.Some(Command.Submit)
+    assert command_for(bs, "shift+enter") == Option.Some(Command.Newline)
+    assert command_for(bs, "pgup") == Option.Some(Command.PageUp)
+    assert command_for(bs, "pgdn") == Option.Some(Command.PageDown)
+    assert command_for(bs, "ctrl+p") == Option.Some(Command.TogglePalette)
+    assert command_for(bs, "y") == Option.Some(Command.Approve)
+    assert command_for(bs, "n") == Option.Some(Command.Deny)
+    assert command_for(bs, "up") == Option.Some(Command.HistoryUp)
+    assert command_for(bs, "down") == Option.Some(Command.HistoryDown)
+}
+
+test "keymap: command_for normalise et ne trouve pas l'inconnu" {
+    let bs: Vec<Binding> = default_bindings()
+    assert command_for(bs, "  CTRL+P ") == Option.Some(Command.TogglePalette)
+    assert command_for(bs, "Enter") == Option.Some(Command.Submit)
+    assert command_for(bs, "Shift+Enter") == Option.Some(Command.Newline)
+    assert command_for(bs, "ctrl + p") == Option.Some(Command.TogglePalette)
+    assert command_for(bs, "f9") == Option.None
+    assert command_for(bs, "") == Option.None
+    assert command_for(bs, "   ") == Option.None
+    let custom: Vec<Binding> = [Binding { chord: "ctrl+k", command: Command.ScrollUp }]
+    assert command_for(custom, "Ctrl+K") == Option.Some(Command.ScrollUp)
+    assert command_for(custom, "ctrl+p") == Option.None
+}
+
+test "keymap: chord_name nomme touches, modificateurs et lettres" {
+    assert chord_name(27u32, false, false, false) == "esc"
+    assert chord_name(13u32, false, false, false) == "enter"
+    assert chord_name(13u32, false, true, false) == "shift+enter"
+    assert chord_name(9u32, false, false, false) == "tab"
+    assert chord_name(127u32, false, false, false) == "backspace"
+    assert chord_name(32u32, false, false, false) == "space"
+    assert chord_name(57354u32, false, false, false) == "pgup"
+    assert chord_name(57355u32, false, false, false) == "pgdn"
+    assert chord_name(57352u32, false, false, false) == "up"
+    assert chord_name(57353u32, false, false, false) == "down"
+    assert chord_name(57350u32, false, false, false) == "left"
+    assert chord_name(57351u32, false, false, false) == "right"
+    assert chord_name(57356u32, false, false, false) == "home"
+    assert chord_name(57357u32, false, false, false) == "end"
+    assert chord_name(57349u32, false, false, false) == "delete"
+    assert chord_name('c', true, false, false) == "ctrl+c"
+    assert chord_name(3u32, true, false, false) == "ctrl+c"
+    assert chord_name('p', true, false, false) == "ctrl+p"
+    assert chord_name('Y', false, false, false) == "y"
+    assert chord_name('y', false, true, false) == "y"
+    assert chord_name('x', false, false, true) == "alt+x"
+    assert chord_name('c', true, true, true) == "ctrl+alt+c"
+    assert chord_name(0u32, false, false, false) == ""
+    assert chord_name(55296u32, false, false, false) == ""
+}
+
+test "palette: query vide rend les items tels quels" {
+    let items: Vec<str> = ["quitter", "modèle", "aide"]
+    assert palette_filter("", items) == ["quitter", "modèle", "aide"]
+    assert palette_filter("  ", items) == ["quitter", "modèle", "aide"]
+    assert palette_filter("mod", []) == []
+}
+
+test "palette: retrouve les commandes connues, insensible à la casse" {
+    let items: Vec<str> = ["quitter", "model", "mode sombre", "module", "aide", "nouvelle session"]
+    let got: Vec<str> = palette_filter("mod", items)
+    assert got[0u64] == "model"
+    assert got.contains("module")
+    assert got.contains("mode sombre")
+    assert !got.contains("quitter")
+    let upper: Vec<str> = palette_filter("MOD", items)
+    assert upper == got
+    let exact: Vec<str> = palette_filter("nouvelle", items)
+    assert exact == ["nouvelle session"]
+}
+
+test "palette: ordre de pertinence, aucun match donne vide" {
+    let items: Vec<str> = ["axxbxxc", "xabc", "/abc", "abc"]
+    assert palette_filter("abc", items) == ["abc", "/abc", "xabc", "axxbxxc"]
+    assert palette_filter("zzzqq", items) == []
+    assert palette_filter("abc", []).is_empty()
+}
