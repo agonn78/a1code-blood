@@ -20,7 +20,7 @@ commandes de session (REPL) :
   /title [texte]   affiche ou définit le titre de la session (dérivé du premier prompt sinon)
   /model <nom>     change le modèle courant pour la suite de la session
   /connect [id]    connecte un fournisseur du catalogue (liste si sans argument)
-  /models          liste les modèles du fournisseur courant et en choisit un
+  /models [texte]  modèles du fournisseur configuré (recherche si texte), en choisit un
   /key <valeur>    met à jour la clé API courante (jamais réaffichée)
   /rewind <seq>    revient à l'événement <seq> (tronque le journal après <seq>)
   /simulate        démo éphémère dans le dossier courant (server.py + test*.txt, créés puis supprimés)
@@ -1008,21 +1008,71 @@ pub fn api_kind_label(api_kind: str) -> str {
 }
 
 /// Projection d'une spec du registre local (`a1code.auth.ModelSpec`) vers
-/// la fiche d'affichage `/models`. `pub` : partagée REPL/TUI.
+/// la fiche d'affichage `/models`. `pub` : partagée REPL/TUI. Le slug
+/// `id` envoyé à l'API ne change pas ; seul le badge fournisseur
+/// d'affichage (`provider_name`, ex. `[OpenCode]`) est ajouté.
 pub fn spec_to_info(spec: a1code.auth.ModelSpec) -> a1code.model_http.ModelInfo {
-    a1code.model_http.ModelInfo { id: spec.id.clone(), name: spec.name.clone(), api_kind: spec.api_kind.clone(), tools_supported: spec.tools_supported }
+    a1code.model_http.ModelInfo { id: spec.id.clone(), name: spec.name.clone(), api_kind: spec.api_kind.clone(), tools_supported: spec.tools_supported, provider_name: a1code.auth.provider_name(spec.provider) }
 }
 
 /// Ligne de la liste `/models` (pur, partagée REPL/TUI) : `idx` 0-based
-/// affiché en numéro 1-based, badges d'api et d'outils selon le catalogue.
+/// affiché en numéro 1-based, badge fournisseur `[OpenCode]` après le
+/// slug quand il est connu (l'id API reste le slug), badges d'api et
+/// d'outils selon le catalogue.
 pub fn format_model_line(info: a1code.model_http.ModelInfo, idx: u64) -> str {
-    let head: str = "${idx + 1u64}. ${info.id} — ${info.name}"
+    let prov: str = if info.provider_name.is_empty() { "" } else { " [${info.provider_name}]" }
+    let head: str = "${idx + 1u64}. ${info.id}${prov} — ${info.name}"
     if model_supported(info) {
         let outils: str = if info.tools_supported { " · outils" } else { " · sans outils" }
         "${head} [${api_kind_label(info.api_kind)}]${outils}"
     } else {
         "${head} [${info.api_kind} : non supporté par l'adaptateur actuel]"
     }
+}
+
+/// Vrai si `info` correspond à la recherche `query` de `/models` (pur,
+/// partagée REPL/TUI, insensible à la casse) : requête vide/blanche =
+/// tout passe ; sinon sous-chaîne de l'`id`, du `name`, du badge
+/// fournisseur ou de l'`api_kind`. L'`id` API du modèle ne change jamais.
+pub fn model_matches_query(info: a1code.model_http.ModelInfo, query: str) -> bool {
+    let q: str = std.text.lower(query.trim())
+    if q.is_empty() {
+        return true
+    }
+    std.text.lower(info.id).contains(q) || std.text.lower(info.name).contains(q) || std.text.lower(info.provider_name).contains(q) || std.text.lower(info.api_kind).contains(q)
+}
+
+/// `items` filtrés par `query` ([[model_matches_query]]), ordre d'origine
+/// conservé. Pur ; partagée REPL (`/models <recherche>`) et TUI (saisie
+/// dans le panneau `/models`).
+pub fn filter_models(query: str, items: Vec<a1code.model_http.ModelInfo>) -> Vec<a1code.model_http.ModelInfo> {
+    let out: Vec<a1code.model_http.ModelInfo> = []
+    for i in 0..items.len() {
+        let info = items[i].clone()
+        if model_matches_query(info, query) {
+            out.push(info)
+        }
+    }
+    out
+}
+
+/// Modèles affichables par `/models` pour `provider` (vide = tous les
+/// fournisseurs du registre) : specs du registre local dont le
+/// fournisseur est configuré ([[a1code.auth.is_configured]] : clé
+/// `auth.toml`, `A1CODE_API_KEY`, ou preset local sans clé), plus — si
+/// `has_session_key` — tout fournisseur dès qu'une clé de session
+/// éphémère est présente (`/key` REPL, clé de lancement TUI), comme la
+/// clé d'environnement générique. Un modèle dont le fournisseur n'est
+/// pas configuré (ex. OpenCode sans clé) n'apparaît donc jamais ;
+/// `/model <nom>` reste libre hors liste. Partagée REPL/TUI.
+pub fn configured_models(provider: str, has_session_key: bool) -> Vec<a1code.model_http.ModelInfo> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<a1code.model_http.ModelInfo> = []
+    for spec in a1code.auth.specs_for_provider(provider.clone()) {
+        if has_session_key || a1code.auth.is_configured(spec.provider.clone()) {
+            out.push(spec_to_info(spec))
+        }
+    }
+    out
 }
 
 /// Parse un choix utilisateur (`parse_choice`) : `line` trimée doit être un
@@ -1056,7 +1106,8 @@ pub fn provider_by_choice(arg: str, providers_list: Vec<a1code.auth.ProviderInfo
 }
 
 /// Modèle désigné par `arg` dans `items` : numéro 1-based, sinon `id`
-/// exact, sinon `name` exact ; `None` si inconnu. Pur.
+/// exact, sinon `name` exact, sinon recherche ([[model_matches_query]])
+/// si elle désigne un seul modèle ; `None` si inconnu ou ambigu. Pur.
 pub fn model_by_choice(arg: str, items: Vec<a1code.model_http.ModelInfo>) -> Option<a1code.model_http.ModelInfo> {
     match parse_choice(arg, items.len()) {
         .Some(n) => return .Some(items[n - 1u64].clone()),
@@ -1075,7 +1126,21 @@ pub fn model_by_choice(arg: str, items: Vec<a1code.model_http.ModelInfo>) -> Opt
             return .Some(info)
         }
     }
-    .None
+    if wanted.is_empty() {
+        return .None
+    }
+    let found: Option<a1code.model_http.ModelInfo> = .None
+    for i in 0..items.len() {
+        let info = items[i].clone()
+        if model_matches_query(info, wanted) {
+            match found {
+                .Some(_) => return .None,
+                .None => {}
+            }
+            found = .Some(info)
+        }
+    }
+    found
 }
 
 /// Boucle REPL : prompt, lecture d'une ligne, tour de modèle, affichage des
@@ -1396,19 +1461,29 @@ priv fn repl_loop(settings: ReplSettings) -> u8 needs { http.Client, std.sys.Fs,
                 continue
             }
             if cmd == "/models" {
-                // Registre local uniquement : aucun appel au catalogue distant.
-                let items_m: Vec<a1code.model_http.ModelInfo> = []
-                for spec_m in a1code.auth.specs_for_provider(current_provider.clone()) {
-                    items_m.push(spec_to_info(spec_m))
+                // Registre local uniquement, fournisseurs configurés
+                // seulement : aucun appel au catalogue distant, aucun
+                // modèle d'un fournisseur non configuré (ex. OpenCode
+                // sans clé). `/models <recherche>` filtre la liste ;
+                // le choix accepte aussi une recherche unique.
+                let query_m: str = match slash_arg(trimmed, "/models") {
+                    .Some(q_m) => q_m,
+                    .None => "",
                 }
+                let all_m: Vec<a1code.model_http.ModelInfo> = configured_models(current_provider.clone(), !current_key.is_empty())
+                let items_m: Vec<a1code.model_http.ModelInfo> = filter_models(query_m, all_m)
                 if items_m.is_empty() {
-                    std.sys.Stdio.eprintln("aucun modèle au catalogue local pour ${current_provider} (ajout au compte-goutte) — /model <nom> reste libre")
+                    if all_m.is_empty() {
+                        std.sys.Stdio.eprintln("aucun modèle : fournisseur ${current_provider} non configuré (ou aucun au catalogue local) — /connect pour configurer, /model <nom> reste libre")
+                    } else {
+                        std.sys.Stdio.eprintln("aucun modèle pour « ${query_m} »")
+                    }
                 } else {
                     for i in 0..items_m.len() {
                         let info_m = items_m[i].clone()
                         std.sys.Stdio.write_out("${format_model_line(info_m, i)}\n")?
                     }
-                    std.sys.Stdio.write_out("choisir (numéro, nom exact ou Entrée) : ")?
+                    std.sys.Stdio.write_out("choisir (numéro, nom, recherche ou Entrée) : ")?
                     let answer_m: Option<str> = read_line()?
                     let choice_m: str = match answer_m {
                         .Some(value_m) => value_m.trim().clone(),
@@ -2100,6 +2175,39 @@ test "format_model_line : badges chat-completions/outils et kind non supporté" 
     assert model_supported(a)
     assert model_supported(b)
     assert !model_supported(c)
+    // Badge fournisseur après le slug, id API inchangé (gpt-6-luna).
+    let luna = spec_to_info(a1code.auth.spec_for("gpt-6-luna") ?? a1code.auth.ModelSpec { id: "gpt-6-luna", name: "GPT-6 Luna", provider: "opencode", api_kind: "chat-completions", context_tokens: 1u64, max_output_tokens: 1u64, tools_supported: true })
+    assert luna.id == "gpt-6-luna"
+    assert luna.provider_name == "OpenCode"
+    assert format_model_line(luna, 0u64) == "1. gpt-6-luna [OpenCode] — GPT-6 Luna [chat-completions] · outils"
+}
+
+test "configured_models et filter_models : fournisseur non configuré exclu, recherche insensible à la casse" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        // OpenCode sans clé : aucun modèle affiché, même fournisseur vide.
+        assert configured_models("opencode", false).is_empty()
+        assert configured_models("", false).is_empty()
+        assert configured_models("ollama", false).is_empty()
+        // Clé de session éphémère (`/key`, lancement) : configuré aussi.
+        assert configured_models("opencode", true).len() == 1u64
+        assert a1code.auth.save_key("opencode", "cle-test")
+        let items = configured_models("opencode", false)
+        assert items.len() == 1u64
+        assert items[0].id == "gpt-6-luna"
+        assert items[0].provider_name == "OpenCode"
+        assert configured_models("", false).len() == 1u64
+        assert configured_models("ollama", false).is_empty()
+        // Recherche : id, nom, fournisseur — casse et trim indifférents.
+        assert filter_models("", items.clone()).len() == 1u64
+        assert filter_models("  LUNA ", items.clone()).len() == 1u64
+        assert filter_models("gpt-6", items.clone()).len() == 1u64
+        assert filter_models("opencode", items.clone()).len() == 1u64
+        assert filter_models("chat", items.clone()).len() == 1u64
+        assert filter_models("zzz", items.clone()).is_empty()
+        assert model_matches_query(items[0].clone(), "GPT")
+        assert !model_matches_query(items[0].clone(), "zzz")
+    }
 }
 
 test "parse_choice : numéro 1-based borné, trim, refus du reste" {
@@ -2133,6 +2241,11 @@ test "provider_by_choice et model_by_choice : numéro, id exact (et nom pour les
     assert m_id == "m1"
     let m_name: str = match model_by_choice("Modele Deux", items) { .Some(i) => i.id, .None => "aucun" }
     assert m_name == "m2"
+    // Recherche unique insensible à la casse ; ambiguë ou inconnue => None.
+    let m_search: str = match model_by_choice("UN", items.clone()) { .Some(i) => i.id, .None => "aucun" }
+    assert m_search == "m1"
+    assert model_by_choice("modele", items.clone()) is .None
+    assert model_by_choice("inconnu", items) is .None
     assert is_local_base("http://localhost:11434/v1")
     assert is_local_base("http://127.0.0.1:11434/v1")
     assert !is_local_base("https://opencode.ai/inference/openai/v1")
