@@ -383,6 +383,236 @@ pub fn styled_code_line(line: str) -> Vec<Span> {
     [Span { text: line.clone(), tone: .CodeSpan }]
 }
 
+/// Nombre de points de code d'une chaîne (même mesure que [[wrap_spans]]).
+priv fn codepoint_len(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _cp in s.chars() {
+        n += 1u64
+    }
+    n
+}
+
+/// Cellules d'une rangée de table : split sur `|`, trim par cellule, et
+/// segment vide initial/final (bordure de ligne) écarté s'il existe.
+priv fn split_table_row(line: str) -> Vec<str> {
+    let parts: Vec<str> = line.split("|")
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let end: u64 = parts.len()
+    if end > 0u64 && parts[0].trim().is_empty() {
+        start += 1u64
+    }
+    if end > start && parts[end - 1u64].trim().is_empty() {
+        end -= 1u64
+    }
+    let i: u64 = start
+    while i < end {
+        out.push(parts[i].trim().clone())
+        i += 1u64
+    }
+    out
+}
+
+/// Une cellule de séparateur GFM : `:?-{1,}:?` après trim.
+priv fn is_separator_cell(cell: str) -> bool {
+    let c: str = cell.trim().clone()
+    if c.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    if c.byte(i) == ':' {
+        i += 1u64
+    }
+    let dashes: u64 = 0u64
+    while i < c.len() && c.byte(i) == '-' {
+        i += 1u64
+        dashes += 1u64
+    }
+    if dashes == 0u64 {
+        return false
+    }
+    if i < c.len() && c.byte(i) == ':' {
+        i += 1u64
+    }
+    i == c.len()
+}
+
+/// Vrai si `line` est un séparateur de table markdown (GFM) : après trim,
+/// seuls `|`, `-`, `:` et espaces, au moins un `|` et un `-`, et chaque
+/// cellule ([[split_table_row]]) matche `:?-{1,}:?`. Pur.
+pub fn is_table_separator(line: str) -> bool {
+    let t: str = line.trim().clone()
+    if t.is_empty() || !t.contains("|") || !t.contains("-") {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < t.len() {
+        let b: u8 = t.byte(i)
+        if b != '|' && b != '-' && b != ':' && b != ' ' {
+            return false
+        }
+        i += 1u64
+    }
+    let cells: Vec<str> = split_table_row(t)
+    if cells.is_empty() {
+        return false
+    }
+    let ok: bool = true
+    for c in 0..cells.len() {
+        if !is_separator_cell(cells[c].clone()) {
+            ok = false
+        }
+    }
+    ok
+}
+
+/// Cellule ajustée à `w` points de code : tronquée avec « … » si trop
+/// longue ([[trunc_ellipsis]] à `w - 1`, ellipse comprise dans `w`),
+/// complétée par des espaces à droite (alignement gauche).
+priv fn fit_table_cell(s: str, w: u64) -> str {
+    if w == 0u64 {
+        return ""
+    }
+    let total: u64 = codepoint_len(s)
+    let core: str = if total > w { trunc_ellipsis(s, w - 1u64) } else { s.clone() }
+    let pad: u64 = w - codepoint_len(core)
+    let out: str = core
+    let k: u64 = 0u64
+    while k < pad {
+        out.push(" ")
+        k += 1u64
+    }
+    out
+}
+
+/// `unit` répété `count` fois (points de code, par répétition de chaîne).
+priv fn repeat_text(unit: str, count: u64) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < count {
+        out.push(unit)
+        i += 1u64
+    }
+    out
+}
+
+/// Largeur totale de la grille : Σ(w_i + 2) + (ncols + 1) bordures `│`.
+priv fn table_grid_width(widths: Vec<u64>) -> u64 {
+    let total: u64 = widths.len() + 1u64
+    for i in 0..widths.len() {
+        total += widths[i] + 2u64
+    }
+    total
+}
+
+/// Rangée de bordure horizontale : un span Dim par segment
+/// (coin/jonction `left`/`mid` + `─` × (w_i + 2)), dernier span = `right`.
+priv fn table_border_row(widths: Vec<u64>, left: str, mid: str, right: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for i in 0..widths.len() {
+        let lead: str = if i == 0u64 { left } else { mid }
+        let dashes: str = repeat_text("─", widths[i] + 2u64)
+        out.push(Span { text: "${lead}${dashes}", tone: .Dim })
+    }
+    out.push(Span { text: right.clone(), tone: .Dim })
+    out
+}
+
+/// Rangée de données : `│` en spans Dim séparés, cellules `␣…␣` ajustées
+/// à leur colonne au ton donné (Bold en-tête, Plain corps).
+priv fn table_data_row(cells: Vec<str>, widths: Vec<u64>, tone: Tone) -> Vec<Span> {
+    let out: Vec<Span> = [Span { text: "│", tone: .Dim }]
+    for i in 0..widths.len() {
+        let fitted: str = fit_table_cell(cells[i].clone(), widths[i])
+        out.push(Span { text: " ${fitted} ", tone })
+        out.push(Span { text: "│", tone: .Dim })
+    }
+    out
+}
+
+/// Rend une table markdown (pipe tables GFM) en rangées physiques de spans
+/// à bordures `┌─┬─…┐` / `├─┼─┤` / `└─┴─…┘` : bordure haute, en-tête
+/// (cellules Bold, bordures Dim), séparateur, corps (Plain) avec une ligne
+/// `├─┼─┤` entre rangées du corps, bordure basse. Le séparateur GFM n'est
+/// pas un paramètre : l'alignement est toujours à gauche (validation de la
+/// table par l'appelant, via [[is_table_separator]]).
+/// Cellules : [[split_table_row]] ; rangées trop courtes complétées par "",
+/// trop longues tronquées au nombre de colonnes de l'en-tête. Largeurs
+/// naturelles = max en points de code par colonne (en-tête + corps).
+/// Budget : la grille Σ(w_i + 2) + (ncols + 1) doit tenir dans `width` —
+/// sinon la colonne la plus large est réduite d'1 point de code à la fois,
+/// jusqu'à tenir ou jusqu'à 3 points par colonne ; si la grille minimale
+/// (3/colonne) dépasse encore `width`, repli jusqu'à 1/colonne pour tenir
+/// le budget. Cellules trop longues tronquées avec « … » dans la colonne
+/// (jamais de wrap multi-ligne ici). `width == 0` : largeurs naturelles.
+/// `[]` si l'en-tête n'a pas de `|` ou ne donne aucune colonne. Pur.
+pub fn render_table_rows(header: str, rows: Vec<str>, width: u64) -> Vec<Vec<Span>> {
+    if !header.contains("|") {
+        return []
+    }
+    let header_cells: Vec<str> = split_table_row(header)
+    if header_cells.is_empty() {
+        return []
+    }
+    let ncols: u64 = header_cells.len()
+    let body: Vec<Vec<str>> = []
+    for r in 0..rows.len() {
+        let raw: Vec<str> = split_table_row(rows[r].clone())
+        let row: Vec<str> = []
+        for c in 0..ncols {
+            if c < raw.len() {
+                row.push(raw[c].clone())
+            } else {
+                row.push("")
+            }
+        }
+        body.push(row)
+    }
+    let widths: Vec<u64> = []
+    for c in 0..ncols {
+        widths.push(codepoint_len(header_cells[c].clone()))
+    }
+    for r in 0..body.len() {
+        let body_row: Vec<str> = body[r].clone()
+        for c in 0..ncols {
+            let len_c: u64 = codepoint_len(body_row[c].clone())
+            if len_c > widths[c] {
+                widths[c] = len_c
+            }
+        }
+    }
+    if width > 0u64 {
+        while table_grid_width(widths) > width {
+            let best_idx: u64 = 0u64
+            let best: u64 = 0u64
+            let found: bool = false
+            for c in 0..ncols {
+                if widths[c] > 1u64 && widths[c] > best {
+                    best = widths[c]
+                    best_idx = c
+                    found = true
+                }
+            }
+            if !found {
+                break
+            }
+            widths[best_idx] = best - 1u64
+        }
+    }
+    let out: Vec<Vec<Span>> = []
+    out.push(table_border_row(widths, "┌", "┬", "┐"))
+    out.push(table_data_row(header_cells, widths, .Bold))
+    out.push(table_border_row(widths, "├", "┼", "┤"))
+    for r in 0..body.len() {
+        if r > 0u64 {
+            out.push(table_border_row(widths, "├", "┼", "┤"))
+        }
+        out.push(table_data_row(body[r].clone(), widths, .Plain))
+    }
+    out.push(table_border_row(widths, "└", "┴", "┘"))
+    out
+}
+
 /// Nature d'une ENTRÉE de transcript pour les séparateurs d'affichage
 /// (ligne vide entre natures différentes, jamais dans un groupe d'outils).
 @derive(Copy, Eq, Show)
@@ -1064,4 +1294,58 @@ test "tui_style: folded_first_line seuil à 6 lignes et troncature à 100 points
     }
     assert cps == 100u64
     assert trunc.starts_with("ééé")
+}
+
+test "tui_style: is_table_separator valide les séparateurs GFM et rejette le reste" {
+    assert is_table_separator("|---|---|")
+    assert is_table_separator("|:--|--:|")
+    assert is_table_separator("| --- | :---: | ---: |")
+    assert is_table_separator("---|---")
+    assert !is_table_separator("---")
+    assert !is_table_separator("abc")
+    assert !is_table_separator("| abc |")
+    assert !is_table_separator("")
+    assert !is_table_separator("|")
+    assert !is_table_separator("| --- | |")
+    assert !is_table_separator("||---")
+}
+
+test "tui_style: render_table_rows grille 2 colonnes, en-tête Bold, bordures Dim" {
+    let out = render_table_rows("| Nom | Age |", ["| Alice | 30 |", "| Bob | 7 |"], 40u64)
+    assert rows_plain(out) == ["┌───────┬─────┐", "│ Nom   │ Age │", "├───────┼─────┤", "│ Alice │ 30  │", "├───────┼─────┤", "│ Bob   │ 7   │", "└───────┴─────┘"]
+    let head: Vec<Span> = out[1].clone()
+    let head_bold: bool = false
+    let border_dim: bool = false
+    for i in 0..head.len() {
+        if head[i].tone == .Bold && head[i].text.contains("Nom") {
+            head_bold = true
+        }
+        if head[i].tone == .Dim && head[i].text == "│" {
+            border_dim = true
+        }
+    }
+    assert head_bold && border_dim
+    assert render_table_rows("sans pipe", ["| x |"], 40u64).is_empty()
+    let padded_out = render_table_rows("| A | B |", ["| seul"], 40u64)
+    assert rows_plain(padded_out)[3u64] == "│ seul │   │"
+    let extra_out = render_table_rows("| A |", ["| x | y | z |"], 40u64)
+    assert rows_plain(extra_out)[3u64] == "│ x │"
+}
+
+test "tui_style: render_table_rows shrink à width très petite, cellules tronquées avec ellipse" {
+    let out = render_table_rows("| Nom | Description |", ["| Alice | Une description tres longue |"], 13u64)
+    for r in 0..out.len() {
+        let text: str = plain_concat(out[r].clone())
+        let cps: u64 = 0u64
+        for _cp in text.chars() {
+            cps += 1u64
+        }
+        assert cps <= 13u64
+    }
+    assert rows_plain(out) == ["┌─────┬─────┐", "│ Nom │ De… │", "├─────┼─────┤", "│ Al… │ Un… │", "└─────┴─────┘"]
+}
+
+test "tui_style: render_table_rows rows vide, bordure en-tête séparateur bas seulement" {
+    let out = render_table_rows("| A | BB |", [], 80u64)
+    assert rows_plain(out) == ["┌───┬────┐", "│ A │ BB │", "├───┼────┤", "└───┴────┘"]
 }

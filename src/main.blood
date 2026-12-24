@@ -685,6 +685,9 @@ pub struct SessionInfo {
     /// Titre explicite (`SessionTitled`, dernier vu dans le journal) ;
     /// vide = aucun titre explicite, l'affichage retombe sur `preview`.
     title: str = ""
+    /// Dernier workspace vu (`SessionStarted` puis `WorkspaceChanged`) ;
+    /// vide = aucun événement de workspace dans le journal.
+    workspace: str = ""
 }
 
 /// Nom de fichier (après le dernier '/') d'un chemin. Pur.
@@ -706,6 +709,11 @@ priv fn session_basename(path: str) -> str {
 /// Vrai si `name` est `session.jsonl` ou `session-*.jsonl`. Pur.
 priv fn is_session_file_name(name: str) -> bool {
     name == "session.jsonl" || (name.starts_with("session-") && name.ends_with(".jsonl"))
+}
+
+/// Vrai si `name` est un journal archivé (`session*.jsonl.archived`). Pur.
+priv fn is_archived_session_file_name(name: str) -> bool {
+    name.starts_with("session") && name.ends_with(".jsonl.archived")
 }
 
 /// Tronque à `max` points de code (sans ellipse). Pur.
@@ -741,13 +749,16 @@ priv fn variant_field(root: std.json.Value, variant: str, field: str) -> Option<
 
 /// Scanne le texte d'un journal : `(nb de lignes non vides, dernier
 /// `SessionStarted.model` vu, premier `UserPrompt.text` tronqué à 60 points
-/// de code, dernier `SessionTitled.title` vu)`. Les lignes illisibles sont
-/// sautées pour modèle/preview/titre mais comptent dans les événements. Pur.
-priv fn scan_session_text(text: str) -> (u64, str, str, str) {
+/// de code, dernier `SessionTitled.title` vu, dernier workspace vu
+/// (`SessionStarted.workspace` ou `WorkspaceChanged.workspace`))`. Les
+/// lignes illisibles sont sautées pour modèle/preview/titre/workspace mais
+/// comptent dans les événements. Pur.
+priv fn scan_session_text(text: str) -> (u64, str, str, str, str) {
     let events: u64 = 0
     let model: str = ""
     let preview: str = ""
     let title: str = ""
+    let workspace: str = ""
     let preview_found: bool = false
     for line in text.split("\n") {
         if line.trim().is_empty() {
@@ -761,6 +772,18 @@ priv fn scan_session_text(text: str) -> (u64, str, str, str) {
         match variant_field(root, "SessionStarted", "model") {
             .Some(m) => {
                 model = m
+            }
+            .None => {}
+        }
+        match variant_field(root, "SessionStarted", "workspace") {
+            .Some(w) => {
+                workspace = w
+            }
+            .None => {}
+        }
+        match variant_field(root, "WorkspaceChanged", "workspace") {
+            .Some(w) => {
+                workspace = w
             }
             .None => {}
         }
@@ -780,15 +803,16 @@ priv fn scan_session_text(text: str) -> (u64, str, str, str) {
             }
         }
     }
-    (events, model, preview, title)
+    (events, model, preview, title, workspace)
 }
 
-/// Liste les sessions du dossier de [[SESSION_PATH]] (`session.jsonl` et
-/// `session-*.jsonl`), triées par chemin : métadonnées [[scan_session_text]]
-/// par fichier (illisible => 0 événement, modèle/preview vides) ; un fichier
-/// n'est inclus que s'il a des événements ou s'il est la session courante.
-/// Dossier absent/illisible => liste vide.
-pub fn list_sessions() -> Vec<SessionInfo> needs { std.sys.Fs } {
+/// Liste les sessions du dossier de [[SESSION_PATH]], triées par chemin :
+/// métadonnées [[scan_session_text]] par fichier (illisible => 0 événement,
+/// modèle/preview vides) ; un fichier n'est inclus que s'il a des événements
+/// ou s'il est la session courante. `archived` sélectionne les fichiers
+/// `session*.jsonl.archived` (jamais courants) plutôt que les
+/// `session.jsonl`/`session-*.jsonl`. Dossier absent/illisible => liste vide.
+priv fn list_session_files(archived: bool) -> Vec<SessionInfo> needs { std.sys.Fs } {
     let out: Vec<SessionInfo> = []
     let dir: str = session_dir_of(SESSION_PATH)
     let present: bool = try { std.sys.Fs.exists(dir)? } catch {
@@ -804,27 +828,45 @@ pub fn list_sessions() -> Vec<SessionInfo> needs { std.sys.Fs } {
     let paths: Vec<str> = []
     for i in 0..entries.len() {
         let name: str = entries[i].name.clone()
-        if is_session_file_name(name) {
+        let wanted: bool = if archived {
+            is_archived_session_file_name(name)
+        } else {
+            is_session_file_name(name)
+        }
+        if wanted {
             paths.push("${dir}/${name}")
         }
     }
     paths.sort_by { a, b => std.text.cmp(a, b) }
     for i in 0..paths.len() {
         let path: str = paths[i].clone()
-        let current: bool = path == SESSION_PATH
+        let current: bool = !archived && path == SESSION_PATH
         let content: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
             std.sys.IoError { .. } => .None,
             std.Malformed { .. } => .None,
         }
-        let (events, model, preview, title): (u64, str, str, str) = match content {
+        let (events, model, preview, title, workspace): (u64, str, str, str, str) = match content {
             .Some(text) => scan_session_text(text),
-            .None => (0u64, "", "", ""),
+            .None => (0u64, "", "", "", ""),
         }
         if events > 0u64 || current {
-            out.push(SessionInfo { path, current, events, model, preview, title })
+            out.push(SessionInfo { path, current, events, model, preview, title, workspace })
         }
     }
     out
+}
+
+/// Liste les sessions du dossier de [[SESSION_PATH]] (`session.jsonl` et
+/// `session-*.jsonl`), triées par chemin (voir [[list_session_files]]).
+pub fn list_sessions() -> Vec<SessionInfo> needs { std.sys.Fs } {
+    list_session_files(false)
+}
+
+/// Liste les sessions archivées du dossier de [[SESSION_PATH]]
+/// (`session*.jsonl.archived`), triées par chemin, `current=false`
+/// (voir [[list_session_files]]).
+pub fn list_archived_sessions() -> Vec<SessionInfo> needs { std.sys.Fs } {
+    list_session_files(true)
 }
 
 /// Reprend la session `path` : si c'est la courante, simple projection ;
@@ -2202,6 +2244,7 @@ test "sessions : titre explicite lu par scan et préféré à la preview dans fo
         let items = list_sessions()
         assert items.len() == 1u64
         assert items[0].title == "titre de la session"
+        assert items[0].workspace == "."
         assert format_session_line(items[0].clone(), 0u64) == "1. ○ session-0.jsonl — m-old · 3 évén. · « titre de la session »"
     }
 }
@@ -2543,11 +2586,45 @@ test "list_sessions : métadonnées, tri, current, preview tronquée ; dossier a
         assert items[0].events == 2u64
         assert items[0].model == "m-old"
         assert items[0].preview == "ancien prompt"
+        assert items[0].workspace == "."
         assert items[1].path == SESSION_PATH
         assert items[1].current
         assert items[1].events == 3u64
         assert items[1].model == "m-cur"
+        assert items[1].workspace == "."
         assert items[1].preview == "012345678901234567890123456789012345678901234567890123456789"
+    }
+}
+
+test "list_sessions workspace : dernier WorkspaceChanged gagne ; list_archived_sessions disjoint des .jsonl" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".a1code")?
+        assert list_archived_sessions().is_empty()
+        a1code.store.append(SESSION_PATH, .SessionStarted { id: "local", model: "m-cur", workspace: "/ws/projet" })?
+        a1code.store.append(SESSION_PATH, .WorkspaceChanged { workspace: "/ws/autre" })?
+        a1code.store.append(SESSION_PATH, .UserPrompt { text: "bonjour" })?
+        a1code.store.append(".a1code/session-9.jsonl", .SessionStarted { id: "n", model: "m-normal", workspace: "/ws/normal" })?
+        a1code.store.append(".a1code/session-9.jsonl", .UserPrompt { text: "normal" })?
+        a1code.store.append(".a1code/session-0.jsonl.archived", .SessionStarted { id: "a", model: "m-arch", workspace: "/ws/archive" })?
+        a1code.store.append(".a1code/session-0.jsonl.archived", .WorkspaceChanged { workspace: "/ws/archive2" })?
+        a1code.store.append(".a1code/session-0.jsonl.archived", .UserPrompt { text: "archive prompt" })?
+        a1code.store.append(".a1code/session-0.jsonl.archived", .SessionTitled { title: "titre archive" })?
+        std.sys.write_text(".a1code/session-1.jsonl.archived", "")?
+        let items = list_sessions()
+        assert items.len() == 2u64
+        assert items[0].path == ".a1code/session-9.jsonl"
+        assert items[0].workspace == "/ws/normal"
+        assert items[1].path == SESSION_PATH
+        assert items[1].workspace == "/ws/autre"
+        let archived = list_archived_sessions()
+        assert archived.len() == 1u64
+        assert archived[0].path == ".a1code/session-0.jsonl.archived"
+        assert !archived[0].current
+        assert archived[0].events == 4u64
+        assert archived[0].model == "m-arch"
+        assert archived[0].preview == "archive prompt"
+        assert archived[0].title == "titre archive"
+        assert archived[0].workspace == "/ws/archive2"
     }
 }
 

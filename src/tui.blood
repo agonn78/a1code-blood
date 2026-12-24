@@ -152,6 +152,26 @@ pub struct App {
     sessions_sel: u64
     sessions_items: Vec<a1code.SessionInfo>
     delete_armed: bool
+    /// Panneau `/sessions` large (≥110 colonnes) : index du dossier
+    /// workspace (0 = Tous), focus colonne (0 dossiers, 1 liste,
+    /// 2 preview), requête de recherche insensible à la casse, tri
+    /// (0 chemin actuel, 1 activité events décroissant, 2 titre alpha),
+    /// source archivées affichée, transcript de preview chargé et son
+    /// recul de défilement.
+    sessions_folder: u64
+    sessions_focus: u64
+    sessions_query: str
+    sessions_searching: bool
+    sessions_sort: u64
+    show_archived: bool
+    sessions_archived_items: Vec<a1code.SessionInfo>
+    sessions_preview: Vec<str>
+    sessions_preview_scroll: u64
+    sessions_renaming: bool
+    sessions_rename_buf: str
+    /// Slash-commands reconnues récemment soumises (voir `submit`) :
+    /// la palette Ctrl+P les propose en tête, plafond 8.
+    recent_commands: Vec<str>
 }
 
 /// Configuration de lancement de l'écran groupée (cinq `str` positionnels
@@ -236,6 +256,18 @@ pub fn new_app(move session: a1code.events.State, cfg: AppConfig) -> App {
         sessions_sel: 0u64,
         sessions_items: [],
         delete_armed: false,
+        sessions_folder: 0u64,
+        sessions_focus: 1u64,
+        sessions_query: "",
+        sessions_searching: false,
+        sessions_sort: 0u64,
+        show_archived: false,
+        sessions_archived_items: [],
+        sessions_preview: [],
+        sessions_preview_scroll: 0u64,
+        sessions_renaming: false,
+        sessions_rename_buf: "",
+        recent_commands: [],
     }
 }
 
@@ -784,11 +816,13 @@ priv fn diffstat_suffix(lines: Vec<LogicalLine>) -> str {
     }
 }
 
-/// En-tête replié d'un groupe d'outils : kinds comptés par catégorie en
-/// ordre de première apparition (« 2 lectures, 1 commande »), segment
-/// reasoning éventuel, diffstat du groupe (`diffstat_suffix`), puis
-/// l'invitation au clic avec le nombre de lignes logiques masquées. Pur.
-priv fn group_summary(tools: Vec<str>, extra_lines: u64, reasoning: str, diffstat: str) -> str {
+/// Cœur textuel d'un en-tête de groupe d'outils : kinds comptés par
+/// catégorie en ordre de première apparition (« 2 lectures, 1 commande »),
+/// segment reasoning éventuel et diffstat du groupe (`diffstat_suffix`).
+/// Sans préfixe « ▸ »/« ▾ » ni suffixe d'invitation : [[group_summary]]
+/// les ajoute pour le groupe replié, `flush_tool_group` pose « ▾ »
+/// devant pour le groupe déplié. Pur.
+priv fn group_buckets_text(tools: Vec<str>, reasoning: str, diffstat: str) -> str {
     let cats: Vec<str> = []
     for i in 0..tools.len() {
         let cat = tool_category(tools[i].clone())
@@ -818,16 +852,53 @@ priv fn group_summary(tools: Vec<str>, extra_lines: u64, reasoning: str, diffsta
     if !reasoning.is_empty() {
         summary.push(", ${reasoning}")
     }
-    "${summary}${diffstat} … (+${extra_lines} lignes — cliquer pour déplier)"
+    "${summary}${diffstat}"
+}
+
+/// En-tête replié d'un groupe d'outils : préfixe « ▸ », cœur
+/// [[group_buckets_text]], puis l'invitation au clic avec le nombre de
+/// lignes logiques masquées. Pur.
+priv fn group_summary(tools: Vec<str>, extra_lines: u64, reasoning: str, diffstat: str) -> str {
+    "▸ ${group_buckets_text(tools, reasoning, diffstat)} … (+${extra_lines} lignes — cliquer pour déplier)"
+}
+
+/// Ligne compacte d'une carte d'opération d'un groupe déplié : «  ✓ … »
+/// si la carte porte un résultat en succès (texte après « ✓ »),
+/// «  ✗ … » en échec, sinon «  · … » sur sa première ligne non vide.
+/// Pur.
+priv fn card_compact_line(card: Vec<LogicalLine>) -> str {
+    let fallback: str = ""
+    let mut_found: bool = false
+    for i in 0..card.len() {
+        let text: str = card[i].text.clone()
+        if text.starts_with("✓ ") {
+            return "  ✓ ${text["✓ ".len()..text.len()].clone()}"
+        }
+        if text.starts_with("✗ ") {
+            return "  ✗ ${text["✗ ".len()..text.len()].clone()}"
+        }
+        if !mut_found && !text.trim().is_empty() {
+            fallback = text.clone()
+            mut_found = true
+        }
+    }
+    "  · ${fallback}"
 }
 
 /// Émet le groupe d'outils tamponné dans `lines` puis vide `buf`/`tools`
 /// (voir [[display_logical]]) : à 1 appel, les lignes telles quelles ;
-/// à 2+, soit l'en-tête replié (clé `tool-group:<premier_id>`, avec le
-/// segment `reasoning` fourni), soit — déplié — les lignes tamponnées
-/// dont les lignes non repliées proprement (`own_fold` faux) sont
-/// rattachées à la clé du groupe pour replier au clic, les replis par
-/// entrée conservant leur propre call_id.
+/// à 2+, soit l'en-tête replié « ▸ … » (clé `tool-group:<premier_id>`,
+/// avec le segment `reasoning` fourni), soit — déplié — un en-tête
+/// « ▾ … » à la même clé suivi d'UNE ligne compacte par opération
+/// découpée en cartes aux lignes `card_first` ([[card_compact_line]],
+/// call_id `{clé}#{index_carte}` 0-based) ; si cette clé d'opération est
+/// dans `expanded`, les lignes complètes de la carte suivent la ligne
+/// compacte (lignes non `own_fold` rattachées à la clé du groupe pour
+/// replier au clic, replis par entrée conservant leur propre call_id).
+/// Rendu choisi : aucune ligne vide avant la ligne compacte de la
+/// première carte, une ligne vide de séparation avant celle des
+/// suivantes (comme entre cartes avant cette refonte), aucune entre la
+/// ligne compacte et les lignes pleines de sa carte dépliée.
 priv fn flush_tool_group(mut lines: Vec<LogicalLine>, mut buf: Vec<LogicalLine>, mut tools: Vec<str>, first_id: str, expanded: Vec<str>, reasoning: str) {
     if tools.is_empty() {
         return
@@ -835,18 +906,39 @@ priv fn flush_tool_group(mut lines: Vec<LogicalLine>, mut buf: Vec<LogicalLine>,
     if tools.len() >= 2u64 {
         let key: str = "tool-group:${first_id}"
         if expanded_contains(expanded, key) {
-            let pushed_any: bool = false
+            lines.push(LogicalLine { text: "▾ ${group_buckets_text(tools.clone(), reasoning.clone(), diffstat_suffix(buf.clone()))}", call_id: key.clone(), own_fold: false, nature: .Tool, in_diff: false, group: true })
+            let cards: Vec<Vec<LogicalLine>> = []
+            let current: Vec<LogicalLine> = []
+            let cur_started: bool = false
             for i in 0..buf.len() {
                 let entry_line = buf[i].clone()
-                if entry_line.card_first && pushed_any {
+                if entry_line.card_first && cur_started {
+                    cards.push(current.clone())
+                    current = []
+                }
+                current.push(entry_line)
+                cur_started = true
+            }
+            if cur_started {
+                cards.push(current)
+            }
+            for ci in 0..cards.len() {
+                if ci > 0u64 {
                     lines.push(LogicalLine { text: "", call_id: "", own_fold: false, nature: .Other, in_diff: false })
                 }
-                if !entry_line.own_fold {
-                    entry_line.call_id = key.clone()
+                let card_key: str = "${key}#${ci}"
+                let card = cards[ci].clone()
+                lines.push(LogicalLine { text: card_compact_line(card.clone()), call_id: card_key.clone(), own_fold: false, nature: .Tool, in_diff: false, group: true })
+                if expanded_contains(expanded, card_key) {
+                    for j in 0..card.len() {
+                        let entry_line = card[j].clone()
+                        if !entry_line.own_fold {
+                            entry_line.call_id = key.clone()
+                        }
+                        entry_line.group = true
+                        lines.push(entry_line)
+                    }
                 }
-                entry_line.group = true
-                lines.push(entry_line)
-                pushed_any = true
             }
         } else {
             lines.push(LogicalLine { text: group_summary(tools, buf.len(), reasoning, diffstat_suffix(buf)), call_id: key, own_fold: false, nature: .Tool, in_diff: false, group: true })
@@ -1150,13 +1242,43 @@ priv fn line_prefix_width(kind: a1code.tui.LineKind, live: bool) -> u64 {
 /// cours (construite ainsi par `draw_app`).
 priv fn display_rows(lines: Vec<LogicalLine>, width: u64, live_last: bool) -> Vec<DisplayRow> {
     let rows: Vec<DisplayRow> = []
-    for i in 0..lines.len() {
+    let i: u64 = 0u64
+    while i < lines.len() {
         let line = lines[i].text.clone()
         let call_id = lines[i].call_id.clone()
-        let kind = line_kind(line)
+        let kind = line_kind(line.clone())
         let is_live_line: bool = live_last && i + 1u64 == lines.len()
         let prefix_w = line_prefix_width(kind, is_live_line)
         let eff: u64 = if width > prefix_w { width - prefix_w } else { 1u64 }
+        // Table markdown : en-tête contenant « | » suivi d'un séparateur
+        // (`a1code.tui_style.is_table_separator`), corps = lignes suivantes
+        // contenant « | » ; le run est rendu en grille boîte par
+        // `render_table_rows` (chaque rangée résultante repassée dans
+        // `wrap_spans`). Un fence prime : les lignes `in_code` ne sont
+        // jamais des tables. Toutes les rangées de la grille portent
+        // l'indice logique de l'en-tête.
+        let is_table_head: bool = !lines[i].in_code && line.contains("|") && i + 1u64 < lines.len() && !lines[i + 1u64].in_code && a1code.tui_style.is_table_separator(lines[i + 1u64].text.clone())
+        if is_table_head {
+            let body: Vec<str> = []
+            let j: u64 = i + 2u64
+            while j < lines.len() && !lines[j].in_code && lines[j].text.contains("|") {
+                body.push(lines[j].text.clone())
+                j += 1u64
+            }
+            let rendered: Vec<Vec<a1code.tui_style.Span>> = a1code.tui_style.render_table_rows(line.clone(), body.clone(), eff)
+            if !rendered.is_empty() {
+                for r in 0..rendered.len() {
+                    let wrapped_r = a1code.tui_style.wrap_spans(rendered[r].clone(), eff)
+                    for w in 0..wrapped_r.len() {
+                        let row_spans = wrapped_r[w].clone()
+                        let row_text = spans_text(row_spans.clone())
+                        rows.push(DisplayRow { spans: row_spans, text: row_text, kind, live: is_live_line, first: r == 0u64 && w == 0u64, call_id: call_id.clone(), in_diff: lines[i].in_diff, logical_idx: i, group: lines[i].group })
+                    }
+                }
+                i = j
+                continue
+            }
+        }
         let wrapped = if lines[i].in_code {
             a1code.tui_style.wrap_spans(a1code.tui_style.styled_code_line(line.clone()), eff)
         } else {
@@ -1167,6 +1289,7 @@ priv fn display_rows(lines: Vec<LogicalLine>, width: u64, live_last: bool) -> Ve
             let row_text = spans_text(row_spans)
             rows.push(DisplayRow { spans: row_spans, text: row_text, kind, live: is_live_line, first: r == 0u64, call_id: call_id.clone(), in_diff: lines[i].in_diff, logical_idx: i, group: lines[i].group })
         }
+        i += 1u64
     }
     rows
 }
@@ -2055,13 +2178,322 @@ priv fn connect_key(mut app: a1code.tui.App, code: u32, mods: u8) -> tui.Action 
     }
 }
 
-/// Touche pendant que le panneau `/sessions` est ouvert : ↑/↓ sélection
-/// bornée, Entrée reprend la session sélectionnée (ou confirme la suppression
-/// si armée), Suppr/'d' arme la suppression, Échap désarme puis ferme.
+/// Titre effectif d'une session pour le panneau : titre explicite si
+/// non vide, sinon l'aperçu (premier prompt). Pur.
+priv fn session_effective_title(info: a1code.SessionInfo) -> str {
+    if !info.title.is_empty() {
+        info.title.clone()
+    } else {
+        info.preview.clone()
+    }
+}
+
+/// Source courante du panneau `/sessions` : liste normale déjà chargée
+/// ou liste archivées chargée au toggle (`.`). Pur.
+priv fn sessions_source(app: a1code.tui.App) -> Vec<a1code.SessionInfo> {
+    if app.show_archived {
+        app.sessions_archived_items.clone()
+    } else {
+        app.sessions_items.clone()
+    }
+}
+
+/// Source filtrée par la requête seule (hors dossier et tri) : la
+/// recherche insensible à la casse cherche la requête dans le titre
+/// effectif, l'aperçu et le workspace. Base de dérivation des dossiers.
+priv fn sessions_query_filtered(app: a1code.tui.App) -> Vec<a1code.SessionInfo> {
+    let source: Vec<a1code.SessionInfo> = sessions_source(app)
+    let q: str = std.text.lower(app.sessions_query)
+    let out: Vec<a1code.SessionInfo> = []
+    for i in 0..source.len() {
+        let info: a1code.SessionInfo = source[i].clone()
+        if q.is_empty() {
+            out.push(info)
+        } else {
+            let hay: str = std.text.lower("${session_effective_title(info)} ${info.preview} ${info.workspace}")
+            if hay.contains(q) {
+                out.push(info)
+            }
+        }
+    }
+    out
+}
+
+/// Workspaces distincts de la liste filtrée hors dossier, en ordre
+/// d'apparition (colonne dossiers du panneau large). Pur.
+priv fn sessions_folders(app: a1code.tui.App) -> Vec<str> {
+    let base: Vec<a1code.SessionInfo> = sessions_query_filtered(app)
+    let out: Vec<str> = []
+    for i in 0..base.len() {
+        let ws: str = base[i].workspace.clone()
+        // "" (aucun événement workspace) n'est pas un dossier : ces
+        // sessions ne vivent que sous « Tous ».
+        if ws == "" {
+            continue
+        }
+        let seen: bool = false
+        for j in 0..out.len() {
+            if out[j] == ws {
+                seen = true
+            }
+        }
+        if !seen {
+            out.push(ws)
+        }
+    }
+    out
+}
+
+/// Workspace du dossier sélectionné ("" = Tous ou index hors bornes). Pur.
+priv fn sessions_folder_workspace(app: a1code.tui.App) -> str {
+    if app.sessions_folder == 0u64 {
+        return ""
+    }
+    let folders: Vec<str> = sessions_folders(app)
+    let idx: u64 = app.sessions_folder - 1u64
+    if idx < folders.len() {
+        folders[idx].clone()
+    } else {
+        ""
+    }
+}
+
+/// Vrai si `a` doit précéder `b` sous le tri `sort` (1 = activité
+/// décroissante, 2 = titre alphabétique) ; repli sur le chemin. Pur.
+priv fn session_less(a: a1code.SessionInfo, b: a1code.SessionInfo, sort: u64) -> bool {
+    if sort == 1u64 && a.events != b.events {
+        return a.events > b.events
+    }
+    if sort == 2u64 {
+        let ta: str = std.text.lower(session_effective_title(a.clone()))
+        let tb: str = std.text.lower(session_effective_title(b.clone()))
+        match std.text.cmp(ta, tb) {
+            .Less => return true,
+            .Greater => return false,
+            .Equal => {}
+        }
+    }
+    match std.text.cmp(a.path.clone(), b.path.clone()) {
+        .Less => true,
+        _ => false,
+    }
+}
+
+/// Liste effectivement affichée/reprise par le panneau : source
+/// courante filtrée par la requête puis par le dossier, triée selon
+/// `sessions_sort` (tri stable, repli chemin ; 0 = ordre de la source).
+/// `sessions_sel` indexe TOUJOURS cette liste. Pur.
+priv fn sessions_filtered(app: a1code.tui.App) -> Vec<a1code.SessionInfo> {
+    let base: Vec<a1code.SessionInfo> = sessions_query_filtered(app)
+    let folder_ws: str = sessions_folder_workspace(app)
+    let out: Vec<a1code.SessionInfo> = []
+    for i in 0..base.len() {
+        if folder_ws.is_empty() || base[i].workspace == folder_ws {
+            out.push(base[i].clone())
+        }
+    }
+    if app.sessions_sort != 0u64 {
+        let i: u64 = 1u64
+        while i < out.len() {
+            let mut_j: u64 = i
+            while mut_j > 0u64 && session_less(out[mut_j].clone(), out[mut_j - 1u64].clone(), app.sessions_sort) {
+                let tmp: a1code.SessionInfo = out[mut_j - 1u64].clone()
+                out.set(mut_j - 1u64, out[mut_j].clone()) ?? ()
+                out.set(mut_j, tmp) ?? ()
+                mut_j -= 1u64
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Ramène `sessions_sel` dans la liste filtrée courante.
+priv fn clamp_sessions_sel(mut app: a1code.tui.App) {
+    let filtered: Vec<a1code.SessionInfo> = sessions_filtered(app)
+    if app.sessions_sel >= filtered.len() {
+        app.sessions_sel = if filtered.is_empty() { 0u64 } else { filtered.len() - 1u64 }
+    }
+}
+
+/// Charge l'aperçu de la session sélectionnée (transcript projeté du
+/// journal, dernières 200 lignes physiques) et réarme son défilement ;
+/// échec de lecture => ligne « (aperçu indisponible) ».
+priv fn load_session_preview(mut app: a1code.tui.App) needs { std.sys.Fs } {
+    app.sessions_preview_scroll = 0u64
+    let filtered: Vec<a1code.SessionInfo> = sessions_filtered(app)
+    if filtered.is_empty() || app.sessions_sel >= filtered.len() {
+        app.sessions_preview = []
+        return
+    }
+    let path: str = filtered[app.sessions_sel].path.clone()
+    let outcome: Result<Vec<str>, str> = try {
+        let state: a1code.events.State = a1code.events.project(a1code.store.load(path)?)
+        let lines: Vec<str> = []
+        for entry in state.transcript {
+            for part in entry.lines() {
+                lines.push(part.clone())
+            }
+        }
+        Result<Vec<str>, str>.Ok(lines)
+    } catch {
+        std.sys.IoError { .. } => Result<Vec<str>, str>.Err(""),
+        std.Malformed { .. } => Result<Vec<str>, str>.Err(""),
+    }
+    match move outcome {
+        .Ok(all) => {
+            let start: u64 = if all.len() > 200u64 { all.len() - 200u64 } else { 0u64 }
+            app.sessions_preview = all.slice(start, all.len())
+        }
+        .Err(_) => {
+            app.sessions_preview = ["(aperçu indisponible)"]
+        }
+    }
+}
+
+/// Recharge la source courante du panneau (normale ou archivées selon
+/// `show_archived`), reclampe la sélection et recharge l'aperçu.
+priv fn reload_sessions_source(mut app: a1code.tui.App) needs { std.sys.Fs } {
+    if app.show_archived {
+        app.sessions_archived_items = a1code.list_archived_sessions()
+    } else {
+        app.sessions_items = a1code.list_sessions()
+    }
+    clamp_sessions_sel(mut app)
+    load_session_preview(mut app)
+}
+
+/// Entrée sur la sélection filtrée du panneau : confirme la suppression
+/// si armée, sinon reprend la session (comportement historique).
+priv fn sessions_activate(mut app: a1code.tui.App) -> tui.Action needs { std.sys.Fs } {
+    let filtered: Vec<a1code.SessionInfo> = sessions_filtered(app)
+    if app.sessions_sel >= filtered.len() {
+        return tui.Action.Redraw
+    }
+    let info = filtered[app.sessions_sel].clone()
+    if app.delete_armed {
+        if !a1code.delete_session(info.path) {
+            app.delete_armed = false
+            app.notice = "erreur : suppression impossible"
+            return tui.Action.Redraw
+        }
+        app.delete_armed = false
+        let was_current: bool = info.current
+        if was_current {
+            let load_outcome: Result<a1code.events.State, str> = try { Result<a1code.events.State, str>.Ok(a1code.load_or_start(app.model.clone())?.0) } catch {
+                std.sys.IoError { .. } => Result<a1code.events.State, str>.Err("erreur : nouvelle session non chargée"),
+                std.Malformed { .. } => Result<a1code.events.State, str>.Err("erreur : nouvelle session non chargée"),
+            }
+            match move load_outcome {
+                .Ok(fresh) => {
+                    app.session = fresh
+                    app.scroll_back = 0u64
+                }
+                .Err(msg) => {
+                    app.notice = msg
+                    return tui.Action.Redraw
+                }
+            }
+            reload_sessions_source(mut app)
+            app.notice = "session supprimée (nouvelle session démarrée)"
+            return tui.Action.Redraw
+        }
+        reload_sessions_source(mut app)
+        app.notice = "session supprimée : ${info.path}"
+        return tui.Action.Redraw
+    }
+    let resume_outcome: Result<a1code.events.State, str> = try { Result<a1code.events.State, str>.Ok(a1code.resume_session(info.path)?) } catch {
+        std.sys.IoError { .. } => Result<a1code.events.State, str>.Err("erreur : reprise impossible"),
+        std.Malformed { .. } => Result<a1code.events.State, str>.Err("erreur : reprise impossible"),
+    }
+    match move resume_outcome {
+        .Ok(state) => {
+            if !state.model.is_empty() {
+                app.model = state.model.clone()
+            }
+            app.session = state
+            app.scroll_back = 0u64
+            app.sessions_open = false
+            app.delete_armed = false
+            app.sessions_searching = false
+            app.sessions_renaming = false
+            app.notice = "session reprise : ${info.path}"
+        }
+        .Err(msg) => {
+            app.notice = msg
+        }
+    }
+    tui.Action.Redraw
+}
+
+/// Touche pendant que le panneau `/sessions` est ouvert : Échap (arrête
+/// la recherche/annule le renommage, désarme la suppression, ferme),
+/// ↑/↓ sélection bornée dans la liste filtrée, Entrée reprend (ou
+/// confirme la suppression si armée), Suppr/'d' arme la suppression,
+/// `/` cherche (insensible à la casse), `s` cycle le tri, `.` bascule
+/// la source archivées, `a` archive/restaure, `r` renomme en place ;
+/// en mode large (≥110), ←/→ changent de colonne (dossiers/liste/
+/// preview), ⇧↑/⇧↓ défilent l'aperçu en focus preview.
 priv fn sessions_key(mut app: a1code.tui.App, code: u32, mods: u8) -> tui.Action needs { std.sys.Fs } {
-    let _ = mods
+    if app.sessions_renaming {
+        if code == terminal.KEY_ESCAPE {
+            app.sessions_renaming = false
+            app.sessions_rename_buf = ""
+            return tui.Action.Redraw
+        }
+        if code == terminal.KEY_ENTER {
+            let filtered_r: Vec<a1code.SessionInfo> = sessions_filtered(app)
+            if app.sessions_sel >= filtered_r.len() {
+                app.sessions_renaming = false
+                app.sessions_rename_buf = ""
+                return tui.Action.Redraw
+            }
+            let target_path: str = filtered_r[app.sessions_sel].path.clone()
+            let new_title: str = a1code.events.derive_title(app.sessions_rename_buf.clone())
+            if new_title.is_empty() {
+                app.notice = "erreur : titre vide"
+                return tui.Action.Redraw
+            }
+            let rec_outcome: Result<a1code.events.Record, str> = try { Result<a1code.events.Record, str>.Ok(a1code.store.append(target_path, .SessionTitled { title: new_title.clone() })?) } catch {
+                std.sys.IoError { .. } => Result<a1code.events.Record, str>.Err("erreur : journal de session non persisté"),
+                std.Malformed { .. } => Result<a1code.events.Record, str>.Err("erreur : journal de session non persisté"),
+            }
+            match move rec_outcome {
+                .Ok(_) => {
+                    app.sessions_renaming = false
+                    app.sessions_rename_buf = ""
+                    reload_sessions_source(mut app)
+                    app.notice = "titre : ${new_title}"
+                }
+                .Err(msg) => {
+                    app.notice = msg
+                }
+            }
+            return tui.Action.Redraw
+        }
+        if code == terminal.KEY_BACKSPACE {
+            if !app.sessions_rename_buf.is_empty() {
+                let cut_r: u64 = app.sessions_rename_buf.floor_char_boundary(app.sessions_rename_buf.len() - 1u64)
+                app.sessions_rename_buf = app.sessions_rename_buf[0..cut_r].clone()
+            }
+            return tui.Action.Redraw
+        }
+        return match map_key(code, mods) {
+            .Some(.Char(cp)) => {
+                app.sessions_rename_buf.push(std.text.from_scalar(cp))
+                tui.Action.Redraw
+            }
+            .Some(.CtrlU) => {
+                app.sessions_rename_buf = ""
+                tui.Action.Redraw
+            }
+            _ => tui.Action.None,
+        }
+    }
     if code == terminal.KEY_ESCAPE {
-        if app.delete_armed {
+        if app.sessions_searching {
+            app.sessions_searching = false
+        } else if app.delete_armed {
             app.delete_armed = false
             app.notice = ""
         } else {
@@ -2069,89 +2501,176 @@ priv fn sessions_key(mut app: a1code.tui.App, code: u32, mods: u8) -> tui.Action
         }
         return tui.Action.Redraw
     }
-    if code == terminal.KEY_UP {
-        if app.sessions_sel > 0u64 {
-            app.sessions_sel -= 1u64
+    let wide: bool = app.last_term_w >= 110u64
+    // Raccourcis lettre (`s`, `a`, `r`, `.`, `/`, `d`) : aucune touche
+    // Ctrl/Alt ne doit les déclencher (Ctrl+A archive, Ctrl+D supprime).
+    let plain: bool = (mods & terminal.MOD_CTRL) == 0u8 && (mods & terminal.MOD_ALT) == 0u8
+    let filtered: Vec<a1code.SessionInfo> = sessions_filtered(app)
+    if app.sessions_searching {
+        if code == terminal.KEY_BACKSPACE {
+            if !app.sessions_query.is_empty() {
+                let cut_s: u64 = app.sessions_query.floor_char_boundary(app.sessions_query.len() - 1u64)
+                app.sessions_query = app.sessions_query[0..cut_s].clone()
+                app.sessions_sel = 0u64
+                load_session_preview(mut app)
+            }
+            return tui.Action.Redraw
         }
+        if code == terminal.KEY_DELETE {
+            app.sessions_query = ""
+            app.sessions_sel = 0u64
+            load_session_preview(mut app)
+            return tui.Action.Redraw
+        }
+        if code == terminal.KEY_UP || code == terminal.KEY_DOWN {
+            app.sessions_searching = false
+            if code == terminal.KEY_UP && app.sessions_sel > 0u64 {
+                app.sessions_sel -= 1u64
+            }
+            if code == terminal.KEY_DOWN && !filtered.is_empty() && app.sessions_sel + 1u64 < filtered.len() {
+                app.sessions_sel += 1u64
+            }
+            app.delete_armed = false
+            load_session_preview(mut app)
+            return tui.Action.Redraw
+        }
+        if code == terminal.KEY_ENTER {
+            app.sessions_searching = false
+            return sessions_activate(mut app)
+        }
+        return match map_key(code, mods) {
+            .Some(.Char(cp)) => {
+                app.sessions_query.push(std.text.from_scalar(cp))
+                app.sessions_sel = 0u64
+                load_session_preview(mut app)
+                tui.Action.Redraw
+            }
+            .Some(.CtrlU) => {
+                app.sessions_query = ""
+                app.sessions_sel = 0u64
+                load_session_preview(mut app)
+                tui.Action.Redraw
+            }
+            _ => tui.Action.None,
+        }
+    }
+    if plain && code == 47u32 {
+        app.sessions_searching = true
+        return tui.Action.Redraw
+    }
+    if plain && code == 115u32 {
+        app.sessions_sort = (app.sessions_sort + 1u64) % 3u64
+        clamp_sessions_sel(mut app)
+        load_session_preview(mut app)
+        return tui.Action.Redraw
+    }
+    if plain && code == 46u32 {
+        app.show_archived = !app.show_archived
+        app.sessions_folder = 0u64
+        app.sessions_sel = 0u64
         app.delete_armed = false
+        reload_sessions_source(mut app)
+        return tui.Action.Redraw
+    }
+    if plain && code == 97u32 {
+        if app.sessions_sel < filtered.len() {
+            let info_a: a1code.SessionInfo = filtered[app.sessions_sel].clone()
+            if info_a.current {
+                app.notice = "erreur : session courante non archivable"
+            } else {
+                let is_archived_name: bool = info_a.path.ends_with(".archived")
+                let target_a: str = if is_archived_name {
+                    info_a.path[0..info_a.path.len() - ".archived".len()].clone()
+                } else {
+                    "${info_a.path}.archived"
+                }
+                let ok_a: bool = try { std.sys.Fs.rename(info_a.path, target_a)?; true } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if ok_a {
+                    reload_sessions_source(mut app)
+                    app.notice = if is_archived_name { "session restaurée : ${target_a}" } else { "session archivée : ${target_a}" }
+                } else {
+                    app.notice = "erreur : archivage impossible"
+                }
+            }
+        }
+        return tui.Action.Redraw
+    }
+    if plain && code == 114u32 {
+        if app.sessions_sel < filtered.len() {
+            app.sessions_renaming = true
+            app.sessions_rename_buf = session_effective_title(filtered[app.sessions_sel].clone())
+        }
+        return tui.Action.Redraw
+    }
+    if wide && code == terminal.KEY_LEFT {
+        if app.sessions_focus > 0u64 {
+            app.sessions_focus -= 1u64
+        }
+        return tui.Action.Redraw
+    }
+    if wide && code == terminal.KEY_RIGHT {
+        if app.sessions_focus < 2u64 {
+            app.sessions_focus += 1u64
+        }
+        return tui.Action.Redraw
+    }
+    let shift_mod: bool = (mods & terminal.MOD_SHIFT) != 0u8
+    if wide && app.sessions_focus == 2u64 && shift_mod && code == terminal.KEY_UP {
+        app.sessions_preview_scroll += 3u64
+        return tui.Action.Redraw
+    }
+    if wide && app.sessions_focus == 2u64 && shift_mod && code == terminal.KEY_DOWN {
+        app.sessions_preview_scroll = if app.sessions_preview_scroll >= 3u64 { app.sessions_preview_scroll - 3u64 } else { 0u64 }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_UP {
+        if wide && app.sessions_focus == 0u64 {
+            if app.sessions_folder > 0u64 {
+                app.sessions_folder -= 1u64
+            }
+            app.sessions_sel = 0u64
+            load_session_preview(mut app)
+        } else {
+            if app.sessions_sel > 0u64 {
+                app.sessions_sel -= 1u64
+                load_session_preview(mut app)
+            }
+            app.delete_armed = false
+        }
         return tui.Action.Redraw
     }
     if code == terminal.KEY_DOWN {
-        if !app.sessions_items.is_empty() && app.sessions_sel + 1u64 < app.sessions_items.len() {
-            app.sessions_sel += 1u64
+        if wide && app.sessions_focus == 0u64 {
+            let nfolders: u64 = sessions_folders(app).len() + 1u64
+            if app.sessions_folder + 1u64 < nfolders {
+                app.sessions_folder += 1u64
+            }
+            app.sessions_sel = 0u64
+            load_session_preview(mut app)
+        } else {
+            if !filtered.is_empty() && app.sessions_sel + 1u64 < filtered.len() {
+                app.sessions_sel += 1u64
+                load_session_preview(mut app)
+            }
+            app.delete_armed = false
         }
-        app.delete_armed = false
         return tui.Action.Redraw
     }
-    if code == terminal.KEY_DELETE || code == 'd' || code == 'D' {
-        if !app.sessions_items.is_empty() {
+    if code == terminal.KEY_DELETE || (plain && (code == 'd' || code == 'D')) {
+        if !filtered.is_empty() {
             app.delete_armed = true
             app.notice = "confirmer la suppression ? Entrée"
         }
         return tui.Action.Redraw
     }
     if code == terminal.KEY_ENTER {
-        if app.sessions_sel >= app.sessions_items.len() {
+        if wide && app.sessions_focus == 0u64 {
+            app.sessions_focus = 1u64
             return tui.Action.Redraw
         }
-        let info = app.sessions_items[app.sessions_sel].clone()
-        if app.delete_armed {
-            if !a1code.delete_session(info.path) {
-                app.delete_armed = false
-                app.notice = "erreur : suppression impossible"
-                return tui.Action.Redraw
-            }
-            app.delete_armed = false
-            let was_current: bool = info.current
-            if was_current {
-                let load_outcome: Result<a1code.events.State, str> = try { Result<a1code.events.State, str>.Ok(a1code.load_or_start(app.model.clone())?.0) } catch {
-                    std.sys.IoError { .. } => Result<a1code.events.State, str>.Err("erreur : nouvelle session non chargée"),
-                    std.Malformed { .. } => Result<a1code.events.State, str>.Err("erreur : nouvelle session non chargée"),
-                }
-                match move load_outcome {
-                    .Ok(fresh) => {
-                        app.session = fresh
-                        app.scroll_back = 0u64
-                    }
-                    .Err(msg) => {
-                        app.notice = msg
-                        return tui.Action.Redraw
-                    }
-                }
-                app.sessions_items = a1code.list_sessions()
-                if app.sessions_sel >= app.sessions_items.len() {
-                    app.sessions_sel = if app.sessions_items.is_empty() { 0u64 } else { app.sessions_items.len() - 1u64 }
-                }
-                app.notice = "session supprimée (nouvelle session démarrée)"
-                return tui.Action.Redraw
-            }
-            app.sessions_items = a1code.list_sessions()
-            if app.sessions_sel >= app.sessions_items.len() {
-                app.sessions_sel = if app.sessions_items.is_empty() { 0u64 } else { app.sessions_items.len() - 1u64 }
-            }
-            app.notice = "session supprimée : ${info.path}"
-            return tui.Action.Redraw
-        }
-        let resume_outcome: Result<a1code.events.State, str> = try { Result<a1code.events.State, str>.Ok(a1code.resume_session(info.path)?) } catch {
-            std.sys.IoError { .. } => Result<a1code.events.State, str>.Err("erreur : reprise impossible"),
-            std.Malformed { .. } => Result<a1code.events.State, str>.Err("erreur : reprise impossible"),
-        }
-        match move resume_outcome {
-            .Ok(state) => {
-                if !state.model.is_empty() {
-                    app.model = state.model.clone()
-                }
-                app.session = state
-                app.scroll_back = 0u64
-                app.sessions_open = false
-                app.delete_armed = false
-                app.notice = "session reprise : ${info.path}"
-            }
-            .Err(msg) => {
-                app.notice = msg
-            }
-        }
-        return tui.Action.Redraw
+        return sessions_activate(mut app)
     }
     tui.Action.None
 }
@@ -2341,7 +2860,18 @@ priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.Tu
     if a1code.repl_quit(text) {
         return tui.Action.Quit
     }
-    match parse_config_cmd(trimmed) {
+    let parsed_cmd = parse_config_cmd(trimmed)
+    // Récentes = commandes reconnues ET valides (une forme `.Invalid`,
+    // ex. `/model` sans argument, ne remonte pas en tête de palette).
+    let recordable: bool = match parse_config_cmd(trimmed) {
+        .Some(.Invalid { .. }) => false,
+        .Some(_) => true,
+        .None => false,
+    }
+    if recordable {
+        app.recent_commands = recent_push(app.recent_commands.clone(), slash_name(trimmed))
+    }
+    match parsed_cmd {
         .Some(.Model { name }) => {
             app.input = a1code.tui_input.clear(move app.input)
             if journal_session_model(mut app, name.clone(), app.api_kind.clone()) {
@@ -2506,6 +3036,16 @@ priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.Tu
             app.sessions_items = items_sess
             app.sessions_sel = mut_sel
             app.delete_armed = false
+            app.sessions_folder = 0u64
+            app.sessions_focus = 1u64
+            app.sessions_query = ""
+            app.sessions_searching = false
+            app.sessions_sort = 0u64
+            app.show_archived = false
+            app.sessions_renaming = false
+            app.sessions_rename_buf = ""
+            app.sessions_preview_scroll = 0u64
+            load_session_preview(mut app)
             app.sessions_open = true
             app.palette_open = false
             app.search_open = false
@@ -2678,15 +3218,58 @@ priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.Tu
     submit_text(mut app, move text, prompt_sink)
 }
 
-/// Commandes proposées par la palette (Ctrl+P) : les slash-commands de session,
-/// avec l'espace d'argument prêt à compléter pour celles qui en prennent un.
-priv fn palette_items() -> Vec<str> {
-    ["/new", "/rewind ", "/cd ", "/title ", "/simulate", "/usage", "/tools", "/model ", "/key ", "/base ", "/connect", "/models", "/sessions", "/help", "/exit", "/export ", "/fork", "/plan", "/todos"]
+/// Enregistre `name` en tête des commandes récentes (dédupliquée,
+/// plafond 8) : une commande déjà récente remonte en tête. Pur.
+priv fn recent_push(recent: Vec<str>, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(name.clone())
+    for i in 0..recent.len() {
+        if recent[i] != name && out.len() < 8u64 {
+            out.push(recent[i].clone())
+        }
+    }
+    out
+}
+
+/// Commandes proposées par la palette (Ctrl+P) : les commandes récentes
+/// d'abord (ordre de récence, noms nus sans l'espace d'argument), puis
+/// les slash-commands de session du catalogue — avec l'espace
+/// d'argument prêt à compléter pour celles qui en prennent un — sans
+/// doublon (comparaison par nom de commande).
+priv fn palette_items(app: a1code.tui.App) -> Vec<str> {
+    let catalog: Vec<str> = ["/new", "/rewind ", "/cd ", "/title ", "/simulate", "/usage", "/tools", "/model ", "/key ", "/base ", "/connect", "/models", "/sessions", "/help", "/exit", "/export ", "/fork", "/plan", "/todos"]
+    let out: Vec<str> = []
+    for i in 0..app.recent_commands.len() {
+        // Forme du catalogue quand elle existe : `/model` récent est
+        // proposé `/model ` (espace d'argument prêt à compléter).
+        let recent: str = app.recent_commands[i].clone()
+        let shown_recent: str = recent.clone()
+        for c in 0..catalog.len() {
+            if slash_name(catalog[c].clone()) == recent {
+                shown_recent = catalog[c].clone()
+            }
+        }
+        out.push(shown_recent)
+    }
+    for i in 0..catalog.len() {
+        let item: str = catalog[i].clone()
+        let name: str = slash_name(item.clone())
+        let seen: bool = false
+        for r in 0..app.recent_commands.len() {
+            if app.recent_commands[r] == name {
+                seen = true
+            }
+        }
+        if !seen {
+            out.push(item)
+        }
+    }
+    out
 }
 
 /// Items de la palette filtrés par le texte courant de la saisie (la requête).
 priv fn palette_filtered(app: a1code.tui.App) -> Vec<str> {
-    a1code.tui_input.palette_filter(a1code.tui_input.text(app.input), palette_items())
+    a1code.tui_input.palette_filter(a1code.tui_input.text(app.input), palette_items(app))
 }
 
 /// Touche pendant que la palette est ouverte : Échap ferme, Entrée choisit
@@ -2816,13 +3399,68 @@ priv fn complete_at_mention(move input: a1code.tui_input.TextArea) -> a1code.tui
     a1code.tui_input.set_text(move input, completed)
 }
 
+/// Copie `text` dans le presse-papiers du terminal (séquence OSC 52 de
+/// `terminal.clip_seq_for`, enveloppée pour le multiplexeur détecté) :
+/// faux si la séquence est vide, si le texte dépasse
+/// `terminal.CLIPBOARD_MAX_BYTES`, ou si l'écriture échoue.
+priv fn send_clipboard(text: str) -> bool needs { std.sys.Stdio, std.sys.Env } {
+    let caps = terminal.caps_from_env()
+    let seq: str = terminal.clip_seq_for(text.clone(), caps.mux)
+    if text.is_empty() || seq.is_empty() || text.len() > terminal.CLIPBOARD_MAX_BYTES {
+        return false
+    }
+    try { std.sys.Stdio.write_out(std.bytes.of_str(seq))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Meta copiable d'une entrée (touche `Y`) : première ligne non vide,
+/// partie après le premier « — » si présent sinon ligne entière trimée,
+/// tronquée à 200 caractères. Pur.
+priv fn copy_meta_text(text: str) -> str {
+    let mut_found: bool = false
+    let line: str = ""
+    for part in text.lines() {
+        if !mut_found && !part.trim().is_empty() {
+            line = part.clone()
+            mut_found = true
+        }
+    }
+    if !mut_found {
+        return ""
+    }
+    let after_dash: str = try { line[line.find(" — ")? + " — ".len()..line.len()].clone() } catch {
+        std.NotFound { .. } => line.clone(),
+    }
+    let trimmed: str = after_dash.trim().clone()
+    let out: str = ""
+    let n: u64 = 0u64
+    for cp in trimmed.chars() {
+        if n < 200u64 {
+            out.push(std.text.from_scalar(cp))
+            n += 1u64
+        }
+    }
+    out
+}
+
+/// Pose la notice de copie selon le résultat de `send_clipboard`.
+priv fn copy_notice(mut app: a1code.tui.App, copied: str, ok: bool) -> tui.Action {
+    if ok {
+        app.notice = "copié (${count_chars(copied)} caractères)"
+    } else {
+        app.notice = "copie impossible"
+    }
+    tui.Action.Redraw
+}
+
 /// Touche pendant que le focus scrollback est actif (⇧Tab) : Échap/⇧Tab
 /// rendent le focus à la saisie, ↑/↓ sélectionnent l'entrée précédente/
 /// suivante, ⇧↑/⇧↓ sautent de tour en tour, `g`/`G` premier/dernier,
 /// `h`/`←` replient, `l`/`→` déplient, `e` bascule, Entrée ouvre le
-/// viewer plein écran. Tout autre caractère saisissable rend le focus et
-/// s'insère dans le prompt (comme la saisie ordinaire).
-priv fn scroll_key(mut app: a1code.tui.App, code: u32, mods: u8) -> tui.Action {
+/// viewer plein écran, `y` copie l'entrée sélectionnée et `Y` sa meta
+/// ([[copy_meta_text]]) dans le presse-papiers du terminal. Tout autre
+/// caractère saisissable rend le focus et s'insère dans le prompt
+/// (comme la saisie ordinaire).
+priv fn scroll_key(mut app: a1code.tui.App, code: u32, mods: u8) -> tui.Action needs { std.sys.Stdio, std.sys.Env } {
     let lines = scroll_logical_lines(app)
     if lines.is_empty() {
         app.scroll_focus = false
@@ -2890,6 +3528,16 @@ priv fn scroll_key(mut app: a1code.tui.App, code: u32, mods: u8) -> tui.Action {
             app.expanded = toggle_expanded(app.expanded.clone(), fold_call)
         }
         return tui.Action.Redraw
+    }
+    if code == 121u32 {
+        let copied_y: str = entry_text_at(lines.clone(), sel)
+        let ok_y: bool = send_clipboard(copied_y.clone())
+        return copy_notice(mut app, copied_y, ok_y)
+    }
+    if code == 89u32 {
+        let copied_cap: str = copy_meta_text(entry_text_at(lines.clone(), sel))
+        let ok_cap: bool = send_clipboard(copied_cap.clone())
+        return copy_notice(mut app, copied_cap, ok_cap)
     }
     match map_key(code, mods) {
         .Some(k) => {
@@ -3075,6 +3723,9 @@ priv fn map_key(code: u32, mods: u8) -> Option<a1code.tui_input.Key> {
         if code == 'k' || code == 'K' {
             return .Some(.CtrlK)
         }
+        if code == 'y' || code == 'Y' {
+            return .Some(.CtrlY)
+        }
         if code == 'w' || code == 'W' {
             return .Some(.CtrlW)
         }
@@ -3121,7 +3772,7 @@ priv fn handle_paste(mut app: a1code.tui.App, text: str) -> tui.Action {
 /// le tampon d'entrée du runtime (`buf`, 3e paramètre de la closure
 /// `on_event` de `tui.run` — le `Span` y indexe les octets collés) puis
 /// inséré par [[handle_paste]] ; tout le reste suit [[handle_key_cancellable]].
-priv fn handle_event(mut app: a1code.tui.App, ev: terminal.Event, buf: [u8], prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc, std.sys.Process } {
+priv fn handle_event(mut app: a1code.tui.App, ev: terminal.Event, buf: [u8], prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client, std.os.Libc, std.sys.Process } {
     if ev is terminal.Event.Paste { span } {
         let start: u64 = span.off.to_u64()
         let end: u64 = start + span.len.to_u64()
@@ -3146,7 +3797,7 @@ priv fn handle_event(mut app: a1code.tui.App, ev: terminal.Event, buf: [u8], pro
 /// tours ; la molette reste active aussi. Enfin la saisie du prompt.
 /// `needs { std.sys.Fs }` :
 /// `submit` journalise `/model` et exécute `/new`/`/rewind` sur le journal.
-priv fn handle_key(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>, answer_sink: std.sync.Sink<u8>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc, std.sys.Process } {
+priv fn handle_key(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>, answer_sink: std.sync.Sink<u8>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client, std.os.Libc, std.sys.Process } {
     // Sans cellule partagée (tests directs) : cellule jetable créée pour
     // l'appel — Échap pendant un tour y écrit sans effet hors ce tour-ci.
     let cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
@@ -3162,7 +3813,7 @@ priv fn handle_key(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std
 /// La cellule ne peut pas vivre dans `App` (`Shared` linéaire, `App` doit
 /// rester `Discard` pour `tui.run`) : `run_loop` la capture dans la closure
 /// clavier du runtime.
-priv fn handle_key_cancellable(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc, std.sys.Process } {
+priv fn handle_key_cancellable(mut app: a1code.tui.App, ev: terminal.Event, prompt_sink: std.sync.Sink<a1code.tui.TurnRequest>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client, std.os.Libc, std.sys.Process } {
     if ev is terminal.Event.Key { code, mods, kind, key: _, us_key: _ } {
         if kind == terminal.KEY_RELEASE {
             return tui.Action.None
@@ -3193,6 +3844,16 @@ priv fn handle_key_cancellable(mut app: a1code.tui.App, ev: terminal.Event, prom
             if code == 103u32 {
                 app.viewer_scroll = 0u64
                 return tui.Action.Redraw
+            }
+            if code == 121u32 {
+                let copied_v: str = app.viewer_text.clone()
+                let ok_v: bool = send_clipboard(copied_v.clone())
+                return copy_notice(mut app, copied_v, ok_v)
+            }
+            if code == 89u32 {
+                let copied_vcap: str = copy_meta_text(app.viewer_text.clone())
+                let ok_vcap: bool = send_clipboard(copied_vcap.clone())
+                return copy_notice(mut app, copied_vcap, ok_vcap)
             }
             return tui.Action.None
         }
@@ -3525,6 +4186,9 @@ pub fn line_kind(line: str) -> a1code.tui.LineKind {
     }
     if line.starts_with("tool ") || line.starts_with("read_file —") || line.starts_with("write_file —") || line.starts_with("edit —") || line.starts_with("list_dir —") || line.starts_with("grep —") || line.starts_with("bash —") || line.starts_with("shell —") {
         return .ToolHead
+    }
+    if line.starts_with("▸ ") || line.starts_with("▾ ") {
+        return .GroupHead
     }
     if line.len() > 0u64 && line.byte(0u64) >= '0' && line.byte(0u64) <= '9' && line.contains("cliquer pour déplier") {
         return .GroupHead
@@ -4085,13 +4749,71 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
     let models_visible: u64 = models_end - models_start
     let models_empty_rows: u64 = if app.models_open && models_filtered_items.is_empty() { 1u64 } else { 0u64 }
     let models_panel_h: u64 = if app.models_open { models_visible + 1u64 + models_empty_rows + 2u64 } else { 0u64 }
-    let (sessions_start, sessions_end): (u64, u64) = if app.sessions_open {
-        visible_range(app.sessions_items.len(), app.sessions_sel, 8u64)
+    let sessions_filtered_items: Vec<a1code.SessionInfo> = if app.sessions_open { sessions_filtered(app) } else { [] }
+    if app.sessions_open && !sessions_filtered_items.is_empty() && app.sessions_sel >= sessions_filtered_items.len() {
+        app.sessions_sel = sessions_filtered_items.len() - 1u64
+    }
+    let sessions_wide: bool = app.sessions_open && term_w >= 110u64
+    let (sessions_narrow_start, sessions_narrow_end): (u64, u64) = visible_range(sessions_filtered_items.len(), app.sessions_sel, 8u64)
+    let sessions_panel_h: u64 = if sessions_wide {
+        let half_rows: u64 = rows / 2u64
+        if half_rows > 16u64 { 16u64 } else if half_rows < 6u64 { 6u64 } else { half_rows }
+    } else if app.sessions_open {
+        (sessions_narrow_end - sessions_narrow_start) + 1u64 + 2u64
+    } else {
+        0u64
+    }
+    let sessions_content_h: u64 = if sessions_panel_h > 3u64 { sessions_panel_h - 3u64 } else { 1u64 }
+    let (sessions_start, sessions_end): (u64, u64) = if sessions_wide {
+        visible_range(sessions_filtered_items.len(), app.sessions_sel, sessions_content_h)
+    } else {
+        (sessions_narrow_start, sessions_narrow_end)
+    }
+    // Colonnes du panneau large : dossiers (24 fixes), séparateurs (1),
+    // liste (reste), preview (45 % du reste borné [40, reste/2]) ; si le
+    // reste ne peut pas tenir la preview (< 40), repli 2 colonnes.
+    let sessions_inner_w: u64 = if term_w > 4u64 { term_w - 4u64 } else { 1u64 }
+    let sessions_rest_w: u64 = if sessions_inner_w > 26u64 { sessions_inner_w - 26u64 } else { 0u64 }
+    let sessions_preview_w0: u64 = sessions_rest_w * 45u64 / 100u64
+    let sessions_preview_w: u64 = if sessions_rest_w < 40u64 {
+        0u64
+    } else if sessions_preview_w0 < 40u64 {
+        40u64
+    } else if sessions_preview_w0 > sessions_rest_w / 2u64 {
+        sessions_rest_w / 2u64
+    } else {
+        sessions_preview_w0
+    }
+    let sessions_three_col: bool = sessions_wide && sessions_preview_w > 0u64
+    let sessions_list_w: u64 = if sessions_three_col { sessions_rest_w - sessions_preview_w } else { sessions_rest_w }
+    let sessions_folders_list: Vec<str> = if sessions_wide { sessions_folders(app) } else { [] }
+    let sessions_folders_total: u64 = if sessions_wide { sessions_query_filtered(app).len() } else { 0u64 }
+    let sessions_folder_counts: Vec<u64> = []
+    if sessions_wide {
+        let base_folders: Vec<a1code.SessionInfo> = sessions_query_filtered(app)
+        for fi in 0..sessions_folders_list.len() {
+            let count_f: u64 = 0u64
+            for bi in 0..base_folders.len() {
+                if base_folders[bi].workspace == sessions_folders_list[fi] {
+                    count_f += 1u64
+                }
+            }
+            sessions_folder_counts.push(count_f)
+        }
+    }
+    let (sessions_f_start, sessions_f_end): (u64, u64) = if sessions_wide {
+        visible_range(sessions_folders_list.len() + 1u64, app.sessions_folder, sessions_content_h)
     } else {
         (0u64, 0u64)
     }
-    let sessions_visible: u64 = sessions_end - sessions_start
-    let sessions_panel_h: u64 = if app.sessions_open { sessions_visible + 1u64 + 2u64 } else { 0u64 }
+    let sessions_preview_title: str = if app.sessions_sel < sessions_filtered_items.len() {
+        session_effective_title(sessions_filtered_items[app.sessions_sel].clone())
+    } else {
+        ""
+    }
+    let sessions_preview_source: Vec<str> = if app.sessions_preview.is_empty() { ["(aperçu indisponible)"] } else { app.sessions_preview.clone() }
+    let sessions_preview_h: u64 = if sessions_content_h > 1u64 { sessions_content_h - 1u64 } else { 1u64 }
+    let sessions_preview_rows: Vec<str> = visible_window(sessions_preview_source, sessions_preview_h, app.sessions_preview_scroll)
     let (queue_start, queue_end): (u64, u64) = if app.queue_open {
         visible_range(app.queue.len(), app.queue_sel, 6u64)
     } else {
@@ -4518,23 +5240,93 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
             }
             if app.sessions_open {
                 v.col_keyed("sessions", width: .Fill, height: .fixed(sessions_panel_h.to_u16()), padding: .x(1), border: .Single, border_color: pal.border, background: pal.overlay, clip: true) { v =>
-                    if app.delete_armed {
+                    if app.sessions_renaming {
+                        v.text_untrusted("renommer : ${app.sessions_rename_buf}▏ — Entrée valider · Échap annuler", .{ foreground: pal.title.foreground, bold: true, wrap: false, width: .Fill })
+                    } else if app.sessions_searching {
+                        v.text_untrusted("sessions — recherche : « ${app.sessions_query} » · ↑↓/Entrée liste · Échap arrêter", .{ foreground: pal.faint.foreground, italic: true, wrap: false, width: .Fill })
+                    } else if app.delete_armed {
                         v.text_untrusted("confirmer la suppression ? (Entrée) / Échap annuler", .{ foreground: tui.Color.hex(0xF87171), background: tui.Color.hex(0x1F070B), bold: true, wrap: false, width: .Fill })
-                    } else if app.sessions_items.is_empty() {
+                    } else if sessions_filtered_items.is_empty() {
                         v.text_untrusted("aucune session — Échap fermer", .{ foreground: pal.faint.foreground, italic: true, wrap: false, width: .Fill })
+                    } else if sessions_wide {
+                        v.text_untrusted("sessions — / chercher · s tri · . archivées · a archiver · r renommer · ←→ colonnes · ↑↓ · Entrée reprendre", .{ foreground: pal.faint.foreground, italic: true, wrap: false, width: .Fill })
                     } else {
                         v.text_untrusted("sessions — ↑↓ Entrée reprendre · Suppr/d supprimer · Échap fermer", .{ foreground: pal.faint.foreground, italic: true, wrap: false, width: .Fill })
                     }
-                    let si: u64 = sessions_start
-                    while si < sessions_end {
-                        let sinfo = app.sessions_items[si].clone()
-                        let sline: str = a1code.format_session_line(sinfo, si)
-                        if si == app.sessions_sel {
-                            v.text_untrusted("▸ ${sline}", .{ foreground: pal.title.foreground, background: pal.selected, bold: true, wrap: false, width: .Fill })
-                        } else {
-                            v.text_untrusted("  ${sline}", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                    if sessions_wide {
+                        v.row(width: .Fill, height: .fixed(sessions_content_h.to_u16())) { v =>
+                            v.col_keyed("sess-dossiers", width: .fixed(24), height: .fixed(sessions_content_h.to_u16()), clip: true) { v =>
+                                let fi: u64 = sessions_f_start
+                                while fi < sessions_f_end {
+                                    let flabel: str = if fi == 0u64 {
+                                        "Tous (${sessions_folders_total})".clone()
+                                    } else {
+                                        let fws: str = sessions_folders_list[fi - 1u64].clone()
+                                        let fname: str = if fws == "." { "courant" } else { fws }
+                                        "${fname} (${sessions_folder_counts[fi - 1u64]})"
+                                    }
+                                    let fline: str = queued_preview(flabel, 22u64)
+                                    if fi == app.sessions_folder && app.sessions_focus == 0u64 {
+                                        v.text_untrusted("▸ ${fline}", .{ foreground: pal.title.foreground, background: pal.selected, bold: true, wrap: false, width: .Fill })
+                                    } else if fi == app.sessions_folder {
+                                        v.text_untrusted("▸ ${fline}", .{ foreground: pal.quiet.foreground, bold: true, wrap: false, width: .Fill })
+                                    } else {
+                                        v.text_untrusted("  ${fline}", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                                    }
+                                    fi += 1u64
+                                }
+                            }
+                            v.col(width: .fixed(1), height: .fixed(sessions_content_h.to_u16())) { v =>
+                                let di: u64 = 0u64
+                                while di < sessions_content_h {
+                                    v.text("│", .{ foreground: pal.border, wrap: false })
+                                    di += 1u64
+                                }
+                            }
+                            v.col_keyed("sess-liste", width: .fixed(sessions_list_w.to_u16()), height: .fixed(sessions_content_h.to_u16()), clip: true) { v =>
+                                let si: u64 = sessions_start
+                                while si < sessions_end {
+                                    let sinfo = sessions_filtered_items[si].clone()
+                                    let smarker: str = if sinfo.current { "●" } else { "○" }
+                                    let stitle_raw: str = session_effective_title(sinfo.clone())
+                                    let stitle: str = if stitle_raw.is_empty() { "(vide)" } else { queued_preview(stitle_raw, if sessions_list_w > 2u64 { sessions_list_w - 2u64 } else { 1u64 }) }
+                                    if si == app.sessions_sel && app.sessions_focus == 1u64 {
+                                        v.text_untrusted("${smarker} ${stitle}", .{ foreground: pal.title.foreground, background: pal.selected, bold: true, wrap: false, width: .Fill })
+                                    } else {
+                                        v.text_untrusted("${smarker} ${stitle}", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                                    }
+                                    si += 1u64
+                                }
+                            }
+                            if sessions_three_col {
+                                v.col(width: .fixed(1), height: .fixed(sessions_content_h.to_u16())) { v =>
+                                    let di2: u64 = 0u64
+                                    while di2 < sessions_content_h {
+                                        v.text("│", .{ foreground: pal.border, wrap: false })
+                                        di2 += 1u64
+                                    }
+                                }
+                                v.col_keyed("sess-preview", width: .fixed(sessions_preview_w.to_u16()), height: .fixed(sessions_content_h.to_u16()), clip: true) { v =>
+                                    v.text_untrusted(queued_preview(sessions_preview_title.clone(), if sessions_preview_w > 2u64 { sessions_preview_w - 2u64 } else { 1u64 }), .{ foreground: pal.title.foreground, bold: true, wrap: false, width: .Fill })
+                                    for i in 0..sessions_preview_rows.len() {
+                                        let .Some(pline) = sessions_preview_rows.get_view(i) else { continue }
+                                        v.text_untrusted(queued_preview(pline.clone(), if sessions_preview_w > 2u64 { sessions_preview_w - 2u64 } else { 1u64 }), .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                                    }
+                                }
+                            }
                         }
-                        si += 1u64
+                    } else {
+                        let si: u64 = sessions_start
+                        while si < sessions_end {
+                            let sinfo = sessions_filtered_items[si].clone()
+                            let sline: str = a1code.format_session_line(sinfo, si)
+                            if si == app.sessions_sel {
+                                v.text_untrusted("▸ ${sline}", .{ foreground: pal.title.foreground, background: pal.selected, bold: true, wrap: false, width: .Fill })
+                            } else {
+                                v.text_untrusted("  ${sline}", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                            }
+                            si += 1u64
+                        }
                     }
                 }
             }
@@ -4591,7 +5383,11 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                     v.rich(.{ wrap: false }) { v =>
                         match pstate {
                             .Ready => {
-                                v.span(app.model.clone(), tui.Style { foreground: pal.danger.foreground, bold: true, background: pal.sunken })
+                                // En-tête limité au provider : le modèle est
+                                // déjà nommé dans la barre supérieure.
+                                if !app.provider.is_empty() {
+                                    v.span(app.provider.clone(), tui.Style { foreground: pal.quiet.foreground, bold: true, background: pal.sunken })
+                                }
                             }
                             .ConfiguredNoModel => {
                                 v.span("aucun modèle", tui.Style { foreground: pal.faint.foreground, italic: true, background: pal.sunken })
@@ -4655,7 +5451,7 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
 /// en construit un par tour depuis la demande (cf. `worker_turn`).
 /// Le contrôle tty est vérifié par l'appelant (`cli`, commande `tui` ou
 /// lancement nu) afin de ne jamais émettre d'échappements dans un pipe.
-pub fn run_loop(move cfg: a1code.config.Config, move api_key: str, provider: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys, terminal.HostSys, std.os.ExitCleanup, http.Client, std.tasks.Tasks , std.sys.Clock} fails { std.sys.IoError, std.Malformed } {
+pub fn run_loop(move cfg: a1code.config.Config, move api_key: str, provider: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys, terminal.HostSys, std.os.ExitCleanup, http.Client, std.tasks.Tasks , std.sys.Clock} fails { std.sys.IoError, std.Malformed } {
     std.sys.Fs.make_dir_all(".a1code")?
     let (session, _) = a1code.load_or_start(cfg.model)?
     let launch_model: str = cfg.model.clone()
@@ -4843,7 +5639,8 @@ test "tui: line_kind et tool_head_parts sur les formats réels du journal" {
     assert line_kind("assistant: bonjour") == .Assistant
     assert line_kind("tool read_file (c1): {}") == .ToolHead
     assert line_kind("4 écritures, 1 lecture, 1 commande … (+51 lignes — cliquer pour déplier)") == .GroupHead
-    assert line_kind("2 lectures, 1 commande, thought … (+6 lignes — cliquer pour déplier)") == .GroupHead
+    assert line_kind("▸ 2 lectures, 1 commande, thought … (+6 lignes — cliquer pour déplier)") == .GroupHead
+    assert line_kind("▾ 2 lectures, 1 commande") == .GroupHead
     assert line_kind("✓ list_dir — nom1 … (+8 lignes — cliquer pour déplier)") == .ToolResult
     assert line_kind("résultat c1 ok=true: contenu") == .ToolResult
     assert line_kind("résultat c2 ok=false: boum") == .ToolError
@@ -5083,7 +5880,7 @@ test "tui: focus scrollback ⇧Tab, sélection, saut de tour, viewer, retour sai
         history: [],
     }
     let app = new_app(move sess, AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let shift_tab_ev = terminal.Event.Key { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS, key: terminal.KEY_TAB, us_key: Option.None }
         let _ = handle_key(mut app, shift_tab_ev, prompt_sink, answer_sink)
         assert app.scroll_focus
@@ -5191,7 +5988,7 @@ test "tui: carte de question — frappe compose, Entrée répond au worker" {
     let cancel_cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
     defer std.sync.Shared.release_mutex(move cancel_cell)
     let qcell: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>> = std.sync.Shared.new_mutex<Option<std.sync.Sink<str>>>(.Some(question_ch.sink()))
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
         app.question_open = true
         app.question_text = "quel fichier ?"
@@ -5224,7 +6021,7 @@ test "tui: taper / ouvre la palette auto, filtre au fil de la frappe, Entrée pr
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "", api_key: "", provider: "" })
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let _ = handle_key(mut app, key_ev('/'), prompt_sink, answer_sink)
         assert app.palette_open
         assert app.palette_auto
@@ -5438,16 +6235,16 @@ test "tui: Shift Kitty seul n'insère rien, puis les lettres tapées arrivent vi
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
     let shift_ev = terminal.Event.Key { code: 57447u32, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS, key: 57447u32, us_key: Option.None }
-    let act_shift = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, shift_ev, prompt_sink, answer_sink) }
+    let act_shift = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } { handle_key(mut app, shift_ev, prompt_sink, answer_sink) }
     assert act_shift == tui.Action.None
     assert a1code.tui_input.is_empty(app.input)
-    let _ = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('s'), prompt_sink, answer_sink) }
-    let _ = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('a'), prompt_sink, answer_sink) }
+    let _ = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('s'), prompt_sink, answer_sink) }
+    let _ = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('a'), prompt_sink, answer_sink) }
     assert a1code.tui_input.text(app.input) == "sa"
     let maj_ev = terminal.Event.Key { code: 'S', mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS, key: 's', us_key: Option.Some('S') }
-    let _ = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, maj_ev, prompt_sink, answer_sink) }
+    let _ = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } { handle_key(mut app, maj_ev, prompt_sink, answer_sink) }
     assert a1code.tui_input.text(app.input) == "saS"
-    let _ = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(233u32), prompt_sink, answer_sink) }
+    let _ = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(233u32), prompt_sink, answer_sink) }
     assert a1code.tui_input.text(app.input) == "saSé"
     std.sync.Sink.release(move prompt_sink)
     std.sync.Sink.release(move answer_sink)
@@ -5489,7 +6286,7 @@ test "tui: Entrée envoie le prompt au worker et passe en occupation" {
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
     app.input = a1code.tui_input.set_text(move app.input, "question test")
-    let act = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act == tui.Action.Redraw
     assert app.busy
     assert app.pending_echo == "question test"
@@ -5517,13 +6314,13 @@ test "tui: /exit quitte, Échap quitte au repos mais est avalé en occupation" {
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
     app.input = a1code.tui_input.set_text(move app.input, "/exit")
-    let act_exit = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act_exit = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_exit == tui.Action.Quit
     let app2 = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
-    let act_esc = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app2, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink) }
+    let act_esc = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } { handle_key(mut app2, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink) }
     assert act_esc == tui.Action.Quit
     app2.busy = true
-    let act_busy_esc = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app2, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink) }
+    let act_busy_esc = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } { handle_key(mut app2, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink) }
     assert act_busy_esc == tui.Action.Redraw
     std.sync.Sink.release(move prompt_sink)
     std.sync.Sink.release(move answer_sink)
@@ -5539,19 +6336,19 @@ test "tui: y approuve, a approuve toujours et n refuse pendant une approbation e
     let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
     app.pending = true
     app.pending_tool = "read_file"
-    let act_y = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('y'), prompt_sink, answer_sink) }
+    let act_y = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('y'), prompt_sink, answer_sink) }
     assert act_y == tui.Action.Redraw
     assert !app.pending
     let ans_yes: u8 = try { answer_ch.recv()? } catch { std.sync.ChannelClosed { .. } => 0u8 }
     assert ans_yes == 1u8
     app.pending = true
-    let act_a = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('a'), prompt_sink, answer_sink) }
+    let act_a = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('a'), prompt_sink, answer_sink) }
     assert act_a == tui.Action.Redraw
     assert !app.pending
     let ans_always: u8 = try { answer_ch.recv()? } catch { std.sync.ChannelClosed { .. } => 0u8 }
     assert ans_always == 2u8
     app.pending = true
-    let act_n = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('n'), prompt_sink, answer_sink) }
+    let act_n = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev('n'), prompt_sink, answer_sink) }
     assert act_n == tui.Action.Redraw
     assert !app.pending
     let ans_no: u8 = try { answer_ch.recv()? } catch { std.sync.ChannelClosed { .. } => 1u8 }
@@ -5568,11 +6365,11 @@ test "tui: PgUp/PgDn ajustent le recul de défilement sans saturation négative"
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
-    let _ = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_PAGE_UP), prompt_sink, answer_sink) }
+    let _ = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_PAGE_UP), prompt_sink, answer_sink) }
     assert app.scroll_back == 5u64
-    let _ = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_PAGE_DOWN), prompt_sink, answer_sink) }
+    let _ = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_PAGE_DOWN), prompt_sink, answer_sink) }
     assert app.scroll_back == 0u64
-    let _ = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_PAGE_DOWN), prompt_sink, answer_sink) }
+    let _ = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_PAGE_DOWN), prompt_sink, answer_sink) }
     assert app.scroll_back == 0u64
     std.sync.Sink.release(move prompt_sink)
     std.sync.Sink.release(move answer_sink)
@@ -5729,7 +6526,7 @@ test "tui: le worker exécute un tour via HttpModel par tour (Stub) et rend Turn
     let req_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let _ = req_sink.send(a1code.tui.TurnRequest { prompt: "salut worker", session: sample_session(), model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", api_kind: "chat-completions", generation: 1u64 })
     prompt_ch.close()
-    let rc: u8 = provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, http.Client.Stub(.empty()), a1code.agent.NullDeltaSink } {
+    let rc: u8 = provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()), a1code.agent.NullDeltaSink } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "data: {\"choices\":[{\"delta\":{\"content\":\"réponse worker\"}}]}\n\ndata: [DONE]\n\n")
         let wch: terminal.WakeChannel = terminal.WakeChannel.open()
         let waker: terminal.Waker = wch.waker()
@@ -5955,7 +6752,7 @@ test "tui: deux Delta accumulent le live, TurnDone l'efface" {
     let answer_sink: std.sync.Sink<u8> = answers.sink()
     let prompts: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompts.sink()
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
         let _ = on_msg(mut app, .Delta { text: "annonce " }, answer_sink, prompt_sink)
         assert app.live == "annonce "
@@ -6032,7 +6829,7 @@ test "tui: Msg.Thinking lève l'indicateur, Delta/TurnDone/TurnFailed l'effacent
     let answer_sink: std.sync.Sink<u8> = answers.sink()
     let prompts: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompts.sink()
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
@@ -6084,13 +6881,20 @@ test "tui: en-tête de bloc d'édition ✎ présent pour un edit réussi, absent
     // Les trois appels consécutifs forment un groupe replié par défaut ;
     // l'en-tête ✎ et le diff réapparaissent groupe déplié.
     let shown: Vec<str> = display_lines_expanded(sess, "", [])
-    assert shown[2].starts_with("1 modification, 1 lecture, 1 écriture")
+    assert shown[2].starts_with("▸ 1 modification, 1 lecture, 1 écriture")
     assert shown[2].contains("+1/-1")
     let shown_open: Vec<str> = display_lines_expanded(sess, "", ["tool-group:e1"])
-    assert shown_open[2] == "✎ edit — a.txt"
-    assert shown_open[3] == "✓ edit — édité: a.txt"
+    assert shown_open[2] == "▾ 1 modification, 1 lecture, 1 écriture · +1/-1"
+    assert shown_open[3] == "  ✓ edit — édité: a.txt"
+    assert shown_open[5] == "  ✓ read_file — contenu"
+    assert shown_open[7] == "  ✗ write_file — refusé"
+    let shown_full: Vec<str> = display_lines_expanded(sess, "", ["tool-group:e1", "tool-group:e1#0"])
+    assert shown_full[4] == "✎ edit — a.txt"
+    assert shown_full[5] == "✓ edit — édité: a.txt"
+    assert shown_full[6] == "- ancien"
+    assert shown_full[7] == "+ nouveau"
     let app = new_app(move sess, AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
-    app.expanded = ["tool-group:e1"]
+    app.expanded = ["tool-group:e1", "tool-group:e1#0"]
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 24)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert tui_app.contains("✎ edit — a.txt")
@@ -6182,7 +6986,7 @@ test "tui: /model, /key, /base et commande invalide mettent à jour l'écran san
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     let app = new_app(sample_session(), AppConfig { model: "", api_base: "http://localhost:11434/v1", api_key: "", provider: "" })
     app.input = a1code.tui_input.set_text(move app.input, "/model test-model")
-    let act_model = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    let act_model = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let act = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
@@ -6203,7 +7007,7 @@ test "tui: /model, /key, /base et commande invalide mettent à jour l'écran san
     assert a1code.tui_input.is_empty(app.input)
     assert !app.busy
     app.input = a1code.tui_input.set_text(move app.input, "/key ma-cle-secrete")
-    let act_key = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act_key = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_key == tui.Action.Redraw
     assert app.api_key == "ma-cle-secrete"
     assert app.notice == "clé API mise à jour"
@@ -6211,14 +7015,14 @@ test "tui: /model, /key, /base et commande invalide mettent à jour l'écran san
     assert a1code.tui_input.is_empty(app.input)
     assert !app.busy
     app.input = a1code.tui_input.set_text(move app.input, "/base http://localhost:9999/v1")
-    let act_base = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act_base = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_base == tui.Action.Redraw
     assert app.api_base == "http://localhost:9999/v1"
     assert app.notice == "base API : http://localhost:9999/v1"
     assert a1code.tui_input.is_empty(app.input)
     assert !app.busy
     app.input = a1code.tui_input.set_text(move app.input, "/model")
-    let act_invalid = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act_invalid = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_invalid == tui.Action.Redraw
     assert app.notice == "usage : /model <nom>"
     assert app.model == "test-model"
@@ -6241,7 +7045,7 @@ test "tui: /new archive le journal, remplace la session et ne sollicite pas le w
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let _app1: bool = try { a1code.store.append(a1code.SESSION_PATH, .SessionStarted { id: "s-old", model: "m-test", workspace: "." })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
@@ -6285,7 +7089,7 @@ test "tui: /new sans journal existant démarre une session vierge sans archive" 
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
@@ -6318,7 +7122,7 @@ test "tui: /rewind <seq> remplace la session et tronque le journal, sans tour" {
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let _app1: bool = try { a1code.store.append(a1code.SESSION_PATH, .SessionStarted { id: "s1", model: "m-test", workspace: "." })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
@@ -6356,7 +7160,7 @@ test "tui: /rewind sans seq valide est une notice d'erreur, session et journal i
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let _app1: bool = try { a1code.store.append(a1code.SESSION_PATH, .SessionStarted { id: "s1", model: "m-test", workspace: "." })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
@@ -6399,32 +7203,32 @@ test "tui: /usage, /tools, /help et commande '/' inconnue donnent des notices sa
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
     let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
     app.input = a1code.tui_input.set_text(move app.input, "/usage")
-    let act_usage = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act_usage = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_usage == tui.Action.Redraw
     assert app.notice == "tours=1 compactages=0 historique=0 messages ≈0 caractères (0% du budget de compaction), transcript=2 lignes"
     assert !app.busy
     assert a1code.tui_input.is_empty(app.input)
     app.input = a1code.tui_input.set_text(move app.input, "/tools")
-    let act_tools = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act_tools = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_tools == tui.Action.Redraw
     assert app.notice == "read_file, write_file, edit, bash, grep, list_dir"
     assert !app.busy
     assert a1code.tui_input.is_empty(app.input)
     app.input = a1code.tui_input.set_text(move app.input, "/bidon xyz")
-    let act_unknown = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act_unknown = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_unknown == tui.Action.Redraw
     assert app.notice == "commande inconnue : /bidon — tapez /help"
     assert !app.busy
     assert a1code.tui_input.is_empty(app.input)
     app.input = a1code.tui_input.set_text(move app.input, "/help")
-    let act_help = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
+    let act_help = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_help == tui.Action.Redraw
     assert app.help_open
     assert app.help_saved_input == "/help"
     assert app.notice == ""
     assert !app.busy
     assert a1code.tui_input.is_empty(app.input)
-    let _ = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink) }
+    let _ = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink) }
     assert !app.help_open
     assert a1code.tui_input.text(app.input) == "/help"
     prompt_ch.close()
@@ -6444,7 +7248,7 @@ test "tui: /new et /rewind sont refusés pendant un tour (notice tour en cours)"
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
@@ -6499,7 +7303,7 @@ test "tui: /help panneau temporaire — brouillon préservé, toggle /help, hist
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
         app.input = a1code.tui_input.set_text(move app.input, "/help brouillon")
         let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
@@ -6564,7 +7368,7 @@ test "tui: TurnDone avec écritures met la notice ✎ modifiés dédupliquée, e
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
@@ -6675,7 +7479,7 @@ test "tui: /models sans fournisseur configuré n'affiche rien, configuré affich
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Fixed(env_map), http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let made_dir: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert made_dir
         let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "https://opencode.ai/inference/openai/v1", api_key: "", provider: "" })
@@ -6736,7 +7540,7 @@ test "tui: submit /connect ouvre le panneau avec les statuts, Échap le ferme" {
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Fixed(env_map), http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "https://opencode.ai/inference/openai/v1", api_key: "", provider: "" })
         app.input = a1code.tui_input.set_text(move app.input, "/connect")
         let act = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
@@ -6784,7 +7588,7 @@ test "tui: key_mode masque la clé au rendu, la persiste dans auth.toml et conne
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Fixed(env_map), http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "https://opencode.ai/inference/openai/v1", api_key: "", provider: "" })
@@ -6846,7 +7650,7 @@ test "tui: /models lit le registre local (aucun appel réseau), sélection journ
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let app = new_app(sample_session(), AppConfig { model: "", api_base: "https://opencode.ai/inference/openai/v1", api_key: "test-key", provider: "opencode" })
@@ -6980,7 +7784,7 @@ test "tui: PgUp répétés au-delà du haut gardent la première ligne (TestApp)
         history: [],
     }
     let app = new_app(move sess, AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let k: u64 = 0u64
         while k < 8u64 {
             let _ = handle_key(mut app, key_ev(terminal.KEY_PAGE_UP), prompt_sink, answer_sink)
@@ -7004,7 +7808,7 @@ test "tui: saisie pendant busy accumule dans le textarea sans lancer de tour" {
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
         app.busy = true
         let _ = handle_key(mut app, key_ev('b'), prompt_sink, answer_sink)
@@ -7037,7 +7841,7 @@ test "tui: Entrée pendant busy empile en file (FIFO bornée), /new refusé, Éc
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
         app.busy = true
         app.input = a1code.tui_input.set_text(move app.input, "premier prompt en file")
@@ -7083,7 +7887,7 @@ test "tui: TurnDone et TurnFailed soumettent le prompt en file automatiquement" 
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
         app.busy = true
         app.queue = ["prompt en attente"]
@@ -7121,7 +7925,7 @@ test "tui: drain de file — une commande locale drainée ne bloque pas les prom
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
         app.busy = true
         app.queue = ["/usage", "prompt après usage"]
@@ -7146,7 +7950,7 @@ test "tui: panneau de file Ctrl+Q — sélection, Entrée charge pour édition, 
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
         app.busy = true
         app.queue = ["premier en file", "second en file"]
@@ -7177,7 +7981,7 @@ test "tui: recherche Ctrl+F — requête séparée, sélection cyclique, Échap 
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
         app.input = a1code.tui_input.set_text(move app.input, "brouillon intact")
         let ctrl_f = terminal.Event.Key { code: 'f', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 'f', us_key: Option.None }
@@ -7215,7 +8019,7 @@ test "tui: Échap pendant une approbation refuse l'outil et annule le tour (gén
     defer std.sync.Shared.release_mutex(move cancel_cell)
     let qcell: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>> = std.sync.Shared.new_mutex<Option<std.sync.Sink<str>>>(Option.None)
     defer release_question_cell(move qcell)
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
         app.busy = true
         app.pending = true
@@ -7246,7 +8050,7 @@ test "tui: collage terminal (Paste) — saisie, recherche, ignoré pendant une a
     defer std.sync.Shared.release_mutex(move cancel_cell)
     let qcell: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>> = std.sync.Shared.new_mutex<Option<std.sync.Sink<str>>>(Option.None)
     defer release_question_cell(move qcell)
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let app = new_app(move sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
         app.input = a1code.tui_input.set_text(move app.input, "x")
         let buf: Vec<u8> = std.bytes.of_str("hello\nworld")
@@ -7379,12 +8183,17 @@ test "tui: groupe d'outils consécutifs replié en un en-tête compté, déplié
         last_delta: false,
         history: [],
     }
-    assert display_lines_expanded(s, "", []) == ["user: lis", "", "2 lectures, 1 commande … (+6 lignes — cliquer pour déplier)", "", "assistant: voilà"]
+    assert display_lines_expanded(s, "", []) == ["user: lis", "", "▸ 2 lectures, 1 commande … (+6 lignes — cliquer pour déplier)", "", "assistant: voilà"]
     let unfolded = display_lines_expanded(s, "", ["tool-group:a1"])
-    assert unfolded.len() == 12u64
-    assert unfolded[2] == "read_file — 1"
+    assert unfolded.len() == 10u64
+    assert unfolded[2] == "▾ 2 lectures, 1 commande"
+    assert unfolded[3] == "  ✓ read_file — contenu1"
     assert unfolded[4] == ""
-    assert unfolded[9] == "✓ bash — sortie"
+    assert unfolded[5] == "  ✓ read_file — contenu2"
+    assert unfolded[7] == "  ✓ bash — sortie"
+    let unfolded_one = display_lines_expanded(s, "", ["tool-group:a1", "tool-group:a1#1"])
+    assert unfolded_one[6] == "read_file — 2"
+    assert unfolded_one[7] == "✓ read_file — contenu2"
     let s_live = a1code.events.State {
         session_id: "local",
         model: "m-test",
@@ -7404,7 +8213,7 @@ test "tui: groupe d'outils consécutifs replié en un en-tête compté, déplié
     }
     let thought_lines = display_logical(s_live, "", [], "thought")
     let thought_texts = logical_texts(thought_lines)
-    assert thought_texts[2] == "2 lectures, 1 commande, thought … (+6 lignes — cliquer pour déplier)"
+    assert thought_texts[2] == "▸ 2 lectures, 1 commande, thought … (+6 lignes — cliquer pour déplier)"
     let two_turns = a1code.events.State {
         session_id: "local",
         model: "m-test",
@@ -7426,8 +8235,8 @@ test "tui: groupe d'outils consécutifs replié en un en-tête compté, déplié
     }
     let two_texts = display_lines_expanded(two_turns, "", [])
     assert two_texts.len() == 2u64
-    assert two_texts[0].starts_with("2 lectures")
-    assert two_texts[1].starts_with("2 commandes")
+    assert two_texts[0].starts_with("▸ 2 lectures")
+    assert two_texts[1].starts_with("▸ 2 commandes")
 }
 
 test "tui: clic sur une sortie repliée la déplie, second clic la replie (handle_key + TestApp)" {
@@ -7451,7 +8260,7 @@ test "tui: clic sur une sortie repliée la déplie, second clic la replie (handl
     }
     let app = new_app(move sess, AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 24)
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
         assert tui_app.contains("cliquer pour déplier")
         assert !tui_app.contains("nom9")
@@ -7517,7 +8326,7 @@ test "tui: clic sur l'en-tête d'un groupe replié le déplie (handle_key + Test
     }
     let app = new_app(move sess, AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 24)
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
         assert tui_app.contains("2 lectures, 1 commande")
         let idx: u64 = 0u64
@@ -7532,7 +8341,8 @@ test "tui: clic sur l'en-tête d'un groupe replié le déplie (handle_key + Test
         assert app.expanded == ["tool-group:a1"]
         tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
         assert tui_app.contains("✓ bash — sortie")
-        assert !tui_app.contains("2 lectures, 1 commande")
+        assert tui_app.contains("▾ 2 lectures, 1 commande")
+        assert !tui_app.contains("cliquer pour déplier")
     }
     std.sync.Sink.release(move prompt_sink)
     std.sync.Sink.release(move answer_sink)
@@ -7562,7 +8372,7 @@ test "tui: chip bas de page présent remonté, clic revient en bas (TestApp + ha
     }
     let app = new_app(move sess, AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 18)
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
         assert !tui_app.contains("bas de page")
         app.scroll_back = 10u64
@@ -7632,7 +8442,7 @@ test "tui: /sessions ouvre le panneau, Entrée reprend, Suppr arme puis supprime
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
         assert _made
         let ok1: bool = try { a1code.store.append(a1code.SESSION_PATH, .SessionStarted { id: "local", model: "m-cur", workspace: "." })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
@@ -7711,7 +8521,7 @@ test "tui: /sessions sans fichier donne la notice aucune session" {
     let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
     let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
     let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
-    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
         app.input = a1code.tui_input.set_text(move app.input, "/sessions")
         let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
@@ -7726,4 +8536,273 @@ test "tui: /sessions sans fichier donne la notice aucune session" {
     let _ = std.sync.Channel.into_vec(move answer_ch)
     std.sync.Sink.release(move prompt_sink)
     std.sync.Sink.release(move answer_sink)
+}
+
+test "tui: sessions_filtered pur (dossier, requête insensible à la casse, tris)" {
+    let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "", api_key: "", provider: "" })
+    app.sessions_items = [
+        a1code.SessionInfo { path: ".a1code/session.jsonl", current: true, events: 5u64, model: "m1", preview: "premier prompt", title: "Beta", workspace: "." },
+        a1code.SessionInfo { path: ".a1code/session-1.jsonl", current: false, events: 9u64, model: "m2", preview: "gamma recherche", title: "", workspace: "/tmp/a" },
+        a1code.SessionInfo { path: ".a1code/session-2.jsonl", current: false, events: 1u64, model: "m3", preview: "autre chose", title: "alpha", workspace: "/tmp/a" },
+    ]
+    let all = sessions_filtered(app)
+    assert all.len() == 3u64
+    assert all[0].path.contains("session.jsonl") && all[1].path.contains("session-1") && all[2].path.contains("session-2")
+    app.sessions_folder = 1u64
+    let folder1 = sessions_filtered(app)
+    assert folder1.len() == 1u64 && folder1[0].workspace == "."
+    app.sessions_folder = 2u64
+    let folder2 = sessions_filtered(app)
+    assert folder2.len() == 2u64 && folder2[0].workspace == "/tmp/a"
+    assert sessions_folders(app) == [".", "/tmp/a"]
+    app.sessions_folder = 0u64
+    app.sessions_query = "ALPHA"
+    let by_query = sessions_filtered(app)
+    assert by_query.len() == 1u64 && by_query[0].title == "alpha"
+    app.sessions_query = "/tmp"
+    assert sessions_filtered(app).len() == 2u64
+    app.sessions_query = "GAMMA"
+    let by_preview = sessions_filtered(app)
+    assert by_preview.len() == 1u64 && by_preview[0].preview == "gamma recherche"
+    app.sessions_query = ""
+    app.sessions_sort = 1u64
+    let by_activity = sessions_filtered(app)
+    assert by_activity[0].events == 9u64 && by_activity[1].events == 5u64 && by_activity[2].events == 1u64
+    app.sessions_sort = 2u64
+    let by_title = sessions_filtered(app)
+    assert by_title[0].title == "alpha" && by_title[1].title == "Beta" && by_title[2].preview == "gamma recherche"
+}
+
+test "tui: /sessions recherche, tri, archivage/restauration, rename et focus colonnes" {
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
+        assert _made
+        let ok1: bool = try { a1code.store.append(a1code.SESSION_PATH, .SessionStarted { id: "local", model: "m-cur", workspace: "." })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+        let ok2: bool = try { a1code.store.append(a1code.SESSION_PATH, .UserPrompt { text: "courante" })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+        let ok3: bool = try { a1code.store.append(".a1code/session-0.jsonl", .SessionStarted { id: "old", model: "m-old", workspace: "." })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+        let ok4: bool = try { a1code.store.append(".a1code/session-0.jsonl", .UserPrompt { text: "archive texte" })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+        assert ok1 && ok2 && ok3 && ok4
+        let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
+        app.input = a1code.tui_input.set_text(move app.input, "/sessions")
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert app.sessions_open
+        assert app.sessions_folder == 0u64 && app.sessions_focus == 1u64 && !app.sessions_searching
+        assert !app.sessions_preview.is_empty()
+        // Recherche `/` : « archive » ne garde que session-0 (aperçu).
+        let _ = handle_key(mut app, key_ev('/'), prompt_sink, answer_sink)
+        assert app.sessions_searching
+        for cp in "archive".chars() {
+            let _ = handle_key(mut app, key_ev(cp), prompt_sink, answer_sink)
+        }
+        assert app.sessions_query == "archive"
+        let searched = sessions_filtered(app)
+        assert searched.len() == 1u64 && searched[0].path.contains("session-0")
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink)
+        assert !app.sessions_searching && app.sessions_query == "archive"
+        let _ = handle_key(mut app, key_ev('/'), prompt_sink, answer_sink)
+        let _ = handle_key(mut app, key_ev(terminal.KEY_DELETE), prompt_sink, answer_sink)
+        assert app.sessions_query.is_empty()
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink)
+        // Tri `s` : cycle 0 -> 1 (événements égaux ici : repli chemin).
+        let _ = handle_key(mut app, key_ev('s'), prompt_sink, answer_sink)
+        assert app.sessions_sort == 1u64
+        // Archivage `a` de la session non courante.
+        let sel_old: u64 = 0u64
+        for i in 0..sessions_filtered(app).len() {
+            if !sessions_filtered(app)[i].current {
+                sel_old = i
+            }
+        }
+        app.sessions_sel = sel_old
+        let _ = handle_key(mut app, key_ev('a'), prompt_sink, answer_sink)
+        assert app.notice.contains("session archivée")
+        assert a1code.list_archived_sessions().len() == 1u64
+        // Source archivées via `.` puis restauration via `a`.
+        let _ = handle_key(mut app, key_ev('.'), prompt_sink, answer_sink)
+        assert app.show_archived
+        assert sessions_filtered(app).len() == 1u64
+        assert sessions_filtered(app)[0].path.ends_with(".archived")
+        let _ = handle_key(mut app, key_ev('a'), prompt_sink, answer_sink)
+        assert app.notice.contains("session restaurée")
+        assert a1code.list_archived_sessions().is_empty()
+        let _ = handle_key(mut app, key_ev('.'), prompt_sink, answer_sink)
+        assert !app.show_archived
+        // Rename `r` en place : Ctrl+U efface, frappe, Entrée journalise.
+        let sel_old2: u64 = 0u64
+        for i in 0..sessions_filtered(app).len() {
+            if !sessions_filtered(app)[i].current {
+                sel_old2 = i
+            }
+        }
+        app.sessions_sel = sel_old2
+        let _ = handle_key(mut app, key_ev('r'), prompt_sink, answer_sink)
+        assert app.sessions_renaming
+        let ctrl_u_ev = terminal.Event.Key { code: 'u', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 'u', us_key: Option.None }
+        let _ = handle_key(mut app, ctrl_u_ev, prompt_sink, answer_sink)
+        assert app.sessions_rename_buf.is_empty()
+        for cp in "nouveau titre".chars() {
+            let _ = handle_key(mut app, key_ev(cp), prompt_sink, answer_sink)
+        }
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert !app.sessions_renaming
+        assert app.notice.contains("titre : nouveau titre")
+        // Focus colonnes en large (≥110) : ←/→ bornés, ↑↓ dossier en focus 0.
+        app.last_term_w = 120u64
+        let _ = handle_key(mut app, key_ev(terminal.KEY_RIGHT), prompt_sink, answer_sink)
+        assert app.sessions_focus == 2u64
+        let _ = handle_key(mut app, key_ev(terminal.KEY_LEFT), prompt_sink, answer_sink)
+        let _ = handle_key(mut app, key_ev(terminal.KEY_LEFT), prompt_sink, answer_sink)
+        assert app.sessions_focus == 0u64
+        let _ = handle_key(mut app, key_ev(terminal.KEY_DOWN), prompt_sink, answer_sink)
+        assert app.sessions_folder == 1u64
+        assert sessions_filtered(app).len() == 2u64
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert app.sessions_focus == 1u64
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink)
+        assert !app.sessions_open
+    }
+    prompt_ch.close()
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
+}
+
+test "tui: panneau /sessions 3 colonnes à 120 colonnes (dossier, session, aperçu)" {
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
+        assert _made
+        let ok1: bool = try { a1code.store.append(a1code.SESSION_PATH, .SessionStarted { id: "local", model: "m-cur", workspace: "." })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+        let ok2: bool = try { a1code.store.append(a1code.SESSION_PATH, .UserPrompt { text: "courante" })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+        let ok3: bool = try { a1code.store.append(".a1code/session-0.jsonl", .SessionStarted { id: "old", model: "m-old", workspace: "." })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+        let ok4: bool = try { a1code.store.append(".a1code/session-0.jsonl", .UserPrompt { text: "archive texte" })?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+        assert ok1 && ok2 && ok3 && ok4
+        let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
+        app.input = a1code.tui_input.set_text(move app.input, "/sessions")
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert app.sessions_open
+        let tui_app = tui.TestApp.new<a1code.tui.Msg>(120, 24)
+        tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+        assert tui_app.contains("Tous (2)")
+        assert tui_app.contains("courant (2)")
+        assert tui_app.contains("●")
+        assert tui_app.contains("courante")
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink)
+        assert !app.sessions_open
+    }
+    prompt_ch.close()
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
+}
+
+test "tui: palette propose les commandes récentes en tête après submit" {
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
+        app.input = a1code.tui_input.set_text(move app.input, "/usage")
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert app.recent_commands == ["/usage"]
+        app.palette_open = true
+        app.input = a1code.tui_input.set_text(move app.input, "")
+        assert palette_filtered(app)[0] == "/usage"
+        app.palette_open = false
+        app.input = a1code.tui_input.set_text(move app.input, "/tools")
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        let items: Vec<str> = palette_items(app)
+        assert items[0] == "/tools" && items[1] == "/usage"
+        assert recent_push(["/a", "/b"], "/b") == ["/b", "/a"]
+    }
+    prompt_ch.close()
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
+}
+
+test "tui: copie y/Y du focus scrollback et du viewer (OSC 52 capturée), meta" {
+    assert copy_meta_text("✓ edit — édité: a.txt") == "édité: a.txt"
+    assert copy_meta_text("\n  \nuser: salut") == "user: salut"
+    assert copy_meta_text("sans séparateur") == "sans séparateur"
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
+    let sess = a1code.events.State {
+        session_id: "local",
+        model: "m-test",
+        transcript: [
+            "user: fais",
+            "tool edit (e1): {\"path\":\"a.txt\"}",
+            "résultat e1 ok=true: édité: a.txt",
+        ],
+        turns: 1u64,
+        compactions: 0u64,
+        last_delta: false,
+        history: [],
+    }
+    let app = new_app(move sess, AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        app.scroll_focus = true
+        let logical = scroll_logical_lines(app)
+        let sel_result: u64 = 0u64
+        for i in 0..logical.len() {
+            if logical[i].text.starts_with("✓ ") {
+                sel_result = i
+            }
+        }
+        app.sel_logical = sel_result
+        let _ = handle_key(mut app, key_ev('y'), prompt_sink, answer_sink)
+        assert app.notice.contains("copié (")
+        let captured_y: str = try { std.sys.Stdio.Capture.stdout_text()? } catch { std.Malformed { .. } => assert false }
+        assert captured_y.contains("\u{1b}]52;")
+        let _ = handle_key(mut app, key_ev('Y'), prompt_sink, answer_sink)
+        assert app.notice.contains("copié (12 caractères)")
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert app.viewer_open
+        let _ = handle_key(mut app, key_ev('y'), prompt_sink, answer_sink)
+        assert app.notice.contains("copié (")
+        let captured_v: str = try { std.sys.Stdio.Capture.stdout_text()? } catch { std.Malformed { .. } => assert false }
+        assert captured_v.contains("\u{1b}]52;")
+    }
+    prompt_ch.close()
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
+}
+
+test "tui: display_rows rend une table markdown en grille, jamais dans un fence" {
+    let lines = plain_logical(["voici le tableau :", "| Nom | Âge |", "|---|---|", "| Ana | 30 |", "| Bob | 41 |", "fin."])
+    let rows = display_rows(lines, 60u64, false)
+    let joined: str = ""
+    for i in 0..rows.len() {
+        joined.push(rows[i].text.clone())
+        joined.push("\n")
+    }
+    assert joined.contains("┌") || joined.contains("│")
+    assert joined.contains("Nom")
+    assert joined.contains("Ana")
+    assert joined.contains("41")
+    let fenced = plain_logical(["```", "| Nom | Âge |", "|---|---|", "| Ana | 30 |", "```"])
+    let frows = display_rows(fenced, 60u64, false)
+    let fjoined: str = ""
+    for i in 0..frows.len() {
+        fjoined.push(frows[i].text.clone())
+        fjoined.push("\n")
+    }
+    assert fjoined.contains("| Ana | 30 |")
+    assert !fjoined.contains("┌")
 }
