@@ -63,6 +63,9 @@ pub struct App {
     input: a1code.tui_input.TextArea
     palette_open: bool
     palette_sel: u64
+    /// Palette ouverte automatiquement par la saisie d'un `/` initial
+    /// (vs Ctrl+P manuelle) : se referme si le `/` est effacé.
+    palette_auto: bool
     busy: bool
     thinking: bool
     pending: bool
@@ -165,6 +168,7 @@ pub fn new_app(move session: a1code.events.State, cfg: AppConfig) -> App {
         input: a1code.tui_input.new(),
         palette_open: false,
         palette_sel: 0u64,
+        palette_auto: false,
         busy: false,
         thinking: false,
         pending: false,
@@ -231,6 +235,28 @@ pub fn history_chars(session: a1code.events.State) -> u64 {
         chars += session.history[i].content.len()
     }
     chars
+}
+
+/// Le modèle courant est-il réellement utilisable (barre de statut) ?
+/// Modèle du registre local : il faut que le provider courant soit celui
+/// du modèle ET configuré (drapeau de lancement ou clé de session) — un
+/// modèle OpenCode ne devient pas « configuré » parce que la base par
+/// défaut est un Ollama local. Modèle hors registre : drapeau de
+/// lancement, clé de session, ou base locale explicite. Le preset local
+/// (Ollama) ne demande jamais de clé. Pur (registre en mémoire).
+priv fn model_is_configured(app: a1code.tui.App) -> bool {
+    match a1code.auth.spec_for(app.model.clone()) {
+        .Some(spec) => {
+            if spec.provider == a1code.auth.OLLAMA_ID {
+                return true
+            }
+            if app.provider != spec.provider {
+                return false
+            }
+            app.configured || !app.api_key.is_empty()
+        }
+        .None => app.configured || !app.api_key.is_empty() || a1code.is_local_base(app.api_base.clone()),
+    }
 }
 
 /// Ligne de statut : modèle courant (`model`, celui de l'écran — vide =
@@ -2516,6 +2542,7 @@ priv fn palette_filtered(app: a1code.tui.App) -> Vec<str> {
 priv fn palette_key(mut app: a1code.tui.App, code: u32, mods: u8) -> tui.Action {
     if code == terminal.KEY_ESCAPE {
         app.palette_open = false
+        app.palette_auto = false
         return tui.Action.Redraw
     }
     if code == terminal.KEY_ENTER {
@@ -2526,6 +2553,7 @@ priv fn palette_key(mut app: a1code.tui.App, code: u32, mods: u8) -> tui.Action 
             app.input = a1code.tui_input.set_text(move app.input, chosen)
         }
         app.palette_open = false
+        app.palette_auto = false
         app.palette_sel = 0u64
         return tui.Action.Redraw
     }
@@ -2546,9 +2574,28 @@ priv fn palette_key(mut app: a1code.tui.App, code: u32, mods: u8) -> tui.Action 
         .Some(k) => {
             app.input = a1code.tui_input.apply_key(move app.input, k)
             app.palette_sel = 0u64
+            if app.palette_auto && (!a1code.tui_input.text(app.input).starts_with("/") || a1code.tui_input.text(app.input).contains(" ")) {
+                app.palette_open = false
+                app.palette_auto = false
+            }
             tui.Action.Redraw
         }
         .None => tui.Action.None,
+    }
+}
+
+/// Ouvre la palette en mode auto si la saisie commence par `/` (une
+/// ligne, pas de panneau déjà ouvert) : chaque frappe rafraîchit le
+/// filtre, Entrée préremplit la commande choisie.
+priv fn maybe_auto_palette(mut app: a1code.tui.App) {
+    if app.palette_open {
+        return
+    }
+    let text_now: str = a1code.tui_input.text(app.input)
+    if text_now.starts_with("/") && !text_now.contains("\n") {
+        app.palette_open = true
+        app.palette_auto = true
+        app.palette_sel = 0u64
     }
 }
 
@@ -3094,6 +3141,7 @@ priv fn handle_key_cancellable(mut app: a1code.tui.App, ev: terminal.Event, prom
             .Some(.TogglePalette) => {
                 app.scroll_focus = false
                 app.palette_open = true
+                app.palette_auto = false
                 app.palette_sel = 0u64
                 app.search_open = false
                 app.queue_open = false
@@ -3126,6 +3174,7 @@ priv fn handle_key_cancellable(mut app: a1code.tui.App, ev: terminal.Event, prom
                     match map_key(code, mods) {
                         .Some(k) => {
                             app.input = a1code.tui_input.apply_key(move app.input, k)
+                            maybe_auto_palette(mut app)
                             tui.Action.Redraw
                         }
                         .None => tui.Action.None,
@@ -3944,7 +3993,7 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
     // sacrifié pour que le wordmark reste le premier contenu visible.
     let home_tiny_wordmark: bool = show_home && a1code.tui_logo.effective_home_variant(term_w, rows, avail) == .Wordmark && avail < 3u64
     let no_model: bool = app.model.is_empty()
-    let model_configured: bool = app.configured || !app.api_key.is_empty() || a1code.is_local_base(app.api_base.clone())
+    let model_configured: bool = model_is_configured(app)
     let model_text: str = if no_model || model_configured { model_label(app.model.clone()) } else { "${model_label(app.model.clone())} (non configuré)" }
     let stats_text: str = a1code.tui.status_stats(app.session, app.busy, app.thinking)
     let busy_glyph_text: str = a1code.tui.busy_glyph(now_ns, app.busy)
@@ -4758,6 +4807,50 @@ test "tui: carte de question — frappe compose, Entrée répond au worker" {
     let _ = std.sync.Channel.into_vec(move question_ch)
 }
 
+test "tui: taper / ouvre la palette auto, filtre au fil de la frappe, Entrée préremplit" {
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
+    let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "", api_key: "", provider: "" })
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let _ = handle_key(mut app, key_ev('/'), prompt_sink, answer_sink)
+        assert app.palette_open
+        assert app.palette_auto
+        let _ = handle_key(mut app, key_ev('m'), prompt_sink, answer_sink)
+        let _ = handle_key(mut app, key_ev('o'), prompt_sink, answer_sink)
+        assert app.palette_open
+        let items_now: Vec<str> = palette_filtered(app)
+        assert items_now.len() >= 2u64
+        let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 20)
+        tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+        assert tui_app.contains("/model")
+        assert tui_app.contains("/models")
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert !app.palette_open
+        assert !app.palette_auto
+        assert a1code.tui_input.text(app.input).starts_with("/model")
+        // Effacer le / referme la palette auto.
+        let _ = handle_key(mut app, key_ev('/'), prompt_sink, answer_sink)
+        app.input = a1code.tui_input.set_text(move app.input, "/")
+        let _ = handle_key(mut app, key_ev('x'), prompt_sink, answer_sink)
+        assert app.palette_open
+        let _ = handle_key(mut app, key_ev(terminal.KEY_BACKSPACE), prompt_sink, answer_sink)
+        let _ = handle_key(mut app, key_ev(terminal.KEY_BACKSPACE), prompt_sink, answer_sink)
+        assert !app.palette_open
+        assert !app.palette_auto
+        // Espace après la commande : la palette auto se referme aussi.
+        let _ = handle_key(mut app, key_ev('/'), prompt_sink, answer_sink)
+        assert app.palette_open
+        let _ = handle_key(mut app, key_ev(' '), prompt_sink, answer_sink)
+        assert !app.palette_open
+    }
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
+}
+
 test "tui: titre épinglé sur le dernier prompt quand on défile" {
     let sess = a1code.events.State {
         session_id: "local",
@@ -4797,6 +4890,14 @@ test "tui: barre de statut — modèle non configuré en dim avec mention, confi
     let tui_app3 = tui.TestApp.new<a1code.tui.Msg>(100, 24)
     tui_app3.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert !tui_app3.contains("(non configuré)")
+    // Piège réel : base locale par défaut + modèle d'un autre fournisseur
+    // sans provider configuré — ne doit PAS passer pour utilisable.
+    app.provider = ""
+    app.api_base = "http://localhost:11434/v1"
+    app.api_key = ""
+    let tui_app4 = tui.TestApp.new<a1code.tui.Msg>(100, 24)
+    tui_app4.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+    assert tui_app4.contains("gpt-6-luna (non configuré)")
 }
 
 test "tui: is_error_notice et welcome_text (helpers purs du rendu)" {
