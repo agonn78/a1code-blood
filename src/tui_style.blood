@@ -18,6 +18,7 @@ pub enum Tone {
     TypeName
     Heading1
     Heading2
+    Heading3
     Bold
     Italic
     CodeSpan
@@ -28,7 +29,9 @@ pub enum Tone {
 /// Fragment de ligne coloré. `text` est un découpage exact de la ligne
 /// d'entrée : la concaténation des `text` redonne toujours la ligne,
 /// sauf le rail blockquote de [[styled_line]] où `"> "` est remplacé
-/// par `"│ "` (même nombre de points de code, un octet UTF-8 de plus).
+/// par `"│ "` (même nombre de points de code, un octet UTF-8 de plus)
+/// et les marqueurs de liste à puce/case (`"- "` -> `"• "`,
+/// `"- [ ] "` -> `"☐ "`, `"- [x] "` -> `"☑ "`, voir [[styled_line]]).
 @derive(Eq, Show)
 pub struct Span {
     text: str
@@ -195,8 +198,9 @@ pub fn classify_line(line: str, in_diff: bool) -> Tone {
     .Plain
 }
 
-/// Niveau de titre markdown d'une ligne (`# ` = 1, `## `+) = 2, 0 sinon
-/// (les `#` doivent être suivis d'une espace). Pur.
+/// Niveau de titre markdown d'une ligne (`# ` = 1 … `###### ` = 6,
+/// plafond markdown), 0 sinon (les `#` doivent être suivis d'une
+/// espace ; 7 `#` ou plus n'est pas un titre). Pur.
 priv fn heading_level(line: str) -> u64 {
     let level: u64 = 0
     while level < line.len() {
@@ -206,11 +210,69 @@ priv fn heading_level(line: str) -> u64 {
             break
         }
     }
-    if level > 0u64 && level < line.len() && line.byte(level) == ' ' {
+    if level > 0u64 && level <= 6u64 && level < line.len() && line.byte(level) == ' ' {
         level
     } else {
         0u64
     }
+}
+
+/// Préfixe d'entrée en colonne 0 (`"assistant: "` / `"user: "`) séparé du
+/// reste de la ligne : premier élément = le préfixe exact (ou `""` si
+/// absent), second = le reste inchangé. Pur.
+pub fn strip_entry_prefix(line: str) -> (str, str) {
+    if line.starts_with("assistant: ") {
+        return ("assistant: ", line["assistant: ".len()..line.len()].clone())
+    }
+    if line.starts_with("user: ") {
+        return ("user: ", line["user: ".len()..line.len()].clone())
+    }
+    ("", line.clone())
+}
+
+/// Marqueur de liste détecté par [[list_marker]] : indentation source en
+/// points de code (espaces/tabulations en tête), numéro pour les listes
+/// numérotées (`0` sinon), case à cocher (`0` = pas une case, `1` =
+/// `- [ ] ` non cochée, `2` = `- [x] `/`- [X] ` cochée).
+@derive(Copy, Eq, Show)
+pub struct ListMark {
+    indent_cp: u64
+    number: u64
+    checkbox: u8
+}
+
+/// Marqueur de liste en tête de `line` : `(ListMark, largeur rendue)` où
+/// la largeur est en points de code (`"• "` et cases = 2, `"10. "` = 4,
+/// `"1. "` = 3). Reconnaît, après l'indentation, `- `/`* `/`+ ` (puce),
+/// `N. ` (numérotée, `N` dans le marqueur) et `- [ ] `/`- [x] `/`- [X] `
+/// (case). `None` si pas une liste. Pur SYNTACTIQUE : une ligne de diff
+/// `"- …"` matche aussi ici — c'est `classify_line` côté appelant (gardes
+/// diff de [[styled_line]]) qui décide du contexte, pas ce helper.
+pub fn list_marker(line: str) -> Option<(ListMark, u64)> {
+    let indent: u64 = 0u64
+    while indent < line.len() && (line.byte(indent) == ' ' || line.byte(indent) == '\t') {
+        indent += 1u64
+    }
+    let rest: str = line[indent..line.len()].clone()
+    if rest.starts_with("- [ ] ") {
+        return .Some((ListMark { indent_cp: indent, number: 0u64, checkbox: 1u8 }, 2u64))
+    }
+    if rest.starts_with("- [x] ") || rest.starts_with("- [X] ") {
+        return .Some((ListMark { indent_cp: indent, number: 0u64, checkbox: 2u8 }, 2u64))
+    }
+    if rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("+ ") {
+        return .Some((ListMark { indent_cp: indent, number: 0u64, checkbox: 0u8 }, 2u64))
+    }
+    let digits: u64 = 0u64
+    while digits < rest.len() && rest.byte(digits) >= '0' && rest.byte(digits) <= '9' {
+        digits += 1u64
+    }
+    if digits > 0u64 && digits + 2u64 <= rest.len() && rest.byte(digits) == '.' && rest.byte(digits + 1u64) == ' ' {
+        let num_str: str = rest[0..digits].clone()
+        let number: u64 = try { std.num.parse_u64(num_str)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => std.u64.MAX }
+        return .Some((ListMark { indent_cp: indent, number, checkbox: 0u8 }, digits + 2u64))
+    }
+    .None
 }
 
 /// Recherche `needle` dans `line` à partir de `from` (bytes), `None` si absent.
@@ -222,11 +284,13 @@ priv fn find_from_opt(line: str, needle: str, from: u64) -> Option<u64> {
 
 /// Spans markdown léger d'une ligne de prose : `**gras**`, `*italique*`
 /// (contenu non vide sans espaces aux bords), `` `code` `` et
-/// `[texte](url)` en un span de lien ; tout le reste en Plain.
-/// Délimiteurs non appariés = texte ordinaire. Les délimiteurs restent
-/// DANS les spans (visibles mais colorés) : la concaténation des spans
-/// redonne exactement `line`, invariant dont dépendent wrap et recherche.
-/// Pur, borné (une passe, recherches bornées par la fin de ligne).
+/// `[texte](url)` ; tout le reste en Plain. Les délimiteurs sont des
+/// spans Dim séparés (`"**"`, `"*"`, `"`"`, `"(url)"`), seul le contenu
+/// porte le ton cible (Bold / Italic / CodeSpan / Link sur `"[texte]"`) ;
+/// un contenu de code vide ne produit aucun span CodeSpan.
+/// Délimiteurs non appariés = texte ordinaire. La concaténation des
+/// spans redonne exactement `line`, invariant dont dépendent wrap et
+/// recherche. Pur, borné (une passe, recherches bornées par la fin de ligne).
 priv fn markdown_inline_spans(line: str) -> Vec<Span> {
     let spans: Vec<Span> = []
     let start: u64 = 0
@@ -240,7 +304,9 @@ priv fn markdown_inline_spans(line: str) -> Vec<Span> {
                         if i > start {
                             spans.push(Span { text: line[start..i].clone(), tone: .Plain })
                         }
-                        spans.push(Span { text: line[i..close_b + 2u64].clone(), tone: .Bold })
+                        spans.push(Span { text: "**", tone: .Dim })
+                        spans.push(Span { text: line[i + 2u64..close_b].clone(), tone: .Bold })
+                        spans.push(Span { text: "**", tone: .Dim })
                         i = close_b + 2u64
                         start = i
                     } else {
@@ -259,7 +325,9 @@ priv fn markdown_inline_spans(line: str) -> Vec<Span> {
                         if i > start {
                             spans.push(Span { text: line[start..i].clone(), tone: .Plain })
                         }
-                        spans.push(Span { text: line[i..close_i + 1u64].clone(), tone: .Italic })
+                        spans.push(Span { text: "*", tone: .Dim })
+                        spans.push(Span { text: line[i + 1u64..close_i].clone(), tone: .Italic })
+                        spans.push(Span { text: "*", tone: .Dim })
                         i = close_i + 1u64
                         start = i
                     } else {
@@ -276,7 +344,11 @@ priv fn markdown_inline_spans(line: str) -> Vec<Span> {
                     if i > start {
                         spans.push(Span { text: line[start..i].clone(), tone: .Plain })
                     }
-                    spans.push(Span { text: line[i..close_c + 1u64].clone(), tone: .CodeSpan })
+                    spans.push(Span { text: "`", tone: .Dim })
+                    if close_c > i + 1u64 {
+                        spans.push(Span { text: line[i + 1u64..close_c].clone(), tone: .CodeSpan })
+                    }
+                    spans.push(Span { text: "`", tone: .Dim })
                     i = close_c + 1u64
                     start = i
                 }
@@ -292,7 +364,8 @@ priv fn markdown_inline_spans(line: str) -> Vec<Span> {
                             if i > start {
                                 spans.push(Span { text: line[start..i].clone(), tone: .Plain })
                             }
-                            spans.push(Span { text: line[i..end_l + 1u64].clone(), tone: .Link })
+                            spans.push(Span { text: line[i..mid_l + 1u64].clone(), tone: .Link })
+                            spans.push(Span { text: line[mid_l + 1u64..end_l + 1u64].clone(), tone: .Dim })
                             i = end_l + 1u64
                             start = i
                         }
@@ -315,27 +388,56 @@ priv fn markdown_inline_spans(line: str) -> Vec<Span> {
     spans
 }
 
+/// Ton du contenu d'un titre selon son niveau (1..=6) : H1/H2/H3
+/// dédiés, H4-H6 en Bold.
+priv fn heading_tone(level: u64) -> Tone {
+    if level == 1u64 {
+        return .Heading1
+    }
+    if level == 2u64 {
+        return .Heading2
+    }
+    if level == 3u64 {
+        return .Heading3
+    }
+    .Bold
+}
+
 /// Ligne complète d'un transcript, tons de diff + markdown léger combinés.
 /// Sémantique tranchée (lisibilité d'abord) :
 /// - DiffHeader et Dim : un seul span sur toute la ligne ;
 /// - DiffAdd / DiffDel : un seul span au ton diff sur toute la ligne (la
 ///   surbrillance code par-dessus le fond +/- était illisible — patchwork
-///   de fonds contrastés dans les aperçus d'approbation) ;
-/// - titres markdown (`# `/`## `) : un seul span Heading1/Heading2 ;
-/// - blockquote (`> `, branche prose uniquement, après les tons de diff) :
-///   rail Dim `"│ "` puis spans markdown léger du reste après `"> "`
-///   ([[markdown_inline_spans]] sur le suffixe, donc gras/code colorés) ;
-///   séparateur horizontal (`---`/`***` seul) : un seul span Dim ;
-/// - toute autre ligne (prose assistant/user, résultats non-diff, notices,
-///   contexte) : spans markdown léger (gras/italique/code/lien,
+///   de fonds contrastés dans les aperçus d'approbation) — les gardes
+///   diff passent AVANT les listes, une ligne diff `"- …"` ne devient
+///   jamais une puce ;
+/// - préfixe d'entrée en colonne 0 (`"assistant: "`/`"user: "`,
+///   [[strip_entry_prefix]]) : premier span Dim séparé, puis le reste
+///   est classé/rendu normalement (titre/liste/quote dès la 1re ligne,
+///   [[heading_level]] sur le reste, préfixe réémis en tête) ;
+/// - titres markdown (`# `…`###### `, plafond 6) : marqueur Dim
+///   (`"# "`…`"###### "`), contenu seul au ton du niveau
+///   (H1=Heading1, H2=Heading2, H3=Heading3, H4-H6=Bold) ;
+/// - blockquote (`"> "` répétés en tête, branche prose uniquement,
+///   après les tons de diff) : un rail Dim `"│ "` par niveau puis spans
+///   markdown léger du reste (gras/code colorés) ;
+/// - listes (hors diff, [[list_marker]]) : indentation source conservée
+///   telle quelle (fusionnée au marqueur Dim), `- `/`* `/`+ ` rendus
+///   Dim `"• "`, numérotée `"N. "` conservée en Dim, `- [ ] ` -> Dim
+///   `"☐ "`, `- [x] `/`- [X] ` -> Dim `"☑ "` ; le reste via
+///   [[markdown_inline_spans]] ;
+/// - séparateur horizontal (`---`/`***` seul) : un seul span Dim ;
+/// - toute autre ligne (prose, résultats non-diff, notices, contexte) :
+///   spans markdown léger (gras/italique/code/lien,
 ///   [[markdown_inline_spans]]) sur fond Plain — la prose n'est JAMAIS
-///   lexée comme du code (les mots-clés/TypeName d'une phrase restaient
-///   soulignés/bloqués : illisible). Ligne vide => `[]`.
+///   lexée comme du code. Ligne vide => `[]`.
 /// Invariant : `plain_concat(styled_line(l)) == l`, toujours — sauf
-/// blockquote, où `"> "` devient `"│ "` (même nombre de points de code,
-/// mais 4 octets UTF-8 contre 2 pour `"> "`) : la concaténation
-/// redonne alors `"│ " + suffixe`. `">x"` (sans espace) n'est PAS un
-/// blockquote : markdown normal, invariant intact.
+/// blockquote, où chaque `"> "` devient `"│ "` (même nombre de points
+/// de code, mais 4 octets UTF-8 contre 2 pour `"> "`) : la concaténation
+/// redonne alors `"│ " * niveaux + suffixe` ; et listes à puce/case,
+/// où `- `/`* `/`+ ` devient `"• "`, `- [ ] ` `"☐ "`, `- [x] ` `"☑ "`
+/// (numérotées et indentation inchangées). `">x"` (sans espace) n'est
+/// PAS un blockquote : markdown normal, invariant intact.
 pub fn styled_line(line: str, in_diff: bool) -> Vec<Span> {
     let tone = classify_line(line, in_diff)
     if tone == .DiffHeader || tone == .Dim {
@@ -345,30 +447,88 @@ pub fn styled_line(line: str, in_diff: bool) -> Vec<Span> {
         // Ton uniforme sur toute la ligne de diff : la surbrillance code
         // par-dessus le fond +/- rendait l'aperçu illisible (patchwork de
         // fonds). La coloration syntaxique ne s'applique qu'hors diff.
+        // Cette garde passe avant les listes : "- …" en diff = DiffDel,
+        // jamais une puce.
         return [Span { text: line.clone(), tone }]
     }
     if line.is_empty() {
         return []
     }
-    let hl: u64 = heading_level(line)
-    if hl == 1u64 {
-        return [Span { text: line.clone(), tone: .Heading1 }]
+    let (prefix, rest): (str, str) = strip_entry_prefix(line)
+    let out: Vec<Span> = []
+    if !prefix.is_empty() {
+        out.push(Span { text: prefix.clone(), tone: .Dim })
     }
-    if hl >= 2u64 {
-        return [Span { text: line.clone(), tone: .Heading2 }]
-    }
-    if line.starts_with("> ") {
-        let out: Vec<Span> = [Span { text: "│ ", tone: .Dim }]
-        let rest = markdown_inline_spans(line[2..line.len()].clone())
-        for i in 0..rest.len() {
-            out.push(rest[i].clone())
+    let hl: u64 = heading_level(rest)
+    if hl > 0u64 {
+        let marker_len: u64 = hl + 1u64
+        out.push(Span { text: rest[0..marker_len].clone(), tone: .Dim })
+        if marker_len < rest.len() {
+            out.push(Span { text: rest[marker_len..rest.len()].clone(), tone: heading_tone(hl) })
         }
         return out
     }
-    if line == "---" || line == "***" {
-        return [Span { text: line.clone(), tone: .Dim }]
+    let quote_off: u64 = 0u64
+    while quote_off + 1u64 < rest.len() && rest.byte(quote_off) == '>' && rest.byte(quote_off + 1u64) == ' ' {
+        out.push(Span { text: "│ ", tone: .Dim })
+        quote_off += 2u64
     }
-    markdown_inline_spans(line)
+    if quote_off > 0u64 {
+        let inner = markdown_inline_spans(rest[quote_off..rest.len()].clone())
+        for i in 0..inner.len() {
+            out.push(inner[i].clone())
+        }
+        return out
+    }
+    let lm = list_marker(rest)
+    let (mark, _rendered): (ListMark, u64) = match lm {
+        .Some(pair) => pair,
+        .None => (ListMark { indent_cp: 0u64, number: 0u64, checkbox: 0u8 }, 0u64),
+    }
+    let is_list: bool = lm.is_some()
+    if is_list {
+        let src_len: u64 = if mark.checkbox > 0u8 { 6u64 } else { _rendered }
+        let indent_text: str = rest[0..mark.indent_cp].clone()
+        let rendered_mark: str = if mark.checkbox == 1u8 {
+            "${indent_text}☐ "
+        } else if mark.checkbox == 2u8 {
+            "${indent_text}☑ "
+        } else if mark.number > 0u64 || is_numbered_mark(rest, mark.indent_cp) {
+            "${indent_text}${rest[mark.indent_cp..mark.indent_cp + src_len].clone()}"
+        } else {
+            "${indent_text}• "
+        }
+        out.push(Span { text: rendered_mark, tone: .Dim })
+        let content_off: u64 = mark.indent_cp + src_len
+        if content_off < rest.len() {
+            let inner = markdown_inline_spans(rest[content_off..rest.len()].clone())
+            for i in 0..inner.len() {
+                out.push(inner[i].clone())
+            }
+        }
+        return out
+    }
+    if rest == "---" || rest == "***" {
+        out.push(Span { text: rest.clone(), tone: .Dim })
+        return out
+    }
+    let inner = markdown_inline_spans(rest)
+    for i in 0..inner.len() {
+        out.push(inner[i].clone())
+    }
+    out
+}
+
+/// Vrai si le marqueur commençant à `indent` dans `rest` est numéroté
+/// (chiffres puis `". "`) — distingue `"0. "` (numéro 0) d'une puce,
+/// là où `ListMark.number == 0` est ambigu. Sert à [[styled_line]].
+priv fn is_numbered_mark(rest: str, indent: u64) -> bool {
+    let i: u64 = indent
+    let digits: u64 = 0u64
+    while i + digits < rest.len() && rest.byte(i + digits) >= '0' && rest.byte(i + digits) <= '9' {
+        digits += 1u64
+    }
+    digits > 0u64 && i + digits + 1u64 < rest.len() && rest.byte(i + digits) == '.' && rest.byte(i + digits + 1u64) == ' '
 }
 
 /// Ligne d'un bloc de code fence (``` … ```) : UN span [[Tone.CodeSpan]]
@@ -381,6 +541,173 @@ pub fn styled_code_line(line: str) -> Vec<Span> {
         return []
     }
     [Span { text: line.clone(), tone: .CodeSpan }]
+}
+
+/// Balayage d'une ligne fence : `(indent_len, fin_des_ticks,
+/// début_token, fin_token)` en octets dans `s`, ou `None` si la ligne
+/// (après indentation espaces/tabulations) ne commence pas par au
+/// moins 3 backticks. Le token (= langage) démarre après les ticks et
+/// d'éventuels séparateurs espace/tabulation/virgule, et se termine au
+/// premier séparateur de même nature. Utilisé par [[fence_lang]],
+/// [[styled_fence_line]] et [[classify_md_line]].
+priv fn fence_scan(s: str) -> Option<(u64, u64, u64, u64)> {
+    let indent: u64 = 0u64
+    while indent < s.len() && (s.byte(indent) == ' ' || s.byte(indent) == '\t') {
+        indent += 1u64
+    }
+    let ticks_end: u64 = indent
+    while ticks_end < s.len() && s.byte(ticks_end) == '`' {
+        ticks_end += 1u64
+    }
+    if ticks_end - indent < 3u64 {
+        return .None
+    }
+    let token_start: u64 = ticks_end
+    while token_start < s.len() && (s.byte(token_start) == ' ' || s.byte(token_start) == '\t' || s.byte(token_start) == ',') {
+        token_start += 1u64
+    }
+    let token_end: u64 = token_start
+    while token_end < s.len() && s.byte(token_end) != ' ' && s.byte(token_end) != '\t' && s.byte(token_end) != ',' {
+        token_end += 1u64
+    }
+    .Some((indent, ticks_end, token_start, token_end))
+}
+
+/// Langage d'une ligne d'ouverture de fence (```) : `Some("blood")`
+/// pour ```` ```blood ````, `Some("")` pour une fence nue, `None`
+/// sinon. Le langage est le premier token après les ticks
+/// (séparateurs espace/tabulation/virgule) ; un préfixe d'entrée
+/// (`"assistant: "`/`"user: "`) est ignoré. Pur.
+pub fn fence_lang(line: str) -> Option<str> {
+    let (_prefix, rest): (str, str) = strip_entry_prefix(line)
+    let scanned = fence_scan(rest)
+    let parts = match scanned {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let (_indent, _ticks_end, token_start, token_end): (u64, u64, u64, u64) = parts
+    .Some(rest[token_start..token_end].clone())
+}
+
+/// Spans d'une ligne délimiteur de fence. Ouverture : Dim sur les
+/// ticks (indentation et séparateurs avant le langage inclus dans ce
+/// premier span Dim), Keyword sur le langage si non vide, Dim sur le
+/// reste éventuel après le langage. Fermeture : Dim sur les ticks
+/// puis Dim sur tout le reste éventuel après les ticks. Un préfixe
+/// d'entrée est réémis en premier span Dim. Hors fence : repli
+/// documenté, un span Dim sur la ligne entière (`[]` si vide).
+/// La concaténation redonne la ligne d'entrée. Pur.
+pub fn styled_fence_line(line: str, opening: bool) -> Vec<Span> {
+    if line.is_empty() {
+        return []
+    }
+    let (prefix, rest): (str, str) = strip_entry_prefix(line)
+    let scanned = fence_scan(rest)
+    let parts = match scanned {
+        .Some(t) => t,
+        .None => return [Span { text: line.clone(), tone: .Dim }],
+    }
+    let (_indent, ticks_end, token_start, token_end): (u64, u64, u64, u64) = parts
+    let out: Vec<Span> = []
+    if !prefix.is_empty() {
+        out.push(Span { text: prefix.clone(), tone: .Dim })
+    }
+    let lang: str = match fence_lang(line) {
+        .Some(l) => l,
+        .None => "",
+    }
+    if opening && !lang.is_empty() {
+        out.push(Span { text: rest[0..token_start].clone(), tone: .Dim })
+        out.push(Span { text: lang, tone: .Keyword })
+        if token_end < rest.len() {
+            out.push(Span { text: rest[token_end..rest.len()].clone(), tone: .Dim })
+        }
+        return out
+    }
+    out.push(Span { text: rest[0..ticks_end].clone(), tone: .Dim })
+    if ticks_end < rest.len() {
+        out.push(Span { text: rest[ticks_end..rest.len()].clone(), tone: .Dim })
+    }
+    out
+}
+
+/// Nature d'une ligne markdown pour l'espacement du transcript
+/// ([[classify_md_line]], [[needs_blank_before]]).
+@derive(Copy, Eq, Show)
+pub enum MdKind {
+    Para
+    Heading
+    FenceOpen
+    FenceClose
+    ListItem
+    Quote
+    TableHead
+    TableRow
+    Code
+    Blank
+}
+
+/// Classe une ligne markdown, préfixe d'entrée (`"assistant: "`/
+/// `"user: "`) tenu compte (classé sur le reste). `in_code` : `Code`
+/// partout, sauf un délimiteur de fence (au moins 3 backticks après
+/// indentation) qui donne `FenceClose`. Hors code, dans l'ordre :
+/// vide (espaces seuls inclus) = Blank, fence = FenceOpen, titre
+/// ([[heading_level]]) = Heading, `"> "` en tête = Quote, marqueur de
+/// liste ([[list_marker]], pur syntaxique : `"- …"` de diff aussi,
+/// l'appelant écarte le contexte diff) = ListItem, ligne contenant
+/// `|` = TableHead, sinon Para. Table : une ligne seule ne permet
+/// pas de distinguer en-tête et rangées du corps — toute ligne `|`
+/// hors code sort donc en TableHead et l'appelant convertit en
+/// TableRow celles qui suivent le séparateur (le séparateur lui-même
+/// n'est pas classé ici). Pur.
+pub fn classify_md_line(line: str, in_code: bool) -> MdKind {
+    let (_prefix, rest): (str, str) = strip_entry_prefix(line)
+    if in_code {
+        if fence_scan(rest).is_some() {
+            return .FenceClose
+        }
+        return .Code
+    }
+    let trimmed: str = rest.trim().clone()
+    if trimmed.is_empty() {
+        return .Blank
+    }
+    if fence_scan(rest).is_some() {
+        return .FenceOpen
+    }
+    if heading_level(rest) > 0u64 {
+        return .Heading
+    }
+    if rest.starts_with("> ") {
+        return .Quote
+    }
+    if list_marker(rest).is_some() {
+        return .ListItem
+    }
+    if rest.contains("|") {
+        return .TableHead
+    }
+    .Para
+}
+
+/// Faut-il une ligne vide avant `cur` ? Vrai si `cur` est un titre,
+/// une ouverture de fence ou un en-tête de table, ou si `cur` est un
+/// item de liste / une citation suivant un kind différent — sauf si
+/// la ligne précédente est déjà vide (`prev_blank`) ou de kind Blank
+/// (ce qui couvre la tête de document, où `prev` vaut Blank côté
+/// appelant). Jamais avant Code, TableRow, FenceClose, Para ni un
+/// ListItem/une Quote suivant le même kind. Pur.
+pub fn needs_blank_before(prev: MdKind, cur: MdKind, prev_blank: bool) -> bool {
+    if prev_blank || prev == .Blank {
+        return false
+    }
+    if cur == .Heading || cur == .FenceOpen || cur == .TableHead {
+        return true
+    }
+    if (cur == .ListItem || cur == .Quote) && prev != cur {
+        return true
+    }
+    false
 }
 
 /// Nombre de points de code d'une chaîne (même mesure que [[wrap_spans]]).
@@ -466,21 +793,110 @@ pub fn is_table_separator(line: str) -> bool {
     ok
 }
 
-/// Cellule ajustée à `w` points de code : tronquée avec « … » si trop
-/// longue ([[trunc_ellipsis]] à `w - 1`, ellipse comprise dans `w`),
-/// complétée par des espaces à droite (alignement gauche).
-priv fn fit_table_cell(s: str, w: u64) -> str {
-    if w == 0u64 {
-        return ""
+/// Alignement d'une colonne d'après sa cellule de séparateur GFM :
+/// `0` = gauche (défaut, dont `:--` et `---`), `1` = droite (`--:`),
+/// `2` = centre (`:-:`).
+priv fn table_column_align(cell: str) -> u8 {
+    let c: str = cell.trim().clone()
+    if c.len() > 1u64 && c.starts_with(":") && c.ends_with(":") {
+        return 2u8
     }
-    let total: u64 = codepoint_len(s)
-    let core: str = if total > w { trunc_ellipsis(s, w - 1u64) } else { s.clone() }
-    let pad: u64 = w - codepoint_len(core)
-    let out: str = core
-    let k: u64 = 0u64
-    while k < pad {
-        out.push(" ")
-        k += 1u64
+    if c.ends_with(":") {
+        return 1u8
+    }
+    0u8
+}
+
+/// Alignements par colonne depuis le séparateur ([[split_table_row]] +
+/// [[table_column_align]]) ; colonnes au-delà des cellules du
+/// séparateur (ou séparateur vide) retombent à gauche.
+priv fn table_aligns(separator: str, ncols: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let cells: Vec<str> = if separator.is_empty() { [] } else { split_table_row(separator) }
+    for i in 0..ncols {
+        if i < cells.len() {
+            out.push(table_column_align(cells[i].clone()))
+        } else {
+            out.push(0u8)
+        }
+    }
+    out
+}
+
+/// Cellule stylée ajustée à `w` points de code : si trop longue,
+/// tronquée à `w - 1` points de code en coupant proprement les spans
+/// (leurs tons sont conservés sur les morceaux gardés) + un span
+/// `"…"` au ton du dernier span conservé (ou du premier span si
+/// `w == 1`), ellipse comprise dans `w` ; sinon complétée par le
+/// padding d'alignement (`0` gauche, `1` droite, `2` centre — à
+/// gauche au centre : `pad / 2`). Choix simple et documenté : les
+/// espaces de padding portent `pad_tone`, le ton de base de la
+/// rangée (Bold en en-tête, Plain au corps), pas le ton du span
+/// voisin. `w == 0` => `[]`.
+priv fn fit_table_spans(spans: Vec<Span>, w: u64, align: u8, pad_tone: Tone) -> Vec<Span> {
+    if w == 0u64 {
+        return []
+    }
+    let total: u64 = 0u64
+    for i in 0..spans.len() {
+        total += codepoint_len(spans[i].text.clone())
+    }
+    if total > w {
+        let core: Vec<Span> = []
+        let budget: u64 = w - 1u64
+        let last_tone: Tone = if spans.is_empty() { .Plain } else { spans[0].tone }
+        for i in 0..spans.len() {
+            if budget == 0u64 {
+                break
+            }
+            let span_cp: u64 = codepoint_len(spans[i].text.clone())
+            if span_cp <= budget {
+                core.push(spans[i].clone())
+                budget -= span_cp
+                last_tone = spans[i].tone
+            } else {
+                core.push(Span { text: truncate_codepoints(spans[i].text.clone(), budget), tone: spans[i].tone })
+                last_tone = spans[i].tone
+                budget = 0u64
+            }
+        }
+        core.push(Span { text: "…", tone: last_tone })
+        return core
+    }
+    if total == w {
+        return spans.clone()
+    }
+    let pad: u64 = w - total
+    let out: Vec<Span> = []
+    let left_pad: u64 = if align == 1u8 {
+        pad
+    } else if align == 2u8 {
+        pad / 2u64
+    } else {
+        0u64
+    }
+    let right_pad: u64 = pad - left_pad
+    if left_pad > 0u64 {
+        out.push(Span { text: repeat_text(" ", left_pad), tone: pad_tone })
+    }
+    for i in 0..spans.len() {
+        out.push(spans[i].clone())
+    }
+    if right_pad > 0u64 {
+        out.push(Span { text: repeat_text(" ", right_pad), tone: pad_tone })
+    }
+    out
+}
+
+/// Spans d'une cellule avec les spans Plain relevés au ton de base
+/// `base` (Bold en en-tête : l'en-tête reste Bold hors styles inline
+/// explicites ; Plain au corps = sans effet). Les autres tons
+/// (Bold/CodeSpan/Italic/Link/Dim des délimiteurs inline) sont gardés.
+priv fn spans_with_base_tone(spans: Vec<Span>, base: Tone) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for i in 0..spans.len() {
+        let tone: Tone = if spans[i].tone == .Plain { base } else { spans[i].tone }
+        out.push(Span { text: spans[i].text.clone(), tone })
     }
     out
 }
@@ -518,13 +934,19 @@ priv fn table_border_row(widths: Vec<u64>, left: str, mid: str, right: str) -> V
     out
 }
 
-/// Rangée de données : `│` en spans Dim séparés, cellules `␣…␣` ajustées
-/// à leur colonne au ton donné (Bold en-tête, Plain corps).
-priv fn table_data_row(cells: Vec<str>, widths: Vec<u64>, tone: Tone) -> Vec<Span> {
+/// Rangée de données : `│` en spans Dim séparés, cellules `␣…␣` :
+/// espaces de bordure cellule au ton de base (`base_tone` : Bold
+/// en-tête, Plain corps), contenu = spans de la cellule ajustés par
+/// [[fit_table_spans]] (alignement selon `aligns`).
+priv fn table_data_row(cells: Vec<Vec<Span>>, widths: Vec<u64>, aligns: Vec<u8>, base_tone: Tone) -> Vec<Span> {
     let out: Vec<Span> = [Span { text: "│", tone: .Dim }]
     for i in 0..widths.len() {
-        let fitted: str = fit_table_cell(cells[i].clone(), widths[i])
-        out.push(Span { text: " ${fitted} ", tone })
+        out.push(Span { text: " ", tone: base_tone })
+        let fitted = fit_table_spans(cells[i].clone(), widths[i], aligns[i], base_tone)
+        for j in 0..fitted.len() {
+            out.push(fitted[j].clone())
+        }
+        out.push(Span { text: " ", tone: base_tone })
         out.push(Span { text: "│", tone: .Dim })
     }
     out
@@ -532,21 +954,30 @@ priv fn table_data_row(cells: Vec<str>, widths: Vec<u64>, tone: Tone) -> Vec<Spa
 
 /// Rend une table markdown (pipe tables GFM) en rangées physiques de spans
 /// à bordures `┌─┬─…┐` / `├─┼─┤` / `└─┴─…┘` : bordure haute, en-tête
-/// (cellules Bold, bordures Dim), séparateur, corps (Plain) avec une ligne
-/// `├─┼─┤` entre rangées du corps, bordure basse. Le séparateur GFM n'est
-/// pas un paramètre : l'alignement est toujours à gauche (validation de la
-/// table par l'appelant, via [[is_table_separator]]).
-/// Cellules : [[split_table_row]] ; rangées trop courtes complétées par "",
-/// trop longues tronquées au nombre de colonnes de l'en-tête. Largeurs
-/// naturelles = max en points de code par colonne (en-tête + corps).
+/// (cellules Bold, bordures Dim), séparateur, corps avec des rangées
+/// contiguës (AUCUNE bordure entre rangées du corps), bordure basse.
+/// `separator` est la ligne de séparation GFM brute : ses cellules
+/// donnent l'alignement par colonne via [[table_aligns]] (`:--`
+/// gauche, `--:` droite, `:-:` centre, défaut gauche ; validation de
+/// la table par l'appelant, via [[is_table_separator]] — ici un
+/// séparateur vide/non conforme retombe en tout-gauche).
+/// L'appelant passe `header` SANS préfixe d'entrée (via
+/// [[strip_entry_prefix]] sur la 1re ligne du bloc).
+/// Cellules : [[split_table_row]], rendues en markdown inline
+/// ([[markdown_inline_spans]], spans Plain relevés au ton de base :
+/// Bold en en-tête, Plain au corps) puis ajustées à la largeur de
+/// colonne en points de code par [[fit_table_spans]] (troncature
+/// « … » tons conservés, padding selon alignement au ton de base).
+/// Rangées trop courtes complétées par "", trop longues tronquées
+/// au nombre de colonnes de l'en-tête. Largeurs naturelles = max en
+/// points de code par colonne (en-tête + corps).
 /// Budget : la grille Σ(w_i + 2) + (ncols + 1) doit tenir dans `width` —
 /// sinon la colonne la plus large est réduite d'1 point de code à la fois,
-/// jusqu'à tenir ou jusqu'à 3 points par colonne ; si la grille minimale
-/// (3/colonne) dépasse encore `width`, repli jusqu'à 1/colonne pour tenir
-/// le budget. Cellules trop longues tronquées avec « … » dans la colonne
+/// jusqu'à tenir ou jusqu'à 1 point par colonne. Cellules trop longues
+/// tronquées avec « … » dans la colonne
 /// (jamais de wrap multi-ligne ici). `width == 0` : largeurs naturelles.
 /// `[]` si l'en-tête n'a pas de `|` ou ne donne aucune colonne. Pur.
-pub fn render_table_rows(header: str, rows: Vec<str>, width: u64) -> Vec<Vec<Span>> {
+pub fn render_table_rows(header: str, separator: str, rows: Vec<str>, width: u64) -> Vec<Vec<Span>> {
     if !header.contains("|") {
         return []
     }
@@ -599,15 +1030,26 @@ pub fn render_table_rows(header: str, rows: Vec<str>, width: u64) -> Vec<Vec<Spa
             widths[best_idx] = best - 1u64
         }
     }
+    let aligns: Vec<u8> = table_aligns(separator, ncols)
+    let header_spans: Vec<Vec<Span>> = []
+    for c in 0..ncols {
+        header_spans.push(spans_with_base_tone(markdown_inline_spans(header_cells[c].clone()), .Bold))
+    }
+    let body_spans: Vec<Vec<Vec<Span>>> = []
+    for r in 0..body.len() {
+        let body_row: Vec<str> = body[r].clone()
+        let row_spans: Vec<Vec<Span>> = []
+        for c in 0..ncols {
+            row_spans.push(spans_with_base_tone(markdown_inline_spans(body_row[c].clone()), .Plain))
+        }
+        body_spans.push(row_spans)
+    }
     let out: Vec<Vec<Span>> = []
     out.push(table_border_row(widths, "┌", "┬", "┐"))
-    out.push(table_data_row(header_cells, widths, .Bold))
+    out.push(table_data_row(header_spans, widths, aligns, .Bold))
     out.push(table_border_row(widths, "├", "┼", "┤"))
-    for r in 0..body.len() {
-        if r > 0u64 {
-            out.push(table_border_row(widths, "├", "┼", "┤"))
-        }
-        out.push(table_data_row(body[r].clone(), widths, .Plain))
+    for r in 0..body_spans.len() {
+        out.push(table_data_row(body_spans[r].clone(), widths, aligns, .Plain))
     }
     out.push(table_border_row(widths, "└", "┴", "┘"))
     out
@@ -828,7 +1270,10 @@ pub fn parse_result_line(entry: str) -> Option<(str, bool, str)> {
 
 /// Entrée résultat reformulée complète : `✓ <outil> — <1re ligne tronquée>`
 /// (ou `✗ …` si échec ; outil vide => `✓ — …`), lignes suivantes du résumé
-/// conservées telles quelles. `None` si pas une ligne `résultat …`.
+/// conservées telles quelles. Le suffixe d'affichage d'écriture
+/// `" · checkpoint …"` (produit par `a1code.agent`, journal inchangé)
+/// est retiré de la 1re ligne reformulée uniquement — jamais des
+/// lignes suivantes. `None` si pas une ligne `résultat …`.
 pub fn reformulated_result_entry(entry: str, tool: str) -> Option<str> {
     let parsed = parse_result_line(entry)
     let (_id, ok, summary) = match parsed {
@@ -838,7 +1283,11 @@ pub fn reformulated_result_entry(entry: str, tool: str) -> Option<str> {
     let mark = if ok { "✓" } else { "✗" }
     let slines = summary.lines()
     let first_raw: str = if slines.is_empty() { "" } else { slines[0].clone() }
-    let first = trunc_ellipsis(first_raw, 100u64)
+    let first_wo_checkpoint: str = match find_from_opt(first_raw, " · checkpoint ", 0u64) {
+        .Some(idx) => first_raw[0..idx].clone(),
+        .None => first_raw.clone(),
+    }
+    let first = trunc_ellipsis(first_wo_checkpoint, 100u64)
     let head: str = if tool.is_empty() { "${mark} — ${first}" } else { "${mark} ${tool} — ${first}" }
     if slines.len() <= 1u64 {
         return .Some(head)
@@ -945,6 +1394,40 @@ pub fn wrap_spans(spans: Vec<Span>, width: u64) -> Vec<Vec<Span>> {
         start = end
     }
     rows
+}
+
+/// [[wrap_spans]] avec retrait suspendu (hanging indent) : la ligne
+/// est wrappée à `width - hang_cp` points de code (minimum 1) et
+/// chaque rangée de suite est préfixée de `hang_cp` espaces au ton
+/// `hang_tone`, de sorte qu'aucune rangée ne dépasse `width` points
+/// de code. La 1re rangée n'a pas de préfixe. Bornes : si
+/// `width <= hang_cp`, repli documenté sur `wrap_spans(spans, width)`
+/// sans préfixe ; `hang_cp == 0` équivaut à `wrap_spans(spans, width)`.
+/// Ligne vide : `[[]]` comme [[wrap_spans]].
+pub fn wrap_spans_hanging(spans: Vec<Span>, width: u64, hang_cp: u64, hang_tone: Tone) -> Vec<Vec<Span>> {
+    if width <= hang_cp {
+        return wrap_spans(spans, width)
+    }
+    if hang_cp == 0u64 {
+        return wrap_spans(spans, width)
+    }
+    let inner: u64 = width - hang_cp
+    let rows = wrap_spans(spans, inner)
+    let out: Vec<Vec<Span>> = []
+    let hang_text: str = repeat_text(" ", hang_cp)
+    for i in 0..rows.len() {
+        let row: Vec<Span> = rows[i].clone()
+        if i == 0u64 {
+            out.push(row)
+        } else {
+            let prefixed: Vec<Span> = [Span { text: hang_text.clone(), tone: hang_tone }]
+            for j in 0..row.len() {
+                prefixed.push(row[j].clone())
+            }
+            out.push(prefixed)
+        }
+    }
+    out
 }
 
 /// Nombre maximal de lignes physiques d'une entrée de transcript avant
@@ -1068,10 +1551,19 @@ test "tui_style: classify_line pièges tranchés" {
 }
 
 test "tui_style: invariant concat sur corpus tordu" {
-    let corpus = ["", "   ", "\t", "fn main() { return 42 }", "pub let x: Vec<str> = \"hello // pas un commentaire\"", "let s = 'a # dedans' # vrai commentaire", "// commentaire avec \"quote\" et fn", "# commentaire python/shell", "x = 1 # commentaire", "url = http://exemple/#ancre", "\"chaîne non fermée fn", "'simple'", "\"échappée \\\" dedans\" suite", "don't panic", "x1 = 1e5 + 0xFF + 1_000.5e-3", "1e + 2fast + 0x", "Foo Bar A AB A1 _Foo Vec9 MAX_VALUE", "if a and not b or c in d: return None", "def f(): return True # ok", "\"abc\\", "café 🦀 + résumé", "let café = 1", "a#b #c", "x=1#pas un commentaire v1", "0x 123abc 1..10 1.2.3 10u8", "struct Point { x: u64 }", "\"# pas commentaire\" // vrai", "'// pas commentaire'", "\"non fermée // encore chaîne", "// 'quote dans commentaire", "e = mc2 // E", "\tlet\tx = 1\t# commentaire tab", "\"a\\\\\" + \"b\"", "… (diff tronqué : 3 lignes supprimées, 4 ajoutées)", "…", "--- src/tui.blood", "+++ src/tui.blood", "- pub fn old() // bye", "+ let s = \"hi\" # note", "  contexte fn \"x\" 42", "(aucun changement)", "+x -y --- +++", "***", "---", ">pas un blockquote"]
+    // Corpus concat-exact : les lignes liste à puce/case en sont EXCLUES
+    // (exception documentée "`- `" -> `"• "` hors diff, vérifiée
+    // explicitement ci-dessous et dans les tests listes) ; les lignes
+    // numérotées et préfixe+titre y sont incluses (concat intacte).
+    let corpus = ["", "   ", "\t", "fn main() { return 42 }", "pub let x: Vec<str> = \"hello // pas un commentaire\"", "let s = 'a # dedans' # vrai commentaire", "// commentaire avec \"quote\" et fn", "# commentaire python/shell", "x = 1 # commentaire", "url = http://exemple/#ancre", "\"chaîne non fermée fn", "'simple'", "\"échappée \\\" dedans\" suite", "don't panic", "x1 = 1e5 + 0xFF + 1_000.5e-3", "1e + 2fast + 0x", "Foo Bar A AB A1 _Foo Vec9 MAX_VALUE", "if a and not b or c in d: return None", "def f(): return True # ok", "\"abc\\", "café 🦀 + résumé", "let café = 1", "a#b #c", "x=1#pas un commentaire v1", "0x 123abc 1..10 1.2.3 10u8", "struct Point { x: u64 }", "\"# pas commentaire\" // vrai", "'// pas commentaire'", "\"non fermée // encore chaîne", "// 'quote dans commentaire", "e = mc2 // E", "\tlet\tx = 1\t# commentaire tab", "\"a\\\\\" + \"b\"", "… (diff tronqué : 3 lignes supprimées, 4 ajoutées)", "…", "--- src/tui.blood", "+++ src/tui.blood", "assistant: # Titre gras", "user: plain **gras** et `code`", "assistant: ", "assistant: ### Petit titre", "1. item numéroté", "10. item", "  contexte fn \"x\" 42", "(aucun changement)", "+x -y --- +++", "***", "---", ">pas un blockquote"]
     for i in 0..corpus.len() {
         check_concat(corpus[i].clone())
     }
+    // Lignes liste exclues ci-dessus : en diff concat exacte, hors diff
+    // l'invariant devient ligne.replace("- ", "• ") (cas unique ici).
+    assert plain_concat(styled_line("- pub fn old() // bye", true)) == "- pub fn old() // bye"
+    assert plain_concat(styled_line("- pub fn old() // bye", false)) == "• pub fn old() // bye"
+    assert plain_concat(styled_line("+ let s = \"hi\" # note", false)) == "• let s = \"hi\" # note"
 }
 
 test "tui_style: styled_line diff réel au format unified_diff" {
@@ -1085,22 +1577,32 @@ test "tui_style: styled_line diff réel au format unified_diff" {
 }
 
 test "tui_style: styled_line markdown léger — titres, gras, italique, code, lien" {
-    assert styled_line("# Grand titre", false) == [Span { text: "# Grand titre", tone: .Heading1 }]
-    assert styled_line("## Sous-titre", false) == [Span { text: "## Sous-titre", tone: .Heading2 }]
-    assert styled_line("### Petit", false) == [Span { text: "### Petit", tone: .Heading2 }]
+    assert styled_line("# Grand titre", false) == [Span { text: "# ", tone: .Dim }, Span { text: "Grand titre", tone: .Heading1 }]
+    assert styled_line("## Sous-titre", false) == [Span { text: "## ", tone: .Dim }, Span { text: "Sous-titre", tone: .Heading2 }]
+    assert styled_line("### Petit", false) == [Span { text: "### ", tone: .Dim }, Span { text: "Petit", tone: .Heading3 }]
+    assert styled_line("#### Petit4", false) == [Span { text: "#### ", tone: .Dim }, Span { text: "Petit4", tone: .Bold }]
+    assert styled_line("###### Petit6", false) == [Span { text: "###### ", tone: .Dim }, Span { text: "Petit6", tone: .Bold }]
+    assert styled_line("####### Trop profond", false) == [Span { text: "####### Trop profond", tone: .Plain }]
     assert styled_line("#pas un titre", false) == [Span { text: "#pas un titre", tone: .Plain }]
     assert styled_line("un **gras** et *ital* et `code` fin", false) == [
         Span { text: "un ", tone: .Plain },
-        Span { text: "**gras**", tone: .Bold },
+        Span { text: "**", tone: .Dim },
+        Span { text: "gras", tone: .Bold },
+        Span { text: "**", tone: .Dim },
         Span { text: " et ", tone: .Plain },
-        Span { text: "*ital*", tone: .Italic },
+        Span { text: "*", tone: .Dim },
+        Span { text: "ital", tone: .Italic },
+        Span { text: "*", tone: .Dim },
         Span { text: " et ", tone: .Plain },
-        Span { text: "`code`", tone: .CodeSpan },
+        Span { text: "`", tone: .Dim },
+        Span { text: "code", tone: .CodeSpan },
+        Span { text: "`", tone: .Dim },
         Span { text: " fin", tone: .Plain },
     ]
     assert styled_line("lien [texte](https://exemple.fr) ici", false) == [
         Span { text: "lien ", tone: .Plain },
-        Span { text: "[texte](https://exemple.fr)", tone: .Link },
+        Span { text: "[texte]", tone: .Link },
+        Span { text: "(https://exemple.fr)", tone: .Dim },
         Span { text: " ici", tone: .Plain },
     ]
     assert styled_line("**non fermé et *aussi", false) == [Span { text: "**non fermé et *aussi", tone: .Plain }]
@@ -1109,8 +1611,11 @@ test "tui_style: styled_line markdown léger — titres, gras, italique, code, l
 }
 
 test "tui_style: styled_line blockquote rail Dim + markdown du reste, séparateur en Dim, pièges diff préservés" {
-    assert styled_line("> citation **gras**", false) == [Span { text: "│ ", tone: .Dim }, Span { text: "citation ", tone: .Plain }, Span { text: "**gras**", tone: .Bold }]
-    assert styled_line("> voir `code` et *ital*", false) == [Span { text: "│ ", tone: .Dim }, Span { text: "voir ", tone: .Plain }, Span { text: "`code`", tone: .CodeSpan }, Span { text: " et ", tone: .Plain }, Span { text: "*ital*", tone: .Italic }]
+    assert styled_line("> citation **gras**", false) == [Span { text: "│ ", tone: .Dim }, Span { text: "citation ", tone: .Plain }, Span { text: "**", tone: .Dim }, Span { text: "gras", tone: .Bold }, Span { text: "**", tone: .Dim }]
+    assert styled_line("> voir `code` et *ital*", false) == [Span { text: "│ ", tone: .Dim }, Span { text: "voir ", tone: .Plain }, Span { text: "`", tone: .Dim }, Span { text: "code", tone: .CodeSpan }, Span { text: "`", tone: .Dim }, Span { text: " et ", tone: .Plain }, Span { text: "*", tone: .Dim }, Span { text: "ital", tone: .Italic }, Span { text: "*", tone: .Dim }]
+    assert styled_line("> > imbriquée **gras**", false) == [Span { text: "│ ", tone: .Dim }, Span { text: "│ ", tone: .Dim }, Span { text: "imbriquée ", tone: .Plain }, Span { text: "**", tone: .Dim }, Span { text: "gras", tone: .Bold }, Span { text: "**", tone: .Dim }]
+    assert styled_line("> > > triple", false) == [Span { text: "│ ", tone: .Dim }, Span { text: "│ ", tone: .Dim }, Span { text: "│ ", tone: .Dim }, Span { text: "triple", tone: .Plain }]
+    assert plain_concat(styled_line("> > imbriquée", false)) == "│ │ imbriquée"
     assert styled_line("> ", false) == [Span { text: "│ ", tone: .Dim }]
     assert styled_line("---", false) == [Span { text: "---", tone: .Dim }]
     assert styled_line("***", false) == [Span { text: "***", tone: .Dim }]
@@ -1143,11 +1648,12 @@ test "tui_style: styled_line compromis diff+code tranché" {
 test "tui_style: styled_line prose jamais lexée (mots-clés, guillemets, TypeName = Plain)" {
     assert styled_line("Si TypeName vaut True, on boucle avec for et if dans la phrase.", false) == [Span { text: "Si TypeName vaut True, on boucle avec for et if dans la phrase.", tone: .Plain }]
     assert styled_line("Il a dit \"bonjour\" et 42 fois : c'est fini.", false) == [Span { text: "Il a dit \"bonjour\" et 42 fois : c'est fini.", tone: .Plain }]
-    assert styled_line("assistant: Vec9 FooBar — Plain.", false) == [Span { text: "assistant: Vec9 FooBar — Plain.", tone: .Plain }]
+    assert styled_line("assistant: Vec9 FooBar — Plain.", false) == [Span { text: "assistant: ", tone: .Dim }, Span { text: "Vec9 FooBar — Plain.", tone: .Plain }]
+    assert styled_line("user: Vec9 FooBar — Plain.", false) == [Span { text: "user: ", tone: .Dim }, Span { text: "Vec9 FooBar — Plain.", tone: .Plain }]
 }
 
-test "tui_style: puce markdown hors diff = Plain + code en ligne, en diff = DiffDel + code" {
-    assert styled_line("- `fichier` : Ces fichiers TypeName pour True", false) == [Span { text: "- ", tone: .Plain }, Span { text: "`fichier`", tone: .CodeSpan }, Span { text: " : Ces fichiers TypeName pour True", tone: .Plain }]
+test "tui_style: puce markdown hors diff = marqueur Dim • + code en ligne, en diff = DiffDel jamais puce" {
+    assert styled_line("- `fichier` : Ces fichiers TypeName pour True", false) == [Span { text: "• ", tone: .Dim }, Span { text: "`", tone: .Dim }, Span { text: "fichier", tone: .CodeSpan }, Span { text: "`", tone: .Dim }, Span { text: " : Ces fichiers TypeName pour True", tone: .Plain }]
     assert classify_line("- `fichier` : Ces fichiers", false) == .Plain
     assert classify_line("- ancien", true) == .DiffDel
     assert styled_line("- ancien", true) == [Span { text: "- ancien", tone: .DiffDel }]
@@ -1166,6 +1672,14 @@ test "tui_style: reformulation tool/résultat + résumé d'args par outil" {
     assert reformulated_result_entry("résultat c2 ok=false: boum erreur", "bash") == .Some("✗ bash — boum erreur")
     assert reformulated_result_entry("résultat c3 ok=true: seul", "") == .Some("✓ — seul")
     assert reformulated_result_entry("user: salut", "x").is_none()
+    let with_cp = reformulated_result_entry("résultat w1 ok=true: écrit: b.txt (12 octets) · checkpoint .a1code/checkpoints/w1.created\ncheckpoint ligne suivante conservée", "write_file")
+    let with_cp_text: str = match with_cp {
+        .Some(s) => s,
+        .None => "",
+    }
+    assert with_cp_text == "✓ write_file — écrit: b.txt (12 octets)\ncheckpoint ligne suivante conservée"
+    let cp_lines: Vec<str> = with_cp_text.lines()
+    assert !cp_lines[0].clone().contains("checkpoint")
 }
 
 test "tui_style: separate_entries entre natures différentes seulement" {
@@ -1219,7 +1733,7 @@ test "tui_style: wrap_spans compte les points de code (unicode)" {
 }
 
 test "tui_style: wrap_spans invariant concat exact sur corpus et largeurs" {
-    let corpus = ["", "a", "hello world foo bar", "abcdefghij", "aa  bb   cccc", "   vezet", "mot ", "fn main() { return 42 } // commentaire long", "café 🦀 résumé très long avec des espaces", "+ let s = \"une chaîne\" // note", "--- un-chemin-tres-long-avec-beaucoup-de-caracteres.txt", "x"]
+    let corpus = ["", "a", "hello world foo bar", "abcdefghij", "aa  bb   cccc", "   vezet", "mot ", "fn main() { return 42 } // commentaire long", "café 🦀 résumé très long avec des espaces", "1. let s = \"une chaîne\" // note", "--- un-chemin-tres-long-avec-beaucoup-de-caracteres.txt", "x"]
     let widths = [0u64, 1u64, 2u64, 3u64, 5u64, 6u64, 80u64]
     for li in 0..corpus.len() {
         let line_text = corpus[li].clone()
@@ -1310,9 +1824,9 @@ test "tui_style: is_table_separator valide les séparateurs GFM et rejette le re
     assert !is_table_separator("||---")
 }
 
-test "tui_style: render_table_rows grille 2 colonnes, en-tête Bold, bordures Dim" {
-    let out = render_table_rows("| Nom | Age |", ["| Alice | 30 |", "| Bob | 7 |"], 40u64)
-    assert rows_plain(out) == ["┌───────┬─────┐", "│ Nom   │ Age │", "├───────┼─────┤", "│ Alice │ 30  │", "├───────┼─────┤", "│ Bob   │ 7   │", "└───────┴─────┘"]
+test "tui_style: render_table_rows grille 2 colonnes, en-tête Bold, bordures Dim, aucune bordure inter-corps" {
+    let out = render_table_rows("| Nom | Age |", "|---|---|", ["| Alice | 30 |", "| Bob | 7 |"], 40u64)
+    assert rows_plain(out) == ["┌───────┬─────┐", "│ Nom   │ Age │", "├───────┼─────┤", "│ Alice │ 30  │", "│ Bob   │ 7   │", "└───────┴─────┘"]
     let head: Vec<Span> = out[1].clone()
     let head_bold: bool = false
     let border_dim: bool = false
@@ -1325,15 +1839,47 @@ test "tui_style: render_table_rows grille 2 colonnes, en-tête Bold, bordures Di
         }
     }
     assert head_bold && border_dim
-    assert render_table_rows("sans pipe", ["| x |"], 40u64).is_empty()
-    let padded_out = render_table_rows("| A | B |", ["| seul"], 40u64)
+    assert render_table_rows("sans pipe", "|---|", ["| x |"], 40u64).is_empty()
+    let padded_out = render_table_rows("| A | B |", "|---|---|", ["| seul"], 40u64)
     assert rows_plain(padded_out)[3u64] == "│ seul │   │"
-    let extra_out = render_table_rows("| A |", ["| x | y | z |"], 40u64)
+    let extra_out = render_table_rows("| A |", "|---|", ["| x | y | z |"], 40u64)
     assert rows_plain(extra_out)[3u64] == "│ x │"
 }
 
+test "tui_style: render_table_rows alignements droite et centre depuis le séparateur" {
+    let out = render_table_rows("| Nom | Age | Score |", "|:---|---:|:---:|", ["| Alice | 30 | 9 |", "| Bo | 7 | 10 |"], 40u64)
+    assert rows_plain(out) == ["┌───────┬─────┬───────┐", "│ Nom   │ Age │ Score │", "├───────┼─────┼───────┤", "│ Alice │  30 │   9   │", "│ Bo    │   7 │  10   │", "└───────┴─────┴───────┘"]
+}
+
+test "tui_style: render_table_rows cellules inline gras/code, troncature gardant les tons" {
+    let out = render_table_rows("| Nom | Note |", "|---|---|", ["| **Alice** | `code` long |"], 60u64)
+    assert rows_plain(out)[3u64] == "│ **Alice** │ `code` long │"
+    let body_row: Vec<Span> = out[3].clone()
+    let has_bold_alice: bool = false
+    let has_code: bool = false
+    for i in 0..body_row.len() {
+        if body_row[i].tone == .Bold && body_row[i].text == "Alice" {
+            has_bold_alice = true
+        }
+        if body_row[i].tone == .CodeSpan && body_row[i].text == "code" {
+            has_code = true
+        }
+    }
+    assert has_bold_alice && has_code
+    let narrow = render_table_rows("| A |", "|---|", ["| **abcdef** |"], 8u64)
+    assert rows_plain(narrow)[3u64] == "│ **a… │"
+    let narrow_row: Vec<Span> = narrow[3].clone()
+    let has_bold_ellipsis: bool = false
+    for i in 0..narrow_row.len() {
+        if narrow_row[i].tone == .Bold && narrow_row[i].text == "…" {
+            has_bold_ellipsis = true
+        }
+    }
+    assert has_bold_ellipsis
+}
+
 test "tui_style: render_table_rows shrink à width très petite, cellules tronquées avec ellipse" {
-    let out = render_table_rows("| Nom | Description |", ["| Alice | Une description tres longue |"], 13u64)
+    let out = render_table_rows("| Nom | Description |", "|---|---|", ["| Alice | Une description tres longue |"], 13u64)
     for r in 0..out.len() {
         let text: str = plain_concat(out[r].clone())
         let cps: u64 = 0u64
@@ -1346,6 +1892,125 @@ test "tui_style: render_table_rows shrink à width très petite, cellules tronqu
 }
 
 test "tui_style: render_table_rows rows vide, bordure en-tête séparateur bas seulement" {
-    let out = render_table_rows("| A | BB |", [], 80u64)
+    let out = render_table_rows("| A | BB |", "|---|---|", [], 80u64)
     assert rows_plain(out) == ["┌───┬────┐", "│ A │ BB │", "├───┼────┤", "└───┴────┘"]
+}
+
+test "tui_style: strip_entry_prefix assistant/user/absent" {
+    assert strip_entry_prefix("assistant: bonjour") == ("assistant: ", "bonjour")
+    assert strip_entry_prefix("user: salut") == ("user: ", "salut")
+    assert strip_entry_prefix("bonjour") == ("", "bonjour")
+    assert strip_entry_prefix("assistant:bonjour") == ("", "assistant:bonjour")
+    assert strip_entry_prefix("assistant: ") == ("assistant: ", "")
+    assert strip_entry_prefix("") == ("", "")
+}
+
+test "tui_style: list_marker puce, numérotée, checkbox, aucune" {
+    assert list_marker("- item") == .Some((ListMark { indent_cp: 0u64, number: 0u64, checkbox: 0u8 }, 2u64))
+    assert list_marker("* item") == .Some((ListMark { indent_cp: 0u64, number: 0u64, checkbox: 0u8 }, 2u64))
+    assert list_marker("+ item") == .Some((ListMark { indent_cp: 0u64, number: 0u64, checkbox: 0u8 }, 2u64))
+    assert list_marker("  - item") == .Some((ListMark { indent_cp: 2u64, number: 0u64, checkbox: 0u8 }, 2u64))
+    assert list_marker("1. item") == .Some((ListMark { indent_cp: 0u64, number: 1u64, checkbox: 0u8 }, 3u64))
+    assert list_marker("10. item") == .Some((ListMark { indent_cp: 0u64, number: 10u64, checkbox: 0u8 }, 4u64))
+    assert list_marker("- [ ] todo") == .Some((ListMark { indent_cp: 0u64, number: 0u64, checkbox: 1u8 }, 2u64))
+    assert list_marker("- [x] done") == .Some((ListMark { indent_cp: 0u64, number: 0u64, checkbox: 2u8 }, 2u64))
+    assert list_marker("- [X] done") == .Some((ListMark { indent_cp: 0u64, number: 0u64, checkbox: 2u8 }, 2u64))
+    assert list_marker("pas une liste").is_none()
+    assert list_marker("-colle").is_none()
+    assert list_marker("1.item").is_none()
+    assert list_marker("").is_none()
+}
+
+test "tui_style: styled_line listes segmentées et combos préfixe+titre/liste/quote" {
+    assert styled_line("- item **gras**", false) == [Span { text: "• ", tone: .Dim }, Span { text: "item ", tone: .Plain }, Span { text: "**", tone: .Dim }, Span { text: "gras", tone: .Bold }, Span { text: "**", tone: .Dim }]
+    assert styled_line("* item", false) == [Span { text: "• ", tone: .Dim }, Span { text: "item", tone: .Plain }]
+    assert styled_line("+ item", false) == [Span { text: "• ", tone: .Dim }, Span { text: "item", tone: .Plain }]
+    assert styled_line("1. item", false) == [Span { text: "1. ", tone: .Dim }, Span { text: "item", tone: .Plain }]
+    assert styled_line("10. item", false) == [Span { text: "10. ", tone: .Dim }, Span { text: "item", tone: .Plain }]
+    assert styled_line("  - item", false) == [Span { text: "  • ", tone: .Dim }, Span { text: "item", tone: .Plain }]
+    assert styled_line("- [ ] todo", false) == [Span { text: "☐ ", tone: .Dim }, Span { text: "todo", tone: .Plain }]
+    assert styled_line("- [x] done", false) == [Span { text: "☑ ", tone: .Dim }, Span { text: "done", tone: .Plain }]
+    assert styled_line("- [X] done", false) == [Span { text: "☑ ", tone: .Dim }, Span { text: "done", tone: .Plain }]
+    assert styled_line("- item", true) == [Span { text: "- item", tone: .DiffDel }]
+    assert styled_line("+ item", true) == [Span { text: "+ item", tone: .DiffAdd }]
+    assert styled_line("assistant: # Titre", false) == [Span { text: "assistant: ", tone: .Dim }, Span { text: "# ", tone: .Dim }, Span { text: "Titre", tone: .Heading1 }]
+    assert styled_line("assistant: ### Petit", false) == [Span { text: "assistant: ", tone: .Dim }, Span { text: "### ", tone: .Dim }, Span { text: "Petit", tone: .Heading3 }]
+    assert styled_line("user: - item", false) == [Span { text: "user: ", tone: .Dim }, Span { text: "• ", tone: .Dim }, Span { text: "item", tone: .Plain }]
+    assert styled_line("assistant: > citation", false) == [Span { text: "assistant: ", tone: .Dim }, Span { text: "│ ", tone: .Dim }, Span { text: "citation", tone: .Plain }]
+    assert styled_line("assistant: > > imbriquée", false) == [Span { text: "assistant: ", tone: .Dim }, Span { text: "│ ", tone: .Dim }, Span { text: "│ ", tone: .Dim }, Span { text: "imbriquée", tone: .Plain }]
+    assert plain_concat(styled_line("assistant: - item", false)) == "assistant: • item"
+    assert plain_concat(styled_line("assistant: > > imbriquée", false)) == "assistant: │ │ imbriquée"
+    check_concat("assistant: 1. item numéroté")
+    check_concat("user: ## Sous-titre")
+}
+
+test "tui_style: fence_lang avec langage, nue, absente + styled_fence_line ouvert/fermé" {
+    assert fence_lang("```blood") == .Some("blood")
+    assert fence_lang("```") == .Some("")
+    assert fence_lang("fn main()").is_none()
+    assert fence_lang("```blood extra") == .Some("blood")
+    assert fence_lang("```blood,json") == .Some("blood")
+    assert fence_lang("``` blood") == .Some("blood")
+    assert fence_lang("`code`").is_none()
+    assert styled_fence_line("```blood", true) == [Span { text: "```", tone: .Dim }, Span { text: "blood", tone: .Keyword }]
+    assert styled_fence_line("```", true) == [Span { text: "```", tone: .Dim }]
+    assert styled_fence_line("```blood title", true) == [Span { text: "```", tone: .Dim }, Span { text: "blood", tone: .Keyword }, Span { text: " title", tone: .Dim }]
+    assert styled_fence_line("```", false) == [Span { text: "```", tone: .Dim }]
+    assert styled_fence_line("```blood", false) == [Span { text: "```", tone: .Dim }, Span { text: "blood", tone: .Dim }]
+    assert plain_concat(styled_fence_line("```blood title", true)) == "```blood title"
+    assert plain_concat(styled_fence_line("```blood", false)) == "```blood"
+    assert styled_fence_line("", true) == []
+}
+
+test "tui_style: classify_md_line et needs_blank_before table de vérité" {
+    assert classify_md_line("# Titre", false) == .Heading
+    assert classify_md_line("assistant: # Titre", false) == .Heading
+    assert classify_md_line("```blood", false) == .FenceOpen
+    assert classify_md_line("```blood", true) == .FenceClose
+    assert classify_md_line("code quelconque", true) == .Code
+    assert classify_md_line("", true) == .Code
+    assert classify_md_line("- item", false) == .ListItem
+    assert classify_md_line("2. item", false) == .ListItem
+    assert classify_md_line("> citation", false) == .Quote
+    assert classify_md_line("> > imbriquée", false) == .Quote
+    assert classify_md_line("| A | B |", false) == .TableHead
+    assert classify_md_line("texte | pipe", false) == .TableHead
+    assert classify_md_line("", false) == .Blank
+    assert classify_md_line("   ", false) == .Blank
+    assert classify_md_line("paragraphe", false) == .Para
+    assert classify_md_line("user: paragraphe", false) == .Para
+    assert needs_blank_before(.Para, .Heading, false)
+    assert !needs_blank_before(.Para, .Heading, true)
+    assert !needs_blank_before(.Blank, .Heading, false)
+    assert needs_blank_before(.Para, .FenceOpen, false)
+    assert needs_blank_before(.Para, .TableHead, false)
+    assert needs_blank_before(.Para, .ListItem, false)
+    assert !needs_blank_before(.ListItem, .ListItem, false)
+    assert needs_blank_before(.Para, .Quote, false)
+    assert !needs_blank_before(.Quote, .Quote, false)
+    assert needs_blank_before(.ListItem, .Quote, false)
+    assert !needs_blank_before(.Para, .ListItem, true)
+    assert !needs_blank_before(.Para, .Code, false)
+    assert !needs_blank_before(.TableHead, .TableRow, false)
+    assert !needs_blank_before(.Para, .Para, false)
+    assert !needs_blank_before(.Para, .FenceClose, false)
+}
+
+test "tui_style: wrap_spans_hanging suites préfixées, bornes width<=hang et hang 0" {
+    let line = styled_line("hello world foo bar", false)
+    let rows = wrap_spans_hanging(line, 8u64, 2u64, .Dim)
+    assert rows_plain(rows) == ["hello ", "  world ", "  foo ", "  bar"]
+    assert rows[1u64][0u64] == Span { text: "  ", tone: .Dim }
+    for r in 0..rows.len() {
+        let text: str = plain_concat(rows[r].clone())
+        let cps: u64 = 0u64
+        for _cp in text.chars() {
+            cps += 1u64
+        }
+        assert cps <= 8u64
+    }
+    assert rows_plain(wrap_spans_hanging(styled_line("abcd", false), 3u64, 5u64, .Dim)) == ["abc", "d"]
+    assert wrap_spans_hanging(line, 4u64, 0u64, .Dim) == wrap_spans(line, 4u64)
+    assert wrap_spans_hanging([], 5u64, 2u64, .Dim) == [[]]
+    assert rows_plain(wrap_spans_hanging(styled_line("ab cd ef", false), 5u64, 2u64, .Keyword)) == ["ab ", "  cd ", "  ef"]
 }
