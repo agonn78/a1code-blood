@@ -76,20 +76,97 @@ priv fn env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
 /// conception : fichier absent, illisible ou TOML invalide => [[FileConfig]]
 /// vide (champs vides = non définis dans le fichier).
 pub fn load() -> FileConfig needs { std.sys.Env, std.sys.Fs } {
-    let path = config_path()
-    let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+    let .Some(doc) = read_doc() else { return empty() }
+    parse_doc(doc)
+}
+
+/// Clés des hooks d'outils dans `config.toml` : tableaux de chaînes
+/// (argv du hook), ex. `hook_pre_tool_use = ["python3", "hook.py"]`.
+pub const HOOK_PRE_KEY: str = "hook_pre_tool_use"
+/// Clé du hook post-exécution (voir [[HOOK_PRE_KEY]]).
+pub const HOOK_POST_KEY: str = "hook_post_tool_use"
+
+/// Document TOML de [[config_path]] parsé, `None` si absent/illisible/invalide.
+priv fn read_doc() -> Option<toml.Value> needs { std.sys.Env, std.sys.Fs } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(config_path())?) } catch {
         std.sys.IoError { .. } => .None,
         std.Malformed { .. } => .None,
     }
-    let .Some(text) = text else { return empty() }
-    parse_text(text)
-}
-
-priv fn parse_text(text: str) -> FileConfig {
-    let doc: Option<toml.Value> = try { .Some(toml.parse(text)?) } catch {
+    let .Some(text) = text else { return .None }
+    try { .Some(toml.parse(text)?) } catch {
         toml.Error { .. } => .None,
     }
-    let .Some(doc) = doc else { return empty() }
+}
+
+/// Tableau de chaînes sous `key` dans `doc` (éléments non textuels écartés).
+priv fn str_array(doc: toml.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match doc.get_array(key) {
+        .Some(items) => {
+            for item in items {
+                match item {
+                    toml.Value.Str { v } => out.push(v.clone()),
+                    _ => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+/// Hooks d'outils configurés (`(pre, post)`, argv) : lus à chaque tour par
+/// la boucle agent. Infaillible au mieux comme [[load]] (absent => vides).
+/// Attention : un hook est un programme exécuté localement à chaque appel
+/// d'outil — ne configurer que des commandes de confiance.
+pub fn load_hooks() -> (Vec<str>, Vec<str>) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(doc) = read_doc() else { return ([], []) }
+    (str_array(doc.clone(), HOOK_PRE_KEY), str_array(doc, HOOK_POST_KEY))
+}
+
+/// Un serveur MCP configuré (`mcp_servers` de `config.toml`) : nom court
+/// (préfixe des outils `nom__outil` côté `use_tool`) et argv du serveur.
+/// Comme les hooks, un serveur MCP est du code local de confiance.
+pub struct McpServerConfig {
+    name: str
+    argv: Vec<str>
+}
+
+/// Serveurs MCP configurés : tableau de tables
+/// `{ name = "docs", command = ["python3", "srv.py"] }` sous la clé
+/// `mcp_servers` (entrées sans `command` textuel non vide écartées ;
+/// nom absent => basename de `argv[0]`). Infaillible au mieux.
+pub fn load_mcp_servers() -> Vec<McpServerConfig> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<McpServerConfig> = []
+    let .Some(doc) = read_doc() else { return out }
+    match doc.get_array("mcp_servers") {
+        .Some(items) => {
+            for item in items.clone() {
+                match item.clone() {
+                    toml.Value.Table { .. } => {
+                        let argv_s: Vec<str> = str_array(item.clone(), "command")
+                        if !argv_s.is_empty() {
+                            let name_s: str = item.get_str("name") ?? ""
+                            out.push(McpServerConfig { name: if name_s.is_empty() { argv_s[0].clone() } else { name_s }, argv: argv_s })
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+/// Serveur LSP configuré (argv, tableau de chaînes sous `lsp_server`),
+/// vide = non configuré. Infaillible au mieux comme [[load_hooks]].
+pub fn load_lsp_server() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(doc) = read_doc() else { return [] }
+    str_array(doc, "lsp_server")
+}
+
+priv fn parse_doc(doc: toml.Value) -> FileConfig {
     FileConfig {
         model: doc.get_str("model") ?? "",
         api_base: doc.get_str("api_base") ?? "",
@@ -304,6 +381,19 @@ test "fichier absent : load rend une FileConfig vide" {
         let fc = a1code.config_file.load()
         assert fc.model == ""
         assert fc.api_base == ""
+    }
+}
+
+test "load_hooks : tableaux d'argv pre/post, absent => vides" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        let (pre0, post0) = a1code.config_file.load_hooks()
+        assert pre0.is_empty() && post0.is_empty()
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        std.sys.write_text("/cfg/a1code/config.toml", "hook_pre_tool_use = [\"echo\", \"{\\\"decision\\\":\\\"deny\\\"}\"]\nhook_post_tool_use = [\"cat\", \"out.json\", 42]\n")?
+        let (pre, post) = a1code.config_file.load_hooks()
+        assert pre == ["echo", "{\"decision\":\"deny\"}"]
+        assert post == ["cat", "out.json"]
     }
 }
 

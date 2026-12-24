@@ -537,6 +537,356 @@ pub fn bash_spilled(argv: Vec<str>, cwd: str, timeout_s: u64, call_id: str) -> B
     BashResult { ok: raw.ok, stdout: render_spilled_stream(raw.stdout, effective_spill.clone()), stderr: render_spilled_stream(raw.stderr, effective_spill.clone()), spill: effective_spill }
 }
 
+/// Découpe shell-words v1 (même sémantique que le `!cmd` de la REPL, voir
+/// `a1code.shell_split` qui délègue ici) : espaces/tabulations séparent,
+/// quotes simples/doubles regroupent et peuvent jouxter un mot, `\`
+/// ordinaire, pas d'expansion ni d'opérateurs interprétés, guillemet non
+/// fermé = reste de ligne pris tel quel. Pur.
+pub fn shell_split(line: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let in_token: bool = false
+    let quote: u8 = 0
+    for i in 0..line.len() {
+        let b: u8 = line.byte(i)
+        if quote == '\'' {
+            if b == '\'' {
+                quote = 0
+            } else {
+                cur.push_byte(b)
+            }
+        } else if quote == '"' {
+            if b == '"' {
+                quote = 0
+            } else {
+                cur.push_byte(b)
+            }
+        } else if b == ' ' || b == '\t' {
+            if in_token {
+                let tok: str = std.text.from_utf8_lossy(cur.view_of())
+                tokens.push(tok)
+                cur.clear()
+                in_token = false
+            }
+        } else if b == '\'' {
+            quote = '\''
+            in_token = true
+        } else if b == '"' {
+            quote = '"'
+            in_token = true
+        } else {
+            cur.push_byte(b)
+            in_token = true
+        }
+    }
+    if in_token {
+        let tok: str = std.text.from_utf8_lossy(cur.view_of())
+        tokens.push(tok)
+    }
+    tokens
+}
+
+/// Exécute un hook (argv) en lui écrivant `input_json` sur stdin et rend
+/// son stdout décodé si le programme termine avec le code 0, `None` sinon
+/// (programme absent, timeout 10 s, crash, code non nul) — les hooks sont
+/// fail-open : l'appelant décide alors de laisser passer. Environnement du
+/// hook assaini comme celui de `bash` ([[sanitized_env_entries]]).
+pub fn run_hook_json(argv: Vec<str>, input_json: str) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    if argv.is_empty() {
+        return .None
+    }
+    let cmd: std.sys.Command = std.sys.command(argv[0].clone())
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    cmd.env = .Some(sanitized_env_entries())
+    let child_opt: Option<std.sys.PipeChild> = try { .Some(std.sys.spawn_stdin(cmd)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(child) = child_opt else { return .None }
+    let write_err: Option<std.sys.IoError> = try {
+        child.write_all(std.bytes.of_str(input_json.clone()))?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if write_err is .Some(_) {
+        child.abort()
+        return .None
+    }
+    let out_opt: Option<std.sys.Output> = try { .Some(child.close()?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match move out_opt {
+        .Some(out) => {
+            if out.status is std.sys.Exit.Code { code: 0 } {
+                .Some(out.stdout)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Échange stdio borné avec un programme tiers (MCP, LSP) : spawn,
+/// écriture des `frames` (JSON par ligne si `framed=false`, préfixées
+/// `Content-Length` si `framed=true`), puis `close()` drainant (stdin
+/// fermé, stdout/stderr vidés, enfant récolté — les serveurs one-shot
+/// sortent sur EOF/`exit`). Rend les messages complets reçus (lignes non
+/// vides, ou corps `Content-Length`), `None` si spawn/écriture/fermeture
+/// échoue. Timeout du processus : 10 s.
+pub fn stdio_exchange(argv: Vec<str>, frames: Vec<str>, framed: bool) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Env } {
+    if argv.is_empty() {
+        return .None
+    }
+    std.sys.Process.ignore_sigpipe()
+    let cmd: std.sys.Command = std.sys.command(argv[0].clone())
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    cmd.env = .Some(sanitized_env_entries())
+    let child_opt: Option<std.sys.PipeChild> = try { .Some(std.sys.spawn_stdin(cmd)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let child = match move child_opt {
+        .Some(c_e) => c_e,
+        .None => return .None,
+    }
+    let write_err: Option<std.sys.IoError> = try {
+        for frame in frames.clone() {
+            let payload: str = if framed { "Content-Length: ${frame.len()}\r\n\r\n${frame}" } else { "${frame}\n" }
+            child.write_all(std.bytes.of_str(payload))?
+        }
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    if write_err is .Some(_) {
+        child.abort()
+        return .None
+    }
+    // close() draine : il ferme stdin, vide les sorties accumulées et
+    // récolte l'enfant — le patron d'échange one-shot des tests std, qui
+    // garantit que toutes les frames écrites ont été poussées au lecteur
+    // (une boucle de lecture à mi-flux peut laisser des écritures en file).
+    let closed: Option<std.sys.Output> = try { .Some(child.close()?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let stdout_all: str = match move closed {
+        .Some(out_c) => out_c.stdout,
+        .None => return .None,
+    }
+    let raw: Vec<u8> = std.bytes.of_str(stdout_all)
+    let out: Vec<str> = []
+    if framed {
+        let mut_off: u64 = 0
+        while mut_off < raw.len() {
+            let hdr_end: u64 = mut_off
+            let found_hdr: bool = false
+            while hdr_end + 3u64 < raw.len() + 1u64 {
+                if hdr_end + 4u64 > raw.len() {
+                    break
+                }
+                if raw[hdr_end] == '\r' && raw[hdr_end + 1u64] == '\n' && raw[hdr_end + 2u64] == '\r' && raw[hdr_end + 3u64] == '\n' {
+                    found_hdr = true
+                    break
+                }
+                hdr_end += 1u64
+            }
+            if !found_hdr {
+                break
+            }
+            let header: str = std.text.from_utf8_lossy(raw[mut_off..hdr_end])
+            let body_len: u64 = 0
+            let have_len: bool = false
+            for hline in header.lines() {
+                if hline.starts_with("Content-Length:") {
+                    let num_part: str = hline["Content-Length:".len()..hline.len()].trim().clone()
+                    let parsed: Option<u64> = try { .Some(std.num.parse_u64(num_part)?) } catch {
+                        std.Malformed { .. } => .None,
+                        std.Overflow { .. } => .None,
+                    }
+                    match move parsed {
+                        .Some(n_h) => {
+                            body_len = n_h
+                            have_len = true
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            if !have_len {
+                break
+            }
+            let body_start: u64 = hdr_end + 4u64
+            let body_end: u64 = body_start + body_len
+            if body_end > raw.len() {
+                break
+            }
+            out.push(std.text.from_utf8_lossy(raw[body_start..body_end]))
+            mut_off = body_end
+        }
+    } else {
+        let text_all: str = std.text.from_utf8_lossy(raw)
+        for line_r in text_all.lines() {
+            if !line_r.trim().is_empty() {
+                out.push(line_r.clone())
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// Parse un message `Content-Length` complet dans `raw` à partir de
+/// `offset` : rend `(corps, prochain offset)` ou `None` si l'en-tête ou
+/// le corps est encore incomplet. Pur.
+priv fn parse_one_framed(raw: [u8], offset: u64) -> Option<(str, u64)> {
+    if offset >= raw.len() {
+        return .None
+    }
+    let hdr_end: u64 = offset
+    let found_hdr: bool = false
+    while hdr_end + 4u64 <= raw.len() {
+        if raw[hdr_end] == '\r' && raw[hdr_end + 1u64] == '\n' && raw[hdr_end + 2u64] == '\r' && raw[hdr_end + 3u64] == '\n' {
+            found_hdr = true
+            break
+        }
+        hdr_end += 1u64
+    }
+    if !found_hdr {
+        return .None
+    }
+    let header: str = std.text.from_utf8_lossy(raw[offset..hdr_end])
+    let body_len: u64 = 0
+    let have_len: bool = false
+    for hline in header.lines() {
+        if hline.starts_with("Content-Length:") {
+            let num_part: str = hline["Content-Length:".len()..hline.len()].trim().clone()
+            let parsed: Option<u64> = try { .Some(std.num.parse_u64(num_part)?) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            match move parsed {
+                .Some(n_h) => {
+                    body_len = n_h
+                    have_len = true
+                }
+                .None => {}
+            }
+        }
+    }
+    if !have_len {
+        return .None
+    }
+    let body_start: u64 = hdr_end + 4u64
+    let body_end: u64 = body_start + body_len
+    if body_end > raw.len() {
+        return .None
+    }
+    .Some((std.text.from_utf8_lossy(raw[body_start..body_end]), body_end))
+}
+
+/// Échange LSP interactif : chaque frame est écrite, puis — si c'est une
+/// requête (`"id":` présent) — on lit jusqu'au prochain message complet
+/// avant d'envoyer la suivante (les serveurs LSP refusent/ignorent les
+/// notifications avant la fin de `initialize`). Rend tous les corps
+/// reçus ; `None` si spawn/écriture/lecture échoue. Ferme toujours.
+pub fn stdio_framed_rpc(argv: Vec<str>, frames: Vec<str>) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Env } {
+    if argv.is_empty() {
+        return .None
+    }
+    std.sys.Process.ignore_sigpipe()
+    let cmd: std.sys.Command = std.sys.command(argv[0].clone())
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    cmd.env = .Some(sanitized_env_entries())
+    let child_opt: Option<std.sys.PipeChild> = try { .Some(std.sys.spawn_stdin(cmd)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let child = match move child_opt {
+        .Some(c_f) => c_f,
+        .None => return .None,
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let parse_off: u64 = 0
+    let out: Vec<str> = []
+    for frame in frames.clone() {
+        let payload: str = "Content-Length: ${frame.len()}\r\n\r\n${frame}"
+        let werr: Option<std.sys.IoError> = try {
+            child.write_all(std.bytes.of_str(payload))?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        if werr is .Some(_) {
+            child.abort()
+            return .None
+        }
+        if frame.contains("\"id\":") {
+            let off_before: u64 = parse_off
+            let idle: u64 = 0
+            let got: bool = false
+            while idle < 3u64 && !got {
+                let n_r: u64 = try { child.read_within(mut buf, 1_000_000_000u64)? } catch {
+                    std.sys.IoError { .. } => {
+                        child.abort()
+                        return .None
+                    }
+                }
+                if n_r == 0u64 {
+                    idle += 1u64
+                } else {
+                    idle = 0u64
+                    let progressed: bool = true
+                    while progressed {
+                        match parse_one_framed(buf.view_of(), parse_off) {
+                            .Some(pair_f) => {
+                                let (body_f, next_f) = pair_f
+                                out.push(body_f)
+                                parse_off = next_f
+                            }
+                            .None => {
+                                progressed = false
+                            }
+                        }
+                    }
+                    if parse_off > off_before {
+                        got = true
+                    }
+                }
+            }
+        }
+    }
+    let closed: Option<std.sys.Output> = try { .Some(child.close()?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match move closed {
+        .Some(out_c) => {
+            buf.push_bytes(std.bytes.of_str(out_c.stdout.clone()))
+        }
+        .None => {}
+    }
+    let progressed_end: bool = true
+    while progressed_end {
+        match parse_one_framed(buf.view_of(), parse_off) {
+            .Some(pair_e) => {
+                let (body_e, next_e) = pair_e
+                out.push(body_e)
+                parse_off = next_e
+            }
+            .None => {
+                progressed_end = false
+            }
+        }
+    }
+    .Some(out)
+}
+
 /// Allowlist conservatrice des commandes en lecture seule : `ls`, `cat`, `head`,
 /// `tail`, `wc`, `pwd`, `stat`, `file`, `rg`, `grep`, `echo`, et `git` seulement
 /// avec une sous-commande en lecture (`status`, `log`, `diff`, `show`, `blame`).
@@ -598,6 +948,12 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         ToolSpec { name: "list_dir", description: "Liste les noms des entrées d'un répertoire, triés", parameters_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"chemin du répertoire à lister"}},"required":["path"],"additionalProperties":false}"#, effect: .Read },
         ToolSpec { name: "grep", description: "Cherche une sous-chaîne fixe dans un fichier et rend les lignes numérotées", parameters_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"chemin du fichier à chercher"},"needle":{"type":"string","description":"sous-chaîne fixe cherchée (pas une regex)"}},"required":["path","needle"],"additionalProperties":false}"#, effect: .Read },
         ToolSpec { name: "bash", description: "Exécute un programme sans shell : argv[0] est le programme, le reste ses arguments tels quels ; cwd et timeout_s optionnels", parameters_json: r#"{"type":"object","properties":{"argv":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"timeout_s":{"type":"integer"}},"required":["argv"],"additionalProperties":false}"#, effect: .Exec },
+        ToolSpec { name: "todo_write", description: "Gère la liste de tâches de la session : action add (avec text), done (avec index 1-based) ou list", parameters_json: r#"{"type":"object","properties":{"action":{"type":"string","enum":["add","done","list"]},"text":{"type":"string"},"index":{"type":"integer"}},"required":["action"],"additionalProperties":false}"#, effect: .Write },
+        ToolSpec { name: "task", description: "Lance un sous-agent en lecture seule sur une sous-tâche bornée (prompt requis) et rend un résumé court de son résultat ; pas d'imbrication", parameters_json: r#"{"type":"object","properties":{"prompt":{"type":"string","description":"mission du sous-agent, autonome et bornée"},"description":{"type":"string"}},"required":["prompt"],"additionalProperties":false}"#, effect: .Read },
+        ToolSpec { name: "ask_user_question", description: "Pose une question libre à l'utilisateur et attend sa réponse textuelle (à n'utiliser que pour une ambiguïté qui bloque)", parameters_json: r#"{"type":"object","properties":{"question":{"type":"string","description":"question claire posée à l'utilisateur"}},"required":["question"],"additionalProperties":false}"#, effect: .Read },
+        ToolSpec { name: "search_tool", description: "Liste les outils MCP disponibles sur les serveurs configurés (config.toml mcp_servers), filtre optionnel par query", parameters_json: r#"{"type":"object","properties":{"query":{"type":"string"}},"required":[],"additionalProperties":false}"#, effect: .Read },
+        ToolSpec { name: "use_tool", description: "Appelle un outil MCP d'un serveur configuré : name = outil seul (un seul serveur) ou serveur__outil, arguments = objet JSON", parameters_json: r#"{"type":"object","properties":{"name":{"type":"string"},"arguments":{"type":"object"}},"required":["name"],"additionalProperties":false}"#, effect: .Exec },
+        ToolSpec { name: "lsp", description: "Intelligence de code via le serveur LSP configuré (config.toml lsp_server) : definition, references ou hover sur une position (ligne/colonne 1-based)", parameters_json: r#"{"type":"object","properties":{"action":{"type":"string","enum":["definition","references","hover"]},"path":{"type":"string"},"line":{"type":"integer"},"character":{"type":"integer"}},"required":["action","path","line","character"],"additionalProperties":false}"#, effect: .Read },
     ]
 }
 
@@ -778,7 +1134,7 @@ test "grep_text borne le résultat à 100 lignes" {
 
 test "tool_specs décrit read_file, write_file, edit, list_dir et grep" {
     let specs = tool_specs()
-    assert specs.len() == 6
+    assert specs.len() == 12
     assert specs[0].name == "read_file"
     assert specs[0].effect is .Read
     assert specs[0].parameters_json.contains("\"path\"")
@@ -798,6 +1154,18 @@ test "tool_specs décrit read_file, write_file, edit, list_dir et grep" {
     assert specs[5].effect is .Exec
     assert specs[5].parameters_json.contains("\"argv\"")
     assert specs[5].parameters_json.contains("\"timeout_s\"")
+    assert specs[6].name == "todo_write"
+    assert specs[6].parameters_json.contains("\"action\"")
+    assert specs[7].name == "task"
+    assert specs[7].effect is .Read
+    assert specs[7].parameters_json.contains("\"prompt\"")
+    assert specs[8].name == "ask_user_question"
+    assert specs[8].parameters_json.contains("\"question\"")
+    assert specs[9].name == "search_tool"
+    assert specs[10].name == "use_tool"
+    assert specs[10].effect is .Exec
+    assert specs[11].name == "lsp"
+    assert specs[11].parameters_json.contains("\"definition\"")
 }
 
 test "bash echo rend ok et la sortie" {
@@ -880,6 +1248,34 @@ test "bash_spilled conserve la sortie complète et rend tête+queue bornées" {
         assert small.ok
         assert small.spill == ""
         assert small.stdout.contains("bonjour")
+    }
+}
+
+test "stdio_exchange parle au stub MCP (lignes) et au stub LSP (Content-Length)" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.Env.Fixed(env_map), std.sys.SystemProcess } {
+        let mcp_frames: Vec<str> = [
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}",
+        ]
+        match stdio_exchange(["python3", "tools/ci_mcp_stub.py"], mcp_frames, false) {
+            .Some(msgs) => {
+                assert msgs.len() >= 2u64
+                assert msgs[1].contains("echo_tool")
+            }
+            .None => assert false,
+        }
+        let lsp_frames: Vec<str> = [
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}",
+        ]
+        match stdio_exchange(["python3", "tools/ci_lsp_stub.py"], lsp_frames, true) {
+            .Some(bodies) => {
+                assert bodies.len() >= 1u64
+                assert bodies[0].contains("definitionProvider")
+            }
+            .None => assert false,
+        }
     }
 }
 
