@@ -42,6 +42,34 @@ pub enum Key {
     CtrlW
     CtrlY
     Tab
+    WordLeft
+    WordRight
+    DeleteWordForward
+    DeleteWordBackward
+    Undo
+    Redo
+}
+
+/// Groupe de mutations coalescées de l'undo : des insertions `Char`
+/// consécutives forment un groupe, des Backspace/Delete consécutifs un
+/// autre ; toute autre mutation pousse son propre snapshot et retombe
+/// à `Idle` (le groupe suivant repart d'un snapshot neuf). Toute touche
+/// de navigation retombe aussi à `Idle`.
+@derive(Copy, Eq, Show)
+pub enum UndoGroup {
+    Idle
+    Insert
+    Delete
+}
+
+/// Instantané de l'état éditable (lignes, curseur, position d'historique)
+/// pour l'undo/redo borné et le brouillon d'historique.
+@derive(Eq, Show)
+pub struct Snapshot {
+    lines: Vec<str>
+    row: u64
+    col: u64
+    hist_pos: Option<u64>
 }
 
 /// État du textarea multiligne : lignes logiques, curseur (row, col en
@@ -57,21 +85,44 @@ pub struct TextArea {
     history: Vec<str>
     hist_pos: Option<u64>
     kill: str
+    /// Brouillon armé au premier rappel d'historique (↑ hors présent) :
+    /// restauré tel quel (lignes + curseur) quand ↓ sort de l'historique
+    /// au-delà de l'entrée la plus récente. Invalidé par toute édition
+    /// effective et par `push_history`/`set_text`/`clear`.
+    draft: Option<Snapshot>
+    /// Piles undo/redo bornées à 64 snapshots chacune (groupées, cf.
+    /// `UndoGroup`) et groupe de la dernière mutation coalescée.
+    undo_stack: Vec<Snapshot>
+    redo_stack: Vec<Snapshot>
+    undo_group: UndoGroup
+    /// Gros collages repliés : textes réels, l'indice N-1 correspond au
+    /// placeholder `[Pasted text #N]` inséré dans les lignes.
+    pastes: Vec<str>
 }
 
 /// Nouvelle zone vide : une ligne vide, curseur en (0, 0), historique et
 /// kill buffer vides.
 pub fn new() -> TextArea {
-    TextArea { lines: [""], row: 0u64, col: 0u64, history: [], hist_pos: Option.None, kill: "" }
+    TextArea { lines: [""], row: 0u64, col: 0u64, history: [], hist_pos: Option.None, kill: "", draft: Option.None, undo_stack: [], redo_stack: [], undo_group: UndoGroup.Idle, pastes: [] }
 }
 
 /// Contenu complet joint par "\n" (une entrée soumise peut donc être
-/// multiligne ; `push_history` la stocke telle quelle).
+/// multiligne ; `push_history` la stocke telle quelle). Les placeholders
+/// exacts `[Pasted text #N]` de gros collages (cf. `insert_big_paste`)
+/// sont expansés par le texte stocké, une passe par placeholder dans
+/// l'ordre des collages. Si l'utilisateur a édité le placeholder, la
+/// chaîne ne matche plus : elle reste littérale (dégradation voulue).
 pub fn text(a: TextArea) -> str {
     if a.lines.is_empty() {
         return ""
     }
-    std.text.join(a.lines, "\n")
+    let joined: str = std.text.join(a.lines, "\n")
+    let out: str = joined
+    for i in 0..a.pastes.len() {
+        let placeholder: str = "[Pasted text #${i + 1u64}]"
+        out = out.replace(placeholder, a.pastes[i].clone())
+    }
+    out
 }
 
 /// Vrai si toutes les lignes sont vides (une zone à plusieurs lignes
@@ -106,17 +157,26 @@ pub fn set_text(move a: TextArea, text: str) -> TextArea {
         a.col = mut_count
     }
     a.hist_pos = Option.None
+    a.draft = Option.None
+    a.undo_stack = []
+    a.redo_stack = []
+    a.undo_group = UndoGroup.Idle
     a
 }
 
 /// Vide les lignes et le curseur, réarme la navigation d'historique.
 /// L'historique et le kill buffer sont conservés (appelé après une
-/// soumission, juste après `push_history`).
+/// soumission, juste après `push_history`). Brouillon et piles
+/// undo/redo sont réarmés (nouveau cycle d'édition).
 pub fn clear(move a: TextArea) -> TextArea {
     a.lines = [""]
     a.row = 0u64
     a.col = 0u64
     a.hist_pos = Option.None
+    a.draft = Option.None
+    a.undo_stack = []
+    a.redo_stack = []
+    a.undo_group = UndoGroup.Idle
     a
 }
 
@@ -125,6 +185,8 @@ pub fn clear(move a: TextArea) -> TextArea {
 /// anciennes sont retirées, FIFO). Réarme `hist_pos` (navigation coupée).
 pub fn push_history(move a: TextArea, entry: str) -> TextArea {
     a = normalized(move a)
+    a.draft = Option.None
+    a.undo_group = UndoGroup.Idle
     if entry.is_empty() {
         return a
     }
@@ -157,9 +219,9 @@ pub fn push_history(move a: TextArea, entry: str) -> TextArea {
 ///   première/dernière ligne, ils rappellent l'entrée d'historique
 ///   précédente/suivante (`hist_pos`), le contenu rappelé remplaçant le
 ///   contenu courant et le curseur allant en fin de texte rappelé.
-///   `Down` au-delà de l'entrée la plus récente vide la zone
-///   (`hist_pos` réarmé) : le brouillon d'avant le rappel n'est pas
-///   conservé (aucun champ de brouillon en v1).
+///   `Down` au-delà de l'entrée la plus récente restaure le brouillon
+///   armé au premier ↑ (lignes + curseur, cf. [[TextArea.draft]]) ; sans
+///   brouillon armé (édition entre-temps), la zone est vidée.
 /// - `CtrlU` vide la ligne courante dans le kill buffer, `CtrlK` tue de
 ///   la position à la fin de ligne (en fin de ligne, fusionne la ligne
 ///   suivante dans la courante), `CtrlW` efface le mot en arrière
@@ -173,9 +235,10 @@ pub fn push_history(move a: TextArea, entry: str) -> TextArea {
 ///   mutée dans `history`.
 pub fn apply_key(move a: TextArea, k: Key) -> TextArea {
     a = normalized(move a)
+    let before_snap: Snapshot = snapshot_of(a)
     let cur: str = a.lines[a.row].clone()
     let clen: u64 = std.text.char_count(cur)
-    match k {
+    let out: TextArea = match k {
         .Char(cp) => {
             if !is_insertable(cp) {
                 return a
@@ -298,6 +361,7 @@ pub fn apply_key(move a: TextArea, k: Key) -> TextArea {
                             a
                         } else {
                             let idx: u64 = a.history.len() - 1u64
+                            a.draft = Option.Some(snapshot_of(a))
                             recall(move a, idx)
                         }
                     }
@@ -319,11 +383,23 @@ pub fn apply_key(move a: TextArea, k: Key) -> TextArea {
                         if pos + 1u64 < a.history.len() {
                             recall(move a, pos + 1u64)
                         } else {
-                            a.lines = [""]
-                            a.row = 0u64
-                            a.col = 0u64
-                            a.hist_pos = Option.None
-                            a
+                            match draft_snapshot(a) {
+                                .Some(draft_snap) => {
+                                    a.lines = draft_snap.lines.clone()
+                                    a.row = draft_snap.row
+                                    a.col = draft_snap.col
+                                    a.draft = Option.None
+                                    a.hist_pos = Option.None
+                                    a
+                                }
+                                .None => {
+                                    a.lines = [""]
+                                    a.row = 0u64
+                                    a.col = 0u64
+                                    a.hist_pos = Option.None
+                                    a
+                                }
+                            }
                         }
                     }
                     .None => a,
@@ -427,7 +503,122 @@ pub fn apply_key(move a: TextArea, k: Key) -> TextArea {
             a.hist_pos = Option.None
             a
         }
+        .WordLeft => {
+            if a.col > 0u64 {
+                a.col = word_left_target(cur, a.col)
+                a
+            } else if a.row > 0u64 {
+                a.row = a.row - 1u64
+                let prev: str = a.lines[a.row].clone()
+                a.col = std.text.char_count(prev)
+                a
+            } else {
+                a
+            }
+        }
+        .WordRight => {
+            if a.col < clen {
+                a.col = word_right_target(cur, a.col, clen)
+                a
+            } else if a.row + 1u64 < a.lines.len() {
+                a.row = a.row + 1u64
+                a.col = 0u64
+                a
+            } else {
+                a
+            }
+        }
+        .DeleteWordBackward => {
+            let target: u64 = word_left_target(cur, a.col)
+            if target < a.col {
+                a.kill = slice_chars(cur, target, a.col)
+                let kept: str = delete_chars(cur, target, a.col)
+                let new_lines: Vec<str> = replaced_line(a.lines, a.row, kept)
+                a.lines = new_lines
+                a.col = target
+                a.hist_pos = Option.None
+                a
+            } else {
+                a
+            }
+        }
+        .DeleteWordForward => {
+            let target: u64 = word_right_target(cur, a.col, clen)
+            if target > a.col {
+                a.kill = slice_chars(cur, a.col, target)
+                let kept: str = delete_chars(cur, a.col, target)
+                let new_lines: Vec<str> = replaced_line(a.lines, a.row, kept)
+                a.lines = new_lines
+                a.hist_pos = Option.None
+                a
+            } else {
+                a
+            }
+        }
+        .Undo => do_undo(move a)
+        .Redo => do_redo(move a)
     }
+    // Post-traitement undo/draft : une mutation effective (lignes
+    // changées) pousse l'instantané d'avant (sauf coalescence du groupe
+    // en cours), vide le redo et invalide le brouillon ; la navigation
+    // casse le groupe sans toucher aux piles ni au brouillon (armé/
+    // restauré dans les arms Up/Down) ; Undo/Redo gèrent leurs piles
+    // dans leurs helpers.
+    let result_a: TextArea = out
+    if is_undo_redo_key(k) {
+        result_a.undo_group = UndoGroup.Idle
+    } else if is_nav_key(k) {
+        result_a.undo_group = UndoGroup.Idle
+    } else if is_mutation_key(k) && result_a.lines != before_snap.lines {
+        let group: UndoGroup = group_of(k)
+        let coalesce: bool = (group == UndoGroup.Insert && result_a.undo_group == UndoGroup.Insert && !result_a.undo_stack.is_empty()) || (group == UndoGroup.Delete && result_a.undo_group == UndoGroup.Delete && !result_a.undo_stack.is_empty())
+        if !coalesce {
+            let snap_before: Snapshot = before_snap.clone()
+            result_a = push_undo_capped(move result_a, snap_before)
+        }
+        result_a.redo_stack = []
+        result_a.draft = Option.None
+        if group == UndoGroup.Insert || group == UndoGroup.Delete {
+            result_a.undo_group = group
+        } else {
+            result_a.undo_group = UndoGroup.Idle
+        }
+    }
+    result_a
+}
+
+/// Insère un gros collage replié : le texte réel (filtré comme le chemin
+/// de collage du `handle_paste` de la TUI : `\r` ignoré, scalaires non
+/// saisissables écartés) est stocké dans `pastes` et un placeholder
+/// atomique `[Pasted text #N]` (N = rang du collage) est inséré au
+/// curseur sur la ligne courante. Mutation unique (un snapshot undo).
+/// [[text]] expansera le placeholder tant qu'il reste exact.
+pub fn insert_big_paste(move a: TextArea, paste: str) -> TextArea {
+    a = normalized(move a)
+    let stored: str = ""
+    for cp in paste.chars() {
+        if cp == 13u32 {
+        } else if cp == 10u32 || is_insertable(cp) {
+            stored.push(std.text.from_scalar(cp))
+        }
+    }
+    if stored.is_empty() {
+        return a
+    }
+    let snap_before: Snapshot = snapshot_of(a)
+    a = push_undo_capped(move a, snap_before)
+    a.pastes.push(stored.clone())
+    let n: u64 = a.pastes.len()
+    let placeholder: str = "[Pasted text #${n}]"
+    let cur: str = a.lines[a.row].clone()
+    let inserted: str = insert_text_at(cur, a.col, placeholder.clone())
+    a.lines = replaced_line(a.lines, a.row, inserted)
+    a.col = a.col + std.text.char_count(placeholder)
+    a.redo_stack = []
+    a.draft = Option.None
+    a.undo_group = UndoGroup.Idle
+    a.hist_pos = Option.None
+    a
 }
 
 /// Lignes logiques découpées en lignes visuelles de `width` caractères
@@ -475,6 +666,7 @@ pub enum Command {
     PageDown
     TogglePalette
     ToggleSearch
+    ToggleHistorySearch
     ToggleQueue
     Approve
     Deny
@@ -508,6 +700,7 @@ pub fn default_bindings() -> Vec<Binding> {
         Binding { chord: "pgdn", command: Command.PageDown }
         Binding { chord: "ctrl+p", command: Command.TogglePalette }
         Binding { chord: "ctrl+f", command: Command.ToggleSearch }
+        Binding { chord: "ctrl+r", command: Command.ToggleHistorySearch }
         Binding { chord: "ctrl+q", command: Command.ToggleQueue }
         Binding { chord: "y", command: Command.Approve }
         Binding { chord: "n", command: Command.Deny }
@@ -720,6 +913,159 @@ priv fn recall(move a: TextArea, idx: u64) -> TextArea {
     let last: str = a.lines[a.row].clone()
     a.col = std.text.char_count(last)
     a
+}
+
+priv fn snapshot_of(a: TextArea) -> Snapshot {
+    Snapshot { lines: a.lines.clone(), row: a.row, col: a.col, hist_pos: a.hist_pos }
+}
+
+priv fn draft_snapshot(a: TextArea) -> Option<Snapshot> {
+    match a.draft {
+        .Some(s) => Option.Some(Snapshot { lines: s.lines.clone(), row: s.row, col: s.col, hist_pos: s.hist_pos })
+        .None => Option.None,
+    }
+}
+
+/// Pousse un snapshot sur la pile undo, bornée à 64 (les plus anciens
+/// sortent en tête, FIFO).
+priv fn push_undo_capped(move a: TextArea, snap: Snapshot) -> TextArea {
+    a.undo_stack.push(snap.clone())
+    while a.undo_stack.len() > 64u64 {
+        a.undo_stack = a.undo_stack.slice(1u64, a.undo_stack.len())
+    }
+    a
+}
+
+priv fn restore_snapshot(move a: TextArea, snap: Snapshot) -> TextArea {
+    a.lines = snap.lines.clone()
+    a.row = snap.row
+    a.col = snap.col
+    a.hist_pos = snap.hist_pos
+    a
+}
+
+/// Annule le dernier groupe de mutation : l'état courant part sur la
+/// pile redo (bornée comme l'undo), le snapshot restauré revient.
+/// Pile vide : sans effet.
+priv fn do_undo(move a: TextArea) -> TextArea {
+    if a.undo_stack.is_empty() {
+        return a
+    }
+    let idx: u64 = a.undo_stack.len() - 1u64
+    let snap: Snapshot = a.undo_stack[idx].clone()
+    a.undo_stack = a.undo_stack.slice(0u64, idx)
+    let cur: Snapshot = snapshot_of(a)
+    a.redo_stack.push(cur.clone())
+    while a.redo_stack.len() > 64u64 {
+        a.redo_stack = a.redo_stack.slice(1u64, a.redo_stack.len())
+    }
+    a = restore_snapshot(move a, snap)
+    a.draft = Option.None
+    a.undo_group = UndoGroup.Idle
+    a
+}
+
+/// Réapplique le groupe annulé par `do_undo` (l'état courant repart sur
+/// la pile undo). Pile vide : sans effet.
+priv fn do_redo(move a: TextArea) -> TextArea {
+    if a.redo_stack.is_empty() {
+        return a
+    }
+    let idx: u64 = a.redo_stack.len() - 1u64
+    let snap: Snapshot = a.redo_stack[idx].clone()
+    a.redo_stack = a.redo_stack.slice(0u64, idx)
+    let cur: Snapshot = snapshot_of(a)
+    a = push_undo_capped(move a, cur)
+    a = restore_snapshot(move a, snap)
+    a.draft = Option.None
+    a.undo_group = UndoGroup.Idle
+    a
+}
+
+priv fn group_of(k: Key) -> UndoGroup {
+    match k {
+        .Char(_) => UndoGroup.Insert
+        .Backspace => UndoGroup.Delete
+        .Delete => UndoGroup.Delete
+        _ => UndoGroup.Idle,
+    }
+}
+
+priv fn is_mutation_key(k: Key) -> bool {
+    match k {
+        .Char(_) => true
+        .Enter => true
+        .Backspace => true
+        .Delete => true
+        .CtrlU => true
+        .CtrlK => true
+        .CtrlW => true
+        .CtrlY => true
+        .Tab => true
+        .DeleteWordForward => true
+        .DeleteWordBackward => true
+        _ => false,
+    }
+}
+
+priv fn is_nav_key(k: Key) -> bool {
+    match k {
+        .Left => true
+        .Right => true
+        .Home => true
+        .End => true
+        .WordLeft => true
+        .WordRight => true
+        .Up => true
+        .Down => true
+        _ => false,
+    }
+}
+
+priv fn is_undo_redo_key(k: Key) -> bool {
+    match k {
+        .Undo => true
+        .Redo => true
+        _ => false,
+    }
+}
+
+/// Scalaire « mot » : alphanumérique ou `_`. Approximation v1 bornée :
+/// ASCII alphanumérique + `_`, Latin-1 letters (192.. sauf × ÷) et tout
+/// scalaire >= 192 (lettres non latines, CJK, emoji…) — les
+/// ponctuations/symboles non-ASCII jouxtant ces plages (< 192) restent
+/// hors mot.
+priv fn is_word_cp(cp: u32) -> bool {
+    cp == 95u32 || (cp >= 48u32 && cp <= 57u32) || (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32) || (cp >= 192u32 && cp != 215u32 && cp != 247u32)
+}
+
+/// Cible de `WordLeft` dans une ligne : saute les non-mots (espaces,
+/// ponctuation) puis le mot précédent ; rend le début du mot.
+priv fn word_left_target(line: str, col: u64) -> u64 {
+    let v: Vec<u32> = scalars_of(line)
+    let i: u64 = if col > v.len() { v.len() } else { col }
+    while i > 0u64 && !is_word_cp(v[i - 1u64]) {
+        i = i - 1u64
+    }
+    while i > 0u64 && is_word_cp(v[i - 1u64]) {
+        i = i - 1u64
+    }
+    i
+}
+
+/// Cible de `WordRight` dans une ligne : saute les non-mots puis le mot
+/// suivant ; rend la fin du mot.
+priv fn word_right_target(line: str, col: u64, clen: u64) -> u64 {
+    let v: Vec<u32> = scalars_of(line)
+    let limit: u64 = if clen > v.len() { v.len() } else { clen }
+    let i: u64 = if col > limit { limit } else { col }
+    while i < limit && !is_word_cp(v[i]) {
+        i = i + 1u64
+    }
+    while i < limit && is_word_cp(v[i]) {
+        i = i + 1u64
+    }
+    i
 }
 
 priv fn split_entry(entry: str) -> Vec<str> {
@@ -1335,4 +1681,180 @@ test "keymap: chord_name PUA et Shift+lettre ne produisent aucune insertion para
     assert command_for(default_bindings(), chord_name('A', ChordMods { ctrl: false, shift: true, alt: false })) == Option.None
     assert command_for(default_bindings(), chord_name(57447u32, ChordMods { ctrl: false, shift: true, alt: false })) == Option.None
     assert chord_name(233u32, ChordMods { ctrl: false, shift: false, alt: false }) == "é"
+}
+
+test "textarea: brouillon préservé après ↑ puis ↓ au-delà du plus récent, curseur inclus" {
+    let a: TextArea = typed_text("ancien")
+    let submitted: str = text(a)
+    let a: TextArea = push_history(move a, submitted)
+    let a: TextArea = clear(move a)
+    let a: TextArea = append_text(move a, "brouillon")
+    let a: TextArea = apply_key(move a, Key.Left)
+    let a: TextArea = apply_key(move a, Key.Left)
+    assert a.col == 7u64
+    let a: TextArea = apply_key(move a, Key.Up)
+    assert text(a) == "ancien"
+    let a: TextArea = apply_key(move a, Key.Down)
+    assert text(a) == "brouillon"
+    assert a.row == 0u64 && a.col == 7u64
+    assert a.hist_pos == Option.None
+    assert_invariants(a)
+}
+
+test "textarea: brouillon multiligne restauré avec sa position, édition après ↑ invalide" {
+    let a: TextArea = typed_text("une ligne")
+    let submitted: str = text(a)
+    let a: TextArea = push_history(move a, submitted)
+    let a: TextArea = clear(move a)
+    let a: TextArea = append_text(move a, "ab")
+    let a: TextArea = apply_key(move a, Key.Enter)
+    let a: TextArea = append_text(move a, "cd")
+    let a: TextArea = apply_key(move a, Key.Left)
+    let a: TextArea = apply_key(move a, Key.Up)
+    assert a.row == 0u64 && a.col == 1u64
+    let a: TextArea = apply_key(move a, Key.Up)
+    assert text(a) == "une ligne"
+    let a: TextArea = apply_key(move a, Key.Down)
+    assert text(a) == "ab\ncd"
+    assert a.row == 0u64 && a.col == 1u64
+    let b: TextArea = set_text(new(), "brouillon")
+    let b: TextArea = push_history(move b, "ancien")
+    let b: TextArea = apply_key(move b, Key.Up)
+    assert text(b) == "ancien"
+    let b: TextArea = apply_key(move b, Key.Char('!'))
+    assert text(b) == "ancien!"
+    assert b.hist_pos == Option.None
+    let b: TextArea = apply_key(move b, Key.Down)
+    assert text(b) == "ancien!"
+    assert_invariants(a)
+    assert_invariants(b)
+}
+
+test "textarea: undo groupé — mot tapé en un coup, redo, nouvelle frappe coupe le redo" {
+    let a: TextArea = typed_text("bonjour")
+    let a: TextArea = apply_key(move a, Key.Undo)
+    assert text(a) == ""
+    let a: TextArea = apply_key(move a, Key.Redo)
+    assert text(a) == "bonjour"
+    assert a.col == 7u64
+    let a: TextArea = apply_key(move a, Key.Undo)
+    assert text(a) == ""
+    let a: TextArea = apply_key(move a, Key.Char('x'))
+    assert text(a) == "x"
+    let a: TextArea = apply_key(move a, Key.Redo)
+    assert text(a) == "x"
+    let e: TextArea = apply_key(new(), Key.Undo)
+    assert text(e) == ""
+    let e: TextArea = apply_key(move e, Key.Redo)
+    assert text(e) == ""
+    assert_invariants(a)
+}
+
+test "textarea: undo groupé — Backspace consécutifs en un groupe, Enter son propre groupe" {
+    let a: TextArea = typed_text("abc")
+    let a: TextArea = apply_key(move a, Key.Backspace)
+    let a: TextArea = apply_key(move a, Key.Backspace)
+    assert text(a) == "a"
+    let a: TextArea = apply_key(move a, Key.Undo)
+    assert text(a) == "abc"
+    let a: TextArea = apply_key(move a, Key.Undo)
+    assert text(a) == ""
+    let b: TextArea = typed_text("ab")
+    let b: TextArea = apply_key(move b, Key.Enter)
+    let b: TextArea = append_text(move b, "cd")
+    assert text(b) == "ab\ncd"
+    let b: TextArea = apply_key(move b, Key.Undo)
+    assert text(b) == "ab\n"
+    let b: TextArea = apply_key(move b, Key.Undo)
+    assert text(b) == "ab"
+    let b: TextArea = apply_key(move b, Key.Redo)
+    assert text(b) == "ab\n"
+    assert_invariants(a)
+    assert_invariants(b)
+}
+
+test "textarea: pile undo bornée à 64 snapshots" {
+    let a: TextArea = new()
+    for _i in 0..70u64 {
+        a = apply_key(move a, Key.Enter)
+    }
+    assert a.undo_stack.len() == 64u64
+    assert_invariants(a)
+}
+
+test "textarea: navigation mot — WordLeft/WordRight,underscore et unicode" {
+    let a: TextArea = set_text(new(), "foo bar_baz  qux")
+    let a: TextArea = apply_key(move a, Key.Home)
+    let a: TextArea = apply_key(move a, Key.WordRight)
+    assert a.col == 3u64
+    let a: TextArea = apply_key(move a, Key.WordRight)
+    assert a.col == 11u64
+    let a: TextArea = apply_key(move a, Key.WordRight)
+    assert a.col == 16u64
+    let a: TextArea = apply_key(move a, Key.WordRight)
+    assert a.col == 16u64
+    let a: TextArea = apply_key(move a, Key.WordLeft)
+    assert a.col == 13u64
+    let a: TextArea = apply_key(move a, Key.WordLeft)
+    assert a.col == 4u64
+    let a: TextArea = apply_key(move a, Key.WordLeft)
+    assert a.col == 0u64
+    let b: TextArea = set_text(new(), "café thé")
+    let b: TextArea = apply_key(move b, Key.WordLeft)
+    assert b.col == 5u64
+    assert_invariants(a)
+    assert_invariants(b)
+}
+
+test "textarea: DeleteWordBackward/Forward tuent le mot dans le kill buffer" {
+    let a: TextArea = set_text(new(), "foo bar")
+    let a: TextArea = apply_key(move a, Key.DeleteWordBackward)
+    assert text(a) == "foo "
+    assert a.kill == "bar"
+    assert a.col == 4u64
+    let a: TextArea = apply_key(move a, Key.DeleteWordBackward)
+    assert text(a) == ""
+    assert a.kill == "foo "
+    let b: TextArea = set_text(new(), "foo  bar")
+    let b: TextArea = apply_key(move b, Key.Home)
+    let b: TextArea = apply_key(move b, Key.DeleteWordForward)
+    assert text(b) == "  bar"
+    assert b.kill == "foo"
+    assert b.col == 0u64
+    let b: TextArea = apply_key(move b, Key.DeleteWordForward)
+    assert text(b) == ""
+    assert b.kill == "  bar"
+    assert_invariants(a)
+    assert_invariants(b)
+}
+
+test "keymap: ctrl+r lié à ToggleHistorySearch" {
+    let bs: Vec<Binding> = default_bindings()
+    assert command_for(bs, "ctrl+r") == Option.Some(Command.ToggleHistorySearch)
+    assert chord_name(18u32, ChordMods { ctrl: true, shift: false, alt: false }) == "ctrl+r"
+}
+
+test "textarea: gros collage replié — placeholder unique à l'écran, text() expansé" {
+    let big: str = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9"
+    let a: TextArea = insert_big_paste(new(), big)
+    assert a.lines.len() == 1u64
+    assert a.lines[0u64] == "[Pasted text #1]"
+    assert a.col == 16u64
+    assert text(a) == big
+    let a: TextArea = append_text(move a, " fin")
+    assert a.lines[0u64] == "[Pasted text #1] fin"
+    assert text(a) == "${big} fin"
+    assert_invariants(a)
+}
+
+test "textarea: deux gros collages numérotés, placeholder édité reste littéral" {
+    let a: TextArea = insert_big_paste(new(), "premier gros bloc")
+    let a: TextArea = append_text(move a, " et ")
+    let a: TextArea = insert_big_paste(move a, "second gros bloc")
+    assert a.lines[0u64] == "[Pasted text #1] et [Pasted text #2]"
+    assert text(a) == "premier gros bloc et second gros bloc"
+    let a: TextArea = apply_key(move a, Key.Backspace)
+    assert a.lines[0u64] == "[Pasted text #1] et [Pasted text #2"
+    assert text(a) == "premier gros bloc et [Pasted text #2"
+    assert_invariants(a)
 }

@@ -7,6 +7,7 @@ usage: a1code <commande> [arguments]
 
 commandes:
   chat <prompt…>   pose une question au modèle (clé API : A1CODE_API_KEY)
+  ask [--last|-c] [--new] [--approve] [--json] <prompt…>|"-"   tour one-shot en session, stdout = réponse finale
   read <fichier>   affiche un fichier via l'outil read_file (phase 0)
   run              REPL interactive (modèle optionnel au lancement : /model en session)
   tui              interface terminal plein écran (tty requis ; modèle optionnel au lancement)
@@ -301,9 +302,9 @@ priv fn bang_args_json(argv: Vec<str>) -> str {
 /// `a1code.policy.decide_in(.Exec, "", ".")` d'abord (path "" pour bash),
 /// puis approbation via le service `a1code.agent.Approvals` fourni par
 /// l'appelant (`ConsoleApprovals`, grants mémoire réutilisés sur la clé
-/// `bash` + argv exact) — une seule demande, même pour `echo` ; l'allowlist
-/// lecture-seule [[a1code.agent.bash_readonly_argv]] (même logique que
-/// l'agent, factorisée) dispense du prompt. Exécution par
+/// `bash` + argv exact) — une seule demande, même pour `echo` ; la preuve
+/// lecture-seule [[a1code.policy.bash_readonly_proof]] dispense du prompt.
+/// Exécution par
 /// `a1code.tools.bash(argv, ".", 60)` ; en-tête `$ <commande>` puis stdout
 /// tel quel puis stderr tel quel (si non vide) sur stdout.
 /// Rend `true` ssi la commande a tourné et exit 0 ; refus, usage, échec
@@ -314,9 +315,8 @@ priv fn run_bang_command(body: str) -> bool needs { a1code.agent.Approvals, std.
 }
 
 /// [[run_bang_command]] dans le répertoire de travail de la session (`/cd`) :
-/// la policy et le cwd d'exécution suivent le workspace (l'allowlist
-/// lecture-seule reste évaluée contre `"."` — plus stricte pour les argv
-/// relatifs, jamais plus permissive).
+/// la policy et le cwd d'exécution suivent le workspace ; la preuve
+/// lecture-seule est évaluée avec cwd `"."` contre ce workspace.
 priv fn run_bang_command_in(body: str, workspace: str) -> bool needs { a1code.agent.Approvals, std.sys.Stdio, std.sys.Process, std.sys.Env } {
     let argv = shell_split(body)
     if argv.is_empty() {
@@ -330,7 +330,7 @@ priv fn run_bang_command_in(body: str, workspace: str) -> bool needs { a1code.ag
         }
         _ => {}
     }
-    let approved: bool = if a1code.agent.bash_readonly_argv(argv) {
+    let approved: bool = if a1code.policy.bash_readonly_proof(argv, ".", workspace) {
         true
     } else {
         a1code.agent.Approvals.approve("bang", "bash", "", bang_args_json(argv), "")
@@ -447,6 +447,329 @@ priv layer ConsoleDeltaSink: a1code.agent.DeltaSink needs { std.sys.Stdio } {
     }
     fn thinking() {
         let _written: bool = try { std.sys.Stdio.write_out("Thinking…\n")?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+/// Classe d'effet d'un outil pour la policy de `ask`, lue dans les
+/// descripteurs [[a1code.tools.tool_specs]] (source unique) ; outil inconnu
+/// => `Exec` par prudence (`Ask` sauf `Deny` sensible, jamais `Allow`).
+/// Pur.
+priv fn ask_tool_effect(tool: str) -> a1code.policy.Effect {
+    for spec in a1code.tools.tool_specs() {
+        if spec.name == tool {
+            return spec.effect
+        }
+    }
+    .Exec
+}
+
+/// Approbations headless du mode `ask` : aucune saisie possible.
+/// `approve_all` (`--approve`) approuve toujours — un `Deny` de policy
+/// reste court-circuité par l'agent AVANT cet appel, inchangé. Sinon la
+/// décision est recalculée ici (`decide_in` sur l'effet du descripteur de
+/// l'outil, le `path` reçu et le workspace de la session) : `Allow` passe
+/// (lecture ordinaire dans le workspace, même sans `--approve`), `Ask`
+/// (et `Deny` résiduel) refuse avec une ligne stderr explicite.
+priv layer HeadlessApprovals(approve_all: bool, workspace: str): a1code.agent.Approvals needs { std.sys.Stdio } {
+    fn approve(_call_id: str, tool: str, path: str, _args_json: str, _diff_preview: str) -> bool {
+        if approve_all {
+            return true
+        }
+        let decision = a1code.policy.decide_in(ask_tool_effect(tool), path, workspace)
+        match decision {
+            .Allow => true,
+            _ => {
+                std.sys.Stdio.eprintln("refusé (ask sans --approve): ${tool} ${path}")
+                false
+            }
+        }
+    }
+}
+
+/// Cœur testable du mode `ask` : un tour complet via
+/// [[a1code.agent.run_turn]] avec les couches non-modèle headless fournies
+/// ici ([[HeadlessApprovals]] construite avec le workspace de `state`,
+/// `FixedQuestions` qui décide seul faute d'utilisateur, `NullDeltaSink`,
+/// `NeverCancelled`). Le modèle (`StreamingPull`) n'est PAS fourni ici :
+/// le dispatch CLI le branche en `provide` externe (`HttpModel`/
+/// `ResponsesModel`, patron du worker TUI), les tests y branchent
+/// `Scripted` à la place. Retourne `(state, emitted)` comme `run_turn` ;
+/// le journal n'est pas écrit ici — l'appelant appende chaque `emitted`
+/// après un tour réussi (miroir REPL), rien sur `ModelError`.
+pub fn ask_core(move state: a1code.events.State, prompt: str, approve_all: bool) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { a1code.model.ModelError } {
+    let workspace: str = session_workspace(state)
+    provide { HeadlessApprovals(approve_all, workspace), a1code.agent.FixedQuestions("Aucun utilisateur présent (mode ask) : décide seul et continue avec le meilleur choix possible."), a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled } {
+        a1code.agent.run_turn(move state, prompt, a1code.agent.default_limits())?
+    }
+}
+
+/// Texte final d'un tour `ask` : balayage pur de `emitted` — concaténation
+/// des `AssistantDelta`/`AssistantText` du dernier segment assistant (après
+/// le dernier outil ; un `ToolRequested`/`ToolCompleted` remet le tampon à
+/// vide), donc ni les demandes d'outils ni un éventuel texte intermédiaire.
+priv fn ask_final_output(emitted: Vec<a1code.events.Event>) -> str {
+    let out: str = ""
+    for ev in emitted {
+        match move ev {
+            .AssistantText { text } => out.push(text),
+            .AssistantDelta { text } => out.push(text),
+            .ToolRequested { .. } => out = "",
+            .ToolCompleted { .. } => out = "",
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Raison du dernier `TurnFinished` de `emitted` (`""` si aucun). Pur.
+priv fn ask_reason(emitted: Vec<a1code.events.Event>) -> str {
+    let reason: str = ""
+    for ev in emitted {
+        match move ev {
+            .TurnFinished { reason: r } => reason = r.clone(),
+            _ => {}
+        }
+    }
+    reason
+}
+
+/// `(prompt_tokens, completion_tokens, reported)` sommés sur les
+/// `UsageRecorded` de `emitted` — le delta du tour (pas le cumul de
+/// session) ; `reported` faux si aucun usage n'a été rapporté. Pur.
+priv fn ask_usage(emitted: Vec<a1code.events.Event>) -> (u64, u64, bool) {
+    let prompt_tokens: u64 = 0
+    let completion_tokens: u64 = 0
+    let reported: bool = false
+    for ev in emitted {
+        match move ev {
+            .UsageRecorded { prompt_tokens: p_tok, completion_tokens: c_tok } => {
+                prompt_tokens += p_tok
+                completion_tokens += c_tok
+                reported = true
+            }
+            _ => {}
+        }
+    }
+    (prompt_tokens, completion_tokens, reported)
+}
+
+/// JSON honnête du mode `ask` (construction manuelle, chaînes échappées par
+/// `std.json.encode`) : identité de session, texte final, succès, raison,
+/// nombre de `ToolRequested` de `emitted`, usage du tour
+/// ([[ask_usage]]) et fichiers modifiés ([[a1code.agent.modified_files]]).
+/// `duration_ms` n'est émis que si l'appelant en fournit un (`Some`) :
+/// en dispatch, mesuré par `std.sys.Clock.now()` (ns → ms).
+priv fn ask_json(session_id: str, final_output: str, ok: bool, reason: str, emitted: Vec<a1code.events.Event>, duration_ms: Option<u64>) -> str {
+    let tool_calls: u64 = 0
+    for i in 0..emitted.len() {
+        match emitted[i].clone() {
+            .ToolRequested { .. } => tool_calls += 1u64,
+            _ => {}
+        }
+    }
+    let (prompt_tokens, completion_tokens, reported) = ask_usage(emitted.clone())
+    let files_changed: Vec<str> = a1code.agent.modified_files(emitted)
+    let duration_part: str = match duration_ms {
+        .Some(ms) => ",\"duration_ms\":${ms}",
+        .None => "",
+    }
+    "{\"session_id\":${std.json.encode(session_id)},\"final_output\":${std.json.encode(final_output)},\"ok\":${if ok { "true" } else { "false" }},\"reason\":${std.json.encode(reason)},\"tool_calls\":${tool_calls},\"usage\":{\"prompt_tokens\":${prompt_tokens},\"completion_tokens\":${completion_tokens},\"reported\":${if reported { "true" } else { "false" }}},\"files_changed\":${std.json.encode(files_changed)}${duration_part}}"
+}
+
+/// Code de sortie d'un tour `ask` selon sa raison : `stop` -> 0,
+/// `annulé` -> 130, tout le reste (budget, boucle, …) -> 1. Pur.
+priv fn ask_exit_code(reason: str) -> u8 {
+    if reason == "stop" {
+        return 0
+    }
+    if reason == "annulé" {
+        return 130
+    }
+    1
+}
+
+/// Append au journal de session de chaque événement émis par un tour `ask`
+/// réussi (miroir de la boucle REPL, après le tour) : sur `ModelError` le
+/// dispatch n'appelle jamais cette fonction, donc rien n'est appendu.
+priv fn ask_append_emitted(emitted: Vec<a1code.events.Event>) -> () needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for ev in emitted {
+        a1code.store.append(SESSION_PATH, ev)?
+    }
+}
+
+/// Arguments parsés de `a1code ask` (voir [[parse_ask_args]]).
+pub struct AskArgsParsed {
+    last: bool
+    new_session: bool
+    approve_all: bool
+    json_output: bool
+    from_stdin: bool
+    prompt: str
+    valid: bool
+}
+
+/// Parse les arguments après `ask` : `--last`/`-c`, `--new`, `--approve`,
+/// `--json` sont reconnus tant que `--` n'a pas terminé les flags (les
+/// flags peuvent suivre des mots du prompt, jamais après `--`) ; un `-x`
+/// inconnu rend `valid=false` (usage sur stderr, exit 2 côté dispatch).
+/// Le reste est joint par des espaces (précédent `chat`) ; le prompt
+/// réduit au seul `-` active `from_stdin` (tout stdin jusqu'à EOF, lu par
+/// le dispatch — le parseur reste pur, sans I/O). Pur.
+pub fn parse_ask_args(args: Vec<str>) -> AskArgsParsed {
+    let last: bool = false
+    let new_session: bool = false
+    let approve_all: bool = false
+    let json_output: bool = false
+    let valid: bool = true
+    let flags: bool = true
+    let parts: Vec<str> = []
+    for i in 0..args.len() {
+        let arg: str = args[i].clone()
+        if flags && arg == "--" {
+            flags = false
+            continue
+        }
+        if flags && (arg == "--last" || arg == "-c") {
+            last = true
+            continue
+        }
+        if flags && arg == "--new" {
+            new_session = true
+            continue
+        }
+        if flags && arg == "--approve" {
+            approve_all = true
+            continue
+        }
+        if flags && arg == "--json" {
+            json_output = true
+            continue
+        }
+        if flags && arg.starts_with("-") && arg != "-" {
+            valid = false
+            continue
+        }
+        parts.push(arg)
+    }
+    let from_stdin: bool = parts.len() == 1u64 && parts[0] == "-"
+    AskArgsParsed { last, new_session, approve_all, json_output, from_stdin, prompt: std.text.join(parts, " "), valid }
+}
+
+/// Tout stdin jusqu'à EOF, lignes jointes par `\n` (patron [[read_line]] :
+/// une ligne à la fois, aucun octet perdu en pipe). Vide/blanc => le
+/// dispatch rend exit 2.
+priv fn read_stdin_prompt() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let out: str = ""
+    let first: bool = true
+    loop {
+        match read_line()? {
+            .Some(line) => {
+                if !first {
+                    out.push("\n")
+                }
+                first = false
+                out.push(line)
+            }
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Dispatch de `a1code ask` (voir la ligne d'usage) : parse les flags,
+/// résout le prompt (dont `-` = stdin), charge la session courante du
+/// dossier ([[load_or_start]], comme la REPL ; `--last`/`-c` explicite ce
+/// même défaut, `--new` archive d'abord puis démarre une session vierge),
+/// choisit le modèle (`config_file.resolve()`, repli sur `state.model`
+/// d'une session reprise si le modèle configuré est vide, sinon exit 2),
+/// exécute UN tour via [[ask_core]] sous le modèle externe
+/// (`ResponsesModel` si `api_kind == "responses"`, sinon `HttpModel` —
+/// miroir REPL), appende les événements émis au journal après le tour, et
+/// rend stdout = texte final seul (ou le JSON honnête si `--json`), tout
+/// le reste sur stderr. Exits : 0 (`stop`), 1 (budget/boucle/erreur
+/// modèle — JSON `reason:"error"` si `--json`, rien d'appendu), 2
+/// (usage/config/prompt vide), 130 (`annulé`).
+priv fn run_ask(args: Vec<str>) -> u8 needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let parsed = parse_ask_args(args)
+    if !parsed.valid {
+        std.sys.Stdio.eprintln("usage: a1code ask [--last|-c] [--new] [--approve] [--json] <prompt…>|\"-\"")
+        return 2
+    }
+    let prompt: str = if parsed.from_stdin {
+        let from_stdin: str = read_stdin_prompt()?
+        if from_stdin.trim().is_empty() {
+            std.sys.Stdio.eprintln("erreur : prompt vide (stdin)")
+            return 2
+        }
+        from_stdin
+    } else if parsed.prompt.trim().is_empty() {
+        std.sys.Stdio.eprintln("usage: a1code ask [--last|-c] [--new] [--approve] [--json] <prompt…>|\"-\"")
+        return 2
+    } else {
+        parsed.prompt.clone()
+    }
+    let (cfg, api_key) = a1code.config_file.resolve()
+    std.sys.Fs.make_dir_all(".a1code")?
+    if parsed.new_session {
+        let _archived: Option<str> = archive_session(SESSION_PATH)?
+    }
+    let (state, _loaded) = load_or_start(cfg.model.clone())?
+    let effective_model: str = if !cfg.model.is_empty() {
+        cfg.model.clone()
+    } else if !state.model.is_empty() {
+        state.model.clone()
+    } else {
+        ""
+    }
+    if effective_model.is_empty() {
+        std.sys.Stdio.eprintln("erreur : aucun modèle configuré (A1CODE_MODEL ou configuration, ou session reprise avec un modèle)")
+        return 2
+    }
+    let session_id_before: str = state.session_id.clone()
+    let start_ns: u64 = std.sys.Clock.now()
+    let outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = if cfg.api_kind == "responses" {
+        let eff_cfg = a1code.config.Config { model: effective_model.clone(), api_base: cfg.api_base.clone(), api_kind: cfg.api_kind.clone() }
+        let key_r: str = api_key.clone()
+        try {
+            Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(provide { a1code.model_http.ResponsesModel(move eff_cfg, key_r), a1code.agent.NeverCancelled } {
+                ask_core(move state, prompt.clone(), parsed.approve_all)?
+            })
+        } catch { e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e) }
+    } else {
+        let eff_cfg = a1code.config.Config { model: effective_model.clone(), api_base: cfg.api_base.clone(), api_kind: cfg.api_kind.clone() }
+        let key_h: str = api_key.clone()
+        try {
+            Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(provide { a1code.model_http.HttpModel(move eff_cfg, key_h), a1code.agent.NeverCancelled } {
+                ask_core(move state, prompt.clone(), parsed.approve_all)?
+            })
+        } catch { e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e) }
+    }
+    let end_ns: u64 = std.sys.Clock.now()
+    let duration_ms: u64 = if end_ns >= start_ns { (end_ns - start_ns) / 1000000u64 } else { 0u64 }
+    match move outcome {
+        .Ok(pair) => {
+            let (new_state, emitted) = pair
+            let final_output: str = ask_final_output(emitted.clone())
+            let reason: str = ask_reason(emitted.clone())
+            let json_line: str = ask_json(new_state.session_id.clone(), final_output.clone(), reason == "stop", reason.clone(), emitted.clone(), .Some(duration_ms))
+            ask_append_emitted(emitted)?
+            if parsed.json_output {
+                std.sys.Stdio.write_out("${json_line}\n")?
+            } else if final_output.ends_with("\n") {
+                std.sys.Stdio.write_out(final_output)?
+            } else {
+                std.sys.Stdio.write_out("${final_output}\n")?
+            }
+            ask_exit_code(reason)
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("erreur modèle : ${model_error_detail(move err)}")
+            if parsed.json_output {
+                let json_line: str = ask_json(session_id_before, "", false, "error", [], .Some(duration_ms))
+                std.sys.Stdio.write_out("${json_line}\n")?
+            }
+            1
+        }
     }
 }
 
@@ -1864,6 +2187,9 @@ fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, http.Client, std.
         std.sys.Stdio.write_out("a1code ${VERSION}\n")?
         return 0
     }
+    if cmd == "ask" {
+        return run_ask(args.slice(1, args.len()))?
+    }
     if cmd == "chat" {
         if args.len() < 2 {
             std.sys.Stdio.eprintln("usage: a1code chat <prompt…>")
@@ -2669,4 +2995,140 @@ test "delete_session vide une archive et refuse hors motif ; format_session_line
     assert resolve_session_choice("session-0.jsonl", items).is_some()
     assert resolve_session_choice(".a1code/session-0.jsonl", items).is_some()
     assert resolve_session_choice("inconnue", items).is_none()
+}
+
+test "ask_core : texte simple, final dérivé et événements appendus au journal MemFs" {
+    let s0 = a1code.events.initial()
+    s0.session_id = "local"
+    s0.model = "m-test"
+    provide { a1code.model.Scripted([.Text { text: "bonjour ask" }]), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all(".a1code")?
+        let (state, emitted) = ask_core(move s0, "salut", false)?
+        assert state.session_id == "local"
+        assert ask_final_output(emitted.clone()) == "bonjour ask"
+        assert ask_reason(emitted.clone()) == "stop"
+        assert ask_exit_code(ask_reason(emitted.clone())) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        ask_append_emitted(emitted)?
+        let records = a1code.store.load(SESSION_PATH)?
+        assert records.len() == 3u64
+        let kind0: str = match records[0].clone().event {
+            .UserPrompt { .. } => "UserPrompt",
+            _ => "autre",
+        }
+        assert kind0 == "UserPrompt"
+        let kind1: str = match records[1].clone().event {
+            .AssistantDelta { text: t1 } => t1,
+            .AssistantText { text: t1 } => t1,
+            _ => "autre",
+        }
+        assert kind1 == "bonjour ask"
+        let kind2: str = match records[2].clone().event {
+            .TurnFinished { reason: r2 } => r2,
+            _ => "autre",
+        }
+        assert kind2 == "stop"
+    }
+}
+
+test "ask_core : write_file refusé sans --approve, écrit avec --approve et files_changed" {
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"nouveau.txt\",\"content\":\"hello ask\"}" }] },
+        .Text { text: "je n'ai pas pu écrire" },
+    ]), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        let (_state, emitted) = ask_core(a1code.events.initial(), "écris nouveau.txt", false)?
+        assert !std.sys.Fs.exists("nouveau.txt")?
+        assert a1code.agent.modified_files(emitted.clone()).is_empty()
+        assert ask_final_output(emitted) == "je n'ai pas pu écrire"
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("refusé (ask sans --approve): write_file nouveau.txt")
+    }
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"nouveau.txt\",\"content\":\"hello ask\"}" }] },
+        .Text { text: "écrit" },
+    ]), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        let (_state, emitted) = ask_core(a1code.events.initial(), "écris nouveau.txt", true)?
+        assert std.sys.Fs.read_text("nouveau.txt")? == "hello ask"
+        assert a1code.agent.modified_files(emitted.clone()) == ["nouveau.txt"]
+        let line = ask_json("", ask_final_output(emitted.clone()), true, "stop", emitted, .Some(0u64))
+        assert line.contains("\"files_changed\":[\"nouveau.txt\"]")
+        assert line.contains("\"tool_calls\":1")
+    }
+}
+
+test "ask_core : read_file Allow lu même sans --approve" {
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "r1", name: "read_file", args_json: "{\"path\":\"a.txt\"}" }] },
+        .Text { text: "lu" },
+    ]), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        std.sys.write_text("a.txt", "contenu lu")?
+        let (_state, emitted) = ask_core(a1code.events.initial(), "lis a.txt", false)?
+        let read_ok: bool = false
+        for ev in emitted.clone() {
+            match move ev {
+                .ToolCompleted { ok, summary, .. } => {
+                    if ok && summary.contains("contenu lu") {
+                        read_ok = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert read_ok
+        assert a1code.agent.modified_files(emitted).is_empty()
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert !err.contains("refusé (ask sans --approve)")
+    }
+}
+
+test "parse_ask_args : flags, --, prompt seul -, inconnu ; read_stdin_prompt et USAGE" {
+    let p1 = parse_ask_args(["--json", "--approve", "dis", "bonjour"])
+    assert p1.valid && p1.json_output && p1.approve_all && !p1.last && !p1.new_session && !p1.from_stdin && p1.prompt == "dis bonjour"
+    let p2 = parse_ask_args(["-c", "--new", "hello"])
+    assert p2.valid && p2.last && p2.new_session && p2.prompt == "hello"
+    let p3 = parse_ask_args(["hello", "--json"])
+    assert p3.valid && p3.json_output && p3.prompt == "hello"
+    let p4 = parse_ask_args(["--", "--json", "-x"])
+    assert p4.valid && !p4.json_output && p4.prompt == "--json -x"
+    let p5 = parse_ask_args(["-"])
+    assert p5.valid && p5.from_stdin && p5.prompt == "-"
+    let p6 = parse_ask_args(["--bogus", "hello"])
+    assert !p6.valid
+    let p7 = parse_ask_args([])
+    assert p7.valid && p7.prompt == "" && !p7.from_stdin
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("un\ndeux\ntrois")
+        assert read_stdin_prompt()? == "un\ndeux\ntrois"
+    }
+    assert USAGE.contains("ask [--last|-c] [--new] [--approve] [--json]")
+}
+
+test "ask_json : champs clés, ok:true, usage rapporté, échappement, duration_ms conditionnel" {
+    let emitted: Vec<a1code.events.Event> = [
+        .UserPrompt { text: "salut" },
+        .UsageRecorded { prompt_tokens: 10, completion_tokens: 3 },
+        .AssistantText { text: "réponse \"finale\"" },
+        .TurnFinished { reason: "stop" },
+    ]
+    let line = ask_json("local", ask_final_output(emitted.clone()), ask_reason(emitted.clone()) == "stop", ask_reason(emitted.clone()), emitted, .Some(0u64))
+    assert line.contains("\"session_id\":\"local\"")
+    assert line.contains("\"ok\":true")
+    assert line.contains("\"reason\":\"stop\"")
+    assert line.contains("\"tool_calls\":0")
+    assert line.contains("\"prompt_tokens\":10")
+    assert line.contains("\"completion_tokens\":3")
+    assert line.contains("\"reported\":true")
+    assert line.contains("\"files_changed\":[]")
+    assert line.contains("\"duration_ms\":0")
+    assert line.contains("\\\"finale\\\"")
+    let err_line = ask_json("local", "", false, "error", [], .None)
+    assert err_line.contains("\"ok\":false")
+    assert err_line.contains("\"reason\":\"error\"")
+    assert err_line.contains("\"final_output\":\"\"")
+    assert err_line.contains("\"reported\":false")
+    assert !err_line.contains("duration_ms")
+    assert ask_exit_code("stop") == 0
+    assert ask_exit_code("annulé") == 130
+    assert ask_exit_code("budget") == 1
+    assert ask_exit_code("boucle") == 1
 }

@@ -11,7 +11,7 @@ Boucle agent en streaming, outils fichiers/shell sous permissions, journal de se
 un seul binaire, zéro dépendance runtime autre que le compilateur Blood.
 
 [![CI](https://github.com/agonn78/a1code-blood/actions/workflows/ci.yml/badge.svg)](https://github.com/agonn78/a1code-blood/actions/workflows/ci.yml)
-![Blood](https://img.shields.io/badge/Blood-0.0.19-8b0000)
+![Blood](https://img.shields.io/badge/Blood-0.0.22-8b0000)
 ![License](https://img.shields.io/badge/License-Apache--2.0-blue)
 
 </div>
@@ -60,16 +60,16 @@ Prérequis : **WSL2 Ubuntu 24.04** (Blood n'a pas de binaire Windows publié), `
 # Dépendances système (clients Blood + linkeur)
 sudo apt-get update && sudo apt-get install -y clang lld
 
-# Compilateur Blood 0.0.19 (archive vérifiée SHA-256, installée dans ~/.blood)
+# Compilateur Blood 0.0.22 (archive vérifiée SHA-256, installée dans ~/.blood)
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-sh install.sh --version 0.0.19
+sh install.sh --version 0.0.22
 export PATH="$HOME/.blood/bin:$PATH"
 
 # Projet
 git clone https://github.com/agonn78/a1code-blood ~/a1code-blood
 cd ~/a1code-blood
 blood pkg lock
-blood build a1code.main -o a1code
+blood build a1code.main -o a1code --release --opt=z --lto=full
 ```
 
 Aucune configuration n'est requise pour ouvrir l'interface : lancez simplement
@@ -175,10 +175,10 @@ src/
 blood test                 # 324 tests, aucun réseau requis (services doublés)
 blood check                # types, ownership, effets
 blood lint                 # gate bloquant (warnings) ; les advice restent affichés
-blood build a1code.main -o a1code
+blood build a1code.main -o a1code --release --opt=z --lto=full
 ```
 
-La CI (GitHub Actions, Ubuntu + Clang/lld + Blood 0.0.19 épinglé) exécute
+La CI (GitHub Actions, Ubuntu + Clang/lld + Blood 0.0.22 épinglé) exécute
 `pkg lock`, les tests, le check, le lint (bloquant sur les warnings) et un
 build+smoke à chaque push et pull request.
 

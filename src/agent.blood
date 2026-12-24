@@ -184,11 +184,53 @@ priv fn context_chars(messages: Vec<a1code.chat.ApiMessage>) -> u64 {
 /// Vue du tour uniquement : le journal et `history` projetée gardent tout,
 /// le pruning se rejoue à chaque tour tant que le contexte dépasse la
 /// moitié du budget. Pur.
+priv fn prune_tool_name(messages: Vec<a1code.chat.ApiMessage>, tool_call_id: Option<str>) -> str {
+    let .Some(wanted) = tool_call_id.clone() else { return "outil" }
+    for m in messages.clone() {
+        match m.tool_calls.clone() {
+            .Some(calls_m) => {
+                for tc in calls_m {
+                    if tc.id == wanted {
+                        return tc.function.name.clone()
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    "outil"
+}
+
+priv fn prune_tool_key(messages: Vec<a1code.chat.ApiMessage>, msg: a1code.chat.ApiMessage) -> str {
+    let .Some(wanted) = msg.tool_call_id.clone() else { return "id:" }
+    for m in messages.clone() {
+        match m.tool_calls.clone() {
+            .Some(calls_m) => {
+                for tc in calls_m {
+                    if tc.id == wanted {
+                        return "${tc.function.name}\n${tc.function.arguments}"
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    "id:${wanted}"
+}
+
 priv fn prune_tool_results(messages: Vec<a1code.chat.ApiMessage>) -> Vec<a1code.chat.ApiMessage> {
     let total_tools: u64 = 0
     for i in 0..messages.len() {
         if messages[i].role == "tool" {
             total_tools += 1u64
+        }
+    }
+    let dup_keys: Vec<str> = []
+    for i in 0..messages.len() {
+        if messages[i].role == "tool" {
+            dup_keys.push(prune_tool_key(messages, messages[i].clone()))
+        } else {
+            dup_keys.push("")
         }
     }
     let out: Vec<a1code.chat.ApiMessage> = []
@@ -201,9 +243,18 @@ priv fn prune_tool_results(messages: Vec<a1code.chat.ApiMessage>) -> Vec<a1code.
         }
         let age: u64 = total_tools - tool_idx - 1u64
         tool_idx += 1u64
-        if age >= 10u64 {
+        let dup_old: bool = false
+        if !dup_keys[i].is_empty() && !dup_keys[i].starts_with("id:") {
+            for j in (i + 1u64)..messages.len() {
+                if dup_keys[j] == dup_keys[i] {
+                    dup_old = true
+                }
+            }
+        }
+        if age >= 10u64 || dup_old {
             let purged = msg.clone()
-            purged.content = "[résultat d'outil ancien purgé]"
+            let tool_name: str = prune_tool_name(messages, msg.tool_call_id)
+            purged.content = "[ancien résultat ${tool_name} retiré : ~${msg.content.len() / 1000u64} Ko — relancer l'appel pour le revoir]"
             out.push(purged)
         } else if age >= 3u64 && msg.content.len() > 4000u64 {
             let head: str = msg.content[0..msg.content.floor_char_boundary(1500u64)].clone()
@@ -248,6 +299,12 @@ priv struct BashArgs {
     argv: Vec<str>
     cwd: Option<str>
     timeout_s: Option<u64>
+    background: Option<bool> = Option.None
+}
+
+@derive(std.Json)
+priv struct JobIdArgs {
+    id: str
 }
 
 @derive(std.Json)
@@ -314,6 +371,18 @@ priv struct McpCallResult {
     content: Option<Vec<McpCallContent>> = Option.None
 }
 
+/// Session MCP d'un tour : un spawn par serveur, initialize une fois,
+/// cache `tools/list`. Fermée (abort) en fin de tour via le defer de
+/// `run_turn`, ou par invalidation sur échec de rpc (re-spawn au prochain
+/// appel).
+priv struct McpSession {
+    name: str
+    child: std.sys.IoChild
+    buf: str
+    next_id: u64
+    tools_cache: Option<Vec<McpToolInfo>>
+}
+
 @derive(std.Json)
 priv struct LspResp {
     id: Option<u64> = Option.None
@@ -342,38 +411,141 @@ priv struct LspHover {
     contents: Option<std.json.Value> = Option.None
 }
 
-/// Un aller-retour MCP complet sur un serveur jetable : spawn, initialize,
-/// notifications/initialized, requête `method` id=2, lecture des réponses
-/// (lignes JSON) jusqu'à celle de l'id 2 — `None` si le serveur ne répond
-/// pas ou répond une erreur. Le serveur est refermé à chaque appel
-/// (stateless v1 : pas de session MCP persistante entre les tours).
-priv fn mcp_roundtrip(argv: Vec<str>, method: str, params_json: str) -> Option<std.json.Value> needs { std.sys.Process, std.sys.Env } {
-    let frames: Vec<str> = [
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"a1code\",\"version\":\"0.0.1\"}}}",
-        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"${method}\",\"params\":${params_json}}",
-    ]
-    let messages: Vec<str> = match a1code.tools.stdio_exchange(argv, frames, false) {
-        .Some(m) => m,
-        .None => return .None,
+/// Ferme toutes les sessions MCP d'un tour (abort de chaque enfant).
+priv fn mcp_close_sessions(move sessions: Vec<McpSession>) needs { std.sys.Process } {
+    for sess_c in move sessions {
+        let McpSession { name: _, child: closed_ch, buf: _, next_id: _, tools_cache: _ } = move sess_c
+        a1code.tools.stdio_end(move closed_ch)
     }
-    for line in messages {
-        let resp: Option<McpResp> = try { .Some(std.json.decode<McpResp>(line.clone())?) } catch {
-            std.json.Bad { .. } => .None,
-        }
-        match move resp {
-            .Some(r_m) => {
-                if r_m.id == .Some(2u64) {
-                    match move r_m.result {
-                        .Some(v_m) => return .Some(v_m),
-                        .None => return .None,
-                    }
-                }
-            }
-            .None => {}
+}
+
+priv fn mcp_session_index(sessions: Vec<McpSession>, name: str) -> Option<u64> {
+    for i in 0..sessions.len() {
+        if sessions[i].name == name {
+            return .Some(i)
         }
     }
     .None
+}
+
+/// Session du serveur dans le registre, ou spawn + initialize (id=1) +
+/// notifications/initialized, puis enregistrement. `false` si le serveur
+/// ne démarre pas ou ne répond pas à initialize (aucune session gardée).
+priv fn mcp_ensure_session(mut sessions: Vec<McpSession>, server: a1code.config_file.McpServerConfig) -> bool needs { std.sys.Process, std.sys.Env } {
+    match mcp_session_index(sessions, server.name.clone()) {
+        .Some(_) => return true,
+        .None => {}
+    }
+    match a1code.tools.stdio_begin(server.argv.clone()) {
+        .Some(pair_e) => {
+            let (child_e, buf_e) = pair_e
+            let init_frame: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"a1code\",\"version\":\"0.0.1\"}}}"
+            match a1code.tools.stdio_rpc(mut child_e, mut buf_e, init_frame, 1) {
+                .Some(_) => {
+                    if !a1code.tools.stdio_write(mut child_e, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") {
+                        a1code.tools.stdio_end(move child_e)
+                        return false
+                    }
+                    sessions.push(McpSession { name: server.name.clone(), child: child_e, buf: buf_e, next_id: 2, tools_cache: Option.None })
+                    true
+                }
+                .None => {
+                    a1code.tools.stdio_end(move child_e)
+                    false
+                }
+            }
+        }
+        .None => false,
+    }
+}
+
+/// Un rpc sur la session du serveur (spawn si absente) : la session est
+/// sortie du registre le temps de l'échange, réinsérée si le résultat est
+/// exploitable ; tout échec invalide la session (abort, retrait — le
+/// prochain appel re-spawn, dégradé historique préservé).
+priv fn mcp_session_rpc(mut sessions: Vec<McpSession>, server: a1code.config_file.McpServerConfig, method: str, params_json: str) -> Option<std.json.Value> needs { std.sys.Process, std.sys.Env } {
+    if !mcp_ensure_session(mut sessions, server.clone()) {
+        return .None
+    }
+    let idx: u64 = match mcp_session_index(sessions, server.name.clone()) {
+        .Some(i_v) => i_v,
+        .None => return .None,
+    }
+    let removed: Option<McpSession> = try { .Some(sessions.remove(idx)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    let sess: McpSession = match move removed {
+        .Some(s_v) => s_v,
+        .None => return .None,
+    }
+    let req_id: u64 = sess.next_id
+    sess.next_id = req_id + 1u64
+    let frame: str = "{\"jsonrpc\":\"2.0\",\"id\":${req_id},\"method\":\"${method}\",\"params\":${params_json}}"
+    let line: Option<str> = a1code.tools.stdio_rpc(mut sess.child, mut sess.buf, frame, req_id)
+    match move line {
+        .Some(text_l) => {
+            let resp: Option<McpResp> = try { .Some(std.json.decode<McpResp>(text_l.clone())?) } catch {
+                std.json.Bad { .. } => .None,
+            }
+            let result_v: Option<std.json.Value> = match move resp {
+                .Some(r_m) => r_m.result,
+                .None => .None,
+            }
+            match move result_v {
+                .Some(v_m) => {
+                    sessions.push(sess)
+                    .Some(v_m)
+                }
+                .None => {
+                    let McpSession { name: _, child: fail_ch, buf: _, next_id: _, tools_cache: _ } = move sess
+                    a1code.tools.stdio_end(move fail_ch)
+                    .None
+                }
+            }
+        }
+        .None => {
+            let McpSession { name: _, child: fail_ch2, buf: _, next_id: _, tools_cache: _ } = move sess
+            a1code.tools.stdio_end(move fail_ch2)
+            .None
+        }
+    }
+}
+
+/// `tools/list` du serveur, servi depuis le cache de session si présent
+/// (un seul rpc par serveur et par tour) ; le cache est rempli au passage.
+priv fn mcp_tools_list(mut sessions: Vec<McpSession>, server: a1code.config_file.McpServerConfig) -> Option<Vec<McpToolInfo>> needs { std.sys.Process, std.sys.Env } {
+    if !mcp_ensure_session(mut sessions, server.clone()) {
+        return .None
+    }
+    let idx: u64 = match mcp_session_index(sessions, server.name.clone()) {
+        .Some(i_c) => i_c,
+        .None => return .None,
+    }
+    match sessions[idx].tools_cache.clone() {
+        .Some(cached_t) => return .Some(cached_t),
+        .None => {}
+    }
+    match mcp_session_rpc(mut sessions, server.clone(), "tools/list", "{}") {
+        .Some(result_t) => {
+            let listed_t: Option<McpToolsResult> = try { .Some(std.json.decode<McpToolsResult>(std.json.encode(result_t))?) } catch {
+                std.json.Bad { .. } => .None,
+            }
+            match move listed_t {
+                .Some(l_t) => {
+                    let tools_out: Vec<McpToolInfo> = l_t.tools.clone()
+                    match mcp_session_index(sessions, server.name.clone()) {
+                        .Some(i_s) => {
+                            sessions[i_s].tools_cache = .Some(tools_out.clone())
+                        }
+                        .None => {}
+                    }
+                    .Some(tools_out)
+                }
+                .None => .None,
+            }
+        }
+        .None => .None,
+    }
 }
 
 /// Réponse JSON d'un hook d'outil (`hook_pre_tool_use` /
@@ -606,6 +778,18 @@ priv fn expand_mentions(prompt: str, workspace: str) -> str needs { std.sys.Fs }
     out
 }
 
+/// Pid vivant au sens `kill(pid, 0)` (service Process) : tout refus
+/// (ESRCH, EPERM…) vaut "terminé ou inconnu".
+priv fn job_alive(pid: u64) -> bool needs { std.sys.Process } {
+    let ok: bool = try {
+        std.sys.Process.kill(pid, 0)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    ok
+}
+
 /// Exécute un outil approuvé et rend `(ok, résumé)`.
 /// Tout échec (arguments invalides, I/O, UTF-8, outil inconnu) devient un texte d'erreur :
 /// un échec d'outil ne fait jamais échouer le tour.
@@ -617,8 +801,8 @@ priv fn expand_mentions(prompt: str, workspace: str) -> str needs { std.sys.Fs }
 /// `before_hint` est l'état d'avant-image relu à l'aperçu d'approbation
 /// (`.Some(.Some(contenu))` existant, `.Some(.None)` création) ; `.None` =
 /// pas d'aperçu disponible ou illisible alors, l'état est relu ici avant exécution.
-priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: Option<Option<str>>, workspace: str) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    if name != "read_file" && name != "write_file" && name != "edit" && name != "list_dir" && name != "grep" && name != "bash" && name != "use_tool" && name != "lsp" {
+priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: Option<Option<str>>, workspace: str, mut mcp_sessions: Vec<McpSession>, transcript: Vec<str>) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if name != "read_file" && name != "write_file" && name != "edit" && name != "list_dir" && name != "grep" && name != "bash" && name != "use_tool" && name != "lsp" && name != "job_poll" && name != "job_list" && name != "job_kill" {
         return (false, "outil inconnu: ${name}")
     }
     let outcome: Result<str, str> = try {
@@ -741,7 +925,7 @@ priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: 
                             .None => "{}",
                         }
                         let params_u: str = "{\"name\":\"${json_escape(mut_tool.clone())}\",\"arguments\":${args_part}}"
-                        match mcp_roundtrip(srv_u.argv.clone(), "tools/call", params_u) {
+                        match mcp_session_rpc(mut mcp_sessions, srv_u.clone(), "tools/call", params_u) {
                             .Some(result_u) => {
                                 let call_r: Option<McpCallResult> = try { .Some(std.json.decode<McpCallResult>(std.json.encode(result_u.clone()))?) } catch {
                                     std.json.Bad { .. } => .None,
@@ -881,21 +1065,93 @@ priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: 
                     .None => Result<str, str>.Err("LSP en échec : serveur injoignable"),
                 }
             }
+        } else if name == "job_poll" {
+            let jargs = std.json.decode<JobIdArgs>(args_json)?
+            match a1code.tools.find_job(transcript.clone(), jargs.id.clone()) {
+                .Some(job_j) => {
+                    let alive_j: bool = job_alive(job_j.pid)
+                    let state_j: str = if alive_j { "en cours" } else { "terminé ou inconnu (pas de code de sortie)" }
+                    let tail_j: str = try {
+                        let content_j = std.sys.Fs.read_text(job_j.log.clone())?
+                        if content_j.len() > 16000u64 { content_j[content_j.floor_char_boundary(content_j.len() - 16000u64)..content_j.len()].clone() } else { content_j }
+                    } catch {
+                        std.sys.IoError { .. } => "(log illisible ou vide)",
+                        std.Malformed { .. } => "(log illisible ou vide)",
+                    }
+                    Result<str, str>.Ok("job ${job_j.id} pid=${job_j.pid} : ${state_j}\n${tail_j}")
+                }
+                .None => Result<str, str>.Err("job inconnu: ${jargs.id}"),
+            }
+        } else if name == "job_list" {
+            let jobs_j = a1code.tools.scan_jobs(transcript.clone())
+            if jobs_j.is_empty() {
+                Result<str, str>.Ok("(aucun job)")
+            } else {
+                let lines_j: Vec<str> = []
+                for job_j in jobs_j.clone() {
+                    let state_j: str = if job_alive(job_j.pid) { "en cours" } else { "terminé ou inconnu (pas de code de sortie)" }
+                    lines_j.push("job ${job_j.id} pid=${job_j.pid} log=${job_j.log} : ${state_j}")
+                }
+                Result<str, str>.Ok(std.text.join(lines_j, "\n"))
+            }
+        } else if name == "job_kill" {
+            let jargs = std.json.decode<JobIdArgs>(args_json)?
+            match a1code.tools.find_job(transcript.clone(), jargs.id.clone()) {
+                .Some(job_j) => {
+                    let killed_j: bool = try {
+                        std.sys.Process.kill(job_j.pid, 9)?
+                        true
+                    } catch {
+                        std.os.Errno { .. } => false,
+                    }
+                    if killed_j {
+                        Result<str, str>.Ok("job ${job_j.id} pid=${job_j.pid} tué (signal 9)")
+                    } else {
+                        Result<str, str>.Err("job_kill refusé pour le job ${job_j.id} (pid=${job_j.pid})")
+                    }
+                }
+                .None => Result<str, str>.Err("job inconnu: ${jargs.id}"),
+            }
         } else {
             let args = std.json.decode<BashArgs>(args_json)?
             let cwd: str = match args.cwd.clone() {
                 .Some(c) => resolve_tool_path(workspace, c),
                 .None => if workspace == "." { "" } else { workspace.clone() },
             }
-            let r = a1code.tools.bash_spilled(args.argv, cwd, args.timeout_s ?? 0, call_id)?
-            let spill_note: str = if r.spill.is_empty() { "" } else { "\n[sortie complète conservée dans ${r.spill}]" }
-            if r.ok {
-                let chosen: str = if r.stdout.is_empty() { r.stderr.clone() } else { r.stdout.clone() }
-                Result<str, str>.Ok("${chosen}${spill_note}")
-            } else if r.stderr.is_empty() {
-                Result<str, str>.Err(if r.stdout.is_empty() { "exit non-zéro sans sortie" } else { "${r.stdout}${spill_note}" })
+            let is_background: bool = match args.background {
+                .Some(b_bg) => b_bg,
+                .None => false,
+            }
+            if is_background {
+                match a1code.tools.start_background_job(args.argv.clone(), cwd, call_id) {
+                    .Ok(triple_bg) => {
+                        let (job_id_bg, log_bg, pid_bg) = triple_bg
+                        Result<str, str>.Ok("[job ${job_id_bg} démarré pid=${pid_bg} log=${log_bg}]")
+                    }
+                    .Err(msg_bg) => Result<str, str>.Err(msg_bg),
+                }
             } else {
-                Result<str, str>.Err("${r.stderr}${spill_note}")
+                let r = a1code.tools.bash_spilled(args.argv, cwd, args.timeout_s ?? 0, call_id)?
+                let spill_note: str = if r.spill.is_empty() { "" } else { "\n[sortie complète conservée dans ${r.spill}]" }
+                let status_note: str = if r.timed_out {
+                    "[timed out]\n"
+                } else {
+                    match r.code {
+                        .Some(code_n) => if !r.ok && code_n != 0u8 { "[exit code ${code_n}]\n" } else { "" },
+                        .None => "",
+                    }
+                }
+                if r.ok {
+                    let chosen: str = if r.stdout.is_empty() { r.stderr.clone() } else { r.stdout.clone() }
+                    Result<str, str>.Ok("${status_note}${chosen}${spill_note}")
+                } else if r.stderr.is_empty() {
+                    Result<str, str>.Err(if r.stdout.is_empty() { "${status_note}exit non-zéro sans sortie" } else { "${status_note}${r.stdout}${spill_note}" })
+                } else if r.stdout.is_empty() {
+                    Result<str, str>.Err("${status_note}${r.stderr}${spill_note}")
+                } else {
+                    // Échec avec les deux flots : aucun des deux n'est perdu.
+                    Result<str, str>.Err("${status_note}${r.stdout}\n${r.stderr}${spill_note}")
+                }
             }
         }
     } catch {
@@ -916,37 +1172,49 @@ priv fn tool_effect(name: str) -> a1code.policy.Effect {
     if name == "write_file" || name == "edit" {
         return .Write
     }
-    if name == "bash" || name == "use_tool" {
+    if name == "bash" || name == "use_tool" || name == "job_kill" {
         return .Exec
     }
     .Read
 }
 
-/// Un `argv` bash de l'allowlist lecture-seule (`tools.is_readonly_command`)
-/// n'a pas besoin d'approbation : argv sans shell + programme en lecture = sûr par
-/// construction — à condition que ses arguments-chemins restent dans le workspace.
-/// `pub` : partagé par la boucle agent (arguments JSON du modèle) et la REPL
-/// pour les commandes `!cmd` directes de l'utilisateur (`argv` déjà découpé).
-pub fn bash_readonly_argv(argv: Vec<str>) -> bool {
-    if !a1code.tools.is_readonly_command(argv) {
-        return false
-    }
-    for arg in argv {
-        if arg.contains("/") && !a1code.policy.is_inside_workspace(arg, ".") {
-            return false
-        }
-    }
-    true
+/// Un `argv` bash prouvé lecture-seule (`policy.bash_readonly_proof`,
+/// cwd/workspace explicites) n'a pas besoin d'approbation. Réduction de
+/// l'ancien `bash_readonly_argv` à un appel au proof : signature alignée
+/// sur `bash_readonly_proof(argv, cwd, workspace)` (la REPL `!cmd` passe
+/// cwd="." — voir `main`).
+pub fn bash_readonly_argv(argv: Vec<str>, cwd: str, workspace: str) -> bool {
+    a1code.policy.bash_readonly_proof(argv, cwd, workspace)
 }
 
-/// Une commande `bash` de l'allowlist lecture-seule n'a pas besoin d'approbation
-/// (voir [[bash_readonly_argv]], forme arguments JSON du modèle).
-priv fn bash_readonly(name: str, args_json: str) -> bool {
+/// Cwd de bash résolu comme à l'exécution (`execute_tool`) : `cwd` explicite
+/// résolu contre le workspace, sinon workspace ("" si workspace ".").
+priv fn bash_resolved_cwd(args: BashArgs, workspace: str) -> str {
+    match args.cwd.clone() {
+        .Some(c) => resolve_tool_path(workspace, c),
+        .None => if workspace == "." { "" } else { workspace.clone() },
+    }
+}
+
+/// Une commande `bash` prouvée lecture-seule n'a pas besoin d'approbation
+/// (forme arguments JSON du modèle ; un `background` reste toujours Exec
+/// soumis à approbation, jamais prouvé).
+priv fn bash_readonly(name: str, args_json: str, workspace: str) -> bool {
     if name != "bash" {
         return false
     }
     try {
-        bash_readonly_argv(std.json.decode<BashArgs>(args_json)?.argv)
+        let args = std.json.decode<BashArgs>(args_json)?
+        let is_background: bool = match args.background {
+            .Some(b_bg) => b_bg,
+            .None => false,
+        }
+        if is_background {
+            false
+        } else {
+            let cwd_r: str = bash_resolved_cwd(args.clone(), workspace)
+            bash_readonly_argv(args.argv, cwd_r, workspace)
+        }
     } catch {
         std.json.Bad { .. } => false,
     }
@@ -1454,6 +1722,8 @@ pub fn simulate_turn(move state: a1code.events.State) -> (a1code.events.State, V
 /// par CE tour, dans l'ordre d'émission (leurs `seq` restent à assigner par le store).
 pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env } fails { a1code.model.ModelError } {
     let emitted: Vec<a1code.events.Event> = []
+    let mcp_sessions: Vec<McpSession> = []
+    defer { mcp_close_sessions(move mcp_sessions) }
     // Répertoire de travail de la session (`/cd`, projeté dans l'état) :
     // policy, résolution des chemins d'outils, cwd bash par défaut et
     // section environnement du prompt système en dépendent. `"."` (défaut)
@@ -1713,26 +1983,16 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                                 let lines_s: Vec<str> = []
                                 for si in 0..servers_s.len() {
                                     let srv_s = servers_s[si].clone()
-                                    match mcp_roundtrip(srv_s.argv.clone(), "tools/list", "{}") {
-                                        .Some(result_s) => {
-                                            let listed_s: Option<McpToolsResult> = try { .Some(std.json.decode<McpToolsResult>(std.json.encode(result_s))?) } catch {
-                                                std.json.Bad { .. } => .None,
-                                            }
-                                            match move listed_s {
-                                                .Some(l_s) => {
-                                                    for tool_s in l_s.tools.clone() {
-                                                        let desc_s: str = match tool_s.description.clone() {
-                                                            .Some(d_s) => truncate_chars(d_s.clone(), 120u64),
-                                                            .None => "",
-                                                        }
-                                                        let hay_s: str = std.text.lower("${tool_s.name} ${desc_s}")
-                                                        if query_s.is_empty() || hay_s.contains(query_s) {
-                                                            lines_s.push(if desc_s.is_empty() { "${srv_s.name}.${tool_s.name}" } else { "${srv_s.name}.${tool_s.name} — ${desc_s}" })
-                                                        }
-                                                    }
+                                    match mcp_tools_list(mut mcp_sessions, srv_s.clone()) {
+                                        .Some(tools_s) => {
+                                            for tool_s in tools_s.clone() {
+                                                let desc_s: str = match tool_s.description.clone() {
+                                                    .Some(d_s) => truncate_chars(d_s.clone(), 120u64),
+                                                    .None => "",
                                                 }
-                                                .None => {
-                                                    lines_s.push("${srv_s.name} : réponse illisible")
+                                                let hay_s: str = std.text.lower("${tool_s.name} ${desc_s}")
+                                                if query_s.is_empty() || hay_s.contains(query_s) {
+                                                    lines_s.push(if desc_s.is_empty() { "${srv_s.name}.${tool_s.name}" } else { "${srv_s.name}.${tool_s.name} — ${desc_s}" })
                                                 }
                                             }
                                         }
@@ -1871,7 +2131,7 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                     }
                     let tpath: str = resolve_tool_path(workspace, tool_path(call.args_json))
                     let effect_c = tool_effect(call.name)
-                    let plan_block: bool = state.plan_mode && (effect_c == a1code.policy.Effect.Write || (effect_c == a1code.policy.Effect.Exec && !bash_readonly(call.name, call.args_json)))
+                    let plan_block: bool = state.plan_mode && (effect_c == a1code.policy.Effect.Write || (effect_c == a1code.policy.Effect.Exec && !bash_readonly(call.name, call.args_json, workspace)))
                     let decision = if hook_deny.is_some() { a1code.policy.Decision.Deny { reason: hook_deny.clone() ?? "hook pre-tool : appel refusé" } } else if plan_block { a1code.policy.Decision.Deny { reason: "mode plan : écriture/exécution désactivée — /plan pour désactiver" } } else { a1code.policy.decide_in(effect_c, tpath, workspace) }
                     match decision {
                         .Deny { reason } => {
@@ -1885,7 +2145,7 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                                 state = emit(move state, .TurnFinished { reason: "boucle" }, mut emitted)
                                 return (state, emitted)
                             }
-                            let call_ro: bool = tool_effect(call.name) == a1code.policy.Effect.Read || bash_readonly(call.name, call.args_json)
+                            let call_ro: bool = tool_effect(call.name) == a1code.policy.Effect.Read || bash_readonly(call.name, call.args_json, workspace)
                             let (sk_d, sc_d, nudge_d, stop_d) = stationarity_update(step_key, step_count, "${call.name}\n${call.args_json}", call_ro)
                             step_key = sk_d
                             step_count = sc_d
@@ -1903,9 +2163,9 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                             // ("." = illisible ou racine : le grant retombe
                             // alors sur l'`args_json` exact, jamais plus large).
                             let grant_path: str = if tpath == "." { "" } else { tpath }
-                            let approved: bool = if hook_force { a1code.agent.Approvals.approve(call.id, call.name, grant_path, call.args_json, diff_preview) } else if bash_readonly(call.name, call.args_json) { true } else { a1code.agent.Approvals.approve(call.id, call.name, grant_path, call.args_json, diff_preview) }
+                            let approved: bool = if hook_force { a1code.agent.Approvals.approve(call.id, call.name, grant_path, call.args_json, diff_preview) } else if bash_readonly(call.name, call.args_json, workspace) { true } else { a1code.agent.Approvals.approve(call.id, call.name, grant_path, call.args_json, diff_preview) }
                             state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved }, mut emitted)
-                            let (ok, result_raw): (bool, str) = if approved { execute_tool(call.name, call.args_json, call.id, before_hint, workspace) } else { (false, "approbation refusée") }
+                            let (ok, result_raw): (bool, str) = if approved { execute_tool(call.name, call.args_json, call.id, before_hint, workspace, mut mcp_sessions, state.transcript.clone()) } else { (false, "approbation refusée") }
                             let result: str = if approved && !hook_post.is_empty() {
                                 match hook_roundtrip(hook_post, "post", call.id.clone(), call.name.clone(), call.args_json.clone(), ok, result_raw.clone()) {
                                     .Some(reply_p) => match move reply_p.output {
@@ -1926,7 +2186,7 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                                 state = emit(move state, .TurnFinished { reason: "boucle" }, mut emitted)
                                 return (state, emitted)
                             }
-                            let call_ro: bool = tool_effect(call.name) == a1code.policy.Effect.Read || bash_readonly(call.name, call.args_json)
+                            let call_ro: bool = tool_effect(call.name) == a1code.policy.Effect.Read || bash_readonly(call.name, call.args_json, workspace)
                             let (sk_a, sc_a, nudge_a, stop_a) = stationarity_update(step_key, step_count, "${call.name}\n${call.args_json}", call_ro)
                             step_key = sk_a
                             step_count = sc_a
@@ -2273,8 +2533,8 @@ test "agent: prune_tool_results purge les vieux résultats et trim les anciens g
     let out = prune_tool_results(messages)
     assert out.len() == 17u64
     assert out[0].content == "sys"
-    assert out[2].content == "[résultat d'outil ancien purgé]"
-    assert out[3].content == "[résultat d'outil ancien purgé]"
+    assert out[2].content == "[ancien résultat outil retiré : ~5 Ko — relancer l'appel pour le revoir]"
+    assert out[3].content == "[ancien résultat outil retiré : ~5 Ko — relancer l'appel pour le revoir]"
     assert out[10].content.contains("tronqué par pruning")
     assert out[10].content.starts_with("a")
     assert out[10].content.ends_with("b")
@@ -2987,10 +3247,110 @@ test "agent: compaction déclenchée par le budget tokens (usage du tour précé
 }
 
 test "agent: bash_readonly_argv partage l'allowlist lecture-seule (arguments-chemins dans le workspace)" {
-    assert bash_readonly_argv(["echo", "bonjour"])
-    assert bash_readonly_argv(["ls", "-la"])
-    assert bash_readonly_argv(["cat", "src/main.blood"])
-    assert !bash_readonly_argv(["cat", "../secret.txt"])
-    assert !bash_readonly_argv(["touch", "sentinel.txt"])
-    assert !bash_readonly_argv([])
+    assert bash_readonly_argv(["echo", "bonjour"], ".", ".")
+    assert bash_readonly_argv(["ls", "-la"], ".", ".")
+    assert bash_readonly_argv(["cat", "src/main.blood"], ".", ".")
+    assert !bash_readonly_argv(["cat", "../secret.txt"], ".", ".")
+    assert !bash_readonly_argv(["cat", ".env"], ".", ".")
+    assert !bash_readonly_argv(["touch", "sentinel.txt"], ".", ".")
+    assert !bash_readonly_argv(["ls"], "/etc", ".")
+    assert !bash_readonly_argv([], ".", ".")
+}
+
+test "agent: prune dédoublonne nom+args identiques (dernier gardé)" {
+    let calls: Vec<a1code.chat.ToolCall> = [
+        a1code.chat.tool_call("c1", "read_file", "{\"path\":\"a.txt\"}"),
+        a1code.chat.tool_call("c2", "read_file", "{\"path\":\"a.txt\"}"),
+        a1code.chat.tool_call("c3", "grep", "{\"path\":\"a.txt\",\"needle\":\"x\"}"),
+    ]
+    let messages: Vec<a1code.chat.ApiMessage> = [
+        a1code.chat.text("system", "sys"),
+        a1code.chat.assistant_tool_calls(calls),
+        a1code.chat.tool_result("c1", "premier contenu doublon"),
+        a1code.chat.tool_result("c2", "second contenu garde"),
+        a1code.chat.tool_result("c3", "troisieme contenu"),
+    ]
+    let out = prune_tool_results(messages)
+    assert out[2].content.contains("[ancien résultat read_file retiré :")
+    assert out[2].content.contains("relancer l'appel pour le revoir")
+    assert out[3].content == "second contenu garde"
+    assert out[4].content == "troisieme contenu"
+}
+
+test "agent: bash prouvé lecture-seule ne demande aucune approbation" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "b1", name: "bash", args_json: "{\"argv\":[\"ls\"]}" }] },
+        .Text { text: "compris" },
+    ]), RecordingApprovals(recorded), a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Fixed(env_map) } {
+        let outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = try { Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(run_turn(move a1code.events.initial(), "liste le dossier", default_limits())?) } catch { e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e) }
+        match move outcome {
+            .Ok(pair) => {
+                assert transcript_has(pair.0, "ok=true")
+                assert transcript_has(pair.0, "src")
+            }
+            .Err(_) => assert false,
+        }
+    }
+    let diffs: Vec<str> = std.sync.Mutex.into_inner(move recorded)
+    assert diffs.len() == 0u64
+}
+
+test "agent: AlwaysDeny refuse un bash non prouvé lecture-seule" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "b1", name: "bash", args_json: "{\"argv\":[\"cat\",\".env\"]}" }] },
+        .Text { text: "compris" },
+    ]), a1code.agent.AlwaysDeny, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Fixed(env_map) } {
+        let (s, _) = run_turn(move a1code.events.initial(), "lis le secret", default_limits())?
+        assert transcript_has(s, "ok=false")
+        assert transcript_has(s, "approbation refusée")
+    }
+}
+
+test "agent: résumé bash préfixe exit code et timed out" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "b1", name: "bash", args_json: "{\"argv\":[\"false\"]}" }] },
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "b2", name: "bash", args_json: "{\"argv\":[\"sleep\",\"5\"],\"timeout_s\":1}" }] },
+        .Text { text: "compris" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Fixed(env_map) } {
+        let (s, _) = run_turn(move a1code.events.initial(), "deux échecs", default_limits())?
+        assert transcript_has(s, "[exit code 1]")
+        assert transcript_has(s, "[timed out]")
+    }
+}
+
+test "agent: job_poll sur un job inconnu est une erreur claire" {
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "j1", name: "job_poll", args_json: "{\"id\":\"inconnu\"}" }] },
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "j2", name: "job_list", args_json: "{}" }] },
+        .Text { text: "compris" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let (s, _) = run_turn(move a1code.events.initial(), "sonde un job", default_limits())?
+        assert transcript_has(s, "job inconnu: inconnu")
+        assert transcript_has(s, "(aucun job)")
+    }
+}
+
+test "agent: search_tool puis deux use_tool sur le même serveur dans un tour" {
+    // Le stub MCP n'expose aucun compteur de spawns : ce test prouve le
+    // comportement (les deux appels passent), pas le nombre de spawns —
+    // la réutilisation de session est prouvée unitairement dans tools
+    // (stdio_begin/rpc/end sur la même session).
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml"), ("PATH", "/usr/bin:/bin")])?
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "s1", name: "search_tool", args_json: "{}" }] },
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "u1", name: "use_tool", args_json: "{\"name\":\"fake__echo_tool\",\"arguments\":{\"text\":\"premier\"}}" }] },
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "u2", name: "use_tool", args_json: "{\"name\":\"fake__echo_tool\",\"arguments\":{\"text\":\"second\"}}" }] },
+        .Text { text: "fini" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        std.sys.write_text("/cfg/a1code/config.toml", "mcp_servers = [{ name = \"fake\", command = [\"python3\", \"tools/ci_mcp_stub.py\"] }]\n")?
+        let (s, _) = run_turn(move a1code.events.initial(), "cherche puis appelle deux fois", default_limits())?
+        assert transcript_has(s, "premier")
+        assert transcript_has(s, "second")
+        assert transcript_has(s, "assistant: fini")
+    }
 }

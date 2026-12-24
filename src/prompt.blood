@@ -83,6 +83,16 @@ s'applique à toutes les sources d'instructions :
 pub const MAX_USER_CHARS: u64 = 4000
 /// Borne, en octets (`str.len()`), du contenu AGENTS.md projet injecté.
 pub const MAX_PROJECT_CHARS: u64 = 8000
+/// Plafond cumulé, en octets, de la chaîne AGENTS.md projet (racine git ->
+/// cwd) : au-delà, les fichiers les plus hauts sont tronqués en premier —
+/// les instructions les plus proches du cwd priment (voir
+/// [[cap_project_chain]]).
+priv const MAX_PROJECT_CHAIN_CHARS: u64 = 16000
+/// Nombre maximal d'entrées du répertoire courant listées dans la section
+/// environnement (premier niveau, triées).
+priv const MAX_WORKSPACE_FILES: u64 = 60
+/// Profondeur maximale de la remontée à la recherche de la racine git.
+priv const MAX_ASCENT_DIRS: u64 = 32
 /// Délai maximal, en secondes, de chaque commande de contexte (git, uname).
 pub const CONTEXT_TIMEOUT_S: u64 = 3
 
@@ -177,10 +187,40 @@ priv fn format_git_context(current_branch: str, default_refs: str, log_output: s
     out
 }
 
+/// Rendu pur de la liste des entrées du répertoire courant (premier
+/// niveau, triées, sauts de ligne aplatis) : "" si aucune nom exploitable,
+/// sinon un titre et une ligne `- <nom>` par entrée, au plus
+/// [[MAX_WORKSPACE_FILES]] affichées ; si la liste est tronquée, une ligne
+/// finale donne le total (« N fichiers au total »).
+priv fn format_workspace_listing(names: Vec<str>) -> str {
+    let clean: Vec<str> = []
+    for i in 0..names.len() {
+        let name = names[i].replace("\n", " ").replace("\r", " ").trim().clone()
+        if !name.is_empty() && name != "." && name != ".." {
+            clean.push(name)
+        }
+    }
+    clean.sort()
+    if clean.is_empty() {
+        return ""
+    }
+    let total = clean.len()
+    let shown: u64 = if total > MAX_WORKSPACE_FILES { MAX_WORKSPACE_FILES } else { total }
+    let out: str = "Fichiers du répertoire courant :"
+    for i in 0..shown {
+        out.push("\n- ${clean[i]}")
+    }
+    if total > MAX_WORKSPACE_FILES {
+        out.push("\n… ${total} fichiers au total (${shown} affichés)")
+    }
+    out
+}
+
 /// Rendu pur de la section environnement : répertoire courant ("." si
 /// inconnu), ligne plateforme si elle a pu être obtenue, bloc git si non
-/// vide. La plateforme est la première ligne non vide bornée de `uname`.
-priv fn format_environment(cwd: str, platform: str, git_context: str) -> str {
+/// vide, puis liste du répertoire si non vide. La plateforme est la
+/// première ligne non vide bornée de `uname`.
+priv fn format_environment(cwd: str, platform: str, git_context: str, workspace_listing: str) -> str {
     let dir_lines = clean_lines(cwd, 1, 1000)
     let dir = dir_lines.get_cloned(0) ?? "."
     let out: str = "## Environnement\nRépertoire courant : ${dir}"
@@ -191,6 +231,9 @@ priv fn format_environment(cwd: str, platform: str, git_context: str) -> str {
     }
     if !git_context.trim().is_empty() {
         out.push("\n${git_context}")
+    }
+    if !workspace_listing.trim().is_empty() {
+        out.push("\n${workspace_listing}")
     }
     out
 }
@@ -273,10 +316,24 @@ priv fn current_dir() -> str needs { std.sys.Env, std.sys.Fs } {
 /// `workspace` vide ou `"."` retombe sur le répertoire de lancement
 /// ([[current_dir]]) — comportement historique ; sinon le workspace est
 /// affiché tel quel et le contexte git y est lu (cwd des sous-commandes).
-priv fn environment_for_dir(dir: str) -> str needs { std.sys.Env, std.sys.Process } {
+// Noms des entrées de premier niveau de `dir` via [[format_workspace_listing]] ;
+// répertoire illisible => "" (section omise), jamais d'échec.
+priv fn workspace_listing(dir: str) -> str needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(entries) = entries else { return "" }
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        names.push(entries[i].name.clone())
+    }
+    format_workspace_listing(names)
+}
+
+priv fn environment_for_dir(dir: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let (platform_ok, platform_out) = run_command(["uname", "-srm"], dir)
     let platform = if platform_ok { platform_out } else { "" }
-    format_environment(dir, platform, git_context(dir))
+    format_environment(dir, platform, git_context(dir), workspace_listing(dir))
 }
 
 pub fn environment_context_in(workspace: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -350,45 +407,183 @@ priv fn user_agents_content() -> str needs { std.sys.Env, std.sys.Fs } {
     read_agents_text(user_agents_path(), MAX_USER_CHARS)
 }
 
-/// Contenu borné à [[MAX_PROJECT_CHARS]] du `AGENTS.md` du répertoire
-/// courant, "" sinon — jamais d'échec.
-priv fn project_agents_content() -> str needs { std.sys.Fs } {
-    project_agents_content_in(".")
+// `name` dans `dir`, avec le cas "." gardé nu ("AGENTS.md", pas
+// "./AGENTS.md") : chemin affiché inchangé pour le répertoire courant.
+priv fn join_name(dir: str, name: str) -> str {
+    if dir.is_empty() || dir == "." {
+        name.clone()
+    } else {
+        std.path.join(dir, name)
+    }
 }
 
-/// Idem pour un répertoire de travail explicite (`/cd`) : le `AGENTS.md`
-/// lu (et affiché) est celui du workspace ; `"."`/vide = répertoire courant.
-priv fn project_agents_content_in(workspace: str) -> str needs { std.sys.Fs } {
-    let path: str = if workspace.is_empty() || workspace == "." { "AGENTS.md" } else { std.path.join(workspace, "AGENTS.md") }
-    read_agents_text(path, MAX_PROJECT_CHARS)
+/// Un fichier d'instructions projet lu : chemin affiché et contenu borné.
+priv struct AgentsEntry {
+    path: str
+    content: str
 }
 
-priv fn project_agents_path(workspace: str) -> str {
-    if workspace.is_empty() || workspace == "." { "AGENTS.md" } else { std.path.join(workspace, "AGENTS.md") }
+// Vrai si `dir` est une racine de dépôt git : présence d'une entrée `.git`
+// (dossier, ou fichier des worktrees/sous-modules), sinon `.git/HEAD`
+// lisible. Lecture de fichiers seule — aucun sous-processus nouveau.
+priv fn is_git_root(dir: str) -> bool needs { std.sys.Fs } {
+    let dotgit = join_name(dir, ".git")
+    let present: bool = try { std.sys.Fs.exists(dotgit)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if present {
+        return true
+    }
+    let head: Option<str> = try { .Some(std.sys.Fs.read_text(join_name(dotgit, "HEAD"))?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    head.is_some()
+}
+
+/// Dossiers de la chaîne projet du plus haut au plus bas : de la racine git
+/// (premier dossier contenant `.git` en remontant depuis `start`, au plus
+/// [[MAX_ASCENT_DIRS]] dossiers) jusqu'à `start` inclus, dans l'ordre
+/// d'instruction. Sans racine git trouvée dans cette borne : repli sur
+/// `start` seul (comportement historique : seul le répertoire de travail
+/// compte, aucun parent hors dépôt n'est lu).
+priv fn project_chain_dirs(start: str) -> Vec<str> needs { std.sys.Fs } {
+    let up: Vec<str> = []
+    let found: bool = false
+    let dir: str = start.clone()
+    let depth: u64 = 0
+    while depth < MAX_ASCENT_DIRS {
+        up.push(dir.clone())
+        if is_git_root(dir) {
+            found = true
+            break
+        }
+        let parent: Option<str> = try { .Some(std.path.parent(dir)?) } catch {
+            std.NotFound { .. } => .None,
+        }
+        let .Some(p) = parent else { break }
+        if p.is_empty() || p == dir {
+            break
+        }
+        dir = p
+        depth += 1u64
+    }
+    if !found {
+        let only: Vec<str> = []
+        only.push(start.clone())
+        return only
+    }
+    let out: Vec<str> = []
+    let idx: u64 = up.len()
+    while idx > 0u64 {
+        let i = idx - 1u64
+        out.push(up[i].clone())
+        idx -= 1u64
+    }
+    out
+}
+
+// Répertoire de départ de la découverte projet : `workspace` explicite
+// (`/cd`) tel quel, sinon le répertoire de lancement ([[current_dir]], "."
+// si inconnu — la découverte reste alors bornée au dossier courant).
+priv fn effective_workspace(workspace: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if workspace.is_empty() || workspace == "." {
+        current_dir()
+    } else {
+        workspace.clone()
+    }
+}
+
+// Fichier d'instructions d'UN dossier : son `AGENTS.md`, à défaut son
+// `CLAUDE.md` (repli par dossier, jamais global) ; `.None` si aucun des
+// deux n'a de contenu non blanc lisible. Borné à [[MAX_PROJECT_CHARS]].
+priv fn project_entry_at(dir: str) -> Option<AgentsEntry> needs { std.sys.Fs } {
+    let agents_path = join_name(dir, "AGENTS.md")
+    let agents_content = read_agents_text(agents_path, MAX_PROJECT_CHARS)
+    if !agents_content.is_empty() {
+        return .Some(AgentsEntry { path: agents_path, content: agents_content })
+    }
+    let claude_path = join_name(dir, "CLAUDE.md")
+    let claude_content = read_agents_text(claude_path, MAX_PROJECT_CHARS)
+    if !claude_content.is_empty() {
+        return .Some(AgentsEntry { path: claude_path, content: claude_content })
+    }
+    .None
+}
+
+/// Entrées projet de la session, de la racine git au répertoire de travail
+/// (voir [[project_chain_dirs]] et [[project_entry_at]]) : jamais d'échec,
+/// un dossier illisible est simplement sauté.
+priv fn project_chain_entries(workspace: str) -> Vec<AgentsEntry> needs { std.sys.Env, std.sys.Fs } {
+    let dirs = project_chain_dirs(effective_workspace(workspace))
+    let entries: Vec<AgentsEntry> = []
+    for i in 0..dirs.len() {
+        let entry: Option<AgentsEntry> = project_entry_at(dirs[i].clone())
+        let .Some(e) = entry else { continue }
+        entries.push(AgentsEntry { path: e.path, content: e.content })
+    }
+    entries
+}
+
+/// Plafond cumulé de la chaîne projet ([[MAX_PROJECT_CHAIN_CHARS]]) (PURE) :
+/// le budget est alloué depuis le PLUS BAS (le cwd, fin de liste) vers le
+/// plus haut — les instructions les plus proches du travail priment ; un
+/// fichier au-delà du budget restant est tronqué, puis omis. L'ordre
+/// racine -> cwd est préservé.
+priv fn cap_project_chain(entries: Vec<AgentsEntry>) -> Vec<AgentsEntry> {
+    let taken: Vec<AgentsEntry> = []
+    let remaining: u64 = MAX_PROJECT_CHAIN_CHARS
+    let idx: u64 = entries.len()
+    while idx > 0u64 {
+        let i = idx - 1u64
+        let entry = entries[i].clone()
+        if remaining > 0u64 {
+            let alloc: u64 = if entry.content.len() > remaining { remaining } else { entry.content.len() }
+            if alloc > 0u64 {
+                taken.push(AgentsEntry { path: entry.path.clone(), content: truncate_chars(entry.content, alloc) })
+                remaining -= alloc
+            }
+        }
+        idx -= 1u64
+    }
+    let out: Vec<AgentsEntry> = []
+    let j: u64 = taken.len()
+    while j > 0u64 {
+        let k = j - 1u64
+        out.push(taken[k].clone())
+        j -= 1u64
+    }
+    out
 }
 
 /// Rendu pur des sections AGENTS.md hiérarchisées (PURE) : "" si les deux
 /// contenus sont vides, sinon la phrase de priorité puis, utilisateur
 /// d'abord et projet ensuite (le plus proche du travail l'emporte), chaque
-/// contenu sous son sous-titre avec le chemin lu. Contenus tronqués aux
-/// bornes [[MAX_USER_CHARS]] / [[MAX_PROJECT_CHARS]].
-/// Entrées de [[format_agents_sections]] groupées (quatre `str` positionnels
-/// seraient transposables aux sites d'appel).
+/// contenu sous son sous-titre avec le chemin lu. La chaîne projet est
+/// rendue du plus haut au plus bas, chaque fichier borné à
+/// [[MAX_PROJECT_CHARS]] et la chaîne entière plafonnée par
+/// [[cap_project_chain]] (le plus proche du cwd gagne) ; l'utilisateur
+/// reste borné à [[MAX_USER_CHARS]].
+/// Entrées de [[format_agents_sections]] groupées (des `str`/`Vec`
+/// positionnels seraient transposables aux sites d'appel).
 priv struct AgentsSectionsInput {
     user_path: str
     user_content: str
-    project_path: str
-    project_content: str
+    project_entries: Vec<AgentsEntry>
 }
 
 priv fn format_agents_sections(input: AgentsSectionsInput) -> str {
     let user_path: str = input.user_path
     let user_content: str = input.user_content
-    let project_path: str = input.project_path
-    let project_content: str = input.project_content
+    let project_entries = cap_project_chain(input.project_entries)
     let has_user = !user_content.trim().is_empty()
-    let has_project = !project_content.trim().is_empty()
-    if !has_user && !has_project {
+    let has_project_entry: bool = false
+    for i in 0..project_entries.len() {
+        if !project_entries[i].content.trim().is_empty() {
+            has_project_entry = true
+        }
+    }
+    if !has_user && !has_project_entry {
         return ""
     }
     let out: str = "## Instructions\nEn cas de conflit entre les deux niveaux, les instructions du projet priment sur celles de l'utilisateur ; au sein d'un même niveau, le texte le plus proche du travail l'emporte."
@@ -397,27 +592,30 @@ priv fn format_agents_sections(input: AgentsSectionsInput) -> str {
     } else {
         out
     }
-    let out = if has_project {
-        push_section(move out, "### Instructions projet (${project_path})\n${truncate_chars(project_content, MAX_PROJECT_CHARS)}")
-    } else {
-        out
+    for i in 0..project_entries.len() {
+        let entry = project_entries[i].clone()
+        if !entry.content.trim().is_empty() {
+            out = push_section(move out, "### Instructions projet (${entry.path})\n${truncate_chars(entry.content, MAX_PROJECT_CHARS)}")
+        }
     }
     out
 }
 
 /// Sections AGENTS.md de la session : `AGENTS.md` utilisateur
-/// (`<config_dir>/AGENTS.md`, borné à 4000 octets) puis `AGENTS.md` du
-/// répertoire courant (borné à 8000 octets), hiérarchisées par
+/// (`<config_dir>/AGENTS.md`, borné à 4000 octets, inchangé) puis la chaîne
+/// projet racine git -> répertoire courant ([[project_chain_entries]] :
+/// `AGENTS.md` par dossier, repli `CLAUDE.md` dans le même dossier, 8000
+/// octets par fichier, 16000 au total), hiérarchisées par
 /// [[format_agents_sections]]. Absents ou illisibles => section omise.
 priv fn agents_instructions() -> str needs { std.sys.Env, std.sys.Fs } {
     agents_instructions_in(".")
 }
 
-/// Sections AGENTS.md avec projet lu dans `workspace` (`/cd`) ; `"."`/vide
-/// = comportement historique (répertoire courant).
+/// Sections AGENTS.md avec projet découvert depuis `workspace` (`/cd`) ;
+/// `"."`/vide = répertoire de lancement ([[effective_workspace]]).
 priv fn agents_instructions_in(workspace: str) -> str needs { std.sys.Env, std.sys.Fs } {
     let user_path = user_agents_path()
-    format_agents_sections(AgentsSectionsInput { user_path, user_content: user_agents_content(), project_path: project_agents_path(workspace), project_content: project_agents_content_in(workspace) })
+    format_agents_sections(AgentsSectionsInput { user_path, user_content: user_agents_content(), project_entries: project_chain_entries(workspace) })
 }
 
 /// Prompt système complet du tour, dans cet ordre : [[BASE_PROMPT]], la
@@ -533,10 +731,29 @@ test "format_git_context : git indisponible réduit à une ligne" {
 }
 
 test "format_environment : cwd, plateforme et git ; plateforme omise si vide" {
-    let out = format_environment("/home/u/projet", "Linux x86_64\n", "Git :\nBranche courante : dev")
+    let out = format_environment("/home/u/projet", "Linux x86_64\n", "Git :\nBranche courante : dev", "")
     assert out == "## Environnement\nRépertoire courant : /home/u/projet\nPlateforme : Linux x86_64\nGit :\nBranche courante : dev"
-    let out2 = format_environment("", "", "pas un dépôt git (ou git indisponible)")
+    let out2 = format_environment("", "", "pas un dépôt git (ou git indisponible)", "")
     assert out2 == "## Environnement\nRépertoire courant : .\npas un dépôt git (ou git indisponible)"
+    let listing = format_workspace_listing(["b.txt", "a.txt"])
+    let out3 = format_environment("/home/u/projet", "", "pas un dépôt git (ou git indisponible)", listing)
+    assert out3 == "## Environnement\nRépertoire courant : /home/u/projet\npas un dépôt git (ou git indisponible)\nFichiers du répertoire courant :\n- a.txt\n- b.txt"
+}
+
+test "format_workspace_listing : tri, vide omis, borne 60 avec compteur total" {
+    assert format_workspace_listing([]) == ""
+    assert format_workspace_listing(["b.txt", "a.txt"]) == "Fichiers du répertoire courant :\n- a.txt\n- b.txt"
+    let names: Vec<str> = []
+    for i in 0..65u64 {
+        let name: str = if i < 10u64 { "f0${i}.txt" } else { "f${i}.txt" }
+        names.push(name)
+    }
+    let out = format_workspace_listing(names)
+    assert out.contains("Fichiers du répertoire courant :")
+    assert out.contains("\n- f00.txt")
+    assert out.contains("\n- f59.txt")
+    assert !out.contains("- f60.txt")
+    assert out.contains("… 65 fichiers au total (60 affichés)")
 }
 
 test "current_dir : PWD existant, absent ou vers un dossier absent" {
@@ -558,10 +775,37 @@ test "environment_context : MemFs sans git réel, section réduite sans échec" 
     let env_map = std.sys.EnvMap.from([("PWD", "/work/projet")])?
     provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Process.Test } {
         std.sys.Fs.make_dir_all("/work/projet")?
+        std.sys.write_text("/work/projet/b.txt", "b")?
+        std.sys.write_text("/work/projet/a.txt", "a")?
         let out = environment_context()
         assert out.contains("## Environnement")
         assert out.contains("Répertoire courant : /work/projet")
         assert !out.contains("Plateforme :")
+        assert out.contains("Fichiers du répertoire courant :\n- a.txt\n- b.txt")
+    }
+}
+
+test "environment_context : 65 fichiers au cwd, liste tronquée à 60 avec compteur" {
+    let env_map = std.sys.EnvMap.from([("PWD", "/work/projet")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/work/projet")?
+        for i in 0..65u64 {
+            let name: str = if i < 10u64 { "f0${i}.txt" } else { "f${i}.txt" }
+            std.sys.write_text("/work/projet/${name}", "x")?
+        }
+        let out = environment_context()
+        assert out.contains("- f00.txt")
+        assert out.contains("- f59.txt")
+        assert !out.contains("- f60.txt")
+        assert out.contains("65 fichiers au total")
+    }
+}
+
+test "environment_context : répertoire illisible => pas de liste, pas d'échec" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test } {
+        let out = environment_context_in("/absent/projet")
+        assert out.contains("## Environnement")
+        assert !out.contains("Fichiers du répertoire courant")
     }
 }
 
@@ -574,7 +818,7 @@ test "format_tools : fixture deux outils, et liste vide" {
     assert format_tools(specs) == "## Outils disponibles\n- lis (read) : Lire un fichier\n- lance (exec) : Exécuter sans shell"
 }
 
-test "tools_prompt : les douze outils exposés, une ligne chacun" {
+test "tools_prompt : les quinze outils exposés, une ligne chacun" {
     let out = tools_prompt()
     assert out.starts_with("## Outils disponibles\n- read_file (read) : ")
     assert out.contains("\n- write_file (write) : ")
@@ -588,16 +832,19 @@ test "tools_prompt : les douze outils exposés, une ligne chacun" {
     assert out.contains("\n- search_tool (read) : ")
     assert out.contains("\n- use_tool (exec) : ")
     assert out.contains("\n- lsp (read) : ")
-    assert out.split("\n").len() == 13u64
+    assert out.contains("\n- job_poll (")
+    assert out.contains("\n- job_list (")
+    assert out.contains("\n- job_kill (")
+    assert out.split("\n").len() == 16u64
 }
 
 test "format_agents_sections : vide, utilisateur seul, projet seul" {
-    assert format_agents_sections(AgentsSectionsInput { user_path: "/u/AGENTS.md", user_content: "", project_path: "AGENTS.md", project_content: "" }) == ""
-    let user_only = format_agents_sections(AgentsSectionsInput { user_path: "/u/AGENTS.md", user_content: "Règle utilisateur.\n", project_path: "AGENTS.md", project_content: "  \n" })
+    assert format_agents_sections(AgentsSectionsInput { user_path: "/u/AGENTS.md", user_content: "", project_entries: [] }) == ""
+    let user_only = format_agents_sections(AgentsSectionsInput { user_path: "/u/AGENTS.md", user_content: "Règle utilisateur.\n", project_entries: [AgentsEntry { path: "AGENTS.md", content: "  \n" }] })
     assert user_only.contains("### Instructions utilisateur (/u/AGENTS.md)\nRègle utilisateur.\n")
     assert !user_only.contains("### Instructions projet")
     assert user_only.contains("le texte le plus proche du travail l'emporte")
-    let project_only = format_agents_sections(AgentsSectionsInput { user_path: "/u/AGENTS.md", user_content: "", project_path: "AGENTS.md", project_content: "Règle projet.\n" })
+    let project_only = format_agents_sections(AgentsSectionsInput { user_path: "/u/AGENTS.md", user_content: "", project_entries: [AgentsEntry { path: "AGENTS.md", content: "Règle projet.\n" }] })
     assert project_only.contains("### Instructions projet (AGENTS.md)\nRègle projet.\n")
     assert !project_only.contains("### Instructions utilisateur")
 }
@@ -605,7 +852,7 @@ test "format_agents_sections : vide, utilisateur seul, projet seul" {
 test "format_agents_sections : utilisateur avant projet, bornes 4000 et 8000" {
     let user_big = std.text.repeat("u", 4500)
     let project_big = std.text.repeat("p", 9000)
-    let out = format_agents_sections(AgentsSectionsInput { user_path: "/u/AGENTS.md", user_content: user_big, project_path: "AGENTS.md", project_content: project_big })
+    let out = format_agents_sections(AgentsSectionsInput { user_path: "/u/AGENTS.md", user_content: user_big, project_entries: [AgentsEntry { path: "AGENTS.md", content: project_big }] })
     let user_idx: Option<u64> = try { .Some(out.find("### Instructions utilisateur")?) } catch { std.NotFound { .. } => .None }
     let project_idx: Option<u64> = try { .Some(out.find("### Instructions projet")?) } catch { std.NotFound { .. } => .None }
     assert user_idx.is_some()
@@ -615,6 +862,110 @@ test "format_agents_sections : utilisateur avant projet, bornes 4000 et 8000" {
     assert !out.contains(std.text.repeat("u", 4001))
     assert out.contains(std.text.repeat("p", 8000))
     assert !out.contains(std.text.repeat("p", 8001))
+}
+
+test "cap_project_chain : budget alloué depuis le cwd, le plus haut tronqué puis omis" {
+    let entries: Vec<AgentsEntry> = [
+        AgentsEntry { path: "/r/AGENTS.md", content: std.text.repeat("r", 8000) },
+        AgentsEntry { path: "/r/m/AGENTS.md", content: std.text.repeat("m", 8000) },
+        AgentsEntry { path: "/r/m/c/AGENTS.md", content: std.text.repeat("c", 4000) },
+    ]
+    let capped = cap_project_chain(entries)
+    assert capped.len() == 3u64
+    assert capped[0].path == "/r/AGENTS.md"
+    assert capped[0].content.len() == 4000u64
+    assert capped[1].content.len() == 8000u64
+    assert capped[2].content.len() == 4000u64
+    let full: Vec<AgentsEntry> = [
+        AgentsEntry { path: "/r/AGENTS.md", content: std.text.repeat("r", 8000) },
+        AgentsEntry { path: "/r/m/AGENTS.md", content: std.text.repeat("m", 8000) },
+        AgentsEntry { path: "/r/m/c/AGENTS.md", content: std.text.repeat("c", 8000) },
+    ]
+    let capped_full = cap_project_chain(full)
+    assert capped_full.len() == 2u64
+    assert capped_full[0].path == "/r/m/AGENTS.md"
+    assert capped_full[1].path == "/r/m/c/AGENTS.md"
+}
+
+test "format_agents_sections : chaîne racine puis sous-dossier, dans l'ordre" {
+    let out = format_agents_sections(AgentsSectionsInput {
+        user_path: "/u/AGENTS.md",
+        user_content: "",
+        project_entries: [
+            AgentsEntry { path: "/repo/AGENTS.md", content: "Racine.\n" },
+            AgentsEntry { path: "/repo/sub/AGENTS.md", content: "Sous-dossier.\n" },
+        ],
+    })
+    let root_idx: Option<u64> = try { .Some(out.find("### Instructions projet (/repo/AGENTS.md)")?) } catch { std.NotFound { .. } => .None }
+    let sub_idx: Option<u64> = try { .Some(out.find("### Instructions projet (/repo/sub/AGENTS.md)")?) } catch { std.NotFound { .. } => .None }
+    assert root_idx.is_some()
+    assert sub_idx.is_some()
+    assert root_idx.unwrap_or(999_999) < sub_idx.unwrap_or(999_999)
+}
+
+test "agents_instructions : chaîne racine git -> cwd, CLAUDE.md en repli par dossier" {
+    let env_map = std.sys.EnvMap.from([("PWD", "/repo/sub/deep")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/repo/sub/deep")?
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/repo/AGENTS.md", "Instruction racine marquée.\n")?
+        std.sys.write_text("/repo/sub/AGENTS.md", "Instruction sous-dossier marquée.\n")?
+        std.sys.write_text("/repo/sub/CLAUDE.md", "CLAUDE du sous-dossier ignoré.\n")?
+        std.sys.write_text("/repo/sub/deep/CLAUDE.md", "CLAUDE profond marqué.\n")?
+        let out = agents_instructions()
+        assert out.contains("### Instructions projet (/repo/AGENTS.md)")
+        assert out.contains("Instruction racine marquée.")
+        assert out.contains("### Instructions projet (/repo/sub/AGENTS.md)")
+        assert out.contains("Instruction sous-dossier marquée.")
+        assert !out.contains("CLAUDE du sous-dossier ignoré.")
+        assert out.contains("### Instructions projet (/repo/sub/deep/CLAUDE.md)")
+        assert out.contains("CLAUDE profond marqué.")
+        let markers: Vec<str> = ["Instruction racine marquée.", "Instruction sous-dossier marquée.", "CLAUDE profond marqué."]
+        let previous: u64 = 0
+        let first: bool = true
+        for i in 0..markers.len() {
+            let idx: Option<u64> = try { .Some(out.find(markers[i])?) } catch { std.NotFound { .. } => .None }
+            assert idx.is_some()
+            let pos: u64 = idx.unwrap_or(999_999)
+            if first {
+                first = false
+            } else {
+                assert previous < pos
+            }
+            previous = pos
+        }
+    }
+}
+
+test "agents_instructions : plafond total 16000, le plus proche du cwd gagne" {
+    let env_map = std.sys.EnvMap.from([("PWD", "/repo/sub/deep")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/repo/sub/deep")?
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/repo/AGENTS.md", std.text.repeat("r", 8000))?
+        std.sys.write_text("/repo/sub/AGENTS.md", std.text.repeat("m", 8000))?
+        std.sys.write_text("/repo/sub/deep/AGENTS.md", std.text.repeat("c", 4000))?
+        let out = agents_instructions()
+        assert out.contains(std.text.repeat("c", 4000))
+        assert out.contains(std.text.repeat("m", 8000))
+        assert out.contains(std.text.repeat("r", 4000))
+        assert !out.contains(std.text.repeat("r", 4001))
+    }
+}
+
+test "agents_instructions : sans .git, repli sur le cwd seul (parent ignoré)" {
+    let env_map = std.sys.EnvMap.from([("PWD", "/plain/sub")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/plain/sub")?
+        std.sys.write_text("/plain/AGENTS.md", "Parent sans git marqué.\n")?
+        std.sys.write_text("/plain/sub/AGENTS.md", "Cwd sans git marqué.\n")?
+        let out = agents_instructions()
+        assert out.contains("### Instructions projet (/plain/sub/AGENTS.md)")
+        assert out.contains("Cwd sans git marqué.")
+        assert !out.contains("Parent sans git marqué.")
+    }
 }
 
 test "agents_instructions : absent partout => vide, présent partout => hiérarchie" {
@@ -640,9 +991,10 @@ test "agents_instructions : absent partout => vide, présent partout => hiérarc
 }
 
 test "agents_instructions : AGENTS.md illisible (dossier) => vide sans échec" {
-    provide { std.sys.MemFs, std.sys.Env.Empty } {
-        std.sys.Fs.make_dir_all("AGENTS.md")?
-        assert project_agents_content() == ""
+    let env_map = std.sys.EnvMap.from([("PWD", "/work/projet")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/work/projet/AGENTS.md")?
+        assert project_chain_entries(".").len() == 0u64
         assert agents_instructions() == ""
     }
 }
@@ -653,12 +1005,13 @@ test "system_prompt : base, environnement, outils, AGENTS, skills dans l'ordre" 
         std.sys.Fs.make_dir_all("/work/projet")?
         std.sys.Fs.make_dir_all("/home/u/.config/a1code")?
         std.sys.write_text("/home/u/.config/a1code/AGENTS.md", "Instruction utilisateur marquée.\n")?
-        std.sys.write_text("AGENTS.md", "Instruction projet marquée.\n")?
+        std.sys.write_text("/work/projet/AGENTS.md", "Instruction projet marquée.\n")?
         std.sys.Fs.make_dir_all(".a1code/skills/demo")?
         std.sys.write_text(".a1code/skills/demo/SKILL.md", "---\nname: demo\ndescription: Démo de compétence\n---\nCorps\n")?
         let prompt = system_prompt()
         assert prompt.starts_with(BASE_PROMPT)
         assert prompt.contains("## Environnement")
+        assert prompt.contains("Fichiers du répertoire courant :\n- AGENTS.md")
         assert prompt.contains("## Outils disponibles")
         assert prompt.contains("- bash (exec) : ")
         assert prompt.contains("## Compétences disponibles")

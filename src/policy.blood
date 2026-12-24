@@ -18,6 +18,19 @@ pub enum Decision {
     Deny { reason: str }
 }
 
+/// Vrai si un segment du chemin (insensible à la casse) désigne un secret
+/// d'environnement ou un dossier SSH : ".env", ".envrc", ".ENV.local",
+/// ".ssh" comme segment entier — couvre "dir/.envrc", ".ENV", ".env/x".
+priv fn has_secret_segment(path: str) -> bool {
+    let lower: str = std.text.lower(path.clone())
+    for seg in lower.split("/") {
+        if seg == ".ssh" || seg.starts_with(".env") {
+            return true
+        }
+    }
+    false
+}
+
 /// Motifs de chemins jamais manipulés sans demande explicite (secrets, clés, credentials).
 pub fn is_sensitive(path: str) -> bool {
     path.ends_with(".env")
@@ -30,6 +43,7 @@ pub fn is_sensitive(path: str) -> bool {
         || path.contains("id_ed25519")
         || path.contains("credentials")
         || path.contains(".ssh/")
+        || has_secret_segment(path)
 }
 
 /// Résout lexicalement les segments d'un chemin découpé sur '/' : les
@@ -160,6 +174,573 @@ pub fn decide_in(effect: Effect, path: str, workspace: str) -> Decision {
     decision
 }
 
+/// Métacaractère shell dans `s` (& | > < $ ` " ' \ LF CR) : argv direct
+/// (sans shell) rend ces caractères inoffensifs à l'exécution, mais la preuve
+/// lecture-seule les refuse en défense en profondeur (lisibilité de la preuve).
+priv fn has_shell_metachar(s: str) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == '&' || b == '|' || b == '>' || b == '<' || b == '$' || b == '`' || b == '"' || b == '\'' || b == '\\' || b == '\n' || b == '\r' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_drive_prefix(s: str) -> bool {
+    if s.len() < 2u64 {
+        return false
+    }
+    let b: u8 = s.byte(0)
+    let alpha: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+    alpha && s.byte(1) == ':'
+}
+
+/// Chemin `path` résolu lexicalement contre `cwd` (concaténation sur '/').
+priv fn resolved_against(cwd: str, path: str) -> str {
+    if path.starts_with("/") || cwd.is_empty() {
+        path.clone()
+    } else if cwd.ends_with("/") {
+        "${cwd}${path}"
+    } else {
+        "${cwd}/${path}"
+    }
+}
+
+/// Un argument-chemin de la preuve : non vide, ni "-" (stdin), ni drive,
+/// ni '\', résolu contre `cwd` dedans le workspace et non sensible
+/// (ni l'argument brut ni le chemin résolu).
+priv fn path_readonly_ok(path: str, cwd: str, workspace: str) -> bool {
+    if path.is_empty() || path == "-" {
+        return false
+    }
+    if path.contains("\\") || has_drive_prefix(path) {
+        return false
+    }
+    let combined: str = resolved_against(cwd, path.clone())
+    if is_sensitive(path) || is_sensitive(combined.clone()) {
+        return false
+    }
+    is_inside_workspace(combined, workspace)
+}
+
+priv fn untracked_value_ok(v: str) -> bool {
+    v == "all" || v == "no" || is_all_digits(v)
+}
+
+/// Preuve lecture-seule ls/cat/head/tail/wc : options fermées par programme,
+/// tout le reste (path arguments) via [[path_readonly_ok]]. Fail-closed.
+priv fn simple_readonly_proof(prog: str, argv: Vec<str>, cwd: str, workspace: str) -> bool {
+    let idx: u64 = 1u64
+    let after_dd: bool = false
+    while idx < argv.len() {
+        let a: str = argv[idx].clone()
+        idx += 1u64
+        if after_dd {
+            if !path_readonly_ok(a.clone(), cwd, workspace) {
+                return false
+            }
+            continue
+        }
+        if a == "--" {
+            after_dd = true
+            continue
+        }
+        if a.starts_with("--") {
+            if prog == "wc" {
+                if a == "--lines" || a == "--words" || a == "--chars" || a == "--bytes" {
+                    continue
+                }
+                if a == "--max-line-length" {
+                    if idx >= argv.len() {
+                        return false
+                    }
+                    let v: str = argv[idx].clone()
+                    idx += 1u64
+                    if !is_all_digits(v) {
+                        return false
+                    }
+                    continue
+                }
+                if a.starts_with("--max-line-length=") {
+                    let v: str = a["--max-line-length=".len()..a.len()].clone()
+                    if !is_all_digits(v) {
+                        return false
+                    }
+                    continue
+                }
+                return false
+            }
+            if prog == "head" || prog == "tail" {
+                if a == "--quiet" || a == "--verbose" {
+                    continue
+                }
+                if a == "--lines" || a == "--bytes" {
+                    if idx >= argv.len() {
+                        return false
+                    }
+                    let v: str = argv[idx].clone()
+                    idx += 1u64
+                    if !is_all_digits(v) {
+                        return false
+                    }
+                    continue
+                }
+                if a.starts_with("--lines=") {
+                    let v: str = a["--lines=".len()..a.len()].clone()
+                    if !is_all_digits(v) {
+                        return false
+                    }
+                    continue
+                }
+                if a.starts_with("--bytes=") {
+                    let v: str = a["--bytes=".len()..a.len()].clone()
+                    if !is_all_digits(v) {
+                        return false
+                    }
+                    continue
+                }
+                return false
+            }
+            return false
+        }
+        if a.len() > 1u64 && a.starts_with("-") {
+            if prog == "ls" || prog == "cat" || prog == "wc" {
+                for j in 1..a.len() {
+                    let c: u8 = a.byte(j)
+                    let okc: bool = if prog == "ls" {
+                        c == 'l' || c == 'a' || c == 'h'
+                    } else if prog == "cat" {
+                        c == 'n' || c == 'b' || c == 's' || c == 'v' || c == 'E' || c == 'T' || c == 'A'
+                    } else {
+                        c == 'l' || c == 'w' || c == 'c' || c == 'm' || c == 'L'
+                    }
+                    if !okc {
+                        return false
+                    }
+                }
+                continue
+            }
+            let j: u64 = 1u64
+            while j < a.len() {
+                let c: u8 = a.byte(j)
+                if c == 'q' || c == 'v' {
+                    j += 1u64
+                    continue
+                }
+                if c == 'n' || c == 'c' {
+                    if j + 1u64 < a.len() {
+                        let rest: str = a[j + 1u64..a.len()].clone()
+                        if !is_all_digits(rest) {
+                            return false
+                        }
+                        j = a.len()
+                    } else {
+                        if idx >= argv.len() {
+                            return false
+                        }
+                        let v: str = argv[idx].clone()
+                        idx += 1u64
+                        if !is_all_digits(v) {
+                            return false
+                        }
+                        j += 1u64
+                    }
+                    continue
+                }
+                if c >= '0' && c <= '9' {
+                    let rest: str = a[j..a.len()].clone()
+                    if !is_all_digits(rest) {
+                        return false
+                    }
+                    j = a.len()
+                    continue
+                }
+                return false
+            }
+            continue
+        }
+        if !path_readonly_ok(a, cwd, workspace) {
+            return false
+        }
+    }
+    true
+}
+
+/// Preuve lecture-seule grep : options fermées, pattern exempté du test
+/// chemin (pas des métacaractères globaux ni du test sensible), au moins
+/// un fichier explicite dedans/non sensible exigé (stdin seul = inutile).
+priv fn grep_readonly_proof(argv: Vec<str>, cwd: str, workspace: str) -> bool {
+    let idx: u64 = 1u64
+    let has_pattern: bool = false
+    let has_file: bool = false
+    let after_dd: bool = false
+    while idx < argv.len() {
+        let a: str = argv[idx].clone()
+        idx += 1u64
+        if after_dd {
+            if !has_pattern {
+                if is_sensitive(a) {
+                    return false
+                }
+                has_pattern = true
+                continue
+            }
+            if !path_readonly_ok(a.clone(), cwd, workspace) {
+                return false
+            }
+            has_file = true
+            continue
+        }
+        if a == "--" {
+            after_dd = true
+            continue
+        }
+        if !has_pattern && a == "-e" {
+            if idx >= argv.len() {
+                return false
+            }
+            let pat: str = argv[idx].clone()
+            idx += 1u64
+            if is_sensitive(pat) {
+                return false
+            }
+            has_pattern = true
+            continue
+        }
+        if a.starts_with("--") {
+            if a == "--line-number" || a == "--ignore-case" || a == "--word-regexp" || a == "--count" || a == "--files-with-matches" || a == "--no-messages" {
+                continue
+            }
+            if a == "--max-count" {
+                if idx >= argv.len() {
+                    return false
+                }
+                let v: str = argv[idx].clone()
+                idx += 1u64
+                if !is_all_digits(v) {
+                    return false
+                }
+                continue
+            }
+            if a.starts_with("--max-count=") {
+                let v: str = a["--max-count=".len()..a.len()].clone()
+                if !is_all_digits(v) {
+                    return false
+                }
+                continue
+            }
+            return false
+        }
+        if a.len() > 1u64 && a.starts_with("-") {
+            let j: u64 = 1u64
+            while j < a.len() {
+                let c: u8 = a.byte(j)
+                if c == 'n' || c == 'i' || c == 'w' || c == 'c' || c == 'l' || c == 's' {
+                    j += 1u64
+                    continue
+                }
+                if c == 'm' {
+                    if j + 1u64 < a.len() {
+                        let rest: str = a[j + 1u64..a.len()].clone()
+                        if !is_all_digits(rest) {
+                            return false
+                        }
+                        j = a.len()
+                    } else {
+                        if idx >= argv.len() {
+                            return false
+                        }
+                        let v: str = argv[idx].clone()
+                        idx += 1u64
+                        if !is_all_digits(v) {
+                            return false
+                        }
+                        j += 1u64
+                    }
+                    continue
+                }
+                if c == 'e' {
+                    if has_pattern {
+                        return false
+                    }
+                    if j + 1u64 < a.len() {
+                        let pat: str = a[j + 1u64..a.len()].clone()
+                        if is_sensitive(pat) {
+                            return false
+                        }
+                        has_pattern = true
+                        j = a.len()
+                    } else {
+                        if idx >= argv.len() {
+                            return false
+                        }
+                        let pat: str = argv[idx].clone()
+                        idx += 1u64
+                        if is_sensitive(pat) {
+                            return false
+                        }
+                        has_pattern = true
+                        j += 1u64
+                    }
+                    continue
+                }
+                return false
+            }
+            continue
+        }
+        if !has_pattern {
+            if is_sensitive(a) {
+                return false
+            }
+            has_pattern = true
+            continue
+        }
+        if !path_readonly_ok(a.clone(), cwd, workspace) {
+            return false
+        }
+        has_file = true
+    }
+    has_pattern && has_file
+}
+
+/// Preuve lecture-seule git : sous-commande en lecture seule exacte
+/// (argv[1], jamais d'option globale avant), options fermées, chemins /
+/// révisions via [[path_readonly_ok]], --no-ext-diff + --no-textconv
+/// exigés pour diff/show. Tout inconnu -> false.
+priv fn git_readonly_proof(argv: Vec<str>, cwd: str, workspace: str) -> bool {
+    if argv.len() < 2u64 {
+        return false
+    }
+    let sub: str = argv[1].clone()
+    if !(sub == "status" || sub == "log" || sub == "diff" || sub == "show" || sub == "blame") {
+        return false
+    }
+    let need_noext: bool = sub == "diff" || sub == "show"
+    let has_no_ext: bool = false
+    let has_no_text: bool = false
+    let has_pathspec: bool = false
+    let idx: u64 = 2u64
+    let after_dd: bool = false
+    while idx < argv.len() {
+        let a: str = argv[idx].clone()
+        idx += 1u64
+        if after_dd {
+            if a.contains(":") || !path_readonly_ok(a.clone(), cwd, workspace) {
+                return false
+            }
+            has_pathspec = true
+            continue
+        }
+        if a == "--" {
+            after_dd = true
+            continue
+        }
+        if a.starts_with("--") {
+            if a == "--no-ext-diff" {
+                has_no_ext = true
+                continue
+            }
+            if a == "--no-textconv" {
+                has_no_text = true
+                continue
+            }
+            if a == "--short" || a == "--branch" || a == "--porcelain" || a == "--oneline" || a == "--no-pager" || a == "--stat" || a == "--name-only" || a == "--name-status" {
+                continue
+            }
+            if a == "--untracked-files" {
+                if idx >= argv.len() {
+                    return false
+                }
+                let v: str = argv[idx].clone()
+                idx += 1u64
+                if !untracked_value_ok(v) {
+                    return false
+                }
+                continue
+            }
+            if a.starts_with("--untracked-files=") {
+                let v: str = a["--untracked-files=".len()..a.len()].clone()
+                if !untracked_value_ok(v) {
+                    return false
+                }
+                continue
+            }
+            if a == "--max-count" {
+                if idx >= argv.len() {
+                    return false
+                }
+                let v: str = argv[idx].clone()
+                idx += 1u64
+                if !is_all_digits(v) {
+                    return false
+                }
+                continue
+            }
+            if a.starts_with("--max-count=") {
+                let v: str = a["--max-count=".len()..a.len()].clone()
+                if !is_all_digits(v) {
+                    return false
+                }
+                continue
+            }
+            return false
+        }
+        if a.len() > 1u64 && a.starts_with("-") {
+            if is_all_digits(a[1u64..a.len()].clone()) {
+                continue
+            }
+            let j: u64 = 1u64
+            while j < a.len() {
+                let c: u8 = a.byte(j)
+                if c == 's' || c == 'b' {
+                    j += 1u64
+                    continue
+                }
+                if c == 'n' {
+                    if j + 1u64 < a.len() {
+                        let rest: str = a[j + 1u64..a.len()].clone()
+                        if !is_all_digits(rest) {
+                            return false
+                        }
+                        j = a.len()
+                    } else {
+                        if idx >= argv.len() {
+                            return false
+                        }
+                        let v: str = argv[idx].clone()
+                        idx += 1u64
+                        if !is_all_digits(v) {
+                            return false
+                        }
+                        j += 1u64
+                    }
+                    continue
+                }
+                if c == 'u' {
+                    if j + 1u64 < a.len() {
+                        let rest: str = a[j + 1u64..a.len()].clone()
+                        if !untracked_value_ok(rest) {
+                            return false
+                        }
+                        j = a.len()
+                    } else {
+                        if idx >= argv.len() {
+                            return false
+                        }
+                        let v: str = argv[idx].clone()
+                        idx += 1u64
+                        if !untracked_value_ok(v) {
+                            return false
+                        }
+                        j += 1u64
+                    }
+                    continue
+                }
+                return false
+            }
+            continue
+        }
+        // « rev:path » (git show HEAD:.env) et tout ':' : refusé — un
+        // pathspec ne continent jamais de ':' légitime ici.
+        if a.contains(":") {
+            return false
+        }
+        if !path_readonly_ok(a.clone(), cwd, workspace) {
+            return false
+        }
+    }
+    if need_noext && !(has_no_ext && has_no_text) {
+        return false
+    }
+    // diff/show SANS pathspec filtré = le patch entier (un .env modifié y
+    // fuirait sans demande) : exiger au moins un chemin après "--".
+    if need_noext && !has_pathspec {
+        return false
+    }
+    true
+}
+
+/// Prédicat pur unique de preuve lecture-seule d'un `bash` (argv direct,
+/// sans shell) : l'appelant passe le cwd RÉSOLU (même résolution qu'à
+/// l'exécution) et le workspace de la session. Fail-closed : tout doute
+/// (programme hors allowlist, option inconnue, chemin hors workspace ou
+/// sensible, métacaractère shell, cwd hors workspace) -> `false`.
+/// `rg` est EXCLU de v1 : récursif par défaut, son respect de `.gitignore`
+/// ne garantit pas qu'un `.env` non ignoré ne soit pas lu.
+/// `stat`/`file` non inclus v1 (simplicité).
+/// `workspace="."` = racine du projet (cwd courant), sémantique alignée
+/// sur [[decide_in]]/[[is_inside_workspace]] ; cwd vide = racine.
+pub fn bash_readonly_proof(argv: Vec<str>, cwd: str, workspace: str) -> bool {
+    if argv.is_empty() {
+        return false
+    }
+    if !is_inside_workspace(cwd, workspace) {
+        return false
+    }
+    for i in 0..argv.len() {
+        if has_shell_metachar(argv[i].clone()) {
+            return false
+        }
+    }
+    let prog: str = argv[0].clone()
+    if prog == "echo" {
+        return true
+    }
+    if prog == "pwd" {
+        let idx: u64 = 1u64
+        let after_dd: bool = false
+        while idx < argv.len() {
+            let a: str = argv[idx].clone()
+            idx += 1u64
+            if after_dd {
+                return false
+            }
+            if a == "--" {
+                after_dd = true
+                continue
+            }
+            if a == "-P" || a == "-L" || a == "--physical" || a == "--logical" {
+                continue
+            }
+            if a.len() > 1u64 && a.starts_with("-") && !a.starts_with("--") {
+                for j in 1..a.len() {
+                    let c: u8 = a.byte(j)
+                    if c != 'P' && c != 'L' {
+                        return false
+                    }
+                }
+                continue
+            }
+            return false
+        }
+        return true
+    }
+    if prog == "grep" {
+        return grep_readonly_proof(argv, cwd, workspace)
+    }
+    if prog == "git" {
+        return git_readonly_proof(argv, cwd, workspace)
+    }
+    if prog == "ls" || prog == "cat" || prog == "head" || prog == "tail" || prog == "wc" {
+        return simple_readonly_proof(prog, argv, cwd, workspace)
+    }
+    false
+}
+
 test "lecture ordinaire libre, écriture et exécution demandent confirmation" {
     assert decide(.Read, "src/main.blood") is .Allow
     assert decide(.Write, "src/nouveau.blood") is .Ask
@@ -214,4 +795,80 @@ test "decide_in force Ask hors workspace mais garde Allow dedans et les Deny" {
     assert decide_in(.Read, "~/.ssh/id_rsa", ".") is .Ask
     assert decide_in(.Read, "/ws/projet/src/x.blood", "/ws/projet") is .Allow
     assert decide_in(.Read, "/etc/passwd", "/ws/projet") is .Ask
+}
+
+test "bash_readonly_proof positifs allowlistés" {
+    assert bash_readonly_proof(["ls"], ".", ".")
+    assert bash_readonly_proof(["ls", "-la", "src"], ".", ".")
+    assert bash_readonly_proof(["cat", "f.txt"], ".", ".")
+    assert bash_readonly_proof(["head", "-5", "f"], ".", ".")
+    assert bash_readonly_proof(["head", "-n", "5", "f"], ".", ".")
+    assert bash_readonly_proof(["tail", "-n5", "f"], ".", ".")
+    assert bash_readonly_proof(["wc", "-l", "f"], ".", ".")
+    assert bash_readonly_proof(["grep", "-n", "mot", "f.txt"], ".", ".")
+    assert bash_readonly_proof(["grep", "-e", "mot", "f.txt"], ".", ".")
+    assert bash_readonly_proof(["git", "status", "--porcelain"], ".", ".")
+    assert bash_readonly_proof(["git", "log", "--oneline", "-3"], ".", ".")
+    assert bash_readonly_proof(["git", "log", "--oneline", "-n", "3"], ".", ".")
+    assert bash_readonly_proof(["git", "diff", "--no-ext-diff", "--no-textconv", "--", "src/x"], ".", ".")
+    assert bash_readonly_proof(["git", "show", "--no-ext-diff", "--no-textconv", "HEAD", "--", "src/x"], ".", ".")
+    assert bash_readonly_proof(["pwd"], ".", ".")
+    assert bash_readonly_proof(["echo", "bonjour"], ".", ".")
+    assert bash_readonly_proof(["cat", "f.txt"], "src", ".")
+    assert bash_readonly_proof(["cat", "../f.txt"], "src", ".")
+    assert bash_readonly_proof(["cat", "/ws/proj/src/x"], "/ws/proj/src", "/ws/proj")
+    assert bash_readonly_proof(["ls"], "", "/ws/proj")
+}
+
+test "bash_readonly_proof négatifs fail-closed" {
+    assert !bash_readonly_proof([], ".", ".")
+    assert !bash_readonly_proof(["cat", ".env"], ".", ".")
+    assert !bash_readonly_proof(["cat", ".ssh/id_rsa"], ".", ".")
+    assert !bash_readonly_proof(["cat", "../secret"], ".", ".")
+    assert !bash_readonly_proof(["cat", "../../secret"], "src", ".")
+    assert !bash_readonly_proof(["cat", "C:/x"], ".", ".")
+    assert !bash_readonly_proof(["cat", "a\\b"], ".", ".")
+    assert !bash_readonly_proof(["ls"], "/etc", ".")
+    assert !bash_readonly_proof(["cat", "passwd"], "/etc", ".")
+    assert !bash_readonly_proof(["cat", "/etc/passwd"], ".", ".")
+    assert !bash_readonly_proof(["echo", "a|b"], ".", ".")
+    assert !bash_readonly_proof(["echo", "$(x)"], ".", ".")
+    assert !bash_readonly_proof(["echo", "a>b"], ".", ".")
+    assert !bash_readonly_proof(["ls", "a&&b"], ".", ".")
+    assert !bash_readonly_proof(["VAR=x", "ls"], ".", ".")
+    assert !bash_readonly_proof(["sudo", "ls"], ".", ".")
+    assert !bash_readonly_proof(["./ls"], ".", ".")
+    assert !bash_readonly_proof(["/bin/ls"], ".", ".")
+    assert !bash_readonly_proof(["tail", "-f", "f"], ".", ".")
+    assert !bash_readonly_proof(["ls", "-R"], ".", ".")
+    assert !bash_readonly_proof(["head", "-n", "abc", "f"], ".", ".")
+    assert !bash_readonly_proof(["cat", "-"], ".", ".")
+    assert !bash_readonly_proof(["grep", "-f", "patterns", "f"], ".", ".")
+    assert !bash_readonly_proof(["grep", "-r", "mot", "f.txt"], ".", ".")
+    assert !bash_readonly_proof(["grep", "mot", "/etc/passwd"], ".", ".")
+    assert !bash_readonly_proof(["grep", "mot"], ".", ".")
+    assert !bash_readonly_proof(["grep", ".env", "f.txt"], ".", ".")
+    assert !bash_readonly_proof(["git", "log", "--out=/tmp/x"], ".", ".")
+    assert !bash_readonly_proof(["git", "log", "--output=/tmp/x"], ".", ".")
+    assert !bash_readonly_proof(["git", "log", "--paginate"], ".", ".")
+    assert !bash_readonly_proof(["git", "-c", "x", "log"], ".", ".")
+    assert !bash_readonly_proof(["git", "diff"], ".", ".")
+    assert !bash_readonly_proof(["git", "diff", "--no-ext-diff"], ".", ".")
+    assert !bash_readonly_proof(["git", "show", "--textconv"], ".", ".")
+    assert !bash_readonly_proof(["git", "log", "--follow", "f"], ".", ".")
+    assert !bash_readonly_proof(["git", "push"], ".", ".")
+    assert !bash_readonly_proof(["rg", "--pre", "cat", "f"], ".", ".")
+    assert !bash_readonly_proof(["rg", "mot", "f.txt"], ".", ".")
+    assert !bash_readonly_proof(["stat", "f"], ".", ".")
+    assert !bash_readonly_proof(["pwd", "/tmp"], ".", ".")
+    // QA : diff/show sans pathspec filtré, rev:path, sensibles élargis.
+    assert !bash_readonly_proof(["git", "diff", "--no-ext-diff", "--no-textconv"], ".", ".")
+    assert !bash_readonly_proof(["git", "show", "--no-ext-diff", "--no-textconv"], ".", ".")
+    assert !bash_readonly_proof(["git", "show", "--no-ext-diff", "--no-textconv", "HEAD:.env"], ".", ".")
+    assert !bash_readonly_proof(["git", "diff", "--no-ext-diff", "--no-textconv", "--", ".env"], ".", ".")
+    assert !bash_readonly_proof(["cat", "dir/.envrc"], ".", ".")
+    assert !bash_readonly_proof(["cat", ".ENV"], ".", ".")
+    assert !bash_readonly_proof(["cat", ".env/x"], ".", ".")
+    assert !bash_readonly_proof(["cat", ".ssh"], ".", ".")
+    assert bash_readonly_proof(["git", "show", "--no-ext-diff", "--no-textconv", "--", "src/x"], ".", ".")
 }
