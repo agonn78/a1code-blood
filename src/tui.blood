@@ -86,6 +86,13 @@ pub struct App {
     search_query: str
     search_sel: u64
     search_jump: bool
+    /// Focus scrollback (⇧Tab) : les flèches sélectionnent une ligne
+    /// logique du transcript (`sel_logical`) au lieu d'éditer le prompt ;
+    /// Entrée ouvre le viewer plein écran de l'entrée (`viewer_text`).
+    scroll_focus: bool
+    sel_logical: u64
+    viewer_open: bool
+    viewer_text: str
     /// Compteur de générations de tours (voir [[TurnRequest.generation]]).
     turn_generation: u64
     expanded: Vec<str>
@@ -153,6 +160,10 @@ pub fn new_app(move session: a1code.events.State, cfg: AppConfig) -> App {
         search_query: "",
         search_sel: 0u64,
         search_jump: false,
+        scroll_focus: false,
+        sel_logical: 0u64,
+        viewer_open: false,
+        viewer_text: "",
         turn_generation: 0u64,
         expanded: [],
         click_top: 0u64,
@@ -622,11 +633,32 @@ priv fn category_noun(cat: str, count: u64) -> str {
     }
 }
 
+/// Diffstat d'un groupe replié (« · +12/-3 ») compté sur ses lignes
+/// logiques tamponnées (lignes `+ `/`- ` de diff, en-têtes `--- `/`+++ `
+/// exclus), "" sans aucun ajout/suppression. Pur.
+priv fn diffstat_suffix(lines: Vec<LogicalLine>) -> str {
+    let adds: u64 = 0
+    let dels: u64 = 0
+    for i in 0..lines.len() {
+        let text = lines[i].text.clone()
+        if text.starts_with("+ ") && !text.starts_with("+++ ") {
+            adds += 1u64
+        } else if text.starts_with("- ") && !text.starts_with("--- ") {
+            dels += 1u64
+        }
+    }
+    if adds + dels == 0u64 {
+        ""
+    } else {
+        " · +${adds}/-${dels}"
+    }
+}
+
 /// En-tête replié d'un groupe d'outils : kinds comptés par catégorie en
 /// ordre de première apparition (« 2 lectures, 1 commande »), segment
-/// reasoning éventuel, puis l'invitation au clic avec le nombre de
-/// lignes logiques masquées. Pur.
-priv fn group_summary(tools: Vec<str>, extra_lines: u64, reasoning: str) -> str {
+/// reasoning éventuel, diffstat du groupe (`diffstat_suffix`), puis
+/// l'invitation au clic avec le nombre de lignes logiques masquées. Pur.
+priv fn group_summary(tools: Vec<str>, extra_lines: u64, reasoning: str, diffstat: str) -> str {
     let cats: Vec<str> = []
     for i in 0..tools.len() {
         let cat = tool_category(tools[i].clone())
@@ -656,7 +688,7 @@ priv fn group_summary(tools: Vec<str>, extra_lines: u64, reasoning: str) -> str 
     if !reasoning.is_empty() {
         summary.push(", ${reasoning}")
     }
-    "${summary} … (+${extra_lines} lignes — cliquer pour déplier)"
+    "${summary}${diffstat} … (+${extra_lines} lignes — cliquer pour déplier)"
 }
 
 /// Émet le groupe d'outils tamponné dans `lines` puis vide `buf`/`tools`
@@ -687,7 +719,7 @@ priv fn flush_tool_group(mut lines: Vec<LogicalLine>, mut buf: Vec<LogicalLine>,
                 pushed_any = true
             }
         } else {
-            lines.push(LogicalLine { text: group_summary(tools, buf.len(), reasoning), call_id: key, own_fold: false, nature: .Tool, in_diff: false, group: true })
+            lines.push(LogicalLine { text: group_summary(tools, buf.len(), reasoning, diffstat_suffix(buf)), call_id: key, own_fold: false, nature: .Tool, in_diff: false, group: true })
         }
     } else {
         for i in 0..buf.len() {
@@ -759,6 +791,106 @@ pub fn toggle_expanded(expanded: Vec<str>, call_id: str) -> Vec<str> {
         out.push(call_id.clone())
     }
     out
+}
+
+/// `expanded` avec `call_id` présent (déplié, `on=true`) ou absent
+/// (replié) : pose explicite pour les touches `h`/`l` du focus
+/// scrollback. Pur.
+priv fn set_expanded(expanded: Vec<str>, call_id: str, on: bool) -> Vec<str> {
+    let present: bool = false
+    for i in 0..expanded.len() {
+        if expanded[i] == call_id {
+            present = true
+        }
+    }
+    if on {
+        if present {
+            expanded.clone()
+        } else {
+            let out: Vec<str> = expanded.clone()
+            out.push(call_id.clone())
+            out
+        }
+    } else if present {
+        let out: Vec<str> = []
+        for i in 0..expanded.len() {
+            if expanded[i] != call_id {
+                out.push(expanded[i].clone())
+            }
+        }
+        out
+    } else {
+        expanded.clone()
+    }
+}
+
+/// Lignes logiques courantes du transcript (même calcul que le dessin,
+/// raisonnement terminal ignoré) : support de la sélection d'entrée et
+/// du viewer du focus scrollback.
+priv fn scroll_logical_lines(app: a1code.tui.App) -> Vec<LogicalLine> {
+    display_logical(app.session.clone(), app.pending_echo.clone(), app.expanded.clone(), "")
+}
+
+/// Texte de l'entrée logique `idx` : la ligne seule, ou la ligne et ses
+/// suivantes de même `call_id` non vide (un résultat d'outil étalé).
+priv fn entry_text_at(lines: Vec<LogicalLine>, idx: u64) -> str {
+    if idx >= lines.len() {
+        return ""
+    }
+    let first = lines[idx].clone()
+    if first.call_id.is_empty() {
+        return first.text.clone()
+    }
+    let out: str = first.text.clone()
+    let j: u64 = idx + 1u64
+    while j < lines.len() {
+        if lines[j].call_id != first.call_id {
+            break
+        }
+        out.push("\n${lines[j].text}")
+        j += 1u64
+    }
+    out
+}
+
+/// Ouvre le viewer plein écran sur l'entrée sélectionnée du focus
+/// scrollback (texte figé à l'ouverture).
+priv fn open_viewer(mut app: a1code.tui.App) -> tui.Action {
+    let lines = scroll_logical_lines(app)
+    app.viewer_text = entry_text_at(lines, app.sel_logical)
+    app.viewer_open = true
+    tui.Action.Redraw
+}
+
+/// Index du tour (ligne `user: …`) précédent (`down=false`, strictement
+/// avant `sel`) ou suivant (`down=true`, strictement après) ; `sel`
+/// inchangé si aucun. Pur.
+priv fn turn_jump(lines: Vec<LogicalLine>, sel: u64, down: bool) -> u64 {
+    if down {
+        let i: u64 = sel + 1u64
+        while i < lines.len() {
+            if lines[i].text.starts_with("user: ") {
+                return i
+            }
+            i += 1u64
+        }
+        sel
+    } else {
+        let found: bool = false
+        let result: u64 = sel
+        let i: u64 = 0
+        while i < lines.len() {
+            if i >= sel {
+                break
+            }
+            if lines[i].text.starts_with("user: ") {
+                result = i
+                found = true
+            }
+            i += 1u64
+        }
+        if found { result } else { sel }
+    }
 }
 
 /// Call_id cliqué à une rangée écran, selon la carte mémorisée au dernier
@@ -982,7 +1114,7 @@ priv fn parse_seq_arg(arg: str) -> Option<u64> {
 /// réservée par ligne de notice), donc ce texte multi-lignes s'affiche en
 /// entier au lieu d'être tronqué sur une seule ligne sans retour à la ligne.
 pub fn help_text() -> str {
-    "/new nouvelle session (archive l'ancienne)\n/rewind <seq> revenir à l'événement <seq>\n/cd <dossier> répertoire de travail de la session\n/title [texte] titre de la session\n/simulate démo dans le dossier courant (server.py + test*.txt)\n/usage tours, historique, transcript\n/tools noms des outils\n/model <nom> modèle · /key … clé API · /base <url> base API\n/connect fournisseur · /models modèles configurés (taper pour filtrer)\n/sessions sessions · Entrée reprendre · Suppr/d supprimer\n/exit quitter · PgUp/PgDn défiler · Ctrl+F rechercher · Ctrl+Q file · Échap annuler un tour\n/y/n approuver"
+    "/new nouvelle session (archive l'ancienne)\n/rewind <seq> revenir à l'événement <seq>\n/cd <dossier> répertoire de travail de la session\n/title [texte] titre de la session\n/simulate démo dans le dossier courant (server.py + test*.txt)\n/usage tours, historique, transcript\n/tools noms des outils\n/model <nom> modèle · /key … clé API · /base <url> base API\n/connect fournisseur · /models modèles configurés (taper pour filtrer)\n/sessions sessions · Entrée reprendre · Suppr/d supprimer\n/exit quitter · PgUp/PgDn défiler · ⇧Tab focus transcript (↑↓/Entrée) · Ctrl+F rechercher · Ctrl+Q file · Échap annuler un tour\n/y/n approuver"
 }
 
 /// Fenêtre `[start, end)` de `max_visible` lignes autour de `sel`
@@ -1820,6 +1952,8 @@ priv fn submit_text(mut app: a1code.tui.App, move text: str, prompt_sink: std.sy
     app.pending_echo = text.clone()
     app.live = ""
     app.scroll_back = 0u64
+    app.scroll_focus = false
+    app.viewer_open = false
     app.notice = ""
     app.input = a1code.tui_input.push_history(move app.input, text)
     app.input = a1code.tui_input.clear(move app.input)
@@ -2241,6 +2375,75 @@ priv fn palette_key(mut app: a1code.tui.App, code: u32, mods: u8) -> tui.Action 
     }
 }
 
+/// Touche pendant que le focus scrollback est actif (⇧Tab) : Échap/⇧Tab
+/// rendent le focus à la saisie, ↑/↓ sélectionnent l'entrée précédente/
+/// suivante, ⇧↑/⇧↓ sautent de tour en tour, `g`/`G` premier/dernier,
+/// `h`/`←` replient, `l`/`→` déplient, `e` bascule, Entrée ouvre le
+/// viewer plein écran. Tout autre caractère saisissable rend le focus et
+/// s'insère dans le prompt (comme la saisie ordinaire).
+priv fn scroll_key(mut app: a1code.tui.App, code: u32, mods: u8) -> tui.Action {
+    let lines = scroll_logical_lines(app)
+    if lines.is_empty() {
+        app.scroll_focus = false
+        return tui.Action.Redraw
+    }
+    if app.sel_logical >= lines.len() {
+        app.sel_logical = lines.len() - 1u64
+    }
+    let sel: u64 = app.sel_logical
+    if code == terminal.KEY_ESCAPE || code == terminal.KEY_TAB {
+        app.scroll_focus = false
+        return tui.Action.Redraw
+    }
+    let shift: bool = (mods & terminal.MOD_SHIFT) != 0u8
+    if code == terminal.KEY_UP {
+        app.sel_logical = if shift { turn_jump(lines, sel, false) } else if sel > 0u64 { sel - 1u64 } else { sel }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_DOWN {
+        app.sel_logical = if shift { turn_jump(lines, sel, true) } else if sel + 1u64 < lines.len() { sel + 1u64 } else { sel }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        return open_viewer(mut app)
+    }
+    if code == 103u32 {
+        app.sel_logical = 0u64
+        return tui.Action.Redraw
+    }
+    if code == 71u32 {
+        app.sel_logical = lines.len() - 1u64
+        return tui.Action.Redraw
+    }
+    let fold_call: str = lines[sel].call_id.clone()
+    if code == terminal.KEY_LEFT || code == 104u32 {
+        if !fold_call.is_empty() {
+            app.expanded = set_expanded(app.expanded.clone(), fold_call, false)
+        }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_RIGHT || code == 108u32 {
+        if !fold_call.is_empty() {
+            app.expanded = set_expanded(app.expanded.clone(), fold_call, true)
+        }
+        return tui.Action.Redraw
+    }
+    if code == 101u32 {
+        if !fold_call.is_empty() {
+            app.expanded = toggle_expanded(app.expanded.clone(), fold_call)
+        }
+        return tui.Action.Redraw
+    }
+    match map_key(code, mods) {
+        .Some(k) => {
+            app.scroll_focus = false
+            app.input = a1code.tui_input.apply_key(move app.input, k)
+            tui.Action.Redraw
+        }
+        .None => tui.Action.None,
+    }
+}
+
 /// Retire l'élément `idx` d'une liste de chaînes (nouvelle liste).
 priv fn remove_at_str(items: Vec<str>, idx: u64) -> Vec<str> {
     let out: Vec<str> = []
@@ -2508,6 +2711,13 @@ priv fn handle_key_cancellable(mut app: a1code.tui.App, ev: terminal.Event, prom
         if app.pending {
             return approval_key(mut app, code, mods, answer_sink, cancel_cell)
         }
+        if app.viewer_open {
+            if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER {
+                app.viewer_open = false
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        }
         if code == terminal.KEY_PAGE_UP {
             app.scroll_back += 5u64
             return tui.Action.Redraw
@@ -2544,9 +2754,12 @@ priv fn handle_key_cancellable(mut app: a1code.tui.App, ev: terminal.Event, prom
         }
         let chord: str = a1code.tui_input.chord_name(code, a1code.tui_input.ChordMods { ctrl: (mods & terminal.MOD_CTRL) != 0u8, shift: (mods & terminal.MOD_SHIFT) != 0u8, alt: (mods & terminal.MOD_ALT) != 0u8 })
         match a1code.tui_input.command_for(a1code.tui_input.default_bindings(), chord) {
-            .Some(.Submit) => if app.busy { queue_prompt(mut app) } else { submit(mut app, prompt_sink) },
+            .Some(.Submit) => if app.scroll_focus { open_viewer(mut app) } else if app.busy { queue_prompt(mut app) } else { submit(mut app, prompt_sink) },
             .Some(.Quit) => {
-                if app.busy {
+                if app.scroll_focus && code == terminal.KEY_ESCAPE {
+                    app.scroll_focus = false
+                    tui.Action.Redraw
+                } else if app.busy {
                     // Échap pendant un tour : annulation de LA génération
                     // en cours (le worker consulte le jeton entre chunks) ;
                     // Ctrl-C reste avalé (sortie entre deux tours).
@@ -2567,6 +2780,7 @@ priv fn handle_key_cancellable(mut app: a1code.tui.App, ev: terminal.Event, prom
                 }
             }
             .Some(.ToggleSearch) => {
+                app.scroll_focus = false
                 app.search_open = true
                 app.search_sel = 0u64
                 app.queue_open = false
@@ -2583,6 +2797,7 @@ priv fn handle_key_cancellable(mut app: a1code.tui.App, ev: terminal.Event, prom
                 if app.queue.is_empty() {
                     app.notice = "file vide"
                 } else {
+                    app.scroll_focus = false
                     app.queue_open = true
                     app.search_open = false
                     app.palette_open = false
@@ -2602,6 +2817,7 @@ priv fn handle_key_cancellable(mut app: a1code.tui.App, ev: terminal.Event, prom
                 tui.Action.Redraw
             }
             .Some(.TogglePalette) => {
+                app.scroll_focus = false
                 app.palette_open = true
                 app.palette_sel = 0u64
                 app.search_open = false
@@ -2614,12 +2830,29 @@ priv fn handle_key_cancellable(mut app: a1code.tui.App, ev: terminal.Event, prom
                 app.input = a1code.tui_input.clear(move app.input)
                 tui.Action.Redraw
             }
-            _ => match map_key(code, mods) {
-                .Some(k) => {
-                    app.input = a1code.tui_input.apply_key(move app.input, k)
+            _ => {
+                if code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0u8 {
+                    if app.scroll_focus {
+                        app.scroll_focus = false
+                    } else {
+                        app.scroll_focus = true
+                        let focus_lines = scroll_logical_lines(app)
+                        if !focus_lines.is_empty() {
+                            app.sel_logical = focus_lines.len() - 1u64
+                        }
+                    }
                     tui.Action.Redraw
+                } else if app.scroll_focus {
+                    scroll_key(mut app, code, mods)
+                } else {
+                    match map_key(code, mods) {
+                        .Some(k) => {
+                            app.input = a1code.tui_input.apply_key(move app.input, k)
+                            tui.Action.Redraw
+                        }
+                        .None => tui.Action.None,
+                    }
                 }
-                .None => tui.Action.None,
             },
         }
     } else if ev is terminal.Event.Mouse { kind, button, col: _, row, mods: _, sub_x: _, sub_y: _ } {
@@ -3246,11 +3479,15 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
     let input_panel_h: u64 = input_visual + 2u64
     let input_empty: bool = a1code.tui_input.is_empty(app.input)
     let palette_filtered_items: Vec<str> = if app.palette_open { palette_filtered(app) } else { [] }
-    let palette_lines: u64 = if app.palette_open {
-        if palette_filtered_items.len() > 6u64 { 6u64 } else { palette_filtered_items.len() }
-    } else {
-        0u64
+    if app.palette_open && !palette_filtered_items.is_empty() && app.palette_sel >= palette_filtered_items.len() {
+        app.palette_sel = palette_filtered_items.len() - 1u64
     }
+    let (palette_start, palette_end): (u64, u64) = if app.palette_open {
+        visible_range(palette_filtered_items.len(), app.palette_sel, 6u64)
+    } else {
+        (0u64, 0u64)
+    }
+    let palette_lines: u64 = palette_end - palette_start
     // Panneau palette bordé : lignes + bordure haut/bas (padding x seul).
     let palette_panel_h: u64 = if app.palette_open { palette_lines + 2u64 } else { 0u64 }
     let connect_panel_h: u64 = if app.connect_open { app.connect_lines.len() + 2u64 } else { 0u64 }
@@ -3340,6 +3577,25 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
         }
         app.search_jump = false
     }
+    // Focus scrollback : sélection bornée aux lignes logiques et fenêtre
+    // reculée pour la garder visible (même formule que le saut de
+    // recherche : la rangée sélectionnée devient la dernière visible).
+    if app.scroll_focus && !logical.is_empty() {
+        if app.sel_logical >= logical.len() {
+            app.sel_logical = logical.len() - 1u64
+        }
+        let (sel_win_start, sel_win_end): (u64, u64) = window_range(all_rows.len(), avail, app.scroll_back)
+        let sel_row: u64 = sel_win_start
+        for ri in 0..all_rows.len() {
+            if all_rows[ri].logical_idx == app.sel_logical {
+                sel_row = ri
+                break
+            }
+        }
+        if sel_row < sel_win_start || sel_row >= sel_win_end {
+            app.scroll_back = all_rows.len() - sel_row - 1u64
+        }
+    }
     // Chip « ↓ bas de page » : visible quand le recul effectif est > 0,
     // sa rangée est réservée dans la hauteur (avail réduit d'1) — le
     // recul est alors reborné sur la hauteur réduite.
@@ -3425,7 +3681,7 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                         } else {
                             vrow.spans.clone()
                         }
-                        let row_bg: tui.Color = if vrow.group { tui.Color.hex(0x2E2E38) } else { pal.base }
+                        let row_bg: tui.Color = if app.scroll_focus && vrow.logical_idx == app.sel_logical { pal.selected } else if vrow.group { tui.Color.hex(0x2E2E38) } else { pal.base }
                         if col_left_pad > 0u64 {
                             v.row(width: .Fill, height: .fixed(1)) { v =>
                                 v.spacer(.fixed(col_left_pad.to_u16()), .fixed(1))
@@ -3484,13 +3740,28 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                     v.text("y approuver · a toujours · n / Échap refuser", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
                 }
             }
+            if app.viewer_open {
+                // Viewer plein écran de l'entrée sélectionnée (focus
+                // scrollback, Entrée) : modale centrée bornée comme le
+                // diff d'approbation, Échap/Entrée ferment.
+                let viewer_rows = bound_display_rows(display_rows(plain_logical(app.viewer_text.lines()), modal_inner_w, false), 10u64)
+                tui.kit.modal(mut v, "viewer", "Entrée du transcript", tui.Overlay { width: .fixed(modal_w.to_u16()), background: pal.overlay, border_color: pal.border, border: .Single, padding: .all(1), backdrop: true, trap_focus: false }) { v =>
+                    for i in 0..viewer_rows.len() {
+                        let .Some(vrow) = viewer_rows.get_view(i) else { continue }
+                        draw_styled_spans_kind(mut v, vrow.spans, vrow.text, pal, pal.overlay, .Other, false, vrow.first, false)
+                    }
+                    v.text("Entrée / Échap fermer", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                }
+            }
             if app.palette_open {
                 // Repli documenté : `tui.Anchor` n'a pas d'ancre basse
                 // (Center/TopCenter/TopRight/Right/Absolute) ; un panneau
                 // bordé dans le flux, collé juste au-dessus de la saisie,
-                // donne le même rendu sans offset absolu fragile.
+                // donne le même rendu sans offset absolu fragile. Fenêtre
+                // de 6 lignes autour de la sélection (visible_range) :
+                // ↓ fait défiler le panneau, le pointeur ▸ reste visible.
                 v.col_keyed("palette", width: .Fill, height: .fixed(palette_panel_h.to_u16()), padding: .x(1), border: .Single, border_color: pal.border, background: pal.overlay, clip: true) { v =>
-                    for i in 0..palette_lines {
+                    for i in palette_start..palette_end {
                         let .Some(item) = palette_filtered_items.get_view(i) else { continue }
                         if i == app.palette_sel {
                             v.text_untrusted("▸ ${item}", .{ foreground: pal.title.foreground, background: pal.selected, bold: true, wrap: false, width: .Fill })
@@ -3632,7 +3903,7 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                     }
                 }
             }
-            let hints_text: str = footer_hints(v.width().to_u64())
+            let hints_text: str = if app.scroll_focus { "↑↓ sélection · ⇧↑↓ tour · h/l plier · Entrée voir · Échap saisie" } else { footer_hints(v.width().to_u64()) }
             let ver_text: str = "a1code v${a1code.VERSION}"
             let used_w: u64 = count_chars(hints_text) + count_chars(ver_text)
             let pad: u64 = if v.width().to_u64() > used_w + 1u64 { v.width().to_u64() - used_w } else { 1u64 }
@@ -3961,6 +4232,68 @@ test "tui: palette Ctrl+P en panneau bordé avec sélection (TestApp)" {
     assert tui_app.contains("▸ /new")
     assert tui_app.contains("/cd")
     assert tui_app.contains("/simulate")
+    // ↓ au-delà de la première fenêtre (6) : le panneau défile autour de
+    // la sélection, le pointeur reste visible (/key, index 8).
+    let downs: u64 = 0u64
+    while downs < 8u64 {
+        let _ = palette_key(mut app, terminal.KEY_DOWN, 0u8)
+        downs += 1u64
+    }
+    assert app.palette_sel == 8u64
+    let tui_app2 = tui.TestApp.new<a1code.tui.Msg>(80, 16)
+    tui_app2.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+    assert tui_app2.contains("▸ /key")
+    assert tui_app2.contains("/usage")
+    assert !tui_app2.contains("▸ /new")
+}
+
+test "tui: focus scrollback ⇧Tab, sélection, saut de tour, viewer, retour saisie" {
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
+    let sess = a1code.events.State {
+        session_id: "local",
+        model: "m-test",
+        transcript: ["user: un", "assistant: a", "user: deux", "assistant: b"],
+        turns: 2u64,
+        compactions: 0u64,
+        last_delta: false,
+        history: [],
+    }
+    let app = new_app(move sess, AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let shift_tab_ev = terminal.Event.Key { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS, key: terminal.KEY_TAB, us_key: Option.None }
+        let _ = handle_key(mut app, shift_tab_ev, prompt_sink, answer_sink)
+        assert app.scroll_focus
+        // Lignes logiques : user, "", assistant, "", user, "", assistant.
+        assert app.sel_logical == 6u64
+        let _ = handle_key(mut app, key_ev(terminal.KEY_UP), prompt_sink, answer_sink)
+        assert app.sel_logical == 5u64
+        let shift_up_ev = terminal.Event.Key { code: terminal.KEY_UP, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS, key: terminal.KEY_UP, us_key: Option.None }
+        let _ = handle_key(mut app, shift_up_ev, prompt_sink, answer_sink)
+        assert app.sel_logical == 4u64
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert app.viewer_open
+        assert app.viewer_text == "user: deux"
+        let tui_app = tui.TestApp.new<a1code.tui.Msg>(100, 24)
+        tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+        assert tui_app.contains("Entrée du transcript")
+        assert tui_app.contains("user: deux")
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink)
+        assert !app.viewer_open
+        assert app.scroll_focus
+        let tui_app2 = tui.TestApp.new<a1code.tui.Msg>(100, 24)
+        tui_app2.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+        assert tui_app2.contains("sélection")
+        let _ = handle_key(mut app, key_ev('x'), prompt_sink, answer_sink)
+        assert !app.scroll_focus
+        assert a1code.tui_input.text(app.input) == "x"
+    }
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
 }
 
 test "tui: is_error_notice et welcome_text (helpers purs du rendu)" {
@@ -4638,6 +4971,7 @@ test "tui: en-tête de bloc d'édition ✎ présent pour un edit réussi, absent
     // l'en-tête ✎ et le diff réapparaissent groupe déplié.
     let shown: Vec<str> = display_lines_expanded(sess, "", [])
     assert shown[2].starts_with("1 modification, 1 lecture, 1 écriture")
+    assert shown[2].contains("+1/-1")
     let shown_open: Vec<str> = display_lines_expanded(sess, "", ["tool-group:e1"])
     assert shown_open[2] == "✎ edit — a.txt"
     assert shown_open[3] == "✓ edit — édité: a.txt"

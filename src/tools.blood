@@ -43,10 +43,59 @@ pub fn read_file(path: str, offset: u64, limit: u64) -> str needs { std.sys.Fs }
 }
 
 /// Échec d'une édition exacte (`edit_file`) : occurrence absente ou ambiguë.
+/// `hint` (absent => "") suggère la ligne du fichier la plus proche du
+/// texte cherché ([[nearest_line_hint]]), pour aider le modèle à corriger
+/// son `old` sans relire tout le fichier.
 @derive(Eq, Show)
 pub enum EditError {
-    NotFound { path: str }
+    NotFound { path: str, hint: str = "" }
     NotUnique { path: str, count: u64 }
+}
+
+/// Longueur du préfixe commun (en octets) de `a` et `b`.
+priv fn common_prefix_len(a: str, b: str) -> u64 {
+    let n: u64 = 0
+    while n < a.len() && n < b.len() && a.byte(n) == b.byte(n) {
+        n += 1u64
+    }
+    n
+}
+
+/// Suggestion pour un `old` introuvable : la ligne de `text` dont le
+/// préfixe commun (après trim des deux côtés) avec la première ligne de
+/// `old` est le plus long — rendue `"ligne N proche : <ligne tronquée à
+/// 200 caractères>"`, ou `""` si `old`/`text` est vide ou aucun préfixe
+/// commun. Pur, borné (une passe sur les lignes).
+pub fn nearest_line_hint(text: str, old: str) -> str {
+    if old.is_empty() || text.is_empty() {
+        return ""
+    }
+    let old_lines = old.lines()
+    if old_lines.is_empty() {
+        return ""
+    }
+    let target: str = old_lines[0].trim().clone()
+    if target.is_empty() {
+        return ""
+    }
+    let best_score: u64 = 0
+    let best_idx: u64 = 0
+    let best_line: str = ""
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let candidate: str = lines[i].clone()
+        let score: u64 = common_prefix_len(candidate.trim(), target)
+        if score > best_score {
+            best_score = score
+            best_idx = i
+            best_line = candidate.trim().clone()
+        }
+    }
+    if best_score == 0u64 {
+        return ""
+    }
+    let shown: str = if best_line.len() > 200u64 { best_line[0..best_line.floor_char_boundary(200u64)].clone() } else { best_line }
+    "ligne ${best_idx + 1u64} proche : ${shown}"
 }
 
 /// Écrit `content` dans `path` (crée ou écrase le fichier) et retourne
@@ -69,7 +118,7 @@ pub fn edit_file(path: str, old: str, new: str) -> u64 needs { std.sys.Fs } fail
     let text = std.sys.Fs.read_text(path)?
     let count = std.text.count(text, old)
     if count == 0 {
-        fail .NotFound { path: path.clone() }
+        fail .NotFound { path: path.clone(), hint: nearest_line_hint(text.clone(), old.clone()) }
     }
     if count > 1 {
         fail .NotUnique { path: path.clone(), count }
@@ -254,7 +303,11 @@ priv fn truncate_diff_content(line: str) -> str {
 /// `--- <path>` / `+++ <path>` (côté vide = `/dev/null` : création quand
 /// `old` est vide, suppression quand `new` l'est — jamais le même chemin
 /// des deux côtés pour un fichier qui n'existe pas encore), jusqu'à 2 lignes de contexte commun (`"  "`),
-/// bloc supprimé (`"- "`) puis bloc ajouté (`"+ "`). Affichage borné à
+/// bloc supprimé (`"- "`) puis bloc ajouté (`"+ "`). Chaque ligne du corps
+/// porte son numéro (`"  12|…"`, `"- 12|…"`, `"+ 12|…"` : ancien fichier
+/// pour le contexte avant et les suppressions, nouveau pour les ajouts et
+/// le contexte après) et les plages inchangées hors contexte sont
+/// résumées par des séparateurs `… N lignes inchangées`. Affichage borné à
 /// `DIFF_MAX_LINES` lignes au total (au-delà, résumé
 /// `… (diff tronqué : X lignes supprimées, Y ajoutées)` avec les comptes
 /// totaux) et chaque ligne tronquée à `DIFF_MAX_LINE_CHARS` caractères.
@@ -284,22 +337,28 @@ pub fn unified_diff(old: str, new: str, path: str) -> str {
     }
     let body: Vec<str> = []
     let ctx_before_from = if prefix > DIFF_CONTEXT_LINES { prefix - DIFF_CONTEXT_LINES } else { 0u64 }
+    if ctx_before_from > 0u64 {
+        body.push("… ${ctx_before_from} lignes inchangées")
+    }
     for i in ctx_before_from..prefix {
         let kept = truncate_diff_content(old_lines[i].clone())
-        body.push("  ${kept}")
+        body.push("  ${i + 1u64}|${kept}")
     }
     for i in prefix..deleted_to {
         let gone = truncate_diff_content(old_lines[i].clone())
-        body.push("- ${gone}")
+        body.push("- ${i + 1u64}|${gone}")
     }
     for i in prefix..added_to {
         let fresh = truncate_diff_content(new_lines[i].clone())
-        body.push("+ ${fresh}")
+        body.push("+ ${i + 1u64}|${fresh}")
     }
     let ctx_after_count = if suffix > DIFF_CONTEXT_LINES { DIFF_CONTEXT_LINES } else { suffix }
     for k in 0..ctx_after_count {
         let kept = truncate_diff_content(old_lines[deleted_to + k].clone())
-        body.push("  ${kept}")
+        body.push("  ${added_to + k + 1u64}|${kept}")
+    }
+    if suffix > ctx_after_count {
+        body.push("… ${suffix - ctx_after_count} lignes inchangées")
     }
     let truncated = body.len() + 2u64 > DIFF_MAX_LINES
     let shown = if truncated { DIFF_MAX_LINES - 3u64 } else { body.len() }
@@ -349,11 +408,15 @@ pub fn grep_text(haystack_path: str, needle: str) -> Vec<str> needs { std.sys.Fs
 pub const MAX_BASH_OUTPUT: u64 = 32_000
 
 /// Résultat d'un appel `bash` : `ok` si le programme a exit 0, sorties capturées tronquées.
+/// `spill` ("" = aucun, voir [[bash_spilled]]) : chemin du fichier où la
+/// sortie complète (stdout+stderr) a été conservée quand un flot dépassait
+/// [[MAX_BASH_OUTPUT]] — le modèle peut le relire par tranches.
 @derive(Eq, Show)
 pub struct BashResult {
     ok: bool
     stdout: str
     stderr: str
+    spill: str = ""
 }
 
 /// Tronque `s` à `MAX_BASH_OUTPUT` caractères, frontière UTF-8 respectée.
@@ -405,7 +468,7 @@ priv fn sanitized_env_entries() -> Vec<str> needs { std.sys.Env } {
 /// `*_API_KEY` filtrées, voir `is_sensitive_env_key`). Conséquence : les
 /// appelants doivent fournir un provider `std.sys.Env` (en test, ex.
 /// `std.sys.Env.Fixed(EnvMap.from([("PATH", "...")])?)`).
-pub fn bash(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResult needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+priv fn bash_raw(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResult needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     if argv.is_empty() {
         return BashResult { ok: false, stdout: "", stderr: "argv vide" }
     }
@@ -420,28 +483,97 @@ pub fn bash(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResult needs { std.
     cmd.env = .Some(sanitized_env_entries())
     try {
         let output = std.sys.Process.run(cmd)?
-        BashResult { ok: true, stdout: truncate_bash_output(output.stdout), stderr: truncate_bash_output(output.stderr) }
+        BashResult { ok: true, stdout: output.stdout, stderr: output.stderr }
     } catch {
-        std.sys.Nonzero { output } => BashResult { ok: false, stdout: truncate_bash_output(output.stdout), stderr: truncate_bash_output(output.stderr) },
+        std.sys.Nonzero { output } => BashResult { ok: false, stdout: output.stdout, stderr: output.stderr },
         _ => ?
     }
+}
+
+pub fn bash(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResult needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let raw = bash_raw(argv, cwd, timeout_s)?
+    BashResult { ok: raw.ok, stdout: truncate_bash_output(raw.stdout.clone()), stderr: truncate_bash_output(raw.stderr.clone()) }
+}
+
+/// Dossier des sorties bash complètes conservées ([[bash_spilled]]).
+pub const TOOL_OUTPUT_DIR: str = ".a1code/tool-outputs"
+
+/// Rendu borné d'un flot spillée : inchangé si ≤ [[MAX_BASH_OUTPUT]], sinon
+/// tête (12 000) + marqueur nommant le total et le fichier de spill +
+/// queue (12 000), frontières UTF-8 respectées. Pur.
+priv fn render_spilled_stream(s: str, spill_path: str) -> str {
+    if s.len() <= MAX_BASH_OUTPUT {
+        return s.clone()
+    }
+    let head: str = s[0..s.floor_char_boundary(12_000u64)].clone()
+    let tail_from: u64 = s.floor_char_boundary(s.len() - 12_000u64)
+    let tail: str = s[tail_from..s.len()].clone()
+    let where_part: str = if spill_path.is_empty() { "sortie complète perdue (copie impossible)" } else { "sortie complète dans ${spill_path} (relire avec read_file)" }
+    "${head}\n…[tronqué : ${s.len()} caractères au total, ${where_part}]…\n${tail}"
+}
+
+/// Comme [[bash]] mais pour le modèle : si un flot dépasse
+/// [[MAX_BASH_OUTPUT]], la sortie complète (stdout puis stderr) est
+/// écrite dans `${TOOL_OUTPUT_DIR}/<call_id>.log` (best-effort : échec
+/// d'écriture => pas de copie, le rendu le dit) et chaque flot rendu est
+/// tête+queue borné ([[render_spilled_stream]]). `call_id` vide ou
+/// contenant un séparateur de chemin retombe sur `"bash"`. Le champ
+/// `spill` du résultat porte le chemin écrit ("" si aucun spill).
+pub fn bash_spilled(argv: Vec<str>, cwd: str, timeout_s: u64, call_id: str) -> BashResult needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let raw = bash_raw(argv, cwd, timeout_s)?
+    if raw.stdout.len() <= MAX_BASH_OUTPUT && raw.stderr.len() <= MAX_BASH_OUTPUT {
+        return raw
+    }
+    let safe_id: str = if call_id.is_empty() || call_id.contains("/") || call_id.contains("\\") { "bash" } else { call_id }
+    let spill_path: str = "${TOOL_OUTPUT_DIR}/${safe_id}.log"
+    let written: bool = try {
+        std.sys.Fs.make_dir_all(TOOL_OUTPUT_DIR)?
+        std.sys.write_text(spill_path.clone(), "$ stdout\n${raw.stdout}\n$ stderr\n${raw.stderr}")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let effective_spill: str = if written { spill_path } else { "" }
+    BashResult { ok: raw.ok, stdout: render_spilled_stream(raw.stdout, effective_spill.clone()), stderr: render_spilled_stream(raw.stderr, effective_spill.clone()), spill: effective_spill }
 }
 
 /// Allowlist conservatrice des commandes en lecture seule : `ls`, `cat`, `head`,
 /// `tail`, `wc`, `pwd`, `stat`, `file`, `rg`, `grep`, `echo`, et `git` seulement
 /// avec une sous-commande en lecture (`status`, `log`, `diff`, `show`, `blame`).
 /// `argv` vide ou programme hors allowlist => `false`.
+/// Durcissements (fail-closed, esprit « véhicules d'exécution ») : un
+/// exécutable qui en lance un autre (`bash -c`, `env`, `timeout`, `sudo`,
+/// `xargs`, …) n'est jamais en lecture seule par construction de
+/// l'allowlist ; `rg --pre` (préprocesseur = exécution arbitraire) et les
+/// options git qui écrivent ou délèguent (`--output`, `--ext-diff`,
+/// `--textconv`) disqualifient la commande entière.
 pub fn is_readonly_command(argv: Vec<str>) -> bool {
     if argv.is_empty() {
         return false
     }
     let prog = argv[0]
-    if prog == "ls" || prog == "cat" || prog == "head" || prog == "tail" || prog == "wc" || prog == "pwd" || prog == "stat" || prog == "file" || prog == "rg" || prog == "grep" || prog == "echo" {
+    if prog == "rg" {
+        for arg in argv {
+            if arg == "--pre" || arg.starts_with("--pre=") {
+                return false
+            }
+        }
+        return true
+    }
+    if prog == "ls" || prog == "cat" || prog == "head" || prog == "tail" || prog == "wc" || prog == "pwd" || prog == "stat" || prog == "file" || prog == "grep" || prog == "echo" {
         return true
     }
     if prog == "git" && argv.len() >= 2 {
         let sub = argv[1]
-        return sub == "status" || sub == "log" || sub == "diff" || sub == "show" || sub == "blame"
+        if !(sub == "status" || sub == "log" || sub == "diff" || sub == "show" || sub == "blame") {
+            return false
+        }
+        for arg in argv {
+            if arg == "--ext-diff" || arg == "--textconv" || arg.starts_with("--output") {
+                return false
+            }
+        }
+        return true
     }
     false
 }
@@ -548,13 +680,32 @@ test "edit_file sans occurrence échoue en NotFound" {
             let _ = edit_file("a.txt", "absent", "x")?
             true
         } catch {
-            EditError.NotFound { path } => path == "a.txt",
+            EditError.NotFound { path, .. } => path == "a.txt",
             EditError.NotUnique { .. } => false,
             std.sys.IoError { .. } => false,
             std.Malformed { .. } => false,
         }
         assert ok
         assert read_file("a.txt", 1, 2000)? == "bonjour"
+    }
+}
+
+test "edit_file sans occurrence donne un hint de ligne proche" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt", "autre chose\nbonjour le monde\nfin\n")?
+        let ok = try {
+            let _ = edit_file("a.txt", "bonjour les monde", "x")?
+            false
+        } catch {
+            EditError.NotFound { hint, .. } => hint == "ligne 2 proche : bonjour le monde",
+            EditError.NotUnique { .. } => false,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert ok
+        assert nearest_line_hint("", "x") == ""
+        assert nearest_line_hint("abc", "") == ""
+        assert nearest_line_hint("abc", "zzz") == ""
     }
 }
 
@@ -712,6 +863,26 @@ test "bash transmet un environnement assaini sans les clés API" {
     }
 }
 
+test "bash_spilled conserve la sortie complète et rend tête+queue bornées" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.SystemProcess } {
+        let r = bash_spilled(["seq", "1", "10000"], "", 0, "c99")?
+        assert r.ok
+        assert r.spill == ".a1code/tool-outputs/c99.log"
+        assert r.stdout.len() < 33_000u64
+        assert r.stdout.contains("tronqué")
+        assert r.stdout.contains("10000")
+        assert r.stdout.starts_with("$ stdout") == false
+        let full = std.sys.Fs.read_text(".a1code/tool-outputs/c99.log")?
+        assert full.contains("10000")
+        assert full.len() > 40_000u64
+        let small = bash_spilled(["echo", "bonjour"], "", 0, "c100")?
+        assert small.ok
+        assert small.spill == ""
+        assert small.stdout.contains("bonjour")
+    }
+}
+
 test "is_readonly_command suit l'allowlist" {
     assert is_readonly_command(["ls"])
     assert is_readonly_command(["git", "status"])
@@ -719,30 +890,41 @@ test "is_readonly_command suit l'allowlist" {
     assert !is_readonly_command(["rm", "x"])
     assert !is_readonly_command([])
     assert is_readonly_command(["grep", "mot", "f.txt"])
+    // Véhicules d'exécution et options qui écrivent/délèguent : jamais readonly.
+    assert !is_readonly_command(["bash", "-c", "ls"])
+    assert !is_readonly_command(["env", "ls"])
+    assert !is_readonly_command(["timeout", "5", "ls"])
+    assert !is_readonly_command(["rg", "--pre", "cmd", "mot"])
+    assert !is_readonly_command(["rg", "--pre=cmd", "mot"])
+    assert is_readonly_command(["rg", "mot"])
+    assert !is_readonly_command(["git", "log", "--output=/tmp/x"])
+    assert !is_readonly_command(["git", "diff", "--ext-diff"])
+    assert !is_readonly_command(["git", "show", "--textconv"])
 }
 
 test "unified_diff création : que des lignes +" {
-    assert unified_diff("", "a\nb", "new.txt") == "--- /dev/null\n+++ new.txt\n+ a\n+ b"
+    assert unified_diff("", "a\nb", "new.txt") == "--- /dev/null\n+++ new.txt\n+ 1|a\n+ 2|b"
 }
 
 test "unified_diff modification localisée au milieu : contexte borné à 2 lignes" {
     let d = unified_diff("ligne1\nligne2\nligne3\nligne4\nligne5\nligne6\nligne7", "ligne1\nligne2\nligne3\nLIGNE4-NOUVELLE\nligne5\nligne6\nligne7", "f.txt")
     assert d.starts_with("--- f.txt\n+++ f.txt\n")
-    assert d.contains("- ligne4")
-    assert d.contains("+ LIGNE4-NOUVELLE")
-    assert d.contains("  ligne2")
-    assert d.contains("  ligne3")
-    assert d.contains("  ligne5")
-    assert d.contains("  ligne6")
+    assert d.contains("- 4|ligne4")
+    assert d.contains("+ 4|LIGNE4-NOUVELLE")
+    assert d.contains("  2|ligne2")
+    assert d.contains("  3|ligne3")
+    assert d.contains("  5|ligne5")
+    assert d.contains("  6|ligne6")
+    assert d.contains("… 1 lignes inchangées")
     assert !d.contains("ligne1")
     assert !d.contains("ligne7")
 }
 
 test "unified_diff suppression de ligne et suppression totale" {
     let d = unified_diff("un\ndeux\ntrois", "un\ntrois", "f.txt")
-    assert d.contains("- deux")
-    assert !d.contains("+ deux")
-    assert unified_diff("a\nb", "", "f.txt") == "--- f.txt\n+++ /dev/null\n- a\n- b"
+    assert d.contains("- 2|deux")
+    assert !d.contains("+ 2|deux")
+    assert unified_diff("a\nb", "", "f.txt") == "--- f.txt\n+++ /dev/null\n- 1|a\n- 2|b"
 }
 
 test "unified_diff identité" {
@@ -760,9 +942,9 @@ test "unified_diff tronque les lignes longues à 160 caractères" {
     let d = unified_diff(long_old, "court", "f.txt")
     let lines = d.split("\n")
     assert lines.len() == 4u64
-    assert lines[2].len() <= 165u64
-    assert lines[2].starts_with("- xxx")
-    assert lines[3] == "+ court"
+    assert lines[2].len() <= 167u64
+    assert lines[2].starts_with("- 1|xxx")
+    assert lines[3] == "+ 1|court"
 }
 
 test "unified_diff fichier énorme : borné à 60 lignes au total avec résumé" {

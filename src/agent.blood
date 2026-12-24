@@ -158,6 +158,49 @@ priv fn context_chars(messages: Vec<a1code.chat.ApiMessage>) -> u64 {
     total
 }
 
+/// Pruning des résultats d'outils anciens (première marche avant la
+/// compaction par résumé, inspirée des harnais lourds) : les 3 derniers
+/// messages `tool` restent intacts ; au-delà, un contenu > 4000 caractères
+/// est réduit à tête+queue de 1500, et un résultat à ≥10 messages `tool`
+/// du dernier est purgé (placeholder court, corrélation conservée).
+/// Vue du tour uniquement : le journal et `history` projetée gardent tout,
+/// le pruning se rejoue à chaque tour tant que le contexte dépasse la
+/// moitié du budget. Pur.
+priv fn prune_tool_results(messages: Vec<a1code.chat.ApiMessage>) -> Vec<a1code.chat.ApiMessage> {
+    let total_tools: u64 = 0
+    for i in 0..messages.len() {
+        if messages[i].role == "tool" {
+            total_tools += 1u64
+        }
+    }
+    let out: Vec<a1code.chat.ApiMessage> = []
+    let tool_idx: u64 = 0
+    for i in 0..messages.len() {
+        let msg = messages[i].clone()
+        if msg.role != "tool" {
+            out.push(msg)
+            continue
+        }
+        let age: u64 = total_tools - tool_idx - 1u64
+        tool_idx += 1u64
+        if age >= 10u64 {
+            let purged = msg.clone()
+            purged.content = "[résultat d'outil ancien purgé]"
+            out.push(purged)
+        } else if age >= 3u64 && msg.content.len() > 4000u64 {
+            let head: str = msg.content[0..msg.content.floor_char_boundary(1500u64)].clone()
+            let tail_from: u64 = msg.content.floor_char_boundary(msg.content.len() - 1500u64)
+            let tail: str = msg.content[tail_from..msg.content.len()].clone()
+            let trimmed = msg.clone()
+            trimmed.content = "${head}\n…[tronqué par pruning : résultat d'outil ancien]…\n${tail}"
+            out.push(trimmed)
+        } else {
+            out.push(msg)
+        }
+    }
+    out
+}
+
 @derive(std.Json)
 priv struct PathArgs {
     path: str
@@ -415,21 +458,23 @@ priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: 
                 .Some(c) => resolve_tool_path(workspace, c),
                 .None => if workspace == "." { "" } else { workspace.clone() },
             }
-            let r = a1code.tools.bash(args.argv, cwd, args.timeout_s ?? 0)?
+            let r = a1code.tools.bash_spilled(args.argv, cwd, args.timeout_s ?? 0, call_id)?
+            let spill_note: str = if r.spill.is_empty() { "" } else { "\n[sortie complète conservée dans ${r.spill}]" }
             if r.ok {
-                Result<str, str>.Ok(if r.stdout.is_empty() { r.stderr } else { r.stdout })
+                let chosen: str = if r.stdout.is_empty() { r.stderr.clone() } else { r.stdout.clone() }
+                Result<str, str>.Ok("${chosen}${spill_note}")
             } else if r.stderr.is_empty() {
-                Result<str, str>.Err(if r.stdout.is_empty() { "exit non-zéro sans sortie" } else { r.stdout })
+                Result<str, str>.Err(if r.stdout.is_empty() { "exit non-zéro sans sortie" } else { "${r.stdout}${spill_note}" })
             } else {
-                Result<str, str>.Err(r.stderr)
+                Result<str, str>.Err("${r.stderr}${spill_note}")
             }
         }
     } catch {
         std.json.Bad { .. } => Result<str, str>.Err("arguments invalides pour ${name}: ${args_json}"),
         std.sys.IoError { .. } => Result<str, str>.Err("échec d'entrée/sortie pour ${name}"),
         std.Malformed { .. } => Result<str, str>.Err("fichier illisible (UTF-8 invalide)"),
-        a1code.tools.EditError.NotFound { .. } => Result<str, str>.Err("edit impossible : texte d'origine introuvable"),
-        a1code.tools.EditError.NotUnique { .. } => Result<str, str>.Err("edit impossible : texte d'origine ambigu"),
+        a1code.tools.EditError.NotFound { hint, .. } => Result<str, str>.Err(if hint.is_empty() { "edit impossible : texte d'origine introuvable" } else { "edit impossible : texte d'origine introuvable — ${hint}" }),
+        a1code.tools.EditError.NotUnique { count, .. } => Result<str, str>.Err("edit impossible : texte d'origine ambigu (${count} occurrences)"),
     }
     match move outcome {
         .Ok(text) => (true, text),
@@ -836,6 +881,23 @@ priv fn fail_streak(prev_key: str, prev_count: u64, ok: bool, key: str) -> (str,
     (key.clone(), 1u64)
 }
 
+/// Stationnarité (inspirée des harnais lourds) : même appel (nom +
+/// args_json) répété consécutivement, **succès compris** — un modèle qui
+/// relit dix fois le même fichier en boucle ne bute pas sur le coupe-circuit
+/// d'échecs. Seuils (nudge, arrêt) : lecture seule 4/8, autres outils 6/12.
+/// Le nudge injecte un rappel éphémère dans les messages du tour (non
+/// journalisé) ; à l'arrêt, `run_turn` termine en `boucle` comme
+/// [[fail_streak]]. Pur.
+priv fn stationarity_update(prev_key: str, prev_count: u64, key: str, readonly: bool) -> (str, u64, bool, bool) {
+    let (next_key, next_count): (str, u64) = if prev_count > 0u64 && prev_key == key {
+        (key.clone(), prev_count + 1u64)
+    } else {
+        (key.clone(), 1u64)
+    }
+    let (nudge_at, stop_at): (u64, u64) = if readonly { (4u64, 8u64) } else { (6u64, 12u64) }
+    (next_key, next_count, next_count == nudge_at, next_count >= stop_at)
+}
+
 /// Contenu du mini serveur HTTP statique écrit par la simulation agent
 /// (`/simulate`) : sert le dossier courant sur 127.0.0.1 uniquement
 /// (port 8000 par défaut).
@@ -963,6 +1025,8 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
     let turn: u64 = 0
     let fail_key: str = ""
     let fail_count: u64 = 0
+    let step_key: str = ""
+    let step_count: u64 = 0
     // Tokens prompt du dernier usage rapporté (jauge + déclencheur de
     // compaction) : état projeté au départ, rafraîchi à chaque `Usage`.
     let last_prompt_tokens: u64 = state.last_prompt_tokens
@@ -974,6 +1038,11 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
         if a1code.agent.CancelToken.cancelled() {
             state = emit(move state, .TurnFinished { reason: "annulé" }, mut emitted)
             return (state, emitted)
+        }
+        // Pruning d'abord (>50 % du budget caractères) : il peut suffire à
+        // repasser sous le seuil et éviter un résumé complet du modèle.
+        if context_chars(messages) > char_limit / 2u64 {
+            messages = prune_tool_results(messages)
         }
         let pending_reply: Option<a1code.model.Reply> = .None
         if (context_chars(messages) > char_limit || last_prompt_tokens > token_limit) && messages.len() > 3 {
@@ -1120,6 +1189,17 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                                 state = emit(move state, .TurnFinished { reason: "boucle" }, mut emitted)
                                 return (state, emitted)
                             }
+                            let call_ro: bool = tool_effect(call.name) == a1code.policy.Effect.Read || bash_readonly(call.name, call.args_json)
+                            let (sk_d, sc_d, nudge_d, stop_d) = stationarity_update(step_key, step_count, "${call.name}\n${call.args_json}", call_ro)
+                            step_key = sk_d
+                            step_count = sc_d
+                            if nudge_d {
+                                messages.push(a1code.chat.text("user", "[anti-boucle] Tu répètes le même appel d'outil plusieurs fois de suite. Varie les paramètres (offset, chemin, requête) ou réponds si tu as l'information."))
+                            }
+                            if stop_d {
+                                state = emit(move state, .TurnFinished { reason: "boucle" }, mut emitted)
+                                return (state, emitted)
+                            }
                         }
                         _ => {
                             let (diff_preview, before_hint) = approval_diff_preview(call.name, call.args_json, workspace)
@@ -1136,6 +1216,17 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                             fail_key = next_key
                             fail_count = next_count
                             if fail_count >= 3u64 {
+                                state = emit(move state, .TurnFinished { reason: "boucle" }, mut emitted)
+                                return (state, emitted)
+                            }
+                            let call_ro: bool = tool_effect(call.name) == a1code.policy.Effect.Read || bash_readonly(call.name, call.args_json)
+                            let (sk_a, sc_a, nudge_a, stop_a) = stationarity_update(step_key, step_count, "${call.name}\n${call.args_json}", call_ro)
+                            step_key = sk_a
+                            step_count = sc_a
+                            if nudge_a {
+                                messages.push(a1code.chat.text("user", "[anti-boucle] Tu répètes le même appel d'outil plusieurs fois de suite. Varie les paramètres (offset, chemin, requête) ou réponds si tu as l'information."))
+                            }
+                            if stop_a {
                                 state = emit(move state, .TurnFinished { reason: "boucle" }, mut emitted)
                                 return (state, emitted)
                             }
@@ -1443,6 +1534,80 @@ test "agent: coupe-circuit après 3 échecs identiques consécutifs (boucle)" {
     }
 }
 
+test "agent: prune_tool_results purge les vieux résultats et trim les anciens gros" {
+    let ahead: Vec<str> = []
+    let ha: u64 = 0
+    while ha < 2500 {
+        ha += 1
+        ahead.push("a")
+    }
+    let btail: Vec<str> = []
+    let hb: u64 = 0
+    while hb < 2500 {
+        hb += 1
+        btail.push("b")
+    }
+    let long_content: str = "${std.text.join(ahead, "")}${std.text.join(btail, "")}"
+    let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.text("system", "sys"), a1code.chat.text("user", "question")]
+    let ti: u64 = 0
+    while ti < 12 {
+        ti += 1
+        messages.push(a1code.chat.tool_result("c${ti}", long_content))
+    }
+    messages.push(a1code.chat.tool_result("recent1", "court-1"))
+    messages.push(a1code.chat.tool_result("recent2", "court-2"))
+    messages.push(a1code.chat.tool_result("recent3", "court-3"))
+    let out = prune_tool_results(messages)
+    assert out.len() == 17u64
+    assert out[0].content == "sys"
+    assert out[2].content == "[résultat d'outil ancien purgé]"
+    assert out[3].content == "[résultat d'outil ancien purgé]"
+    assert out[10].content.contains("tronqué par pruning")
+    assert out[10].content.starts_with("a")
+    assert out[10].content.ends_with("b")
+    assert out[14].content == "court-1"
+    assert out[16].content == "court-3"
+}
+
+test "agent: stationnarité coupe les succès identiques répétés (boucle)" {
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"a.txt\"}" }] },
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c2", name: "read_file", args_json: "{\"path\":\"a.txt\"}" }] },
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c3", name: "read_file", args_json: "{\"path\":\"a.txt\"}" }] },
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c4", name: "read_file", args_json: "{\"path\":\"a.txt\"}" }] },
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c5", name: "read_file", args_json: "{\"path\":\"a.txt\"}" }] },
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c6", name: "read_file", args_json: "{\"path\":\"a.txt\"}" }] },
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c7", name: "read_file", args_json: "{\"path\":\"a.txt\"}" }] },
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c8", name: "read_file", args_json: "{\"path\":\"a.txt\"}" }] },
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c9", name: "read_file", args_json: "{\"path\":\"a.txt\"}" }] },
+        .Text { text: "jamais atteint" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        std.sys.write_text("a.txt", "bonjour")?
+        let (s, emitted) = run_turn(move a1code.events.initial(), "lis a.txt", default_limits())?
+        assert transcript_has(s, "tour terminé (boucle)")
+        assert !transcript_has(s, "jamais atteint")
+        let completed: u64 = 0
+        for ev in move emitted {
+            match move ev {
+                .ToolCompleted { .. } => completed += 1,
+                _ => {}
+            }
+        }
+        assert completed == 8u64
+    }
+}
+
+test "agent: un edit manqué rend le hint de ligne proche au modèle" {
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "e1", name: "edit", args_json: "{\"path\":\"a.txt\",\"old\":\"bonjour les monde\",\"new\":\"x\"}" }] },
+        .Text { text: "corrigé" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        std.sys.write_text("a.txt", "bonjour le monde")?
+        let (s, _) = run_turn(move a1code.events.initial(), "édite a.txt", default_limits())?
+        assert transcript_has(s, "edit impossible : texte d'origine introuvable — ligne 1 proche : bonjour le monde")
+    }
+}
+
 test "agent: la policy refuse l'écriture sensible malgré AlwaysApprove" {
     provide { a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\".env\",\"content\":\"SECRET=1\"}" }] },
@@ -1517,7 +1682,7 @@ test "agent: compaction v1 quand le contexte du tour dépasse le seuil" {
     let j: u64 = 0
     while j < 15 {
         j += 1
-        script.push(a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "c${j}", name: "read_file", args_json: "{\"path\":\"gros.txt\"}" }] })
+        script.push(a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "c${j}", name: "read_file", args_json: "{\"path\":\"gros.txt\",\"offset\":1,\"limit\":200${j % 10u64}}" }] })
     }
     script.push(a1code.model.Reply.Text { text: "fini" })
     provide { a1code.model.Scripted(move script), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
@@ -1543,11 +1708,11 @@ test "agent: compaction par résumé du modèle quand il répond en texte" {
     let j: u64 = 0
     while j < 9 {
         j += 1
-        script.push(a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "c${j}", name: "read_file", args_json: "{\"path\":\"gros.txt\"}" }] })
+        script.push(a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "c${j}", name: "read_file", args_json: "{\"path\":\"gros.txt\",\"offset\":1,\"limit\":200${j % 10u64}}" }] })
     }
     script.push(a1code.model.Reply.Text { text: "résumé du modèle" })
-    script.push(a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "c10", name: "read_file", args_json: "{\"path\":\"gros.txt\"}" }] })
-    script.push(a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "c11", name: "read_file", args_json: "{\"path\":\"gros.txt\"}" }] })
+    script.push(a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "c10", name: "read_file", args_json: "{\"path\":\"gros.txt\",\"offset\":1,\"limit\":2001}" }] })
+    script.push(a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "c11", name: "read_file", args_json: "{\"path\":\"gros.txt\",\"offset\":1,\"limit\":2002}" }] })
     script.push(a1code.model.Reply.Text { text: "fini" })
     provide { a1code.model.Scripted(move script), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         std.sys.write_text("gros.txt", content)?
@@ -1670,8 +1835,8 @@ test "agent: un edit approuvé produit un résumé contenant le diff -/+ exact" 
         std.sys.write_text("a.txt", "début\nancien\nfin")?
         let (s, _) = run_turn(move a1code.events.initial(), "remplace ancien par nouveau", default_limits())?
         assert transcript_has(s, "édité: a.txt")
-        assert transcript_has(s, "- ancien")
-        assert transcript_has(s, "+ nouveau")
+        assert transcript_has(s, "- 2|ancien")
+        assert transcript_has(s, "+ 2|nouveau")
         assert a1code.tools.read_file("a.txt", 1, 10)? == "début\nnouveau\nfin"
     }
 }
@@ -1683,8 +1848,8 @@ test "agent: un write_file de création produit un diff que des +" {
     ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, _) = run_turn(move a1code.events.initial(), "crée neuf.txt", default_limits())?
         assert transcript_has(s, "écrit: neuf.txt (13 octets)")
-        assert transcript_has(s, "+ bonjour")
-        assert transcript_has(s, "+ monde")
+        assert transcript_has(s, "+ 1|bonjour")
+        assert transcript_has(s, "+ 2|monde")
     }
 }
 
@@ -1695,8 +1860,8 @@ test "agent: un write_file qui écrase montre -/+ depuis l'avant-image lue avant
     ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         std.sys.write_text("a.txt", "début\nancien\nfin")?
         let (s, _) = run_turn(move a1code.events.initial(), "réécris a.txt", default_limits())?
-        assert transcript_has(s, "- ancien")
-        assert transcript_has(s, "+ nouveau")
+        assert transcript_has(s, "- 2|ancien")
+        assert transcript_has(s, "+ 2|nouveau")
         assert a1code.tools.read_file("a.txt", 1, 10)? == "début\nnouveau\nfin"
     }
 }
@@ -1779,8 +1944,8 @@ test "agent: RecordingApprovals reçoit le diff avant exécution pour un edit sc
     }
     let diffs: Vec<str> = std.sync.Mutex.into_inner(move recorded)
     assert diffs.len() == 1u64
-    assert diffs[0].contains("- ancien")
-    assert diffs[0].contains("+ nouveau")
+    assert diffs[0].contains("- 2|ancien")
+    assert diffs[0].contains("+ 2|nouveau")
 }
 
 test "agent: un tour avec une compétence projet détecte l'index sans échouer" {
@@ -1819,8 +1984,8 @@ test "agent: un edit approuvé mentionne son checkpoint dans le résumé et l'av
         std.sys.write_text("a.txt", "début\nancien\nfin")?
         let (s, _) = run_turn(move a1code.events.initial(), "remplace ancien par nouveau", default_limits())?
         assert transcript_has(s, "édité: a.txt (7 octets de nouveau texte) · checkpoint .a1code/checkpoints/e1.bak")
-        assert transcript_has(s, "- ancien")
-        assert transcript_has(s, "+ nouveau")
+        assert transcript_has(s, "- 2|ancien")
+        assert transcript_has(s, "+ 2|nouveau")
         assert std.sys.Fs.exists(".a1code/checkpoints/e1.bak")?
         assert a1code.tools.restore_checkpoint(".a1code/checkpoints/e1.bak", "")
         assert a1code.tools.read_file("a.txt", 1, 10)? == "début\nancien\nfin"
@@ -1834,7 +1999,7 @@ test "agent: un write_file de création mentionne le marqueur .created et sa res
     ]), a1code.agent.AlwaysApprove, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, _) = run_turn(move a1code.events.initial(), "crée neuf.txt", default_limits())?
         assert transcript_has(s, "écrit: neuf.txt (13 octets) · checkpoint .a1code/checkpoints/w1.created")
-        assert transcript_has(s, "+ bonjour")
+        assert transcript_has(s, "+ 1|bonjour")
         assert a1code.tools.restore_checkpoint(".a1code/checkpoints/w1.created", "")
         assert !std.sys.Fs.exists("neuf.txt")?
     }
