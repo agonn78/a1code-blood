@@ -26,7 +26,9 @@ pub enum Tone {
 }
 
 /// Fragment de ligne coloré. `text` est un découpage exact de la ligne
-/// d'entrée : la concaténation des `text` redonne toujours la ligne.
+/// d'entrée : la concaténation des `text` redonne toujours la ligne,
+/// sauf le rail blockquote de [[styled_line]] où `"> "` est remplacé
+/// par `"│ "` (même nombre de points de code, un octet UTF-8 de plus).
 @derive(Eq, Show)
 pub struct Span {
     text: str
@@ -34,7 +36,8 @@ pub struct Span {
 }
 
 /// Concatène les textes des spans, dans l'ordre. Pour le test d'invariant
-/// central : `plain_concat(styled_line(l, false)) == l` pour toute ligne `l`.
+/// central : `plain_concat(styled_line(l, false)) == l` pour toute ligne `l`
+/// hors préfixe blockquote `"> "` (rail `"│ "`, voir [[styled_line]]).
 priv fn plain_concat(spans: Vec<Span>) -> str {
     let out: str = ""
     for i in 0..spans.len() {
@@ -319,15 +322,20 @@ priv fn markdown_inline_spans(line: str) -> Vec<Span> {
 ///   surbrillance code par-dessus le fond +/- était illisible — patchwork
 ///   de fonds contrastés dans les aperçus d'approbation) ;
 /// - titres markdown (`# `/`## `) : un seul span Heading1/Heading2 ;
-/// - blockquote (`> `) et séparateur horizontal (`---`/`***` seul) :
-///   un seul span Dim sur toute la ligne (branche prose uniquement,
-///   après les tons de diff) ;
+/// - blockquote (`> `, branche prose uniquement, après les tons de diff) :
+///   rail Dim `"│ "` puis spans markdown léger du reste après `"> "`
+///   ([[markdown_inline_spans]] sur le suffixe, donc gras/code colorés) ;
+///   séparateur horizontal (`---`/`***` seul) : un seul span Dim ;
 /// - toute autre ligne (prose assistant/user, résultats non-diff, notices,
 ///   contexte) : spans markdown léger (gras/italique/code/lien,
 ///   [[markdown_inline_spans]]) sur fond Plain — la prose n'est JAMAIS
 ///   lexée comme du code (les mots-clés/TypeName d'une phrase restaient
 ///   soulignés/bloqués : illisible). Ligne vide => `[]`.
-/// Invariant : `plain_concat(styled_line(l)) == l`, toujours.
+/// Invariant : `plain_concat(styled_line(l)) == l`, toujours — sauf
+/// blockquote, où `"> "` devient `"│ "` (même nombre de points de code,
+/// mais 4 octets UTF-8 contre 2 pour `"> "`) : la concaténation
+/// redonne alors `"│ " + suffixe`. `">x"` (sans espace) n'est PAS un
+/// blockquote : markdown normal, invariant intact.
 pub fn styled_line(line: str, in_diff: bool) -> Vec<Span> {
     let tone = classify_line(line, in_diff)
     if tone == .DiffHeader || tone == .Dim {
@@ -349,10 +357,30 @@ pub fn styled_line(line: str, in_diff: bool) -> Vec<Span> {
     if hl >= 2u64 {
         return [Span { text: line.clone(), tone: .Heading2 }]
     }
-    if line.starts_with("> ") || line == "---" || line == "***" {
+    if line.starts_with("> ") {
+        let out: Vec<Span> = [Span { text: "│ ", tone: .Dim }]
+        let rest = markdown_inline_spans(line[2..line.len()].clone())
+        for i in 0..rest.len() {
+            out.push(rest[i].clone())
+        }
+        return out
+    }
+    if line == "---" || line == "***" {
         return [Span { text: line.clone(), tone: .Dim }]
     }
     markdown_inline_spans(line)
+}
+
+/// Ligne d'un bloc de code fence (``` … ```) : UN span [[Tone.CodeSpan]]
+/// sur la ligne entière inchangée (aucun lexage markdown/code dedans).
+/// Ligne vide => `[]`, comme [[styled_line]] sur le vide. Le suivi
+/// d'état fence (entrée/sortie de bloc) est côté appelant.
+/// Invariant : `plain_concat(styled_code_line(l)) == l`, toujours.
+pub fn styled_code_line(line: str) -> Vec<Span> {
+    if line.is_empty() {
+        return []
+    }
+    [Span { text: line.clone(), tone: .CodeSpan }]
 }
 
 /// Nature d'une ENTRÉE de transcript pour les séparateurs d'affichage
@@ -747,7 +775,9 @@ priv fn rows_plain(rows: Vec<Vec<Span>>) -> Vec<str> {
 }
 
 /// Vérifie l'invariant central sur une ligne : `styled_line` ne perd
-/// ni n'invente le moindre octet.
+/// ni n'invente le moindre octet. À ne pas appliquer aux lignes
+/// blockquote (`"> "` => rail `"│ "`) : corpus et test dédié couverts
+/// séparément (voir test blockquote explicite).
 priv fn check_concat(line: str) {
     assert plain_concat(styled_line(line, false)) == line
     assert plain_concat(styled_line(line, true)) == line
@@ -808,7 +838,7 @@ test "tui_style: classify_line pièges tranchés" {
 }
 
 test "tui_style: invariant concat sur corpus tordu" {
-    let corpus = ["", "   ", "\t", "fn main() { return 42 }", "pub let x: Vec<str> = \"hello // pas un commentaire\"", "let s = 'a # dedans' # vrai commentaire", "// commentaire avec \"quote\" et fn", "# commentaire python/shell", "x = 1 # commentaire", "url = http://exemple/#ancre", "\"chaîne non fermée fn", "'simple'", "\"échappée \\\" dedans\" suite", "don't panic", "x1 = 1e5 + 0xFF + 1_000.5e-3", "1e + 2fast + 0x", "Foo Bar A AB A1 _Foo Vec9 MAX_VALUE", "if a and not b or c in d: return None", "def f(): return True # ok", "\"abc\\", "café 🦀 + résumé", "let café = 1", "a#b #c", "x=1#pas un commentaire v1", "0x 123abc 1..10 1.2.3 10u8", "struct Point { x: u64 }", "\"# pas commentaire\" // vrai", "'// pas commentaire'", "\"non fermée // encore chaîne", "// 'quote dans commentaire", "e = mc2 // E", "\tlet\tx = 1\t# commentaire tab", "\"a\\\\\" + \"b\"", "… (diff tronqué : 3 lignes supprimées, 4 ajoutées)", "…", "--- src/tui.blood", "+++ src/tui.blood", "- pub fn old() // bye", "+ let s = \"hi\" # note", "  contexte fn \"x\" 42", "(aucun changement)", "+x -y --- +++", "***", "> citation **gras**", "---", "> ", ">pas un blockquote"]
+    let corpus = ["", "   ", "\t", "fn main() { return 42 }", "pub let x: Vec<str> = \"hello // pas un commentaire\"", "let s = 'a # dedans' # vrai commentaire", "// commentaire avec \"quote\" et fn", "# commentaire python/shell", "x = 1 # commentaire", "url = http://exemple/#ancre", "\"chaîne non fermée fn", "'simple'", "\"échappée \\\" dedans\" suite", "don't panic", "x1 = 1e5 + 0xFF + 1_000.5e-3", "1e + 2fast + 0x", "Foo Bar A AB A1 _Foo Vec9 MAX_VALUE", "if a and not b or c in d: return None", "def f(): return True # ok", "\"abc\\", "café 🦀 + résumé", "let café = 1", "a#b #c", "x=1#pas un commentaire v1", "0x 123abc 1..10 1.2.3 10u8", "struct Point { x: u64 }", "\"# pas commentaire\" // vrai", "'// pas commentaire'", "\"non fermée // encore chaîne", "// 'quote dans commentaire", "e = mc2 // E", "\tlet\tx = 1\t# commentaire tab", "\"a\\\\\" + \"b\"", "… (diff tronqué : 3 lignes supprimées, 4 ajoutées)", "…", "--- src/tui.blood", "+++ src/tui.blood", "- pub fn old() // bye", "+ let s = \"hi\" # note", "  contexte fn \"x\" 42", "(aucun changement)", "+x -y --- +++", "***", "---", ">pas un blockquote"]
     for i in 0..corpus.len() {
         check_concat(corpus[i].clone())
     }
@@ -848,18 +878,30 @@ test "tui_style: styled_line markdown léger — titres, gras, italique, code, l
     check_concat("# titre **gras**")
 }
 
-test "tui_style: styled_line blockquote et séparateur en Dim, pièges diff préservés" {
-    assert styled_line("> citation **gras**", false) == [Span { text: "> citation **gras**", tone: .Dim }]
-    assert styled_line("> ", false) == [Span { text: "> ", tone: .Dim }]
+test "tui_style: styled_line blockquote rail Dim + markdown du reste, séparateur en Dim, pièges diff préservés" {
+    assert styled_line("> citation **gras**", false) == [Span { text: "│ ", tone: .Dim }, Span { text: "citation ", tone: .Plain }, Span { text: "**gras**", tone: .Bold }]
+    assert styled_line("> voir `code` et *ital*", false) == [Span { text: "│ ", tone: .Dim }, Span { text: "voir ", tone: .Plain }, Span { text: "`code`", tone: .CodeSpan }, Span { text: " et ", tone: .Plain }, Span { text: "*ital*", tone: .Italic }]
+    assert styled_line("> ", false) == [Span { text: "│ ", tone: .Dim }]
     assert styled_line("---", false) == [Span { text: "---", tone: .Dim }]
     assert styled_line("***", false) == [Span { text: "***", tone: .Dim }]
     assert styled_line("--- x", false) == [Span { text: "--- x", tone: .DiffHeader }]
     assert styled_line(">pas un blockquote", false) == [Span { text: ">pas un blockquote", tone: .Plain }]
     assert styled_line("- ancien", true) == [Span { text: "- ancien", tone: .DiffDel }]
     assert styled_line("+ nouveau", true) == [Span { text: "+ nouveau", tone: .DiffAdd }]
-    check_concat("> citation")
+    assert plain_concat(styled_line("> citation", false)) == "│ citation"
+    assert plain_concat(styled_line("> citation **gras**", false)) == "│ citation **gras**"
+    assert plain_concat(styled_line("> ", false)) == "│ "
+    check_concat(">pas un blockquote")
     check_concat("---")
     check_concat("***")
+}
+
+test "tui_style: styled_code_line span unique CodeSpan, vide => []" {
+    assert styled_code_line("fn main() { return 42 }") == [Span { text: "fn main() { return 42 }", tone: .CodeSpan }]
+    assert styled_code_line("**pas du markdown** `reste`") == [Span { text: "**pas du markdown** `reste`", tone: .CodeSpan }]
+    assert styled_code_line("") == []
+    assert plain_concat(styled_code_line("let café = 1")) == "let café = 1"
+    assert plain_concat(styled_code_line("")) == ""
 }
 
 test "tui_style: styled_line compromis diff+code tranché" {

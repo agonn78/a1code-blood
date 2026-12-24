@@ -115,8 +115,12 @@ pub struct App {
     /// et restaurée à la fermeture (Échap ou second `/help`).
     help_open: bool
     help_saved_input: str
+    help_scroll: u64
     /// Compteur de générations de tours (voir [[TurnRequest.generation]]).
     turn_generation: u64
+    /// Horodatage du début du tour en cours (`View.now` au premier dessin
+    /// busy, 0 au repos) : alimente l'elapsed de la ligne d'activité.
+    turn_started_ns: u64
     expanded: Vec<str>
     click_top: u64
     click_ids: Vec<str>
@@ -205,7 +209,9 @@ pub fn new_app(move session: a1code.events.State, cfg: AppConfig) -> App {
         question_buffer: "",
         help_open: false,
         help_saved_input: "",
+        help_scroll: 0u64,
         turn_generation: 0u64,
+        turn_started_ns: 0u64,
         expanded: [],
         click_top: 0u64,
         click_ids: [],
@@ -318,6 +324,32 @@ pub fn busy_glyph(now_ns: u64, busy: bool) -> str {
     tui.kit.spinner_glyph(now_ns / 100000000u64)
 }
 
+/// Durée écoulée formatée « m:ss » (« h:mm:ss » au-delà d'une heure),
+/// minutes sans zéro initial sous l'heure. Pur.
+priv fn format_elapsed_ns(ns: u64) -> str {
+    let total_s: u64 = ns / 1000000000u64
+    let hours: u64 = total_s / 3600u64
+    let mins: u64 = (total_s % 3600u64) / 60u64
+    let secs: u64 = total_s % 60u64
+    let secs_s: str = if secs < 10u64 { "0${secs}" } else { "${secs}" }
+    if hours > 0u64 {
+        let mins_s: str = if mins < 10u64 { "0${mins}" } else { "${mins}" }
+        return "${hours}:${mins_s}:${secs_s}"
+    }
+    "${mins}:${secs_s}"
+}
+
+/// `n` espaces (préfixes pleine largeur des rangées utilisateur).
+priv fn spaces_str(n: u64) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < n {
+        out.push(" ")
+        i += 1u64
+    }
+    out
+}
+
 /// Vrai si une ligne de notice est une erreur (« erreur … »), rendue
 /// avec le ton danger du thème dans [[draw_app]]. Pur.
 pub fn is_error_notice(line: str) -> bool {
@@ -381,6 +413,10 @@ priv struct LogicalLine {
     /// [[DisplayRow.in_diff]] — jamais un heuristique par ligne isolée
     /// (une puce `- …` de prose assistant reste Plain).
     in_diff: bool
+    /// Ligne dans un bloc de code fence (```` ``` ```` … ```` ``` ````) de la
+    /// même entrée, délimiteurs inclus : rendue en un seul span CodeSpan
+    /// ([[a1code.tui_style.styled_code_line]]) plutôt qu'en prose.
+    in_code: bool = false
     /// Ligne membre d'un groupe d'outils repliable (en-tête ou contenu
     /// déplié) : tout le groupe partage le même fond de section au rendu.
     group: bool = false
@@ -854,18 +890,42 @@ priv fn diff_next(line: str, in_diff: bool) -> bool {
     in_diff && (line.starts_with("+ ") || line.starts_with("- ") || line.starts_with("  "))
 }
 
+/// Vrai si `line` ouvre/ferme un bloc de code fence : ```` ``` ```` en tête
+/// (après trim) ou juste après le préfixe d'entrée (`assistant: ``` `…),
+/// cas où la première ligne physique d'une entrée porte le fence.
+priv fn fence_line(line: str) -> bool {
+    let t: str = line.trim().clone()
+    if t.starts_with("```") {
+        return true
+    }
+    let i: u64 = 0
+    while i + 4u64 < t.len() {
+        if t.byte(i) == ':' && t.byte(i + 1u64) == ' ' && t.byte(i + 2u64) == '`' && t.byte(i + 3u64) == '`' && t.byte(i + 4u64) == '`' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn push_physical_logical(mut lines: Vec<LogicalLine>, line: str, call_id: str, nature: a1code.tui_style.EntryNature) {
     if line.is_empty() {
         lines.push(LogicalLine { text: "", call_id: call_id.clone(), own_fold: false, nature, in_diff: false })
         return
     }
     let mut_in_diff: bool = false
+    let mut_in_code: bool = false
     for part in line.lines() {
         let flag = diff_flag_for(part, mut_in_diff)
+        let is_fence: bool = fence_line(part)
+        let code_flag: bool = mut_in_code || is_fence
         if !(nature == .Tool && is_diff_header(part)) {
-            lines.push(LogicalLine { text: part.clone(), call_id: call_id.clone(), own_fold: false, nature, in_diff: flag })
+            lines.push(LogicalLine { text: part.clone(), call_id: call_id.clone(), own_fold: false, nature, in_diff: flag, in_code: code_flag })
         }
         mut_in_diff = diff_next(part, mut_in_diff)
+        if is_fence {
+            mut_in_code = !mut_in_code
+        }
     }
 }
 
@@ -1097,7 +1157,11 @@ priv fn display_rows(lines: Vec<LogicalLine>, width: u64, live_last: bool) -> Ve
         let is_live_line: bool = live_last && i + 1u64 == lines.len()
         let prefix_w = line_prefix_width(kind, is_live_line)
         let eff: u64 = if width > prefix_w { width - prefix_w } else { 1u64 }
-        let wrapped = a1code.tui_style.wrap_spans(a1code.tui_style.styled_line(line, lines[i].in_diff), eff)
+        let wrapped = if lines[i].in_code {
+            a1code.tui_style.wrap_spans(a1code.tui_style.styled_code_line(line.clone()), eff)
+        } else {
+            a1code.tui_style.wrap_spans(a1code.tui_style.styled_line(line, lines[i].in_diff), eff)
+        }
         for r in 0..wrapped.len() {
             let row_spans = wrapped[r].clone()
             let row_text = spans_text(row_spans)
@@ -1113,13 +1177,19 @@ priv fn display_rows(lines: Vec<LogicalLine>, width: u64, live_last: bool) -> Ve
 priv fn plain_logical(lines: Vec<str>) -> Vec<LogicalLine> {
     let out: Vec<LogicalLine> = []
     let mut_in_diff: bool = false
+    let mut_in_code: bool = false
     for i in 0..lines.len() {
         let line = lines[i].clone()
         let flag = diff_flag_for(line, mut_in_diff)
+        let is_fence: bool = fence_line(line)
+        let code_flag: bool = mut_in_code || is_fence
         if !is_diff_header(line) {
-            out.push(LogicalLine { text: line.clone(), call_id: "", own_fold: false, nature: .Other, in_diff: flag })
+            out.push(LogicalLine { text: line.clone(), call_id: "", own_fold: false, nature: .Other, in_diff: flag, in_code: code_flag })
         }
         mut_in_diff = diff_next(line, mut_in_diff)
+        if is_fence {
+            mut_in_code = !mut_in_code
+        }
     }
     out
 }
@@ -1634,6 +1704,7 @@ pub fn on_msg(mut app: a1code.tui.App, move msg: a1code.tui.Msg, answer_sink: st
 /// à son ouverture (rendu précédent intact : rien n'a été journalisé).
 priv fn close_help(mut app: a1code.tui.App) -> tui.Action {
     app.help_open = false
+    app.help_scroll = 0u64
     app.input = a1code.tui_input.set_text(move app.input, app.help_saved_input.clone())
     app.help_saved_input = ""
     tui.Action.Redraw
@@ -1651,6 +1722,14 @@ priv fn help_key(mut app: a1code.tui.App, code: u32, mods: u8) -> tui.Action {
         if a1code.tui_input.text(app.input).trim() == "/help" {
             return close_help(mut app)
         }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_DOWN || code == 106u32 {
+        app.help_scroll += 1u64
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_UP || code == 107u32 {
+        app.help_scroll = if app.help_scroll >= 1u64 { app.help_scroll - 1u64 } else { 0u64 }
         return tui.Action.Redraw
     }
     match map_key(code, mods) {
@@ -2176,6 +2255,7 @@ priv fn submit_text(mut app: a1code.tui.App, move text: str, prompt_sink: std.sy
     app.scroll_back = 0u64
     app.scroll_focus = false
     app.viewer_open = false
+    app.turn_started_ns = 0u64
     app.notice = ""
     app.input = a1code.tui_input.push_history(move app.input, text)
     app.input = a1code.tui_input.clear(move app.input)
@@ -2578,6 +2658,7 @@ priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.Tu
             app.help_saved_input = a1code.tui_input.text(app.input)
             app.input = a1code.tui_input.clear(move app.input)
             app.help_open = true
+            app.help_scroll = 0u64
             app.notice = ""
             return tui.Action.Redraw
         }
@@ -3308,15 +3389,15 @@ pub fn theme_palette() -> tui.Theme {
     let attr_danger: u16 = base.danger.attributes
     let sang: tui.Color = tui.Color.hex(0xE11D2E)
     tui.Theme {
-        sunken: tui.Color.hex(0x050506),
+        sunken: tui.Color.hex(0x08080A),
         base: tui.Color.hex(0x000000),
-        raised: tui.Color.hex(0x0B0B0D),
-        overlay: tui.Color.hex(0x0A0A0C),
+        raised: tui.Color.hex(0x111116),
+        overlay: tui.Color.hex(0x16161D),
         selected: tui.Color.hex(0x2A0D12),
         text: tui.InkPen { foreground: tui.Color.hex(0xEDEDED), attributes: attr_text },
         title: tui.InkPen { foreground: tui.Color.hex(0xF5F5F5), attributes: attr_title },
         quiet: tui.InkPen { foreground: tui.Color.hex(0x9A9AA0), attributes: attr_quiet },
-        faint: tui.InkPen { foreground: tui.Color.hex(0x55555C), attributes: attr_faint },
+        faint: tui.InkPen { foreground: tui.Color.hex(0x71717A), attributes: attr_faint },
         accent: tui.InkPen { foreground: sang, attributes: attr_accent },
         link: tui.InkPen { foreground: sang, attributes: attr_accent },
         danger: tui.InkPen { foreground: sang, attributes: attr_danger },
@@ -3335,18 +3416,79 @@ pub fn model_label(model: str) -> str {
     }
 }
 
-/// Segment droit de la barre de statut : tours, compactions, contexte
-/// estimé ([[history_chars]]) et état. Le modèle est rendu en regard
-/// (accent rouge quand configuré) par `draw_app`.
-priv fn status_stats(session: a1code.events.State, busy: bool, thinking: bool) -> str {
-    let etat = if thinking { "Thinking…" } else if busy { "occupation…" } else { "prêt" }
+/// Tokens de contexte utilisés de la jauge : dernier prompt rapporté
+/// si connu, sinon estimation `history_chars / 4` (même ordre de
+/// grandeur que le budget caractères ≈ 4× les tokens). Pur.
+priv fn context_used_tokens(session: a1code.events.State) -> u64 {
     if session.last_prompt_tokens > 0u64 {
-        let pct_tokens: u64 = a1code.agent.context_percent_of(session.last_prompt_tokens, a1code.agent.context_limits(session.model.clone()).1)
-        return "tours ${session.turns} · compactions ${session.compactions} · contexte ≈${session.last_prompt_tokens} tok (${pct_tokens}%) · ${etat}"
+        return session.last_prompt_tokens
     }
-    let contexte: u64 = history_chars(session)
-    let pct: u64 = a1code.agent.context_percent(contexte)
-    "tours ${session.turns} · compactions ${session.compactions} · contexte ≈${contexte} (${pct}%) · ${etat}"
+    history_chars(session) / 4u64
+}
+
+/// Pourcentage de fenêtre consommé pour `model` ([[context_used_tokens]]
+/// rapporté à la limite tokens du registre). Pur.
+priv fn context_pct(session: a1code.events.State, model: str) -> u64 {
+    let limits: (u64, u64) = a1code.agent.context_limits(model)
+    a1code.agent.context_percent_of(context_used_tokens(session), limits.1)
+}
+
+/// Barre de jauge : 10 cellules « ▓ » pleines (pct/10, plafonné à 10)
+/// puis « ░ » vides. Pur.
+priv fn context_bar(pct: u64) -> str {
+    let filled_raw: u64 = pct / 10u64
+    let filled: u64 = if filled_raw > 10u64 { 10u64 } else { filled_raw }
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < 10u64 {
+        if i < filled {
+            out.push("▓")
+        } else {
+            out.push("░")
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Compte de tokens compact : brut sous 1000, « x.xK » sous 1M,
+/// « x.xM » au-delà (arithmétique entière, dixième tronqué). Pur.
+priv fn compact_tokens(n: u64) -> str {
+    if n < 1000u64 {
+        return "${n}"
+    }
+    if n < 1000000u64 {
+        return "${n / 1000u64}.${(n % 1000u64) / 100u64}K"
+    }
+    "${n / 1000000u64}.${(n % 1000000u64) / 100000u64}M"
+}
+
+/// Jauge de contexte complète « contexte {pct}% {bar} · {tok} ». Pur.
+priv fn context_gauge_full(session: a1code.events.State, model: str) -> str {
+    let pct: u64 = context_pct(session, model)
+    "contexte ${pct}% ${context_bar(pct)} · ${compact_tokens(context_used_tokens(session))}"
+}
+
+/// Jauge de contexte par paliers de largeur du terminal `term_w` :
+/// ≥70 texte complet, 40..69 « {pct}% {bar} », <40 « {pct}% » seul. Pur.
+priv fn status_gauge(session: a1code.events.State, model: str, term_w: u64) -> str {
+    if term_w < 40u64 {
+        return "${context_pct(session, model.clone())}%"
+    }
+    if term_w < 70u64 {
+        let pct: u64 = context_pct(session, model)
+        return "${pct}% ${context_bar(pct)}"
+    }
+    context_gauge_full(session, model)
+}
+
+/// Segment droit de la barre de statut : jauge de contexte complète
+/// (voir [[status_gauge]]), sans palier de largeur. `busy`/`thinking`
+/// conservés pour la signature historique des appelants/tests.
+priv fn status_stats(session: a1code.events.State, busy: bool, thinking: bool) -> str {
+    let _busy: bool = busy
+    let _thinking: bool = thinking
+    context_gauge_full(session, session.model.clone())
 }
 
 /// Nature d'une ligne de transcript pour la hiérarchie visuelle.
@@ -3470,8 +3612,8 @@ priv fn tone_style(tone: a1code.tui_style.Tone, pal: tui.Theme, bg: tui.Color, g
         .Heading2 => tui.Style { foreground: pal.title.foreground, bold: true, background: bg },
         .Bold => tui.Style { foreground: pal.text.foreground, bold: true, background: bg },
         .Italic => tui.Style { foreground: pal.text.foreground, italic: true, background: bg },
-        .CodeSpan => tui.Style { foreground: tui.Color.hex(0x7DD3FC), background: bg },
-        .Link => tui.Style { foreground: tui.Color.hex(0x60A5FA), underline: true, background: bg },
+        .CodeSpan => tui.Style { foreground: tui.Color.hex(0xFCA5A5), background: bg },
+        .Link => tui.Style { foreground: tui.Color.hex(0xF87171), underline: true, background: bg },
         .SearchMatch => tui.Style { foreground: tui.Color.hex(0xFFFFFF), background: pal.danger.foreground, bold: true },
     }
 }
@@ -3486,7 +3628,7 @@ priv fn tone_style(tone: a1code.tui_style.Tone, pal: tui.Theme, bg: tui.Color, g
 /// devant, la concaténation des cellules contient toujours la ligne).
 priv fn draw_styled_line_kind(mut v: tui.View<a1code.tui.Msg>, line: str, pal: tui.Theme, kind: a1code.tui.LineKind, live: bool) {
     let spans: Vec<a1code.tui_style.Span> = a1code.tui_style.styled_line(line, false)
-    draw_styled_spans_kind(mut v, spans, line, pal, pal.base, kind, live, true, false)
+    draw_styled_spans_kind(mut v, spans, line, pal, pal.base, kind, live, true, false, 0u64)
 }
 
 /// Rend UNE rangée physique déjà wrappée (par [[display_rows]] pour le
@@ -3501,7 +3643,7 @@ priv fn draw_styled_line_kind(mut v: tui.View<a1code.tui.Msg>, line: str, pal: t
 /// ligne si la coupure tombe dans le nom — les rangées suivantes sont
 /// rendues dim pleines). Le texte affiché par rangée reste exactement
 /// `plain` (les préfixes sont des spans ajoutés devant).
-priv fn draw_styled_spans_kind(mut v: tui.View<a1code.tui.Msg>, spans: Vec<a1code.tui_style.Span>, plain: str, pal: tui.Theme, bg: tui.Color, kind: a1code.tui.LineKind, live: bool, first: bool, group: bool) {
+priv fn draw_styled_spans_kind(mut v: tui.View<a1code.tui.Msg>, spans: Vec<a1code.tui_style.Span>, plain: str, pal: tui.Theme, bg: tui.Color, kind: a1code.tui.LineKind, live: bool, first: bool, group: bool, left_pad: u64) {
     // Recherche transcript : les kinds rendus en texte plein ci-dessous
     // (en-têtes/résultats d'outils) perdraient la surbrillance — quand un
     // span porte le ton de recherche, cette rangée passe par le rendu
@@ -3524,13 +3666,13 @@ priv fn draw_styled_spans_kind(mut v: tui.View<a1code.tui.Msg>, spans: Vec<a1cod
         .User => {
             v.rich(.{ wrap: false, width: .Fill, background: bg }) { v =>
                 if first {
-                    v.span(" ❯ ", tui.Style { foreground: pal.danger.foreground, bold: true, background: bg })
+                    v.span("${spaces_str(left_pad + 1u64)}❯ ", tui.Style { foreground: pal.danger.foreground, bold: true, background: bg })
                 } else {
-                    v.span("   ", tui.Style { background: bg })
+                    v.span(spaces_str(left_pad + 3u64), tui.Style { background: bg })
                 }
                 for span in spans {
                     let st: tui.Style = if span.tone == .Plain {
-                        tui.Style { foreground: pal.text.foreground, bold: true, background: bg }
+                        tui.Style { foreground: pal.text.foreground, background: bg }
                     } else {
                         tone_style(span.tone, pal, bg, group)
                     }
@@ -3580,7 +3722,7 @@ priv fn draw_styled_spans_kind(mut v: tui.View<a1code.tui.Msg>, spans: Vec<a1cod
             v.text_untrusted(plain, .{ foreground: pal.quiet.foreground, background: bg, wrap: false, width: .Fill })
         }
         .ToolError => {
-            v.text_untrusted(plain, .{ foreground: if group { tui.Color.hex(0xD97785) } else { pal.danger.foreground }, background: if group { bg } else { tui.Color.hex(0x1F070B) }, bold: true, wrap: false, width: .Fill })
+            v.text_untrusted(plain, .{ foreground: if group { tui.Color.hex(0xD97785) } else { tui.Color.hex(0xF87171) }, background: if group { bg } else { tui.Color.hex(0x1F070B) }, bold: true, wrap: false, width: .Fill })
         }
         .GroupHead => {
             // En-tête de groupe replié (« N écritures, … cliquer pour
@@ -3804,6 +3946,19 @@ priv fn draw_logo_line(mut v: tui.View<a1code.tui.Msg>, line: str, pal: tui.Them
 /// `draw_app` ne l'appelle plus.
 priv fn draw_home(mut v: tui.View<a1code.tui.Msg>, cols: u64, rows: u64, avail: u64, no_model: bool, state: a1code.tui.ProviderState, pal: tui.Theme) {
     let variant: a1code.tui_logo.HomeVariant = a1code.tui_logo.effective_home_variant(cols, rows, avail)
+    // Centrage vertical borné : demi-reste inutilisé, plafonné à 4
+    // rangées vides avant le logo (saturé quand le panneau est juste).
+    let home_cta: str = home_cta_text(state)
+    let needed: u64 = a1code.tui_logo.home_needed_rows(variant) + 3u64 + if home_cta.is_empty() { 0u64 } else { 1u64 }
+    let pad_raw: u64 = if avail > needed { (avail - needed) / 2u64 } else { 0u64 }
+    let pad_rows: u64 = if pad_raw > 4u64 { 4u64 } else { pad_raw }
+    let padi: u64 = 0u64
+    while padi < pad_rows {
+        v.row(width: .Fill, height: .fixed(1)) { v =>
+            v.spacer(.Fill, .fixed(1))
+        }
+        padi += 1u64
+    }
     match variant {
         .Full => {
             for i in 0..a1code.tui_logo.LOGO_FULL.len() {
@@ -3826,7 +3981,7 @@ priv fn draw_home(mut v: tui.View<a1code.tui.Msg>, cols: u64, rows: u64, avail: 
     if variant == .Full || variant == .Compact || avail >= 3u64 {
         let cta: str = home_cta_text(state)
         if !cta.is_empty() {
-            v.text(cta, .{ foreground: pal.accent.foreground, bold: true, align: .Center, wrap: true, width: .Fill })
+            v.text(cta, .{ foreground: tui.Color.hex(0xF87171), bold: true, align: .Center, wrap: true, width: .Fill })
         }
         v.text(home_help_text(no_model), .{ foreground: pal.quiet.foreground, align: .Center, wrap: true, width: .Fill })
     }
@@ -3903,7 +4058,7 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
         input_rows_raw
     }
     let input_visual: u64 = if input_rows.is_empty() { 1u64 } else { input_rows.len() }
-    let input_panel_h: u64 = input_visual + 2u64
+    let input_panel_h: u64 = input_visual + 3u64
     let input_empty: bool = a1code.tui_input.is_empty(app.input)
     let palette_filtered_items: Vec<str> = if app.palette_open { palette_filtered(app) } else { [] }
     if app.palette_open && !palette_filtered_items.is_empty() && app.palette_sel >= palette_filtered_items.len() {
@@ -3946,6 +4101,12 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
     let queue_panel_h: u64 = if app.queue_open { queue_visible + 1u64 + 2u64 } else { 0u64 }
     let search_rows: u64 = if app.search_open { 1u64 } else { 0u64 }
     let now_ns: u64 = v.now()
+    if app.busy && app.turn_started_ns == 0u64 {
+        app.turn_started_ns = now_ns
+    }
+    if !app.busy {
+        app.turn_started_ns = 0u64
+    }
     // La modale d'approbation est un overlay (hors flux) : elle ne
     // réserve aucune hauteur dans la colonne.
     // Réserve hors conversation : statut (1) + aide (1) + saisie + palette
@@ -4087,7 +4248,30 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
     let pstate: a1code.tui.ProviderState = provider_state(app)
     let no_model: bool = !(pstate is .Ready)
     let model_text: str = model_label(app.model.clone())
-    let stats_text: str = a1code.tui.status_stats(app.session, app.busy, app.thinking)
+    let ctx_pct: u64 = context_pct(app.session, app.model.clone())
+    let ctx_bar_text: str = context_bar(ctx_pct)
+    let ctx_tok_text: str = compact_tokens(context_used_tokens(app.session))
+    let ctx_bar_style: tui.Style = if ctx_pct >= 85u64 {
+        tui.Style { foreground: pal.danger.foreground, bold: true }
+    } else if ctx_pct >= 60u64 {
+        tui.Style { foreground: pal.title.foreground, bold: true }
+    } else {
+        tui.Style { foreground: pal.quiet.foreground }
+    }
+    let elapsed_text: str = format_elapsed_ns(if now_ns >= app.turn_started_ns { now_ns - app.turn_started_ns } else { 0u64 })
+    let show_elapsed: bool = app.busy && app.turn_started_ns > 0u64
+    let composer_mode: str = if app.key_mode {
+        "clé API"
+    } else if app.search_open {
+        "recherche"
+    } else if app.scroll_focus {
+        "scrollback"
+    } else if app.busy {
+        "en cours"
+    } else {
+        "prêt"
+    }
+    let composer_border: tui.Color = if app.scroll_focus || app.search_open { pal.border } else { pal.border_focus }
     let busy_glyph_text: str = a1code.tui.busy_glyph(now_ns, app.busy)
     let modal_w_raw: u64 = if term_w > 4u64 { term_w - 4u64 } else { 1u64 }
     let modal_w: u64 = if modal_w_raw > 76u64 { 76u64 } else { modal_w_raw }
@@ -4108,8 +4292,11 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
     let viewer_rows = viewer_all_rows.slice(app.viewer_scroll, viewer_end)
     let help_all_rows = if app.help_open { display_rows(plain_logical(help_text().lines()), modal_inner_w, false) } else { [] }
     let help_max: u64 = if rows > 12u64 { rows - 8u64 } else { 3u64 }
-    let help_end: u64 = if help_max < help_all_rows.len() { help_max } else { help_all_rows.len() }
-    let help_rows = help_all_rows.slice(0u64, help_end)
+    if app.help_open && app.help_scroll > 0u64 && app.help_scroll >= help_all_rows.len() {
+        app.help_scroll = if help_all_rows.is_empty() { 0u64 } else { help_all_rows.len() - 1u64 }
+    }
+    let help_end: u64 = if app.help_scroll + help_max < help_all_rows.len() { app.help_scroll + help_max } else { help_all_rows.len() }
+    let help_rows = help_all_rows.slice(app.help_scroll, help_end)
     // Carte de clic du repliage : rangée écran de la première rangée
     // visible (statut 1 + bordure panneau 1 + titre/divider 2, ou 0 en
     // wordmark minuscule) et call_id par rangée visible — relus par le
@@ -4134,10 +4321,12 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                     match pstate {
                         .None => {}
                         .ConfiguredNoModel => {
-                            v.span("Aucun modèle sélectionné", tui.Style { foreground: pal.quiet.foreground })
+                            v.span("Aucun modèle sélectionné", tui.Style { foreground: pal.faint.foreground, italic: true })
                         }
                         .Ready => {
-                            v.span("modèle ", tui.Style { foreground: pal.quiet.foreground })
+                            if !app.provider.is_empty() {
+                                v.span("${app.provider} · ", tui.Style { foreground: pal.quiet.foreground })
+                            }
                             v.span(model_text, tui.Style { foreground: pal.danger.foreground, bold: true })
                         }
                     }
@@ -4148,7 +4337,16 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                         v.span(busy_glyph_text, tui.Style { foreground: pal.danger.foreground, bold: true })
                         v.span(" ", tui.Style {})
                     }
-                    v.span(stats_text, tui.Style { foreground: pal.quiet.foreground })
+                    if term_w < 40u64 {
+                        v.span("${ctx_pct}%", tui.Style { foreground: pal.quiet.foreground })
+                    } else if term_w < 70u64 {
+                        v.span("${ctx_pct}% ", tui.Style { foreground: pal.quiet.foreground })
+                        v.span(ctx_bar_text.clone(), ctx_bar_style)
+                    } else {
+                        v.span("contexte ${ctx_pct}% ", tui.Style { foreground: pal.quiet.foreground })
+                        v.span(ctx_bar_text.clone(), ctx_bar_style)
+                        v.span(" · ${ctx_tok_text}", tui.Style { foreground: pal.quiet.foreground })
+                    }
                 }
             }
             tui.kit.panel(mut v, "conv", "", tui.Box { background: pal.base, border_color: pal.border, border: .None, width: .Fill, height: .fixed(conv_panel_h.to_u16()), clip: true }) { v =>
@@ -4168,14 +4366,14 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                         } else {
                             vrow.spans.clone()
                         }
-                        let row_bg: tui.Color = if app.scroll_focus && vrow.logical_idx == app.sel_logical { pal.selected } else if vrow.kind == .User { pal.border } else if vrow.group { tui.Color.hex(0x2E2E38) } else { pal.base }
-                        if col_left_pad > 0u64 {
+                        let row_bg: tui.Color = if app.scroll_focus && vrow.logical_idx == app.sel_logical { pal.selected } else if vrow.kind == .User { tui.Color.hex(0x17171E) } else if vrow.group { tui.Color.hex(0x12121A) } else { pal.base }
+                        if col_left_pad > 0u64 && vrow.kind != .User {
                             v.row(width: .Fill, height: .fixed(1)) { v =>
                                 v.spacer(.fixed(col_left_pad.to_u16()), .fixed(1))
-                                draw_styled_spans_kind(mut v, row_spans, vrow.text.clone(), pal, row_bg, vrow.kind, vrow.live, vrow.first, vrow.group)
+                                draw_styled_spans_kind(mut v, row_spans, vrow.text.clone(), pal, row_bg, vrow.kind, vrow.live, vrow.first, vrow.group, 0u64)
                             }
                         } else {
-                            draw_styled_spans_kind(mut v, row_spans, vrow.text.clone(), pal, row_bg, vrow.kind, vrow.live, vrow.first, vrow.group)
+                            draw_styled_spans_kind(mut v, row_spans, vrow.text.clone(), pal, row_bg, vrow.kind, vrow.live, vrow.first, vrow.group, col_left_pad)
                         }
                     }
                     if jump_chip {
@@ -4191,7 +4389,7 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                 let .Some(nline) = notice_lines.get_view(i) else { continue }
                 match notice_kind(nline) {
                     .Error => {
-                        v.text_untrusted(nline, .{ foreground: pal.danger.foreground, background: tui.Color.hex(0x1F070B), bold: true, wrap: false, width: .Fill })
+                        v.text_untrusted(nline, .{ foreground: tui.Color.hex(0xF87171), background: tui.Color.hex(0x1F070B), bold: true, wrap: false, width: .Fill })
                     }
                     .Accent => {
                         v.text_untrusted(nline, .{ foreground: pal.accent.foreground, bold: true, wrap: false, width: .Fill })
@@ -4217,14 +4415,14 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                     }
                     for i in 0..diff_rows.len() {
                         let .Some(drow) = diff_rows.get_view(i) else { continue }
-                        draw_styled_spans_kind(mut v, drow.spans, drow.text, pal, pal.overlay, .Other, false, drow.first, false)
+                        draw_styled_spans_kind(mut v, drow.spans, drow.text, pal, pal.overlay, .Other, false, drow.first, false, 0u64)
                     }
                     v.row(gap: 1) { v =>
                         v.button("oui", "Oui (y)", .Answer { choice: 1u8 }, .{ foreground: tui.Color.hex(0xFFFFFF), background: pal.danger.foreground, bold: true, emphasis: .Primary, border: .Single, border_color: pal.danger.foreground })
                         v.button("toujours", "Toujours (a)", .Answer { choice: 2u8 }, .{ foreground: pal.text.foreground, background: pal.base, border: .Single, border_color: pal.border })
                         v.button("non", "Non (n)", .Answer { choice: 0u8 }, .{ foreground: pal.text.foreground, background: pal.base, border: .Single, border_color: pal.border })
                     }
-                    v.text("y approuver · a toujours · n / Échap refuser", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                    v.text("y approuver · a toujours · n / Échap refuser", .{ foreground: pal.faint.foreground, italic: true, wrap: false, width: .Fill })
                 }
             }
             if app.viewer_open {
@@ -4235,9 +4433,9 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                 tui.kit.modal(mut v, "viewer", "Entrée du transcript", tui.Overlay { width: .fixed(modal_w.to_u16()), background: pal.overlay, border_color: pal.border, border: .Single, padding: .all(1), backdrop: true, trap_focus: false }) { v =>
                     for i in 0..viewer_rows.len() {
                         let .Some(vrow) = viewer_rows.get_view(i) else { continue }
-                        draw_styled_spans_kind(mut v, vrow.spans, vrow.text, pal, pal.overlay, .Other, false, vrow.first, false)
+                        draw_styled_spans_kind(mut v, vrow.spans, vrow.text, pal, pal.overlay, .Other, false, vrow.first, false, 0u64)
                     }
-                    v.text("Entrée / Échap fermer", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                    v.text("Entrée / Échap fermer", .{ foreground: pal.faint.foreground, italic: true, wrap: false, width: .Fill })
                 }
             }
             if app.question_open {
@@ -4247,16 +4445,16 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                         v.span("❯ ", tui.Style { foreground: pal.danger.foreground, bold: true, background: pal.overlay })
                         v.span("${app.question_buffer}▏", tui.Style { foreground: pal.text.foreground, background: pal.overlay })
                     }
-                    v.text("Entrée répondre · Échap passer", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                    v.text("Entrée répondre · Échap passer", .{ foreground: pal.faint.foreground, italic: true, wrap: false, width: .Fill })
                 }
             }
             if app.help_open {
                 tui.kit.modal(mut v, "aide", "Aide", tui.Overlay { width: .fixed(modal_w.to_u16()), background: pal.overlay, border_color: pal.border, border: .Single, padding: .all(1), backdrop: true, trap_focus: false }) { v =>
                     for i in 0..help_rows.len() {
                         let .Some(hrow) = help_rows.get_view(i) else { continue }
-                        draw_styled_spans_kind(mut v, hrow.spans, hrow.text, pal, pal.overlay, .Other, false, hrow.first, false)
+                        draw_styled_spans_kind(mut v, hrow.spans, hrow.text, pal, pal.overlay, .Other, false, hrow.first, false, 0u64)
                     }
-                    v.text("Échap / Entrée avec /help fermer", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                    v.text("Échap / Entrée avec /help fermer", .{ foreground: pal.faint.foreground, italic: true, wrap: false, width: .Fill })
                 }
             }
             if app.palette_open {
@@ -4298,12 +4496,12 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                 // liste filtrée (visible_range).
                 v.col_keyed("models", width: .Fill, height: .fixed(models_panel_h.to_u16()), padding: .x(1), border: .Single, border_color: pal.border, background: pal.overlay, clip: true) { v =>
                     if app.models_query.is_empty() {
-                        v.text_untrusted("modèles — tapez pour filtrer · Entrée · Échap", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                        v.text_untrusted("modèles — tapez pour filtrer · Entrée · Échap", .{ foreground: pal.faint.foreground, italic: true, wrap: false, width: .Fill })
                     } else {
-                        v.text_untrusted("modèles : « ${app.models_query} » · Entrée · Échap", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                        v.text_untrusted("modèles : « ${app.models_query} » · Entrée · Échap", .{ foreground: pal.faint.foreground, italic: true, wrap: false, width: .Fill })
                     }
                     if models_filtered_items.is_empty() {
-                        v.text_untrusted("aucun modèle pour cette recherche — Échap fermer", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                        v.text_untrusted("aucun modèle pour cette recherche — Échap fermer", .{ foreground: pal.faint.foreground, italic: true, wrap: false, width: .Fill })
                     }
                     let mi: u64 = models_start
                     while mi < models_end {
@@ -4321,11 +4519,11 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
             if app.sessions_open {
                 v.col_keyed("sessions", width: .Fill, height: .fixed(sessions_panel_h.to_u16()), padding: .x(1), border: .Single, border_color: pal.border, background: pal.overlay, clip: true) { v =>
                     if app.delete_armed {
-                        v.text_untrusted("confirmer la suppression ? (Entrée) / Échap annuler", .{ foreground: pal.danger.foreground, background: tui.Color.hex(0x1F070B), bold: true, wrap: false, width: .Fill })
+                        v.text_untrusted("confirmer la suppression ? (Entrée) / Échap annuler", .{ foreground: tui.Color.hex(0xF87171), background: tui.Color.hex(0x1F070B), bold: true, wrap: false, width: .Fill })
                     } else if app.sessions_items.is_empty() {
-                        v.text_untrusted("aucune session — Échap fermer", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                        v.text_untrusted("aucune session — Échap fermer", .{ foreground: pal.faint.foreground, italic: true, wrap: false, width: .Fill })
                     } else {
-                        v.text_untrusted("sessions — ↑↓ Entrée reprendre · Suppr/d supprimer · Échap fermer", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                        v.text_untrusted("sessions — ↑↓ Entrée reprendre · Suppr/d supprimer · Échap fermer", .{ foreground: pal.faint.foreground, italic: true, wrap: false, width: .Fill })
                     }
                     let si: u64 = sessions_start
                     while si < sessions_end {
@@ -4363,6 +4561,11 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                     v.rich(.{ wrap: false }) { v =>
                         v.span(busy_glyph_text, tui.Style { foreground: pal.danger.foreground, bold: true })
                         v.span(" ${loading_text}", tui.Style { foreground: pal.quiet.foreground, italic: true })
+                        if show_elapsed {
+                            v.span(" · ", tui.Style { foreground: pal.quiet.foreground, italic: true })
+                            v.span(elapsed_text.clone(), tui.Style { foreground: pal.faint.foreground })
+                            v.span(" · Échap arrêter", tui.Style { foreground: pal.quiet.foreground, italic: true })
+                        }
                     }
                     v.spacer(.Fill, .fixed(1))
                     if !queued_line.is_empty() {
@@ -4383,7 +4586,24 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                     }
                 }
             }
-            v.col_keyed("saisie", width: .Fill, height: .fixed(input_panel_h.to_u16()), padding: .x(1), border: .Single, border_color: pal.border, background: pal.sunken, clip: true) { v =>
+            v.col_keyed("saisie", width: .Fill, height: .fixed(input_panel_h.to_u16()), padding: .x(1), border: .Single, border_color: composer_border, background: pal.sunken, clip: true) { v =>
+                v.row(width: .Fill, height: .fixed(1)) { v =>
+                    v.rich(.{ wrap: false }) { v =>
+                        match pstate {
+                            .Ready => {
+                                v.span(app.model.clone(), tui.Style { foreground: pal.danger.foreground, bold: true, background: pal.sunken })
+                            }
+                            .ConfiguredNoModel => {
+                                v.span("aucun modèle", tui.Style { foreground: pal.faint.foreground, italic: true, background: pal.sunken })
+                            }
+                            .None => {
+                                v.span("aucun provider", tui.Style { foreground: pal.faint.foreground, italic: true, background: pal.sunken })
+                            }
+                        }
+                    }
+                    v.spacer(.Fill, .fixed(1))
+                    v.text(composer_mode.clone(), .{ foreground: pal.faint.foreground, wrap: false })
+                }
                 if input_rows.is_empty() {
                     v.text("❯", .{ foreground: pal.danger.foreground, bold: true })
                 }
@@ -4420,9 +4640,9 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                 pi += 1u64
             }
             v.rich(.{ wrap: false, width: .Fill }) { v =>
-                v.span(hints_text, .{ foreground: pal.quiet.foreground })
+                v.span(hints_text, .{ foreground: pal.faint.foreground })
                 v.span(pad_str)
-                v.span(ver_text, .{ foreground: pal.danger.foreground, bold: true })
+                v.span(ver_text, .{ foreground: pal.quiet.foreground })
             }
         }
     })
@@ -4530,14 +4750,14 @@ priv fn sample_session() -> a1code.events.State {
 
 test "tui: status_line nomme modèle, tours, compactions, contexte et état" {
     let s = sample_session()
-    assert status_line(s, false, false, "m-test") == "modèle m-test · tours 1 · compactions 0 · contexte ≈0 (0%) · prêt"
-    assert status_line(s, true, false, "m-test") == "modèle m-test · tours 1 · compactions 0 · contexte ≈0 (0%) · occupation…"
-    assert status_line(s, true, true, "m-test") == "modèle m-test · tours 1 · compactions 0 · contexte ≈0 (0%) · Thinking…"
+    assert status_line(s, false, false, "m-test") == "modèle m-test · contexte 0% ░░░░░░░░░░ · 0"
+    assert status_line(s, true, false, "m-test") == "modèle m-test · contexte 0% ░░░░░░░░░░ · 0"
+    assert status_line(s, true, true, "m-test") == "modèle m-test · contexte 0% ░░░░░░░░░░ · 0"
 }
 
 test "tui: status_line sans modèle affiche l'invite /model" {
     let s = sample_session()
-    assert status_line(s, false, false, "") == "modèle aucun modèle (/model <nom>) · tours 1 · compactions 0 · contexte ≈0 (0%) · prêt"
+    assert status_line(s, false, false, "") == "modèle aucun modèle (/model <nom>) · contexte 0% ░░░░░░░░░░ · 0"
 }
 
 test "tui: history_chars somme les content de l'historique (miroir /usage)" {
@@ -4551,7 +4771,7 @@ test "tui: history_chars somme les content de l'historique (miroir /usage)" {
         history: [a1code.chat.ApiMessage { role: "user", content: "salut" }, a1code.chat.ApiMessage { role: "assistant", content: "bonjour monde" }],
     }
     assert history_chars(s) == 18u64
-    assert status_line(s, false, false, "m-test") == "modèle m-test · tours 2 · compactions 1 · contexte ≈18 (0%) · prêt"
+    assert status_line(s, false, false, "m-test") == "modèle m-test · contexte 0% ░░░░░░░░░░ · 4"
     assert history_chars(sample_session()) == 0u64
 }
 
@@ -4563,11 +4783,22 @@ test "tui: busy_glyph anime le spinner en occupation, vide au repos" {
     assert busy_glyph(100000000u64, false) == ""
 }
 
+test "tui: format_elapsed_ns m:ss puis h:mm:ss au-delà d'une heure" {
+    assert format_elapsed_ns(0u64) == "0:00"
+    assert format_elapsed_ns(999999999u64) == "0:00"
+    assert format_elapsed_ns(5000000000u64) == "0:05"
+    assert format_elapsed_ns(65000000000u64) == "1:05"
+    assert format_elapsed_ns(3600000000000u64) == "1:00:00"
+    assert format_elapsed_ns(3723000000000u64) == "1:02:03"
+    assert format_elapsed_ns(36061000000000u64) == "10:01:01"
+}
+
 test "tui: theme_palette surcharge noir profond, rouge sang et gris" {
     let pal = theme_palette()
     assert pal.base == tui.Color.hex(0x000000)
-    assert pal.sunken == tui.Color.hex(0x050506)
-    assert pal.raised == tui.Color.hex(0x0B0B0D)
+    assert pal.sunken == tui.Color.hex(0x08080A)
+    assert pal.raised == tui.Color.hex(0x111116)
+    assert pal.faint.foreground == tui.Color.hex(0x71717A)
     assert pal.border == tui.Color.hex(0x26262B)
     assert pal.border_focus == tui.Color.hex(0xE11D2E)
     assert pal.danger.foreground == tui.Color.hex(0xE11D2E)
@@ -4602,6 +4833,9 @@ test "tui: tone_style fonds diff et accents de la palette" {
     assert tone_style(.Heading1, pal, pal.base, false).bold
     assert tone_style(.Heading2, pal, pal.base, false).foreground == pal.title.foreground
     assert tone_style(.Heading2, pal, pal.base, false).bold
+    assert tone_style(.CodeSpan, pal, pal.base, false).foreground == tui.Color.hex(0xFCA5A5)
+    assert tone_style(.Link, pal, pal.base, false).foreground == tui.Color.hex(0xF87171)
+    assert tone_style(.Link, pal, pal.base, false).underline
 }
 
 test "tui: line_kind et tool_head_parts sur les formats réels du journal" {
@@ -4633,11 +4867,35 @@ test "tui: notice_kind erreur, accent ✎ et info" {
 
 test "tui: status_stats et model_label (segments de la barre de statut)" {
     let s = sample_session()
-    assert status_stats(s, false, false) == "tours 1 · compactions 0 · contexte ≈0 (0%) · prêt"
-    assert status_stats(s, true, false) == "tours 1 · compactions 0 · contexte ≈0 (0%) · occupation…"
-    assert status_stats(s, true, true) == "tours 1 · compactions 0 · contexte ≈0 (0%) · Thinking…"
+    assert status_stats(s, false, false) == "contexte 0% ░░░░░░░░░░ · 0"
+    assert status_stats(s, true, false) == "contexte 0% ░░░░░░░░░░ · 0"
+    assert status_stats(s, true, true) == "contexte 0% ░░░░░░░░░░ · 0"
     assert model_label("m-test") == "m-test"
     assert model_label("") == "aucun modèle (/model <nom>)"
+}
+
+test "tui: jauge de contexte compacte, barre 10 cellules et paliers de largeur" {
+    let s_tok = a1code.events.State {
+        session_id: "local",
+        model: "m-test",
+        transcript: [],
+        turns: 3u64,
+        compactions: 0u64,
+        last_delta: false,
+        history: [],
+        last_prompt_tokens: 12000u64,
+    }
+    assert status_stats(s_tok, false, false) == "contexte 50% ▓▓▓▓▓░░░░░ · 12.0K"
+    assert status_gauge(s_tok, "m-test", 80u64) == "contexte 50% ▓▓▓▓▓░░░░░ · 12.0K"
+    assert status_gauge(s_tok, "m-test", 50u64) == "50% ▓▓▓▓▓░░░░░"
+    assert status_gauge(s_tok, "m-test", 30u64) == "50%"
+    assert compact_tokens(0u64) == "0"
+    assert compact_tokens(999u64) == "999"
+    assert compact_tokens(1500u64) == "1.5K"
+    assert compact_tokens(2500000u64) == "2.5M"
+    assert context_bar(0u64) == "░░░░░░░░░░"
+    assert context_bar(100u64) == "▓▓▓▓▓▓▓▓▓▓"
+    assert context_bar(150u64) == "▓▓▓▓▓▓▓▓▓▓"
 }
 
 test "tui: hiérarchie transcript ❯/outils/erreurs à l'écran (TestApp)" {
@@ -4745,6 +5003,46 @@ test "tui: puces markdown assistant en markdown léger, diff d'edit coloré ensu
     assert mut_del
     assert mut_add
     assert mut_after_plain
+}
+
+test "tui: fence de code rendue en CodeSpan par le pipeline display" {
+    let sess = a1code.events.State {
+        session_id: "local",
+        model: "m-test",
+        transcript: [
+            "assistant: avant\n```blood\nlet x = 1\n```\naprès",
+            "assistant: ```blood\ncode deux\n```\nfin deux",
+        ],
+        turns: 1u64,
+        compactions: 0u64,
+        last_delta: false,
+        history: [],
+    }
+    let logical = display_logical(sess, "", [], "")
+    let rows = display_rows(logical, 80u64, false)
+    let mut_code: bool = false
+    let mut_after: bool = false
+    let mut_code2: bool = false
+    let mut_after2: bool = false
+    for i in 0..rows.len() {
+        let .Some(row) = rows.get_view(i) else { continue }
+        if row.text == "let x = 1" && !row.spans.is_empty() && row.spans[0].tone == .CodeSpan {
+            mut_code = true
+        }
+        if row.text == "après" && row.spans.len() == 1u64 && row.spans[0].tone == .Plain {
+            mut_after = true
+        }
+        if row.text == "code deux" && !row.spans.is_empty() && row.spans[0].tone == .CodeSpan {
+            mut_code2 = true
+        }
+        if row.text == "fin deux" && row.spans.len() == 1u64 && row.spans[0].tone == .Plain {
+            mut_after2 = true
+        }
+    }
+    assert mut_code
+    assert mut_after
+    assert mut_code2
+    assert mut_after2
 }
 
 test "tui: palette Ctrl+P en panneau bordé avec sélection (TestApp)" {
@@ -5473,9 +5771,9 @@ test "tui: l'écran dessiné contient transcript et statut (TestApp)" {
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 10)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert tui_app.contains("assistant: bonjour")
-    assert tui_app.contains("modèle m-test")
+    assert tui_app.contains("m-test")
     assert tui_app.contains("prêt")
-    assert tui_app.contains("contexte ≈0")
+    assert tui_app.contains("contexte 0%")
     assert tui_app.contains("Conversation")
 }
 
@@ -5634,7 +5932,7 @@ test "tui: spinner d'activité visible pendant un tour (TestApp + tick)" {
     app.busy = true
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(80, 10)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
-    assert tui_app.contains("occupation")
+    assert tui_app.contains("Travaille…")
     assert tui_app.contains("⠋")
     tui_app.tick(100000000u64)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
@@ -5742,7 +6040,7 @@ test "tui: Msg.Thinking lève l'indicateur, Delta/TurnDone/TurnFailed l'effacent
         let _ = on_msg(mut app, .Thinking, answer_sink, prompt_sink)
         assert app.thinking
         assert app.thought_this_turn
-        assert status_stats(app.session, app.busy, app.thinking) == "tours 1 · compactions 0 · contexte ≈0 (0%) · Thinking…"
+        assert status_stats(app.session, app.busy, app.thinking) == "contexte 0% ░░░░░░░░░░ · 0"
         let _ = on_msg(mut app, .Delta { text: "bonjour" }, answer_sink, prompt_sink)
         assert !app.thinking
         assert app.thought_this_turn
@@ -6212,6 +6510,10 @@ test "tui: /help panneau temporaire — brouillon préservé, toggle /help, hist
         assert tui_app.contains("Aide")
         assert tui_app.contains("/new nouvelle session")
         assert app.session.transcript.len() == 2u64
+        let _ = handle_key(mut app, key_ev(terminal.KEY_DOWN), prompt_sink, answer_sink)
+        assert app.help_scroll == 1u64
+        let _ = handle_key(mut app, key_ev(terminal.KEY_UP), prompt_sink, answer_sink)
+        assert app.help_scroll == 0u64
         // Frappe libre pendant l'ouverture (brouillon visible en dessous), Échap restaure.
         let _ = handle_key(mut app, key_ev('x'), prompt_sink, answer_sink)
         assert a1code.tui_input.text(app.input) == "x"
@@ -7011,7 +7313,7 @@ test "tui: indicateurs busy visibles (rangée de chargement, placeholder, en fil
     let working_app = tui.TestApp.new<a1code.tui.Msg>(80, 14)
     working_app.draw { mut v => draw_app(mut app3, mut v, a1code.tui.theme_palette()) }
     assert working_app.contains("Travaille…")
-    assert working_app.contains("occupation…")
+    assert working_app.contains("en cours")
 }
 
 test "tui: repli par entrée d'une longue sortie, écritures jamais repliées (display_lines)" {
