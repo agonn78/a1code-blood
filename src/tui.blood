@@ -110,6 +110,11 @@ pub struct App {
     question_open: bool
     question_text: str
     question_buffer: str
+    /// Panneau d'aide temporaire (`/help`) : modale non journalisée,
+    /// saisie en cours sauvegardée à l'ouverture (`help_saved_input`)
+    /// et restaurée à la fermeture (Échap ou second `/help`).
+    help_open: bool
+    help_saved_input: str
     /// Compteur de générations de tours (voir [[TurnRequest.generation]]).
     turn_generation: u64
     expanded: Vec<str>
@@ -198,6 +203,8 @@ pub fn new_app(move session: a1code.events.State, cfg: AppConfig) -> App {
         question_open: false,
         question_text: "",
         question_buffer: "",
+        help_open: false,
+        help_saved_input: "",
         turn_generation: 0u64,
         expanded: [],
         click_top: 0u64,
@@ -1623,6 +1630,38 @@ pub fn on_msg(mut app: a1code.tui.App, move msg: a1code.tui.Msg, answer_sink: st
 /// saisissables composent la réponse, Backspace efface, Entrée répond,
 /// Échap/Ctrl-C passent (réponse "") et ferment la carte. La réponse part
 /// sur le sink de la cellule partagée quand il est posé (sinon perdue).
+/// Ferme le panneau d'aide et restaure immédiatement la saisie sauvegardée
+/// à son ouverture (rendu précédent intact : rien n'a été journalisé).
+priv fn close_help(mut app: a1code.tui.App) -> tui.Action {
+    app.help_open = false
+    app.input = a1code.tui_input.set_text(move app.input, app.help_saved_input.clone())
+    app.help_saved_input = ""
+    tui.Action.Redraw
+}
+
+/// Touche pendant que le panneau d'aide est ouvert : Échap ferme (avec
+/// restauration du brouillon), Entrée avec une saisie `/help` referme
+/// aussi (toggle), les autres touches éditent la saisie visible dans la
+/// boîte en dessous sans rien soumettre.
+priv fn help_key(mut app: a1code.tui.App, code: u32, mods: u8) -> tui.Action {
+    if code == terminal.KEY_ESCAPE {
+        return close_help(mut app)
+    }
+    if code == terminal.KEY_ENTER {
+        if a1code.tui_input.text(app.input).trim() == "/help" {
+            return close_help(mut app)
+        }
+        return tui.Action.Redraw
+    }
+    match map_key(code, mods) {
+        .Some(k) => {
+            app.input = a1code.tui_input.apply_key(move app.input, k)
+            tui.Action.Redraw
+        }
+        .None => tui.Action.None,
+    }
+}
+
 /// Envoie la réponse de la carte de question au worker via la cellule
 /// partagée du sink (absent => réponse perdue, carte fermée quand même).
 priv fn send_question_answer(question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>, text: str) {
@@ -2536,8 +2575,10 @@ priv fn submit(mut app: a1code.tui.App, prompt_sink: std.sync.Sink<a1code.tui.Tu
             return tui.Action.Redraw
         }
         .Some(.Help) => {
+            app.help_saved_input = a1code.tui_input.text(app.input)
             app.input = a1code.tui_input.clear(move app.input)
-            app.notice = a1code.tui.help_text()
+            app.help_open = true
+            app.notice = ""
             return tui.Action.Redraw
         }
         .Some(.Invalid { usage }) => {
@@ -3050,6 +3091,9 @@ priv fn handle_key_cancellable(mut app: a1code.tui.App, ev: terminal.Event, prom
         }
         if app.question_open {
             return question_key(mut app, code, mods, question_cell)
+        }
+        if app.help_open {
+            return help_key(mut app, code, mods)
         }
         if app.viewer_open {
             if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER {
@@ -4040,15 +4084,9 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
     // Panneau minuscule en variante wordmark : le titre du panneau est
     // sacrifié pour que le wordmark reste le premier contenu visible.
     let home_tiny_wordmark: bool = show_home && a1code.tui_logo.effective_home_variant(term_w, rows, avail) == .Wordmark && avail < 3u64
-    let no_model: bool = app.model.is_empty()
     let pstate: a1code.tui.ProviderState = provider_state(app)
-    let mismatch_text: str = "${app.model} (non utilisable ici)"
-    let model_text: str = match pstate {
-        .None => "Aucun provider configuré",
-        .ConfiguredNoModel => if no_model { model_label(app.model.clone()) } else { mismatch_text.clone() },
-        .Ready => model_label(app.model.clone()),
-    }
-    let model_ready: bool = pstate is .Ready
+    let no_model: bool = !(pstate is .Ready)
+    let model_text: str = model_label(app.model.clone())
     let stats_text: str = a1code.tui.status_stats(app.session, app.busy, app.thinking)
     let busy_glyph_text: str = a1code.tui.busy_glyph(now_ns, app.busy)
     let modal_w_raw: u64 = if term_w > 4u64 { term_w - 4u64 } else { 1u64 }
@@ -4068,6 +4106,10 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
     }
     let viewer_end: u64 = if app.viewer_scroll + 10u64 < viewer_all_rows.len() { app.viewer_scroll + 10u64 } else { viewer_all_rows.len() }
     let viewer_rows = viewer_all_rows.slice(app.viewer_scroll, viewer_end)
+    let help_all_rows = if app.help_open { display_rows(plain_logical(help_text().lines()), modal_inner_w, false) } else { [] }
+    let help_max: u64 = if rows > 12u64 { rows - 8u64 } else { 3u64 }
+    let help_end: u64 = if help_max < help_all_rows.len() { help_max } else { help_all_rows.len() }
+    let help_rows = help_all_rows.slice(0u64, help_end)
     // Carte de clic du repliage : rangée écran de la première rangée
     // visible (statut 1 + bordure panneau 1 + titre/divider 2, ou 0 en
     // wordmark minuscule) et call_id par rangée visible — relus par le
@@ -4089,11 +4131,15 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
             // accent rouge quand configuré, stats en dim à droite).
             v.row_keyed("status", width: .Fill, height: .fixed(1), gap: 1, background: pal.raised, padding: .x(1)) { v =>
                 v.rich(.{ wrap: false }) { v =>
-                    v.span("modèle ", tui.Style { foreground: pal.quiet.foreground })
-                    if model_ready {
-                        v.span(model_text, tui.Style { foreground: pal.danger.foreground, bold: true })
-                    } else {
-                        v.span(model_text, tui.Style { foreground: pal.quiet.foreground })
+                    match pstate {
+                        .None => {}
+                        .ConfiguredNoModel => {
+                            v.span("Aucun modèle sélectionné", tui.Style { foreground: pal.quiet.foreground })
+                        }
+                        .Ready => {
+                            v.span("modèle ", tui.Style { foreground: pal.quiet.foreground })
+                            v.span(model_text, tui.Style { foreground: pal.danger.foreground, bold: true })
+                        }
                     }
                 }
                 v.spacer(.Fill, .fixed(1))
@@ -4202,6 +4248,15 @@ pub fn draw_app(mut app: a1code.tui.App, mut v: tui.View<a1code.tui.Msg>, pal: t
                         v.span("${app.question_buffer}▏", tui.Style { foreground: pal.text.foreground, background: pal.overlay })
                     }
                     v.text("Entrée répondre · Échap passer", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+                }
+            }
+            if app.help_open {
+                tui.kit.modal(mut v, "aide", "Aide", tui.Overlay { width: .fixed(modal_w.to_u16()), background: pal.overlay, border_color: pal.border, border: .Single, padding: .all(1), backdrop: true, trap_focus: false }) { v =>
+                    for i in 0..help_rows.len() {
+                        let .Some(hrow) = help_rows.get_view(i) else { continue }
+                        draw_styled_spans_kind(mut v, hrow.spans, hrow.text, pal, pal.overlay, .Other, false, hrow.first, false)
+                    }
+                    v.text("Échap / Entrée avec /help fermer", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
                 }
             }
             if app.palette_open {
@@ -4937,20 +4992,22 @@ test "tui: barre de statut — provider à trois états (None sans modèle, Conf
     let app = new_app(sample_session(), AppConfig { model: "gpt-6-luna", api_base: "https://opencode.ai/inference/openai/v1", api_key: "", provider: "opencode" })
     let tui_app = tui.TestApp.new<a1code.tui.Msg>(100, 24)
     tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
-    assert tui_app.contains("Aucun provider configuré")
     assert !tui_app.contains("gpt-6-luna")
+    assert !tui_app.contains("Aucun provider configuré")
+    assert !tui_app.contains("modèle")
     app.configured = true
     let tui_app2 = tui.TestApp.new<a1code.tui.Msg>(100, 24)
     tui_app2.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert tui_app2.contains("gpt-6-luna")
-    assert !tui_app2.contains("Aucun provider configuré")
-    assert !tui_app2.contains("(non utilisable ici)")
+    assert !tui_app2.contains("Aucun modèle sélectionné")
+    assert !tui_app2.contains("non utilisable")
+    assert !tui_app2.contains("non configuré")
     app.configured = false
     app.api_key = "cle"
     let tui_app3 = tui.TestApp.new<a1code.tui.Msg>(100, 24)
     tui_app3.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
     assert tui_app3.contains("gpt-6-luna")
-    assert !tui_app3.contains("Aucun provider configuré")
+    assert !tui_app3.contains("Aucun modèle sélectionné")
     // Piège réel : base locale par défaut + modèle d'un autre fournisseur
     // sans provider configuré — état None, le modèle n'est pas nommé.
     app.provider = ""
@@ -4958,20 +5015,24 @@ test "tui: barre de statut — provider à trois états (None sans modèle, Conf
     app.api_key = ""
     let tui_app4 = tui.TestApp.new<a1code.tui.Msg>(100, 24)
     tui_app4.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
-    assert tui_app4.contains("Aucun provider configuré")
+    assert !tui_app4.contains("Aucun provider configuré")
     assert !tui_app4.contains("gpt-6-luna")
-    // ConfiguredNoModel, modèle vide : invitation /model existante.
+    assert !tui_app4.contains("modèle")
+    // ConfiguredNoModel, modèle vide : mention neutre, sans nom de modèle.
     app.model = ""
     app.provider = "ollama"
     let tui_app5 = tui.TestApp.new<a1code.tui.Msg>(100, 24)
     tui_app5.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
-    assert tui_app5.contains("aucun modèle (/model <nom>)")
+    assert tui_app5.contains("Aucun modèle sélectionné")
     assert !tui_app5.contains("Aucun provider configuré")
-    // ConfiguredNoModel, modèle d'un autre fournisseur : inutilisable ici.
+    // ConfiguredNoModel, modèle du catalogue d'un autre fournisseur :
+    // jamais nommé (il n'est pas la configuration active).
     app.model = "gpt-6-luna"
     let tui_app6 = tui.TestApp.new<a1code.tui.Msg>(100, 24)
     tui_app6.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
-    assert tui_app6.contains("gpt-6-luna (non utilisable ici)")
+    assert tui_app6.contains("Aucun modèle sélectionné")
+    assert !tui_app6.contains("gpt-6-luna")
+    assert !tui_app6.contains("non utilisable")
     assert !tui_app6.contains("Aucun provider configuré")
 }
 
@@ -5018,7 +5079,8 @@ test "tui: écran d'accueil — CTA /connect seulement sans provider (None), abs
     tui_none.draw { mut v => draw_app(mut app_none, mut v, a1code.tui.theme_palette()) }
     assert home_cta_text(provider_state(app_none)) == "Configurer votre premier provider : /connect"
     assert tui_none.contains("Configurer votre premier provider : /connect")
-    assert tui_none.contains("Aucun provider configuré")
+    assert !tui_none.contains("Aucun provider configuré")
+    assert !tui_none.contains("gpt-6-luna")
     let empty_ready = a1code.events.State {
         session_id: "local",
         model: "m-test",
@@ -6059,9 +6121,14 @@ test "tui: /usage, /tools, /help et commande '/' inconnue donnent des notices sa
     app.input = a1code.tui_input.set_text(move app.input, "/help")
     let act_help = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink) }
     assert act_help == tui.Action.Redraw
-    assert app.notice == help_text()
+    assert app.help_open
+    assert app.help_saved_input == "/help"
+    assert app.notice == ""
     assert !app.busy
     assert a1code.tui_input.is_empty(app.input)
+    let _ = provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } { handle_key(mut app, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink) }
+    assert !app.help_open
+    assert a1code.tui_input.text(app.input) == "/help"
     prompt_ch.close()
     let got_cmd: Result<a1code.tui.TurnRequest, str> = try { Result<a1code.tui.TurnRequest, str>.Ok(prompt_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => Result<a1code.tui.TurnRequest, str>.Err("closed") }
     match got_cmd {
@@ -6127,6 +6194,49 @@ test "tui: la notice /help multiligne s'affiche ligne par ligne (TestApp)" {
     assert tui_app.contains("/rewind <seq> revenir")
     assert tui_app.contains("/usage tours")
     assert tui_app.contains("/exit quitter")
+}
+
+test "tui: /help panneau temporaire — brouillon préservé, toggle /help, historique intact" {
+    let prompt_ch: std.sync.Channel<a1code.tui.TurnRequest> = std.sync.Channel.new<a1code.tui.TurnRequest>(4u64)
+    let answer_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+    let prompt_sink: std.sync.Sink<a1code.tui.TurnRequest> = prompt_ch.sink()
+    let answer_sink: std.sync.Sink<u8> = answer_ch.sink()
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "test-key", provider: "" })
+        app.input = a1code.tui_input.set_text(move app.input, "/help brouillon")
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert app.help_open
+        assert a1code.tui_input.is_empty(app.input)
+        let tui_app = tui.TestApp.new<a1code.tui.Msg>(100, 30)
+        tui_app.draw { mut v => draw_app(mut app, mut v, a1code.tui.theme_palette()) }
+        assert tui_app.contains("Aide")
+        assert tui_app.contains("/new nouvelle session")
+        assert app.session.transcript.len() == 2u64
+        // Frappe libre pendant l'ouverture (brouillon visible en dessous), Échap restaure.
+        let _ = handle_key(mut app, key_ev('x'), prompt_sink, answer_sink)
+        assert a1code.tui_input.text(app.input) == "x"
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ESCAPE), prompt_sink, answer_sink)
+        assert !app.help_open
+        assert a1code.tui_input.text(app.input) == "/help brouillon"
+        // Réouverture puis second /help + Entrée : ferme et restaure aussi.
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert app.help_open
+        let _ = handle_key(mut app, key_ev('/'), prompt_sink, answer_sink)
+        let _ = handle_key(mut app, key_ev('h'), prompt_sink, answer_sink)
+        let _ = handle_key(mut app, key_ev('e'), prompt_sink, answer_sink)
+        let _ = handle_key(mut app, key_ev('l'), prompt_sink, answer_sink)
+        let _ = handle_key(mut app, key_ev('p'), prompt_sink, answer_sink)
+        assert a1code.tui_input.text(app.input) == "/help"
+        let _ = handle_key(mut app, key_ev(terminal.KEY_ENTER), prompt_sink, answer_sink)
+        assert !app.help_open
+        assert a1code.tui_input.text(app.input) == "/help brouillon"
+        assert app.session.transcript.len() == 2u64
+    }
+    prompt_ch.close()
+    std.sync.Sink.release(move prompt_sink)
+    std.sync.Sink.release(move answer_sink)
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    let _ = std.sync.Channel.into_vec(move answer_ch)
 }
 
 test "tui: display_lines étale les lignes multilignes (diff) et visible_window compte les lignes physiques" {
