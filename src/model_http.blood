@@ -164,6 +164,23 @@ priv fn spec_max_output(model: str) -> u64 {
 /// Corps JSON de la requête : {model, stream:<flag>, messages, tools:[...]}.
 /// Chaque partie dynamique est encodée par `std.json.encode` (échappement correct) ;
 /// les schémas `parameters_json` des specs sont du JSON de confiance du harness.
+/// URL Chat Completions pour une `api_base` donnée (slash finaux retirés).
+priv fn chat_url(api_base: str) -> str {
+    let base: str = trim_trailing_slashes(api_base)
+    if base.ends_with("/chat/completions") {
+        base.clone()
+    } else {
+        "${base}/chat/completions"
+    }
+}
+
+priv fn should_send_tools(model: str) -> bool {
+    match a1code.auth.spec_for(model) {
+        .Some(spec) => spec.tools_supported,
+        .None => true,
+    }
+}
+
 priv fn request_body(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiMessage>, stream: bool) -> str {
     let stream_flag: str = if stream { "true" } else { "false" }
     let body: str = "{\"model\":"
@@ -174,16 +191,18 @@ priv fn request_body(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiMes
     }
     body.push(",\"stream\":${stream_flag},\"messages\":")
     body.push(std.json.encode(messages))
-    body.push(",\"tools\":[")
-    let first: bool = true
-    for spec in a1code.tools.tool_specs() {
-        if !first {
-            body.push(",")
+    if should_send_tools(cfg.model) {
+        body.push(",\"tools\":[")
+        let first: bool = true
+        for spec in a1code.tools.tool_specs() {
+            if !first {
+                body.push(",")
+            }
+            first = false
+            body.push(tool_def(spec))
         }
-        first = false
-        body.push(tool_def(spec))
+        body.push("]")
     }
-    body.push("]")
     if stream {
         body.push(",\"stream_options\":{\"include_usage\":true}")
     }
@@ -387,6 +406,7 @@ priv fn responses_apply_payload(mut acc: DeltaAcc, payload: str) -> bool fails {
         fail a1code.model.ModelError.BadResponse { detail: "erreur rapportée dans le flux : ${truncate(value.encode(), 200)}" }
     }
     if type_ == "response.completed" {
+        acc.seen_delta = true
         match value.get_view("response") {
             .Some(resp) => match resp.get_view("usage") {
                 .Some(usage) if usage.is_object() => {
@@ -409,6 +429,16 @@ priv fn responses_apply_payload(mut acc: DeltaAcc, payload: str) -> bool fails {
                             .None => {}
                         },
                         .None => {}
+                    }
+                    match usage.get_view("input_tokens_details") {
+                        .Some(det) if det.is_object() => match det.get_view("cached_tokens") {
+                            .Some(raw) => match raw.as_u64() {
+                                .Some(n) => acc.cached_tokens = n,
+                                .None => {},
+                            },
+                            .None => {},
+                        },
+                        _ => {}
                     }
                 }
                 _ => {}
@@ -437,7 +467,7 @@ priv fn responses_apply_payload(mut acc: DeltaAcc, payload: str) -> bool fails {
             },
             .None => "",
         }
-        let item_id: str = opt_str(value, "item_id") ?? ""
+        let item_id: str = opt_str(value.clone(), "item_id") ?? (opt_str(value, "call_id") ?? "")
         let slot: u64 = responses_slot(mut acc, item_id)
         let frag: str = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":${slot},\"function\":{\"arguments\":${std.json.encode(partial)}}}]}}]}"
         responses_apply_frag(mut acc, frag)?
@@ -457,7 +487,8 @@ priv fn responses_apply_payload(mut acc: DeltaAcc, payload: str) -> bool fails {
                     let slot: u64 = responses_slot(mut acc, key)
                     let id: str = opt_str(item.clone(), "call_id") ?? (opt_str(item.clone(), "id") ?? "")
                     let name: str = opt_str(item.clone(), "name") ?? ""
-                    let frag: str = "{\"index\":${slot},\"id\":${std.json.encode(id)},\"function\":{\"name\":${std.json.encode(name)},\"arguments\":\"\"}}"
+                    let init_args: str = opt_str(item.clone(), "arguments") ?? ""
+                    let frag: str = "{\"index\":${slot},\"id\":${std.json.encode(id)},\"function\":{\"name\":${std.json.encode(name)},\"arguments\":${std.json.encode(init_args)}}}"
                     let parsed: std.json.Value = try { std.json.Value.parse(frag)? } catch {
                         std.json.Bad { .. } => fail a1code.model.ModelError.BadResponse { detail: "fragment traduit invalide" },
                     }
@@ -940,6 +971,7 @@ priv struct DeltaAcc {
     /// `response.completed` Responses) : tokens prompt/complétion.
     priv prompt_tokens: u64
     priv completion_tokens: u64
+    priv cached_tokens: u64
     priv usage_seen: bool
     /// État du traducteur Responses : item_id -> index de tool_call.
     priv resp_slots: Map<str, u64>
@@ -947,7 +979,7 @@ priv struct DeltaAcc {
 }
 
 priv fn delta_acc_new() -> DeltaAcc {
-    DeltaAcc { chunks: [], text: "", calls: [], seen_delta: false, pending_thinking: false, prompt_tokens: 0u64, completion_tokens: 0u64, usage_seen: false, resp_slots: Map.new<str, u64>(), resp_next: 0u64 }
+    DeltaAcc { chunks: [], text: "", calls: [], seen_delta: false, pending_thinking: false, prompt_tokens: 0u64, completion_tokens: 0u64, cached_tokens: 0u64, usage_seen: false, resp_slots: Map.new<str, u64>(), resp_next: 0u64 }
 }
 
 /// Emplacement (position dans `calls`) du fragment d'`index` donné, créé si absent.
@@ -973,36 +1005,37 @@ priv fn delta_acc_apply_tool_frag(mut acc: DeltaAcc, frag: std.json.Value, posit
         .None => position,
     }
     let slot: u64 = delta_acc_call_slot(mut acc, index)
-    let call: ToolCallAcc = acc.calls[slot].clone()
+    let call_id: str = acc.calls[slot].id.clone()
+    let call_name: str = acc.calls[slot].name.clone()
     match frag.get_view("id") {
         .Some(raw) => match raw.as_str_view() {
-            .Some(s) => call.id = s.to_owned(),
+            .Some(s) => call_id = s.to_owned(),
             .None => fail a1code.model.ModelError.BadResponse { detail: "id de tool_call non textuel dans le flux (index ${index})" },
         },
         .None => {}
     }
+    acc.calls[slot].id = call_id
     match frag.get_view("function") {
         .Some(function) => {
             match function.get_view("name") {
                 .Some(raw) => match raw.as_str_view() {
-                    .Some(s) => call.name = s.to_owned(),
+                    .Some(s) => call_name = s.to_owned(),
                     .None => fail a1code.model.ModelError.BadResponse { detail: "function.name non textuel dans le flux (index ${index})" },
                 },
                 .None => {}
             }
-            // `arguments` est une chaîne chez les fournisseurs Chat Completions ; si un
-            // serveur l'envoie en objet, son encodage tient lieu de fragment.
+            acc.calls[slot].name = call_name
+            // Append en place dans `args` pour éviter la copie O(N²) à chaque delta.
             match function.get_view("arguments") {
                 .Some(raw) => match raw.as_str_view() {
-                    .Some(s) => call.args.push(s.to_owned()),
-                    .None => call.args.push(raw.encode()),
+                    .Some(s) => acc.calls[slot].args.push(s.to_owned()),
+                    .None => acc.calls[slot].args.push(raw.encode()),
                 },
                 .None => {}
             }
         }
         .None => {}
     }
-    acc.calls.set(slot, move call) ?? ()
 }
 
 /// Applique un chunk déjà parsé (`choices[0].delta.content` / `.tool_calls[]`) à l'accumulateur.
@@ -1051,6 +1084,22 @@ priv fn delta_acc_apply_value(mut acc: DeltaAcc, chunk: std.json.Value) fails { 
                         .None => {}
                     },
                     .None => {}
+                },
+            }
+            match usage.get_view("prompt_tokens_details") {
+                .Some(det) if det.is_object() => match det.get_view("cached_tokens") {
+                    .Some(raw) => match raw.as_u64() {
+                        .Some(n) => acc.cached_tokens = n,
+                        .None => {},
+                    },
+                    .None => {},
+                },
+                _ => match usage.get_view("cache_read_input_tokens") {
+                    .Some(raw) => match raw.as_u64() {
+                        .Some(n) => acc.cached_tokens = n,
+                        .None => {},
+                    },
+                    .None => {},
                 },
             }
         }
@@ -1146,7 +1195,7 @@ priv fn streaming_timeout() -> http.ClientTimeout {
 
 /// Délai avant retentative sur statut/erreur retryable (429/503 des
 /// fournisseurs) : `Retry-After` honoré jusqu'à 60 s, sinon backoff
-/// exponentiel 250 ms × 2^attempt plafonné à 30 s. Quatre tentatives au
+/// exponentiel 1000 ms × 2^attempt plafonné à 30 s. Quatre tentatives au
 /// total dans les helpers ci-dessous.
 priv fn retry_delay_ms(retry_after_secs: Option<u64>, attempt: u64) -> u64 {
     match retry_after_secs {
@@ -1275,7 +1324,12 @@ priv fn open_stream_with_retry(url: str, body: str, api_key: str) -> (u16, http.
                         }
                     }
                     http.Client.close_body_quiet(move handle)
-                    fail a1code.model.ModelError.Unavailable { detail: "HTTP ${status} : ${body_excerpt(excerpt)}" }
+                    let msg: str = if status == 429u16 {
+                        "HTTP 429 (limite du fournisseur — attends la fenêtre suivante) : ${body_excerpt(excerpt)}"
+                    } else {
+                        "HTTP ${status} : ${body_excerpt(excerpt)}"
+                    }
+                    fail a1code.model.ModelError.Unavailable { detail: msg }
                 } else {
                     return (status, headers, handle)
                 }
@@ -1479,7 +1533,7 @@ priv fn pull_http_next_one(move stream: PullHttpStream) -> (PullHttpStream, a1co
             return (PullHttpStream { id, handle, acc, pending, done, handed: handed + 1u64, responses, usage_handed }, .Text { text })
         }
         if acc.usage_seen && !usage_handed {
-            let usage_chunk: a1code.model.PullChunk = .Usage { prompt_tokens: acc.prompt_tokens, completion_tokens: acc.completion_tokens }
+            let usage_chunk: a1code.model.PullChunk = .Usage { prompt_tokens: acc.prompt_tokens, completion_tokens: acc.completion_tokens, cached_tokens: acc.cached_tokens }
             return (PullHttpStream { id, handle, acc, pending, done, handed, responses, usage_handed: true }, usage_chunk)
         }
         if done {
@@ -1542,7 +1596,10 @@ priv fn pull_http_finish_stream(move stream: PullHttpStream) -> a1code.model.Rep
             .Text { .. } => {}
             .Thinking => {}
             .Usage { .. } => {}
-            .Cancelled => break,
+            .Cancelled => {
+                http.Client.close_body_quiet(move current.handle)
+                fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
+            }
             .Done => break,
         }
     }
@@ -1774,7 +1831,7 @@ test "delta_acc_finish reconnaît le JSON nu Ollama arrivé en plusieurs deltas"
 
 test "delta_acc_finish convertit la fixture d accumulée en ToolCalls" {
     let text: str = "```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"package.blood\"}}\n```"
-    let acc = DeltaAcc { chunks: [text.clone()], text, calls: [], seen_delta: true, pending_thinking: false, prompt_tokens: 0u64, completion_tokens: 0u64, usage_seen: false, resp_slots: Map.new<str, u64>(), resp_next: 0u64 }
+    let acc = DeltaAcc { chunks: [text.clone()], text, calls: [], seen_delta: true, pending_thinking: false, prompt_tokens: 0u64, completion_tokens: 0u64, cached_tokens: 0u64, usage_seen: false, resp_slots: Map.new<str, u64>(), resp_next: 0u64 }
     let (_chunks, reply) = delta_acc_finish(move acc)?
     assert reply == a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_text_0", name: "read_file", args_json: "{\"path\":\"package.blood\"}" }] }
 }
@@ -1821,7 +1878,7 @@ pub layer a1code.model_http.HttpModel(move cfg: a1code.config.Config, api_key: s
     fn reply(messages: Vec<a1code.chat.ApiMessage>) -> a1code.model.Reply fails { a1code.model.ModelError } {
         require_model(cfg)?
         let body: str = request_body(cfg, messages, false)
-        let resp: http.ClientResponse = execute_with_retry("${cfg.api_base}/chat/completions", body, api_key)?
+        let resp: http.ClientResponse = execute_with_retry(chat_url(cfg.api_base), body, api_key)?
         let ok_resp: http.ClientResponse = try { resp.filter_status_ok()? } catch {
             e => fail a1code.model.ModelError.Unavailable { detail: client_error_detail(e) },
         }
@@ -1834,7 +1891,7 @@ pub layer a1code.model_http.HttpModel(move cfg: a1code.config.Config, api_key: s
     fn reply_streaming(messages: Vec<a1code.chat.ApiMessage>) -> (Vec<str>, a1code.model.Reply) fails { a1code.model.ModelError } {
         require_model(cfg)?
         let body: str = request_body(cfg, messages, true)
-        let (_, _, handle): (u16, http.ClientHeaders, http.BodyHandle) = open_stream_with_retry("${cfg.api_base}/chat/completions", body, api_key)?
+        let (_, _, handle): (u16, http.ClientHeaders, http.BodyHandle) = open_stream_with_retry(chat_url(cfg.api_base), body, api_key)?
         defer http.Client.close_body_quiet(move handle)
         let acc: DeltaAcc = delta_acc_new()
         let pending: Vec<u8> = []
@@ -1889,7 +1946,7 @@ pub layer a1code.model_http.HttpModel(move cfg: a1code.config.Config, api_key: s
     fn open(messages: Vec<a1code.chat.ApiMessage>) -> u64 fails { a1code.model.ModelError } {
         require_model(cfg)?
         let body: str = request_body(cfg, messages, true)
-        let (_, _, handle): (u16, http.ClientHeaders, http.BodyHandle) = open_stream_with_retry("${cfg.api_base}/chat/completions", body, api_key)?
+        let (_, _, handle): (u16, http.ClientHeaders, http.BodyHandle) = open_stream_with_retry(chat_url(cfg.api_base), body, api_key)?
         let id: u64 = pull_state.with(|mut st: PullHttpState| -> u64 {
             let new_id: u64 = st.next_id + 1u64
             st.next_id = new_id

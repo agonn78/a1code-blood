@@ -1,0 +1,405 @@
+namespace a1code.toml_mini
+
+// Mini parseur TOML pur pour `config.toml` et `auth.toml` :
+// remplace `pkg/toml` (-238 Ko de .text dans le binaire release).
+// Prend en charge :
+// - commentaires `#`
+// - chaînes basic `"..."` (escapes `\"`, `\\`, `\n`, `\r`, `\t`, `\uXXXX`)
+//   et littérales `'...'`
+// - clés nues (`model`) ou quotées (`"opencode"`)
+// - tableaux de chaînes (`["a", "b"]`, mono ou multi-lignes)
+// - tableaux de tables inline (`mcp_servers = [{ name = "x", command = [...] }]`)
+// - sections `[[mcp_servers]]` (tables répétées)
+// - valeurs bool/int/float simples (ignorées proprement par les appelants typés)
+
+pub enum Val {
+    Str { v: str }
+    Arr { items: Vec<Val> }
+    Tbl { entries: Vec<(str, Val)> }
+    Other
+}
+
+priv struct Cursor {
+    s: str
+    i: u64
+}
+
+priv fn peek(c: Cursor) -> Option<u8> {
+    if c.i < c.s.len() { .Some(c.s.byte(c.i)) } else { .None }
+}
+
+priv fn skip_ws(mut c: Cursor) {
+    while c.i < c.s.len() {
+        let b = c.s.byte(c.i)
+        if b == ' ' || b == '\t' {
+            c.i += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn skip_ws_nl_comments(mut c: Cursor) {
+    while c.i < c.s.len() {
+        let b = c.s.byte(c.i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            c.i += 1u64
+        } else if b == '#' {
+            while c.i < c.s.len() && c.s.byte(c.i) != '\n' {
+                c.i += 1u64
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a' + 10u8).to_u32()) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A' + 10u8).to_u32()) }
+    .None
+}
+
+priv fn parse_basic_str(mut c: Cursor) -> Option<str> {
+    if peek(c) != .Some('"') { return .None }
+    c.i += 1u64
+    let out: str = ""
+    while c.i < c.s.len() {
+        let b = c.s.byte(c.i)
+        if b == '"' {
+            c.i += 1u64
+            return .Some(out)
+        }
+        if b == '\n' || b == '\r' {
+            return .None
+        }
+        if b == '\\' {
+            c.i += 1u64
+            let .Some(esc) = peek(c) else { return .None }
+            c.i += 1u64
+            if esc == '"' { out.push("\"") }
+            else if esc == '\\' { out.push("\\") }
+            else if esc == 'n' { out.push("\n") }
+            else if esc == 'r' { out.push("\r") }
+            else if esc == 't' { out.push("\t") }
+            else if esc == 'b' { out.push_scalar(8u32) }
+            else if esc == 'f' { out.push_scalar(12u32) }
+            else if esc == 'u' {
+                if c.i + 4u64 > c.s.len() { return .None }
+                let cp: u32 = 0u32
+                for _ in 0..4u64 {
+                    let .Some(d) = hex_val(c.s.byte(c.i)) else { return .None }
+                    cp = (cp << 4u32) | d
+                    c.i += 1u64
+                }
+                if cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) { return .None }
+                out.push_scalar(cp)
+            } else {
+                return .None
+            }
+        } else {
+            let d = std.text.decode_char(c.s, c.i)
+            out.push_scalar(d.c)
+            c.i += d.len
+        }
+    }
+    .None
+}
+
+priv fn parse_literal_str(mut c: Cursor) -> Option<str> {
+    if peek(c) != .Some('\'') { return .None }
+    c.i += 1u64
+    let start = c.i
+    while c.i < c.s.len() {
+        let b = c.s.byte(c.i)
+        if b == '\'' {
+            let res = c.s[start..c.i].clone()
+            c.i += 1u64
+            return .Some(res)
+        }
+        if b == '\n' || b == '\r' { return .None }
+        c.i += 1u64
+    }
+    .None
+}
+
+priv fn is_bare_key_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn parse_key(mut c: Cursor) -> Option<str> {
+    match peek(c) {
+        .Some('"') => parse_basic_str(mut c),
+        .Some('\'') => parse_literal_str(mut c),
+        .Some(_) => {
+            let start = c.i
+            while c.i < c.s.len() && is_bare_key_byte(c.s.byte(c.i)) {
+                c.i += 1u64
+            }
+            if c.i == start { .None } else { .Some(c.s[start..c.i].clone()) }
+        }
+        .None => .None,
+    }
+}
+
+priv fn parse_inline_table(mut c: Cursor) -> Option<Val> {
+    if peek(c) != .Some('{') { return .None }
+    c.i += 1u64
+    let entries: Vec<(str, Val)> = []
+    skip_ws(mut c)
+    if peek(c) == .Some('}') {
+        c.i += 1u64
+        return .Some(.Tbl { entries })
+    }
+    loop {
+        skip_ws(mut c)
+        let .Some(k) = parse_key(mut c) else { return .None }
+        skip_ws(mut c)
+        if peek(c) != .Some('=') { return .None }
+        c.i += 1u64
+        skip_ws(mut c)
+        let .Some(v) = parse_value(mut c) else { return .None }
+        set_entry(mut entries, k, v)
+        skip_ws(mut c)
+        match peek(c) {
+            .Some(',') => {
+                c.i += 1u64
+                skip_ws(mut c)
+                if peek(c) == .Some('}') {
+                    c.i += 1u64
+                    return .Some(.Tbl { entries })
+                }
+            }
+            .Some('}') => {
+                c.i += 1u64
+                return .Some(.Tbl { entries })
+            }
+            _ => return .None,
+        }
+    }
+}
+
+priv fn parse_array(mut c: Cursor) -> Option<Val> {
+    if peek(c) != .Some('[') { return .None }
+    c.i += 1u64
+    let items: Vec<Val> = []
+    skip_ws_nl_comments(mut c)
+    if peek(c) == .Some(']') {
+        c.i += 1u64
+        return .Some(.Arr { items })
+    }
+    loop {
+        skip_ws_nl_comments(mut c)
+        if peek(c) == .Some(']') {
+            c.i += 1u64
+            return .Some(.Arr { items })
+        }
+        let .Some(v) = parse_value(mut c) else { return .None }
+        items.push(v)
+        skip_ws_nl_comments(mut c)
+        match peek(c) {
+            .Some(',') => c.i += 1u64,
+            .Some(']') => {
+                c.i += 1u64
+                return .Some(.Arr { items })
+            }
+            _ => return .None,
+        }
+    }
+}
+
+priv fn parse_value(mut c: Cursor) -> Option<Val> {
+    match peek(c) {
+        .Some('"') => match parse_basic_str(mut c) {
+            .Some(v) => .Some(.Str { v }),
+            .None => .None,
+        },
+        .Some('\'') => match parse_literal_str(mut c) {
+            .Some(v) => .Some(.Str { v }),
+            .None => .None,
+        },
+        .Some('[') => parse_array(mut c),
+        .Some('{') => parse_inline_table(mut c),
+        .Some(_) => {
+            // Scalaire nu (bool / nombre) : consommé jusqu'au délimiteur.
+            let start = c.i
+            while c.i < c.s.len() {
+                let b = c.s.byte(c.i)
+                if b == '\n' || b == '\r' || b == '#' || b == ',' || b == ']' || b == '}' || b == ' ' || b == '\t' {
+                    break
+                }
+                c.i += 1u64
+            }
+            if c.i == start { .None } else { .Some(.Other) }
+        }
+        .None => .None,
+    }
+}
+
+priv fn set_entry(mut entries: Vec<(str, Val)>, key: str, val: Val) {
+    for i in 0..entries.len() {
+        if entries[i].0 == key {
+            entries[i] = (key.clone(), val.clone())
+            return
+        }
+    }
+    entries.push((key.clone(), val.clone()))
+}
+
+/// Parse un document TOML simple en liste de paires `(clé, Val)` à la racine.
+/// Supporte aussi les sections `[[clé]]` (empilées dans un `Val.Arr`).
+pub fn parse(text: str) -> Option<Vec<(str, Val)>> {
+    let c = Cursor { s: text.clone(), i: 0u64 }
+    let root: Vec<(str, Val)> = []
+    let active_array_key: str = ""
+    let active_table: Vec<(str, Val)> = []
+    let in_array_table: bool = false
+    loop {
+        skip_ws_nl_comments(mut c)
+        if c.i >= c.s.len() {
+            break
+        }
+        if peek(c) == .Some('[') {
+            if in_array_table {
+                push_table_entry(mut root, active_array_key.clone(), active_table.clone())
+                active_table = []
+            }
+            if c.i + 1u64 < c.s.len() && c.s.byte(c.i + 1u64) == '[' {
+                c.i += 2u64
+                skip_ws(mut c)
+                let .Some(k) = parse_key(mut c) else { return .None }
+                skip_ws(mut c)
+                if c.i + 1u64 >= c.s.len() || c.s.byte(c.i) != ']' || c.s.byte(c.i + 1u64) != ']' {
+                    return .None
+                }
+                c.i += 2u64
+                skip_ws(mut c)
+                if peek(c) == .Some('#') {
+                    while c.i < c.s.len() && c.s.byte(c.i) != '\n' { c.i += 1u64 }
+                } else if c.i < c.s.len() && c.s.byte(c.i) != '\n' && c.s.byte(c.i) != '\r' {
+                    return .None
+                }
+                active_array_key = k
+                in_array_table = true
+                continue
+            }
+            return .None
+        }
+        let .Some(k) = parse_key(mut c) else { return .None }
+        skip_ws(mut c)
+        if peek(c) != .Some('=') { return .None }
+        c.i += 1u64
+        skip_ws(mut c)
+        let .Some(v) = parse_value(mut c) else { return .None }
+        skip_ws(mut c)
+        if peek(c) == .Some('#') {
+            while c.i < c.s.len() && c.s.byte(c.i) != '\n' { c.i += 1u64 }
+        } else if c.i < c.s.len() && c.s.byte(c.i) != '\n' && c.s.byte(c.i) != '\r' {
+            return .None
+        }
+        if in_array_table {
+            set_entry(mut active_table, k, v)
+        } else {
+            set_entry(mut root, k, v)
+        }
+    }
+    if in_array_table {
+        push_table_entry(mut root, active_array_key, active_table)
+    }
+    .Some(root)
+}
+
+priv fn push_table_entry(mut root: Vec<(str, Val)>, key: str, tbl: Vec<(str, Val)>) {
+    for i in 0..root.len() {
+        if root[i].0 == key {
+            match root[i].1.clone() {
+                .Arr { items } => {
+                    let next = items
+                    next.push(.Tbl { entries: tbl.clone() })
+                    root[i] = (key.clone(), .Arr { items: next })
+                    return
+                }
+                _ => {
+                    root[i] = (key.clone(), .Arr { items: [.Tbl { entries: tbl.clone() }] })
+                    return
+                }
+            }
+        }
+    }
+    root.push((key.clone(), .Arr { items: [.Tbl { entries: tbl.clone() }] }))
+}
+
+pub fn get_str(entries: Vec<(str, Val)>, key: str) -> Option<str> {
+    for i in 0..entries.len() {
+        if entries[i].0 == key {
+            match entries[i].1.clone() {
+                .Str { v } => return .Some(v),
+                _ => return .None,
+            }
+        }
+    }
+    .None
+}
+
+pub fn get_str_array(entries: Vec<(str, Val)>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..entries.len() {
+        if entries[i].0 == key {
+            match entries[i].1.clone() {
+                .Arr { items } => {
+                    for it in items {
+                        match it.clone() {
+                            .Str { v } => out.push(v),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return out
+        }
+    }
+    out
+}
+
+pub fn get_tables(entries: Vec<(str, Val)>, key: str) -> Vec<Vec<(str, Val)>> {
+    let out: Vec<Vec<(str, Val)>> = []
+    for i in 0..entries.len() {
+        if entries[i].0 == key {
+            match entries[i].1.clone() {
+                .Arr { items } => {
+                    for it in items {
+                        match it.clone() {
+                            .Tbl { entries: te } => out.push(te),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return out
+        }
+    }
+    out
+}
+
+test "toml_mini: kv, escapes, arrays, inline tables et sections" {
+    let doc = parse("""
+# commentaire
+model = "gpt-6-luna"
+"opencode" = 'sk-test'
+hook_pre_tool_use = ["python3", "hook.py"]
+mcp_servers = [{ name = "docs", command = ["python3", "srv.py"] }]
+""")
+    assert doc.is_some()
+    let entries = doc ?? []
+    assert get_str(entries, "model") == .Some("gpt-6-luna")
+    assert get_str(entries, "opencode") == .Some("sk-test")
+    assert get_str_array(entries, "hook_pre_tool_use") == ["python3", "hook.py"]
+    let srvs = get_tables(entries, "mcp_servers")
+    assert srvs.len() == 1u64
+    assert get_str(srvs[0], "name") == .Some("docs")
+    assert get_str_array(srvs[0], "command") == ["python3", "srv.py"]
+    assert parse("invalid = \"unterminated").is_none()
+}

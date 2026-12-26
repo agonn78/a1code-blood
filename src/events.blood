@@ -16,7 +16,7 @@ pub enum Event {
     TurnFinished { reason: str }
     SessionTitled { title: str }
     WorkspaceChanged { workspace: str }
-    UsageRecorded { prompt_tokens: u64, completion_tokens: u64 }
+    UsageRecorded { prompt_tokens: u64, completion_tokens: u64, cached_tokens: u64 = 0u64 }
     PlanModeChanged { active: bool }
     TodoUpdated { items: Vec<TodoItem> }
 }
@@ -65,9 +65,12 @@ pub struct State {
     /// prompt (entrée modèle) et complétion (sortie), sur toute la session.
     tokens_prompt: u64 = 0
     tokens_completion: u64 = 0
+    /// Tokens prompt servis depuis le cache du fournisseur (`cached_tokens`).
+    tokens_cached: u64 = 0
     /// Tokens prompt du dernier tour ayant rapporté un usage : jauge et
     /// déclencheur de compaction côté agent (0 = inconnu).
     last_prompt_tokens: u64 = 0
+    last_cached_tokens: u64 = 0
     /// Mode plan (`/plan`, `PlanModeChanged`) : l'agent refuse les outils
     /// d'écriture et d'exécution hors allowlist lecture seule. Les
     /// sous-agents `task` démarrent toujours en mode plan.
@@ -78,6 +81,9 @@ pub struct State {
     /// Profondeur de sous-agent (0 = session principale) : `task` est
     /// refusé dès 1, pas d'imbrication.
     subagent_depth: u64 = 0
+    /// Cache mémoire (non journalisé) du prompt système pour figer le préfixe
+    /// KV-cache inter-tours tant que le workspace ne change pas.
+    cached_system_prompt: str = ""
 }
 
 pub fn initial() -> State {
@@ -93,7 +99,9 @@ pub fn initial() -> State {
         workspace: ".",
         tokens_prompt: 0,
         tokens_completion: 0,
+        tokens_cached: 0,
         last_prompt_tokens: 0,
+        last_cached_tokens: 0,
         plan_mode: false,
         todos: [],
         subagent_depth: 0,
@@ -201,7 +209,34 @@ pub fn apply(move s: State, rec: Record) -> State {
         .ToolRequested { call_id, tool, args_json } => {
             s.last_delta = false
             s.transcript.push("tool ${tool} (${call_id}): ${args_json}")
-            s.history.push(a1code.chat.assistant_tool_calls([a1code.chat.tool_call(call_id, tool, args_json)]))
+            let tc = a1code.chat.tool_call(call_id, tool, args_json)
+            // Regroupe les ToolRequested consécutifs d'un même reply dans UN
+            // seul message assistant.tool_calls (même forme exacte qu'en
+            // cours de tour -> préfixe KV-cache stable inter-tours).
+            let merged: bool = false
+            if !s.history.is_empty() {
+                match s.history.try_pop() {
+                    .Some(last) => {
+                        if last.role == "assistant" && last.content.is_empty() {
+                            match last.tool_calls {
+                                .Some(existing) => {
+                                    let calls = existing.clone()
+                                    calls.push(tc.clone())
+                                    s.history.push(a1code.chat.assistant_tool_calls(calls))
+                                    merged = true
+                                }
+                                .None => s.history.push(move last),
+                            }
+                        } else {
+                            s.history.push(move last)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if !merged {
+                s.history.push(a1code.chat.assistant_tool_calls([tc]))
+            }
         }
         .ApprovalDecided { call_id, approved } => {
             s.last_delta = false
@@ -217,16 +252,32 @@ pub fn apply(move s: State, rec: Record) -> State {
         .ContextCompacted { summary, covered_up_to } => {
             s.compactions += 1
             s.last_delta = false
-            // Tronque à [premier, assistant(résumé), 2 derniers], sans
-            // dupliquer le premier si history a moins de 3 messages, et
-            // sans rien fabriquer si elle est vide (indexation gardée par len).
+            // Remet last_prompt_tokens à 0 pour éviter une boucle de compaction
+            // avant le prochain usage rapporté par le fournisseur.
+            s.last_prompt_tokens = 0
+            // Tronque à [premier, assistant(résumé), queue sûre], sans jamais
+            // laisser de message `role: "tool"` orphelin en tête de queue.
             if s.history.len() == 1 {
                 s.history = [s.history[0].clone(), a1code.chat.ApiMessage { role: "assistant", content: summary.clone() }]
             } else if s.history.len() == 2 {
-                s.history = [s.history[0].clone(), a1code.chat.ApiMessage { role: "assistant", content: summary.clone() }, s.history[1].clone()]
+                let tail: Vec<a1code.chat.ApiMessage> = [s.history[0].clone(), a1code.chat.ApiMessage { role: "assistant", content: summary.clone() }]
+                if s.history[1].role != "tool" {
+                    tail.push(s.history[1].clone())
+                }
+                s.history = tail
             } else if s.history.len() > 2 {
                 let n = s.history.len()
-                s.history = [s.history[0].clone(), a1code.chat.ApiMessage { role: "assistant", content: summary.clone() }, s.history[n - 2].clone(), s.history[n - 1].clone()]
+                let keep_start: u64 = n - 2
+                // Ne pas couper une paire assistant(tool_calls) / tool.
+                while keep_start > 1 && s.history[keep_start].role == "tool" {
+                    keep_start -= 1
+                }
+                let next_hist: Vec<a1code.chat.ApiMessage> = [s.history[0].clone(), a1code.chat.ApiMessage { role: "assistant", content: summary.clone() }]
+                let start_eff: u64 = if s.history[keep_start].role == "tool" { n } else { keep_start }
+                for idx in start_eff..n {
+                    next_hist.push(s.history[idx].clone())
+                }
+                s.history = next_hist
             }
             s.transcript.push("compacté jusqu'à ${covered_up_to}: ${summary}")
         }
@@ -242,13 +293,16 @@ pub fn apply(move s: State, rec: Record) -> State {
         }
         .WorkspaceChanged { workspace } => {
             s.workspace = if workspace.is_empty() { "." } else { workspace.clone() }
+            s.cached_system_prompt = ""
             s.last_delta = false
             s.transcript.push("répertoire : ${workspace}")
         }
-        .UsageRecorded { prompt_tokens, completion_tokens } => {
+        .UsageRecorded { prompt_tokens, completion_tokens, cached_tokens } => {
             s.tokens_prompt += prompt_tokens
             s.tokens_completion += completion_tokens
+            s.tokens_cached += cached_tokens
             s.last_prompt_tokens = prompt_tokens
+            s.last_cached_tokens = cached_tokens
             s.last_delta = false
         }
         .PlanModeChanged { active } => {
@@ -257,15 +311,16 @@ pub fn apply(move s: State, rec: Record) -> State {
             s.transcript.push(if active { "mode plan activé (écritures désactivées)" } else { "mode plan désactivé" })
         }
         .TodoUpdated { items } => {
-            s.todos = items.clone()
-            s.last_delta = false
             let done_count: u64 = 0
-            for it in items.clone() {
-                if it.done {
+            for i in 0..items.len() {
+                if items[i].done {
                     done_count += 1u64
                 }
             }
-            s.transcript.push("todos : ${done_count}/${items.len()} terminées")
+            let total_todos = items.len()
+            s.todos = items.clone()
+            s.last_delta = false
+            s.transcript.push("todos : ${done_count}/${total_todos} terminées")
         }
     }
     s
@@ -536,4 +591,34 @@ test "un Record survit à l'aller-retour JSON du journal" {
     }
     let line = std.json.encode(rec.clone())
     assert std.json.decode<Record>(line)? == rec
+}
+
+test "events: ToolRequested consécutifs regroupés et cached_tokens projeté" {
+    let s = initial()
+    s = apply(move s, Record { seq: 1, event: .UserPrompt { text: "go" } })
+    s = apply(move s, Record { seq: 2, event: .ToolRequested { call_id: "c1", tool: "read_file", args_json: "{\"path\":\"a\"}" } })
+    s = apply(move s, Record { seq: 3, event: .ToolRequested { call_id: "c2", tool: "read_file", args_json: "{\"path\":\"b\"}" } })
+    assert s.history.len() == 2u64
+    match s.history[1].tool_calls {
+        .Some(tcs) => assert tcs.len() == 2u64,
+        .None => assert false,
+    }
+    s = apply(move s, Record { seq: 4, event: .UsageRecorded { prompt_tokens: 1000u64, completion_tokens: 50u64, cached_tokens: 800u64 } })
+    assert s.tokens_cached == 800u64
+    assert s.last_cached_tokens == 800u64
+    assert s.last_prompt_tokens == 1000u64
+    s = apply(move s, Record { seq: 5, event: .ContextCompacted { summary: "res", covered_up_to: 4u64 } })
+    assert s.last_prompt_tokens == 0u64
+}
+
+test "events: compaction ne laisse pas de message tool orphelin" {
+    let s = initial()
+    s = apply(move s, Record { seq: 1, event: .UserPrompt { text: "start" } })
+    s = apply(move s, Record { seq: 2, event: .ToolRequested { call_id: "c1", tool: "read_file", args_json: "{\"path\":\"a\"}" } })
+    s = apply(move s, Record { seq: 3, event: .ToolRequested { call_id: "c2", tool: "read_file", args_json: "{\"path\":\"b\"}" } })
+    s = apply(move s, Record { seq: 4, event: .ToolCompleted { call_id: "c1", ok: true, summary: "A" } })
+    s = apply(move s, Record { seq: 5, event: .ToolCompleted { call_id: "c2", ok: true, summary: "B" } })
+    s = apply(move s, Record { seq: 6, event: .ContextCompacted { summary: "res", covered_up_to: 5u64 } })
+    assert s.history.len() >= 3u64
+    assert s.history[2].role != "tool"
 }

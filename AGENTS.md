@@ -8,8 +8,7 @@ l'architecture, les invariants et le workflow de développement.
 ## État du dépôt
 
 - GitHub : `agonn78/a1code-blood` (le dossier local peut porter un autre nom).
-- Version courante : **0.0.7** (tag `v0.0.7`). Décision utilisateur : **plus de
-  release ni de bump tant qu'il ne le dit pas** — commit/push sur `main` uniquement.
+- Version courante : **0.1.0** (tag `v0.1.0`, pre-alpha).
 - Compilateur épinglé : **Blood 0.0.22** (voir § Installation).
 - Docs locaux NON versionnés (présents seulement sur la machine d'origine, dans
   `.gitignore`) : `DESIGN.md` (conception du harness), `PLAN.md`, `FEATURES.md`
@@ -55,10 +54,9 @@ blood build a1code.main -o a1code
 
 ```
 main.blood        CLI + REPL (run) : slash-commands, approbations console, persistance
-tui.blood         TUI plein écran (pkg/tui) : worker fork, modales, palette, panneaux
+tui.blood         TUI minimaliste façon typ0 (pkg/tui) : worker fork, menu unique, approval/question inline, cache unique
 tui_input.blood   PUR : textarea multiligne, keymap chord->commande, filtre palette
 tui_style.blood   PUR : tons/span, classification diff contextuelle, wrap_spans, surlignage code
-tui_logo.blood    PUR : logo scorpion ♏ en constantes littérales ([str; N]) + seuils de variante
 agent.blood       Machine à états du tour (run_turn), dispatch outils, grants, compaction
 events.blood      Événements du journal + projection d'état (transcript, history, tours)
 store.blood       Journal JSONL : load / append incrémental / load_prefix
@@ -70,7 +68,8 @@ policy.blood      Allow/Ask/Deny, motifs sensibles, jail workspace (décision en
 prompt.blood      Prompt système : BASE + environnement (cwd, git durci) + outils + AGENTS.md + skills
 skills.blood      Découverte SKILL.md (projet + utilisateur), index injecté au prompt
 config.blood      Config stricte (mode `chat`) : gates env
-config_file.blood Config persistante TOML (modèle, base, provider) + resolve() env>fichier>défauts
+config_file.blood Config persistante TOML via toml_mini (modèle, base, provider) + resolve() env>fichier>défauts
+toml_mini.blood   PUR : mini parseur TOML (remplace pkg/toml)
 auth.blood        Providers prédéfinis (OpenCode Zen, Ollama local) + clés dans auth.toml séparé
 chat.blood        Type de message du protocole (ApiMessage + ToolCall)
 ```
@@ -113,8 +112,10 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, Stub 
   `http.Client.Retry` au root `provide` de `main` (POST inclus). L'extracteur de tool-calls textuels
   (fence JSON, `<tool_call>`, `<tools>`, `<function/>`, JSON nu intégral) est un repli
   gardé par les noms de `tool_specs()` — ne pas l'élargir sans garde-fou équivalent.
-- **TUI** : `pkg/tui` uniquement (widgets kit, spans, flex natif) — pas de framework
-  nouveau, pas de génération procédurale du logo (constantes dans `tui_logo.blood`).
+- **TUI** : `pkg/tui` uniquement (widgets kit, spans, flex natif) — style
+  minimaliste façon `typ0` (header 1 ligne, rail `┃ `, groupes d'outils
+  `● / ├ / └`, menu unique entre deux règles `─`, composer nu sans boîte,
+  barre de statut 1 ligne, `tick_ms: 500`, cache unique des rangées).
   `Env` n'est pas shareable à travers un `fork` : le worker reçoit un `Env.Snapshot`.
 - **Pré-alpha** : Blood 0.0.22 n'a pas de compat descendante ; épingler la version dans
   la CI et `package.lock`. Zéro code mort : un helper public sans appelant production

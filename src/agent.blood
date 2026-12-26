@@ -171,6 +171,11 @@ priv fn context_chars(messages: Vec<a1code.chat.ApiMessage>) -> u64 {
     for i in 0..messages.len() {
         if messages[i].role != "system" {
             total += messages[i].content.len()
+            if messages[i].tool_calls is .Some(ref_calls) {
+                for j in 0..ref_calls.len() {
+                    total += ref_calls[j].function.arguments.len()
+                }
+            }
         }
     }
     total
@@ -184,52 +189,43 @@ priv fn context_chars(messages: Vec<a1code.chat.ApiMessage>) -> u64 {
 /// Vue du tour uniquement : le journal et `history` projetée gardent tout,
 /// le pruning se rejoue à chaque tour tant que le contexte dépasse la
 /// moitié du budget. Pur.
-priv fn prune_tool_name(messages: Vec<a1code.chat.ApiMessage>, tool_call_id: Option<str>) -> str {
-    let .Some(wanted) = tool_call_id.clone() else { return "outil" }
-    for m in messages.clone() {
-        match m.tool_calls.clone() {
-            .Some(calls_m) => {
-                for tc in calls_m {
-                    if tc.id == wanted {
-                        return tc.function.name.clone()
-                    }
-                }
-            }
-            .None => {}
-        }
-    }
-    "outil"
-}
-
-priv fn prune_tool_key(messages: Vec<a1code.chat.ApiMessage>, msg: a1code.chat.ApiMessage) -> str {
-    let .Some(wanted) = msg.tool_call_id.clone() else { return "id:" }
-    for m in messages.clone() {
-        match m.tool_calls.clone() {
-            .Some(calls_m) => {
-                for tc in calls_m {
-                    if tc.id == wanted {
-                        return "${tc.function.name}\n${tc.function.arguments}"
-                    }
-                }
-            }
-            .None => {}
-        }
-    }
-    "id:${wanted}"
-}
-
 priv fn prune_tool_results(messages: Vec<a1code.chat.ApiMessage>) -> Vec<a1code.chat.ApiMessage> {
+    // Index unique id -> (name, arguments) en une seule passe (évite le O(N² × M) de clones).
+    let tool_ids: Vec<str> = []
+    let tool_names: Vec<str> = []
+    let tool_args: Vec<str> = []
     let total_tools: u64 = 0
     for i in 0..messages.len() {
         if messages[i].role == "tool" {
             total_tools += 1u64
         }
+        if messages[i].tool_calls is .Some(calls_m) {
+            for j in 0..calls_m.len() {
+                tool_ids.push(calls_m[j].id.clone())
+                tool_names.push(calls_m[j].function.name.clone())
+                tool_args.push(calls_m[j].function.arguments.clone())
+            }
+        }
     }
     let dup_keys: Vec<str> = []
+    let msg_tool_names: Vec<str> = []
     for i in 0..messages.len() {
         if messages[i].role == "tool" {
-            dup_keys.push(prune_tool_key(messages, messages[i].clone()))
+            let found_name: str = "outil"
+            let found_key: str = ""
+            if messages[i].tool_call_id is .Some(wanted) {
+                for k in 0..tool_ids.len() {
+                    if tool_ids[k] == wanted {
+                        found_name = tool_names[k].clone()
+                        found_key = "${tool_names[k]}\n${tool_args[k]}"
+                        break
+                    }
+                }
+            }
+            msg_tool_names.push(found_name)
+            dup_keys.push(found_key)
         } else {
+            msg_tool_names.push("outil")
             dup_keys.push("")
         }
     }
@@ -244,16 +240,19 @@ priv fn prune_tool_results(messages: Vec<a1code.chat.ApiMessage>) -> Vec<a1code.
         let age: u64 = total_tools - tool_idx - 1u64
         tool_idx += 1u64
         let dup_old: bool = false
-        if !dup_keys[i].is_empty() && !dup_keys[i].starts_with("id:") {
+        if !dup_keys[i].is_empty() {
             for j in (i + 1u64)..messages.len() {
                 if dup_keys[j] == dup_keys[i] {
                     dup_old = true
+                    break
                 }
             }
         }
-        if age >= 10u64 || dup_old {
+        // Ne remplace un ancien résultat que s'il est plus long que le placeholder
+        // (évite d'agrandir le contexte sur de petits résultats).
+        if (age >= 10u64 || dup_old) && msg.content.len() > 160u64 {
             let purged = msg.clone()
-            let tool_name: str = prune_tool_name(messages, msg.tool_call_id)
+            let tool_name: str = msg_tool_names[i].clone()
             purged.content = "[ancien résultat ${tool_name} retiré : ~${msg.content.len() / 1000u64} Ko — relancer l'appel pour le revoir]"
             out.push(purged)
         } else if age >= 3u64 && msg.content.len() > 4000u64 {
@@ -564,6 +563,7 @@ priv struct HookReply {
 
 /// Échappe `s` pour une chaîne JSON (guillemets, antislash, contrôles courants).
 priv fn json_escape(s: str) -> str {
+    let hex: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
     let out: str = ""
     for c in s.chars() {
         if c == 34u32 {
@@ -576,8 +576,18 @@ priv fn json_escape(s: str) -> str {
             out.push("\\r")
         } else if c == 9u32 {
             out.push("\\t")
+        } else if c == 8u32 {
+            out.push("\\b")
+        } else if c == 12u32 {
+            out.push("\\f")
+        } else if c < 32u32 {
+            let hi = (c >> 4u32).to_u64() & 15u64
+            let lo = c.to_u64() & 15u64
+            out.push("\\u00")
+            out.push_scalar(hex[hi].to_u32())
+            out.push_scalar(hex[lo].to_u32())
         } else {
-            out.push(std.text.from_scalar(c))
+            out.push_scalar(c)
         }
     }
     out
@@ -801,15 +811,24 @@ priv fn job_alive(pid: u64) -> bool needs { std.sys.Process } {
 /// `before_hint` est l'état d'avant-image relu à l'aperçu d'approbation
 /// (`.Some(.Some(contenu))` existant, `.Some(.None)` création) ; `.None` =
 /// pas d'aperçu disponible ou illisible alors, l'état est relu ici avant exécution.
+@derive(std.Json)
+priv struct ReadFileArgs {
+    path: str
+    offset: Option<u64> = .None
+    limit: Option<u64> = .None
+}
+
 priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: Option<Option<str>>, workspace: str, mut mcp_sessions: Vec<McpSession>, transcript: Vec<str>) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if name != "read_file" && name != "write_file" && name != "edit" && name != "list_dir" && name != "grep" && name != "bash" && name != "use_tool" && name != "lsp" && name != "job_poll" && name != "job_list" && name != "job_kill" {
         return (false, "outil inconnu: ${name}")
     }
     let outcome: Result<str, str> = try {
         if name == "read_file" {
-            let args = std.json.decode<PathArgs>(args_json)?
+            let args = std.json.decode<ReadFileArgs>(args_json)?
             args.path = resolve_tool_path(workspace, args.path)
-            Result<str, str>.Ok(a1code.tools.read_file(args.path, 1, a1code.tools.DEFAULT_LINE_LIMIT)?)
+            let off: u64 = args.offset ?? 1u64
+            let lim: u64 = args.limit ?? a1code.tools.DEFAULT_LINE_LIMIT
+            Result<str, str>.Ok(a1code.tools.read_file(args.path, off, lim)?)
         } else if name == "write_file" {
             let args = std.json.decode<WriteFileArgs>(args_json)?
             args.path = resolve_tool_path(workspace, args.path)
@@ -1169,7 +1188,7 @@ priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: 
 
 /// Classe d'effet d'un outil nommé, pour la policy (bash inconnu ici => Exec par prudence).
 priv fn tool_effect(name: str) -> a1code.policy.Effect {
-    if name == "write_file" || name == "edit" {
+    if name == "write_file" || name == "edit" || name == "todo_write" {
         return .Write
     }
     if name == "bash" || name == "use_tool" || name == "job_kill" {
@@ -1268,7 +1287,9 @@ priv fn write_compaction_segment(messages: Vec<a1code.chat.ApiMessage>, index: u
 priv fn summarize(messages: Vec<a1code.chat.ApiMessage>) -> SummaryOutcome needs { a1code.model.StreamingPull, a1code.agent.CancelToken } {
     let lines: Vec<str> = []
     for m in messages {
-        lines.push("${m.role}: ${m.content}")
+        if m.role != "system" {
+            lines.push("${m.role}: ${m.content}")
+        }
     }
     let prompt_msgs: Vec<a1code.chat.ApiMessage> = [
         a1code.chat.ApiMessage { role: "system", content: "Résume en quelques phrases, en français, l'historique de conversation suivant. Réponds uniquement par le résumé, sans appel d'outil." },
@@ -1288,7 +1309,10 @@ priv fn summarize(messages: Vec<a1code.chat.ApiMessage>) -> SummaryOutcome needs
                 .Text { .. } => {}
                 .Thinking => {}
                 .Usage { .. } => {}
-                .Cancelled => return .Cancelled,
+                .Cancelled => {
+                    let _closed: Result<(), a1code.model.ModelError> = try { a1code.model.StreamingPull.close(id)?; .Ok(()) } catch { e => .Err(e) }
+                    return .Cancelled
+                }
                 .Done => break,
             }
         }
@@ -1554,7 +1578,7 @@ priv fn transcript_tool_request(line: str) -> Option<EditHeader> {
 /// `tool …` puis `résultat <id> ok=true: …`) : même corrélation que
 /// [[edit_headers]], sur les chaînes du journal — c'est ce dont la TUI
 /// dispose au rendu, la `State` ne portant pas les événements. Pur.
-pub fn transcript_edit_headers(transcript: Vec<str>) -> Vec<EditHeader> {
+priv fn transcript_edit_headers(transcript: Vec<str>) -> Vec<EditHeader> {
     let reqs: Vec<EditHeader> = []
     let out: Vec<EditHeader> = []
     for i in 0..transcript.len() {
@@ -1720,6 +1744,154 @@ pub fn simulate_turn(move state: a1code.events.State) -> (a1code.events.State, V
 /// projeté de la même façon. Le transcript projeté (`State`) conserve tout.
 /// Retourne `(state, emitted)` : `emitted` est la liste des événements produits
 /// par CE tour, dans l'ordre d'émission (leurs `seq` restent à assigner par le store).
+@inline(never)
+priv fn run_pre_hooks(calls: Vec<a1code.model.ToolCallReq>, hook_pre: Vec<str>) -> (Vec<a1code.chat.ToolCall>, Vec<a1code.model.ToolCallReq>, Vec<Option<str>>, Vec<bool>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let pending_calls: Vec<a1code.chat.ToolCall> = []
+    let exec_calls: Vec<a1code.model.ToolCallReq> = []
+    let hook_denies: Vec<Option<str>> = []
+    let hook_forces: Vec<bool> = []
+    for i in 0..calls.len() {
+        let req_c = calls[i].clone()
+        let deny_c: Option<str> = .None
+        let force_c: bool = false
+        if !hook_pre.is_empty() && req_c.name != "todo_write" && req_c.name != "task" {
+            match hook_roundtrip(hook_pre, "pre", req_c.id.clone(), req_c.name.clone(), req_c.args_json.clone(), true, "") {
+                .Some(reply_h) => {
+                    match reply_h.decision.clone() {
+                        .Some(d_h) => {
+                            if d_h == "deny" {
+                                deny_c = .Some(reply_h.reason.clone() ?? "hook pre-tool : appel refusé")
+                            } else if d_h == "ask" {
+                                force_c = true
+                            }
+                        }
+                        .None => {}
+                    }
+                    match move reply_h.args {
+                        .Some(v_h) => {
+                            req_c.args_json = std.json.encode(v_h)
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        pending_calls.push(a1code.chat.tool_call(req_c.id.clone(), req_c.name.clone(), req_c.args_json.clone()))
+        exec_calls.push(req_c)
+        hook_denies.push(deny_c)
+        hook_forces.push(force_c)
+    }
+    (pending_calls, exec_calls, hook_denies, hook_forces)
+}
+
+@inline(never)
+priv fn run_search_tool_exec(args_json: str, mut mcp_sessions: Vec<McpSession>) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    try {
+        let sargs = std.json.decode<SearchToolArgs>(args_json.clone())?
+        let query_s: str = match sargs.query.clone() {
+            .Some(q_s) => std.text.lower(q_s.trim()),
+            .None => "",
+        }
+        let servers_s = a1code.config_file.load_mcp_servers()
+        if servers_s.is_empty() {
+            Result<str, str>.Err("aucun serveur MCP configuré (config.toml : mcp_servers)")
+        } else {
+            let lines_s: Vec<str> = []
+            for si in 0..servers_s.len() {
+                let srv_s = servers_s[si].clone()
+                match mcp_tools_list(mut mcp_sessions, srv_s.clone()) {
+                    .Some(tools_s) => {
+                        for tool_s in tools_s.clone() {
+                            let desc_s: str = match tool_s.description.clone() {
+                                .Some(d_s) => truncate_chars(d_s.clone(), 120u64),
+                                .None => "",
+                            }
+                            let hay_s: str = std.text.lower("${tool_s.name} ${desc_s}")
+                            if query_s.is_empty() || hay_s.contains(query_s) {
+                                lines_s.push(if desc_s.is_empty() { "${srv_s.name}.${tool_s.name}" } else { "${srv_s.name}.${tool_s.name} — ${desc_s}" })
+                            }
+                        }
+                    }
+                    .None => {
+                        lines_s.push("${srv_s.name} : indisponible")
+                    }
+                }
+            }
+            if lines_s.is_empty() {
+                Result<str, str>.Err("aucun outil MCP ne correspond")
+            } else {
+                Result<str, str>.Ok(std.text.join(lines_s, "\n"))
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => Result<str, str>.Err("arguments invalides pour search_tool: ${args_json}"),
+    }
+}
+
+@inline(never)
+priv fn run_todo_write_exec(args_json: str, current_todos: Vec<a1code.events.TodoItem>) -> Result<(Vec<a1code.events.TodoItem>, str), str> {
+    try {
+        let targs = std.json.decode<TodoArgs>(args_json.clone())?
+        if targs.action == "list" {
+            Result<(Vec<a1code.events.TodoItem>, str), str>.Ok((current_todos.clone(), format_todos(current_todos.clone())))
+        } else if targs.action == "add" {
+            match move targs.text {
+                .Some(text_t) => {
+                    if text_t.trim().is_empty() {
+                        Result<(Vec<a1code.events.TodoItem>, str), str>.Err("todo_write add : text requis")
+                    } else {
+                        let items_t: Vec<a1code.events.TodoItem> = current_todos.clone()
+                        items_t.push(a1code.events.TodoItem { text: text_t.trim().clone(), done: false })
+                        Result<(Vec<a1code.events.TodoItem>, str), str>.Ok((items_t.clone(), format_todos(items_t)))
+                    }
+                }
+                .None => Result<(Vec<a1code.events.TodoItem>, str), str>.Err("todo_write add : text requis"),
+            }
+        } else if targs.action == "done" {
+            match move targs.index {
+                .Some(idx_t) => {
+                    if idx_t >= 1u64 && idx_t <= current_todos.len() {
+                        let items_t: Vec<a1code.events.TodoItem> = []
+                        let pos_t: u64 = 0
+                        for it0 in current_todos.clone() {
+                            pos_t += 1u64
+                            if pos_t == idx_t {
+                                items_t.push(a1code.events.TodoItem { text: it0.text.clone(), done: true })
+                            } else {
+                                items_t.push(it0.clone())
+                            }
+                        }
+                        Result<(Vec<a1code.events.TodoItem>, str), str>.Ok((items_t.clone(), format_todos(items_t)))
+                    } else {
+                        Result<(Vec<a1code.events.TodoItem>, str), str>.Err("todo_write done : index hors limites")
+                    }
+                }
+                .None => Result<(Vec<a1code.events.TodoItem>, str), str>.Err("todo_write done : index requis"),
+            }
+        } else {
+            Result<(Vec<a1code.events.TodoItem>, str), str>.Err("todo_write : action inconnue (add/done/list)")
+        }
+    } catch {
+        std.json.Bad { .. } => Result<(Vec<a1code.events.TodoItem>, str), str>.Err("arguments invalides pour todo_write: ${args_json}"),
+    }
+}
+
+@inline(never)
+priv fn compact_safe_tail(messages: Vec<a1code.chat.ApiMessage>) -> Vec<a1code.chat.ApiMessage> {
+    let keep_start: u64 = messages.len() - 2u64
+    while keep_start > 1u64 && messages[keep_start].role == "tool" {
+        keep_start -= 1u64
+    }
+    let safe_tail: Vec<a1code.chat.ApiMessage> = []
+    if messages[keep_start].role != "tool" {
+        for ti in keep_start..messages.len() {
+            safe_tail.push(messages[ti].clone())
+        }
+    }
+    safe_tail
+}
+
 pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env } fails { a1code.model.ModelError } {
     let emitted: Vec<a1code.events.Event> = []
     let mcp_sessions: Vec<McpSession> = []
@@ -1733,10 +1905,16 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
     let expanded_prompt: str = expand_mentions(prompt, workspace)
     state = emit(move state, .UserPrompt { text: expanded_prompt.clone() }, mut emitted)
     let messages: Vec<a1code.chat.ApiMessage> = state.history.clone()
-    let skills_text: str = if workspace == "." {
-        a1code.prompt.system_prompt()
+    let skills_text: str = if !state.cached_system_prompt.is_empty() {
+        state.cached_system_prompt.clone()
     } else {
-        a1code.prompt.system_prompt_in(workspace)
+        let computed: str = if workspace == "." {
+            a1code.prompt.system_prompt()
+        } else {
+            a1code.prompt.system_prompt_in(workspace)
+        }
+        state.cached_system_prompt = computed.clone()
+        computed
     }
     if !skills_text.is_empty() {
         let shifted: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "system", content: skills_text }]
@@ -1775,22 +1953,36 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                 .Some(p_s) => "\n[Transcript complet conservé dans ${p_s} : le relire/grepper au besoin, ne pas le modifier]",
                 .None => "",
             }
+            let safe_tail: Vec<a1code.chat.ApiMessage> = compact_safe_tail(messages)
+            let head_msg = messages[0].clone()
             match summarize(messages) {
                 .Summarized { summary } => {
                     let full_summary: str = "${summary}${seg_note}"
                     state = emit(move state, .ContextCompacted { summary: full_summary.clone(), covered_up_to: emitted.len() }, mut emitted)
-                    messages = [messages[0].clone(), a1code.chat.ApiMessage { role: "assistant", content: full_summary }, messages[messages.len() - 2].clone(), messages[messages.len() - 1].clone()]
+                    last_prompt_tokens = 0u64
+                    let compacted: Vec<a1code.chat.ApiMessage> = [head_msg, a1code.chat.ApiMessage { role: "assistant", content: full_summary }]
+                    for sm in safe_tail { compacted.push(sm.clone()) }
+                    messages = compacted
                 }
                 .Fallback => {
                     let fallback_summary: str = "contexte tronqué (v1)${seg_note}"
                     state = emit(move state, .ContextCompacted { summary: fallback_summary.clone(), covered_up_to: emitted.len() }, mut emitted)
-                    messages = [messages[0].clone(), a1code.chat.ApiMessage { role: "assistant", content: fallback_summary }, messages[messages.len() - 2].clone(), messages[messages.len() - 1].clone()]
+                    last_prompt_tokens = 0u64
+                    let compacted: Vec<a1code.chat.ApiMessage> = [head_msg, a1code.chat.ApiMessage { role: "assistant", content: fallback_summary }]
+                    for sm in safe_tail { compacted.push(sm.clone()) }
+                    messages = compacted
                 }
                 .UsesReply { reply } => {
                     let fallback_summary: str = "contexte tronqué (v1)${seg_note}"
                     state = emit(move state, .ContextCompacted { summary: fallback_summary.clone(), covered_up_to: emitted.len() }, mut emitted)
-                    messages = [messages[0].clone(), a1code.chat.ApiMessage { role: "assistant", content: fallback_summary }, messages[messages.len() - 2].clone(), messages[messages.len() - 1].clone()]
-                    pending_reply = .Some(reply)
+                    last_prompt_tokens = 0u64
+                    let compacted: Vec<a1code.chat.ApiMessage> = [head_msg, a1code.chat.ApiMessage { role: "assistant", content: fallback_summary }]
+                    for sm in safe_tail { compacted.push(sm.clone()) }
+                    messages = compacted
+                    // Ne réutilise que les réponses texte (jamais des tool-calls générés contre le prompt de résumé).
+                    if reply is .Text { .. } {
+                        pending_reply = .Some(reply)
+                    }
                 }
                 .Cancelled => {
                     state = emit(move state, .TurnFinished { reason: "annulé" }, mut emitted)
@@ -1807,6 +1999,7 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
         // plus le transcript.
         let usage_prompt: u64 = 0u64
         let usage_completion: u64 = 0u64
+        let usage_cached: u64 = 0u64
         let usage_seen_turn: bool = false
         let (reply, buffered): (a1code.model.Reply, Vec<str>) = match pending_reply {
             .Some(r) => (r, []),
@@ -1839,9 +2032,10 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                         return (state, emitted)
                     }
                     match a1code.model.StreamingPull.next_chunk(stream_id)? {
-                        .Usage { prompt_tokens, completion_tokens } => {
+                        .Usage { prompt_tokens, completion_tokens, cached_tokens } => {
                             usage_prompt = prompt_tokens
                             usage_completion = completion_tokens
+                            usage_cached = cached_tokens
                             usage_seen_turn = true
                         }
                         .Cancelled => {
@@ -1874,7 +2068,7 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
         }
         if usage_seen_turn {
             last_prompt_tokens = usage_prompt
-            state = emit(move state, .UsageRecorded { prompt_tokens: usage_prompt, completion_tokens: usage_completion }, mut emitted)
+            state = emit(move state, .UsageRecorded { prompt_tokens: usage_prompt, completion_tokens: usage_completion, cached_tokens: usage_cached }, mut emitted)
         }
         match move reply {
             .Text { text } => {
@@ -1896,42 +2090,7 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
             .ToolCalls { calls } => {
                 // Encadrement complet : avant toute exécution, un seul message
                 // assistant groupé portant tous les tool_calls du reply.
-                let pending_calls: Vec<a1code.chat.ToolCall> = []
-                let exec_calls: Vec<a1code.model.ToolCallReq> = []
-                let hook_denies: Vec<Option<str>> = []
-                let hook_forces: Vec<bool> = []
-                for i in 0..calls.len() {
-                    let req_c = calls[i].clone()
-                    let deny_c: Option<str> = .None
-                    let force_c: bool = false
-                    if !hook_pre.is_empty() && req_c.name != "todo_write" && req_c.name != "task" {
-                        match hook_roundtrip(hook_pre, "pre", req_c.id.clone(), req_c.name.clone(), req_c.args_json.clone(), true, "") {
-                            .Some(reply_h) => {
-                                match reply_h.decision.clone() {
-                                    .Some(d_h) => {
-                                        if d_h == "deny" {
-                                            deny_c = .Some(reply_h.reason.clone() ?? "hook pre-tool : appel refusé")
-                                        } else if d_h == "ask" {
-                                            force_c = true
-                                        }
-                                    }
-                                    .None => {}
-                                }
-                                match move reply_h.args {
-                                    .Some(v_h) => {
-                                        req_c.args_json = std.json.encode(v_h)
-                                    }
-                                    .None => {}
-                                }
-                            }
-                            .None => {}
-                        }
-                    }
-                    pending_calls.push(a1code.chat.tool_call(req_c.id.clone(), req_c.name.clone(), req_c.args_json.clone()))
-                    exec_calls.push(req_c)
-                    hook_denies.push(deny_c)
-                    hook_forces.push(force_c)
-                }
+                let (pending_calls, exec_calls, hook_denies, hook_forces) = run_pre_hooks(calls, hook_pre)
                 messages.push(a1code.chat.assistant_tool_calls(pending_calls))
                 let call_idx: u64 = 0
                 for call in move exec_calls {
@@ -1970,46 +2129,7 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                     }
                     if call.name == "search_tool" {
                         state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved: true }, mut emitted)
-                        let search_outcome: Result<str, str> = try {
-                            let sargs = std.json.decode<SearchToolArgs>(call.args_json.clone())?
-                            let query_s: str = match sargs.query.clone() {
-                                .Some(q_s) => std.text.lower(q_s.trim()),
-                                .None => "",
-                            }
-                            let servers_s = a1code.config_file.load_mcp_servers()
-                            if servers_s.is_empty() {
-                                Result<str, str>.Err("aucun serveur MCP configuré (config.toml : mcp_servers)")
-                            } else {
-                                let lines_s: Vec<str> = []
-                                for si in 0..servers_s.len() {
-                                    let srv_s = servers_s[si].clone()
-                                    match mcp_tools_list(mut mcp_sessions, srv_s.clone()) {
-                                        .Some(tools_s) => {
-                                            for tool_s in tools_s.clone() {
-                                                let desc_s: str = match tool_s.description.clone() {
-                                                    .Some(d_s) => truncate_chars(d_s.clone(), 120u64),
-                                                    .None => "",
-                                                }
-                                                let hay_s: str = std.text.lower("${tool_s.name} ${desc_s}")
-                                                if query_s.is_empty() || hay_s.contains(query_s) {
-                                                    lines_s.push(if desc_s.is_empty() { "${srv_s.name}.${tool_s.name}" } else { "${srv_s.name}.${tool_s.name} — ${desc_s}" })
-                                                }
-                                            }
-                                        }
-                                        .None => {
-                                            lines_s.push("${srv_s.name} : indisponible")
-                                        }
-                                    }
-                                }
-                                if lines_s.is_empty() {
-                                    Result<str, str>.Err("aucun outil MCP ne correspond")
-                                } else {
-                                    Result<str, str>.Ok(std.text.join(lines_s, "\n"))
-                                }
-                            }
-                        } catch {
-                            std.json.Bad { .. } => Result<str, str>.Err("arguments invalides pour search_tool: ${call.args_json}"),
-                        }
+                        let search_outcome: Result<str, str> = run_search_tool_exec(call.args_json, mut mcp_sessions)
                         match move search_outcome {
                             .Ok(result_s) => {
                                 state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok: true, summary: result_s.clone() }, mut emitted)
@@ -2024,50 +2144,7 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                     }
                     if call.name == "todo_write" {
                         state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved: true }, mut emitted)
-                        let todo_outcome: Result<(Vec<a1code.events.TodoItem>, str), str> = try {
-                            let targs = std.json.decode<TodoArgs>(call.args_json.clone())?
-                            if targs.action == "list" {
-                                Result<(Vec<a1code.events.TodoItem>, str), str>.Ok((state.todos.clone(), format_todos(state.todos.clone())))
-                            } else if targs.action == "add" {
-                                match move targs.text {
-                                    .Some(text_t) => {
-                                        if text_t.trim().is_empty() {
-                                            Result<(Vec<a1code.events.TodoItem>, str), str>.Err("todo_write add : text requis")
-                                        } else {
-                                            let items_t: Vec<a1code.events.TodoItem> = state.todos.clone()
-                                            items_t.push(a1code.events.TodoItem { text: text_t.trim().clone(), done: false })
-                                            Result<(Vec<a1code.events.TodoItem>, str), str>.Ok((items_t.clone(), format_todos(items_t)))
-                                        }
-                                    }
-                                    .None => Result<(Vec<a1code.events.TodoItem>, str), str>.Err("todo_write add : text requis"),
-                                }
-                            } else if targs.action == "done" {
-                                match move targs.index {
-                                    .Some(idx_t) => {
-                                        if idx_t >= 1u64 && idx_t <= state.todos.len() {
-                                            let items_t: Vec<a1code.events.TodoItem> = []
-                                            let pos_t: u64 = 0
-                                            for it0 in state.todos.clone() {
-                                                pos_t += 1u64
-                                                if pos_t == idx_t {
-                                                    items_t.push(a1code.events.TodoItem { text: it0.text.clone(), done: true })
-                                                } else {
-                                                    items_t.push(it0.clone())
-                                                }
-                                            }
-                                            Result<(Vec<a1code.events.TodoItem>, str), str>.Ok((items_t.clone(), format_todos(items_t)))
-                                        } else {
-                                            Result<(Vec<a1code.events.TodoItem>, str), str>.Err("todo_write done : index hors limites")
-                                        }
-                                    }
-                                    .None => Result<(Vec<a1code.events.TodoItem>, str), str>.Err("todo_write done : index requis"),
-                                }
-                            } else {
-                                Result<(Vec<a1code.events.TodoItem>, str), str>.Err("todo_write : action inconnue (add/done/list)")
-                            }
-                        } catch {
-                            std.json.Bad { .. } => Result<(Vec<a1code.events.TodoItem>, str), str>.Err("arguments invalides pour todo_write: ${call.args_json}"),
-                        }
+                        let todo_outcome: Result<(Vec<a1code.events.TodoItem>, str), str> = run_todo_write_exec(call.args_json, state.todos)
                         match move todo_outcome {
                             .Ok(pair_t) => {
                                 let (items_t, result_t) = pair_t
@@ -3263,10 +3340,11 @@ test "agent: prune dédoublonne nom+args identiques (dernier gardé)" {
         a1code.chat.tool_call("c2", "read_file", "{\"path\":\"a.txt\"}"),
         a1code.chat.tool_call("c3", "grep", "{\"path\":\"a.txt\",\"needle\":\"x\"}"),
     ]
+    let big: str = std.text.repeat("a", 200u64)
     let messages: Vec<a1code.chat.ApiMessage> = [
         a1code.chat.text("system", "sys"),
         a1code.chat.assistant_tool_calls(calls),
-        a1code.chat.tool_result("c1", "premier contenu doublon"),
+        a1code.chat.tool_result("c1", big),
         a1code.chat.tool_result("c2", "second contenu garde"),
         a1code.chat.tool_result("c3", "troisieme contenu"),
     ]
