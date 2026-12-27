@@ -4,8 +4,13 @@ namespace a1code.tools
 pub const DEFAULT_LINE_LIMIT: u64 = 2000
 pub const MAX_READ_BYTES: u64 = 64_000
 
-/// borne du nombre de lignes rendues par `grep_text`.
+/// borne du nombre de lignes rendues par `grep_text` / `grep_search`.
 pub const MAX_GREP_LINES: u64 = 100
+/// Bornes de l'outil `glob` et du marcheur récursif partagé avec `grep`.
+pub const MAX_GLOB_RESULTS: u64 = 200
+pub const MAX_WALK_FILES: u64 = 4_000
+pub const MAX_WALK_DEPTH: u64 = 16
+pub const MAX_GREP_FILE_BYTES: u64 = 512_000
 
 /// Lit un fichier texte, lignes `offset` (1-indexé, inclus) à `offset + limit - 1` bornées.
 /// Échoue si le fichier est absent/illisible ou UTF-8 invalide (`read_text`).
@@ -140,26 +145,140 @@ pub fn write_file(path: str, content: str) -> u64 needs { std.sys.Fs } fails { s
     content.len()
 }
 
+priv fn trim_line_end(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0u64 {
+        let b: u8 = s.byte(end - 1u64)
+        if b == ' ' || b == '\t' || b == '\r' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0..end].clone()
+}
+
+/// Calcule la modification d'un texte sans I/O : match exact (toutes
+/// occurrences si `replace_all`, sinon exactement une), repli fins de ligne
+/// CRLF/LF, puis repli espaces de fin de ligne (≤ 1 plage par occurrence).
+pub fn compute_edit(text: str, old: str, new: str, replace_all: bool, path: str) -> Result<(str, u64), EditError> {
+    if old.is_empty() {
+        return .Err(EditError.NotFound { path: path.clone(), hint: "" })
+    }
+    let cnt = std.text.count(text.clone(), old.clone())
+    if cnt > 0u64 {
+        if !replace_all && cnt > 1u64 {
+            return .Err(EditError.NotUnique { path: path.clone(), count: cnt })
+        }
+        return .Ok((text.replace(old.clone(), new.clone()), cnt))
+    }
+    if text.contains("\r\n") {
+        let old2: str = if old.contains("\r\n") { old.clone() } else { old.replace("\n", "\r\n") }
+        let new2: str = if new.contains("\r\n") { new.clone() } else { new.replace("\n", "\r\n") }
+        let c2 = std.text.count(text.clone(), old2.clone())
+        if c2 > 0u64 {
+            if !replace_all && c2 > 1u64 {
+                return .Err(EditError.NotUnique { path: path.clone(), count: c2 })
+            }
+            return .Ok((text.replace(old2.clone(), new2.clone()), c2))
+        }
+    } else if old.contains("\r\n") {
+        let old2: str = old.replace("\r\n", "\n")
+        let new2: str = new.replace("\r\n", "\n")
+        let c2 = std.text.count(text.clone(), old2.clone())
+        if c2 > 0u64 {
+            if !replace_all && c2 > 1u64 {
+                return .Err(EditError.NotUnique { path: path.clone(), count: c2 })
+            }
+            return .Ok((text.replace(old2.clone(), new2.clone()), c2))
+        }
+    }
+    // Repli espaces de fin de ligne : compare ligne à ligne après trim des
+    // espaces/tabs/CR de fin, puis remplace la tranche d'octets originale.
+    let old_has_nl: bool = old.ends_with("\n")
+    let old_body: str = if old_has_nl { old[0..old.len() - 1u64].clone() } else { old.clone() }
+    let old_lines = old_body.split("\n")
+    let m: u64 = old_lines.len()
+    let lines = text.split("\n")
+    let starts: Vec<u64> = [0u64]
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            starts.push(i + 1u64)
+        }
+    }
+    let span_starts: Vec<u64> = []
+    let span_ends: Vec<u64> = []
+    let i: u64 = 0u64
+    while i + m <= lines.len() {
+        let ok_all: bool = true
+        for k in 0..m {
+            if trim_line_end(lines[i + k].clone()) != trim_line_end(old_lines[k].clone()) {
+                ok_all = false
+                break
+            }
+        }
+        if ok_all {
+            let st: u64 = starts[i]
+            let en: u64 = if old_has_nl {
+                if i + m < starts.len() { starts[i + m] } else { text.len() }
+            } else {
+                starts[i + m - 1u64] + lines[i + m - 1u64].len()
+            }
+            span_starts.push(st)
+            span_ends.push(en)
+            i += m
+        } else {
+            i += 1u64
+        }
+    }
+    let count: u64 = span_starts.len()
+    if count == 0u64 {
+        return .Err(EditError.NotFound { path: path.clone(), hint: nearest_line_hint(text, old) })
+    }
+    if !replace_all && count > 1u64 {
+        return .Err(EditError.NotUnique { path: path.clone(), count })
+    }
+    let parts: Vec<str> = []
+    let cursor: u64 = 0u64
+    for j in 0..count {
+        parts.push(text[cursor..span_starts[j]].clone())
+        cursor = span_ends[j]
+    }
+    parts.push(text[cursor..text.len()].clone())
+    let out: str = std.text.join(parts, new)
+    .Ok((out, count))
+}
+
+/// Remplace `old` par `new` dans le fichier `path` (`replace_all` = toutes
+/// les occurrences, sinon exactement une), réécrit le fichier et retourne
+/// `(new.len(), nombre_de_remplacements)`. Le fichier reste inchangé en cas
+/// d'échec.
+pub fn edit_file_opts(path: str, old: str, new: str, replace_all: bool) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, EditError } {
+    let text = std.sys.Fs.read_text(path)?
+    match compute_edit(text, old, new.clone(), replace_all, path.clone()) {
+        .Ok(pair) => {
+            let (updated, count) = pair
+            std.sys.write_text(path, updated)?
+            (new.len(), count)
+        }
+        .Err(err) => fail err,
+    }
+}
+
 /// Remplace l'unique occurrence exacte de `old` (sous-chaîne fixe) par `new`
 /// dans le fichier `path`, réécrit le fichier et retourne `new.len()`.
-/// Zéro occurrence (ou `old` vide) => `.NotFound` ; plus d'une => `.NotUnique`
-/// avec le nombre d'occurrences non chevauchantes. Le fichier reste inchangé
-/// quand l'édition échoue.
-pub fn edit_file(path: str, old: str, new: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, EditError } {
-    if old.is_empty() {
-        fail .NotFound { path: path.clone() }
+priv fn edit_file(path: str, old: str, new: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, EditError } {
+    let (bytes, _count) = edit_file_opts(path, old, new, false)?
+    bytes
+}
+
+/// Aperçu pur d'une édition (mêmes règles que [[compute_edit]]) : `None` si
+/// inapplicable/ambiguë.
+pub fn preview_edit(text: str, old: str, new: str, replace_all: bool) -> Option<str> {
+    match compute_edit(text, old, new, replace_all, "") {
+        .Ok(pair) => .Some(pair.0),
+        .Err(_) => .None,
     }
-    let text = std.sys.Fs.read_text(path)?
-    let count = std.text.count(text, old)
-    if count == 0 {
-        fail .NotFound { path: path.clone(), hint: nearest_line_hint(text.clone(), old.clone()) }
-    }
-    if count > 1 {
-        fail .NotUnique { path: path.clone(), count }
-    }
-    let updated = text.replace(old, new)
-    std.sys.write_text(path, updated)?
-    new.len()
 }
 
 
@@ -419,23 +538,372 @@ pub fn list_dir(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoEr
     names
 }
 
+/// Décodage sûr d'un caractère à `i` (retombe sur un octet si invalide).
+priv fn glob_char(s: str, i: u64) -> (u32, u64) {
+    if i >= s.len() {
+        return (0u32, 0u64)
+    }
+    let c: u32 = std.text.scalar_at(s, i)
+    let d = std.text.decode_char(s, i)
+    (c, d.len)
+}
+
+/// Correspondance wildcard d'un segment (`*`, `?`, UTF-8) : itérative à deux
+/// pointeurs avec backtracking sur le dernier `*`, garantie O(N × M).
+priv fn wild_match(pat: str, text: str) -> bool {
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let has_star: bool = false
+    let star_pi: u64 = 0u64
+    let star_ti: u64 = 0u64
+    while ti < text.len() {
+        if pi < pat.len() {
+            let pb: u8 = pat.byte(pi)
+            if pb == '*' {
+                while pi < pat.len() && pat.byte(pi) == '*' {
+                    pi += 1u64
+                }
+                has_star = true
+                star_pi = pi
+                star_ti = ti
+                continue
+            }
+            if pb == '?' {
+                let (_tc, tlen) = glob_char(text, ti)
+                ti += if tlen == 0u64 { 1u64 } else { tlen }
+                pi += 1u64
+                continue
+            }
+            let (pc, plen) = glob_char(pat, pi)
+            let (tc, tlen) = glob_char(text, ti)
+            if pc == tc {
+                pi += if plen == 0u64 { 1u64 } else { plen }
+                ti += if tlen == 0u64 { 1u64 } else { tlen }
+                continue
+            }
+        }
+        if has_star {
+            if star_ti >= text.len() {
+                return false
+            }
+            let (_sc, slen) = glob_char(text, star_ti)
+            star_ti += if slen == 0u64 { 1u64 } else { slen }
+            ti = star_ti
+            pi = star_pi
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len() && pat.byte(pi) == '*' {
+        pi += 1u64
+    }
+    pi >= pat.len()
+}
+
+/// Match d'un segment de chemin, avec expansion simple de accolades `{a,b}`.
+priv fn segment_match(pat: str, text: str) -> bool {
+    let lb: u64 = pat.len()
+    let rb: u64 = pat.len()
+    let has_lb: bool = false
+    let has_rb: bool = false
+    for i in 0..pat.len() {
+        if !has_lb && pat.byte(i) == '{' {
+            lb = i
+            has_lb = true
+        }
+    }
+    if has_lb {
+        let j: u64 = lb + 1u64
+        while j < pat.len() {
+            if pat.byte(j) == '}' {
+                rb = j
+                has_rb = true
+                break
+            }
+            j += 1u64
+        }
+    }
+    if has_lb && has_rb && rb > lb {
+        let prefix: str = pat[0..lb].clone()
+        let inner: str = pat[lb + 1u64..rb].clone()
+        let suffix: str = pat[rb + 1u64..pat.len()].clone()
+        let alts = inner.split(",")
+        for alt in alts {
+            let candidate: str = "${prefix}${alt}${suffix}"
+            if segment_match(candidate, text) {
+                return true
+            }
+        }
+        return false
+    }
+    wild_match(pat, text)
+}
+
+/// Correspondance globale `pattern` / `path` (séparateur `/`, segments) :
+/// `**` couvre zéro ou plusieurs segments, `*`/`?`/`{a,b}` un segment.
+pub fn glob_match(pattern: str, path: str) -> bool {
+    let pat_segs: Vec<str> = []
+    for seg in pattern.split("/") {
+        if !seg.is_empty() && seg != "." {
+            pat_segs.push(seg.clone())
+        }
+    }
+    let path_segs: Vec<str> = []
+    for seg in path.split("/") {
+        if !seg.is_empty() && seg != "." {
+            path_segs.push(seg.clone())
+        }
+    }
+    match_segments(pat_segs, path_segs)
+}
+
+/// Correspondance itérative des segments : `**` couvre zéro ou plusieurs
+/// segments avec backtracking sur le dernier `**` (borné, sans récursion ni
+/// clone des vecteurs, contrairement à l'ancien matcher exponentiel).
+priv fn match_segments(pat: Vec<str>, path: Vec<str>) -> bool {
+    let pi: u64 = 0u64
+    let si: u64 = 0u64
+    let has_star: bool = false
+    let star_pi: u64 = 0u64
+    let star_si: u64 = 0u64
+    while si < path.len() {
+        if pi < pat.len() && pat[pi] == "**" {
+            while pi + 1u64 < pat.len() && pat[pi + 1u64] == "**" {
+                pi += 1u64
+            }
+            has_star = true
+            star_pi = pi
+            star_si = si
+            pi += 1u64
+            continue
+        }
+        if pi < pat.len() && segment_match(pat[pi].clone(), path[si].clone()) {
+            pi += 1u64
+            si += 1u64
+            continue
+        }
+        if has_star && star_si < path.len() {
+            star_si += 1u64
+            si = star_si
+            pi = star_pi + 1u64
+            continue
+        }
+        return false
+    }
+    while pi < pat.len() && pat[pi] == "**" {
+        pi += 1u64
+    }
+    pi >= pat.len()
+}
+
+priv fn ignored_walk_dir(name: str) -> bool {
+    name == ".git" || name == ".a1code" || name == "node_modules" || name == "target" || name == "dist" || name == "build" || name == ".venv" || name == "__pycache__" || name == ".blood-cache"
+}
+
+priv fn join_rel(a: str, b: str) -> str {
+    if a.is_empty() { b.clone() } else { "${a}/${b}" }
+}
+
+/// Parcours récursif borné d'un dossier : collecte les chemins relatifs des
+/// fichiers (hors dossiers ignorés, `.git`, `node_modules`…). `include` vide
+/// = tous ; sinon motif glob testé sur le chemin relatif (ou basename si le
+/// motif ne contient pas de `/`).
+priv fn walk_files_rel(root: str, dir_rel: str, include: str, hidden: bool, depth: u64, mut out: Vec<str>, mut visited: u64, mut truncated: bool) needs { std.sys.Fs } {
+    let dir_path: str = if dir_rel.is_empty() { root.clone() } else { std.path.join(root, dir_rel) }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir_path)? } catch {
+        std.sys.IoError { .. } => return,
+    }
+    for e in entries {
+        let name: str = e.name.clone()
+        if name.is_empty() || name == "." || name == ".." {
+            continue
+        }
+        if name.starts_with(".") && !hidden {
+            continue
+        }
+        let rel: str = join_rel(dir_rel, name.clone())
+        match e.kind {
+            .Dir => {
+                if depth < MAX_WALK_DEPTH && !ignored_walk_dir(name.clone()) {
+                    walk_files_rel(root, rel, include, hidden, depth + 1u64, mut out, mut visited, mut truncated)
+                }
+            }
+            .File => {
+                visited += 1u64
+                if visited > MAX_WALK_FILES {
+                    truncated = true
+                    return
+                }
+                let keep: bool = if include.is_empty() {
+                    true
+                } else if include.contains("/") {
+                    glob_match(include, rel.clone())
+                } else {
+                    let cut: u64 = 0u64
+                    for k in 0..rel.len() {
+                        if rel.byte(k) == '/' {
+                            cut = k + 1u64
+                        }
+                    }
+                    let last: str = rel[cut..rel.len()].clone()
+                    glob_match(include, last)
+                }
+                if keep {
+                    out.push(rel.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Collecte les fichiers d'un dossier (triés) avec filtre `include` éventuel.
+pub fn collect_files(root: str, include: str, hidden: bool) -> (Vec<str>, bool) needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let tr_flag: bool = false
+    let visited: u64 = 0u64
+    walk_files_rel(root, "", include.clone(), hidden, 0u64, mut out, mut visited, mut tr_flag)
+    out.sort()
+    (out, tr_flag)
+}
+
+/// Outil `glob` : chemins (relatifs à `root`, préfixés par `root` si différent
+/// de `.`) correspondant au motif, triés, bornés à [[MAX_GLOB_RESULTS]].
+pub fn glob_files(root: str, pattern: str, hidden: bool) -> (Vec<str>, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rels: Vec<str> = []
+    let tr_flag: bool = false
+    let visited: u64 = 0u64
+    walk_files_rel(root.clone(), "", "", hidden, 0u64, mut rels, mut visited, mut tr_flag)
+    rels.sort()
+    let out: Vec<str> = []
+    let truncated: bool = tr_flag
+    for rel in rels {
+        if a1code.policy.is_sensitive(rel.clone()) {
+            continue
+        }
+        if glob_match(pattern, rel.clone()) {
+            if out.len() >= MAX_GLOB_RESULTS {
+                truncated = true
+                break
+            }
+            out.push(if root == "." { rel.clone() } else { std.path.join(root, rel) })
+        }
+    }
+    (out, truncated)
+}
+
+/// Vrai si les premiers octets de `text` contiennent un NUL (binaire).
+priv fn looks_binary(text: str) -> bool {
+    let n: u64 = if text.len() < 512u64 { text.len() } else { 512u64 }
+    for i in 0..n {
+        if text.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Cherche `needle` dans le texte d'un fichier et ajoute les lignes trouvées
+/// (avec contexte optionnel) jusqu'à `limit` résultats. Retourne le nombre de
+/// nouveaux résultats et si la limite a tronqué.
+priv fn grep_text_into(path_display: str, text: str, needle: str, case_insensitive: bool, context_lines: u64, mut out: Vec<str>, limit: u64) -> (u64, bool) {
+    if needle.is_empty() || looks_binary(text.clone()) {
+        return (0u64, false)
+    }
+    let ctx: u64 = if context_lines > 3u64 { 3u64 } else { context_lines }
+    let lines = text.split("\n")
+    let lower_needle: str = if case_insensitive { std.text.lower(needle) } else { needle.clone() }
+    let added: u64 = 0u64
+    let last_plus_one: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: str = lines[i].clone()
+        let hay: str = if case_insensitive { std.text.lower(line.clone()) } else { line.clone() }
+        if hay.contains(lower_needle) {
+            let start: u64 = if i > ctx { i - ctx } else { 0u64 }
+            let mut_end: u64 = i + ctx
+            if mut_end >= lines.len() {
+                mut_end = lines.len() - 1u64
+            }
+            let mut_j: u64 = start
+            while mut_j <= mut_end {
+                if mut_j + 1u64 > last_plus_one {
+                    if added >= limit {
+                        return (added, true)
+                    }
+                    let jline: str = lines[mut_j].clone()
+                    let jhay: str = if case_insensitive { std.text.lower(jline.clone()) } else { jline.clone() }
+                    let sep: str = if jhay.contains(lower_needle) { ":" } else { "-" }
+                    out.push("${path_display}:${mut_j + 1u64}${sep}${jline}")
+                    added += 1u64
+                    last_plus_one = mut_j + 1u64
+                }
+                mut_j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    (added, false)
+}
+
+/// Recherche multi-fichiers (ou fichier unique) : `target` peut être un
+/// répertoire (parcours borné, filtre `include`, ignore les fichiers
+/// sensibles et binaires) ou un fichier. Retourne `(lignes, tronqué)`.
+pub fn grep_search(target: str, needle: str, include: str, case_insensitive: bool, context_lines: u64) -> (Vec<str>, bool) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    let st = std.sys.Fs.lstat(target)?
+    if st.kind is std.sys.FileKind.Dir {
+        let files: Vec<str> = []
+        let tr_flag: bool = false
+        let visited: u64 = 0u64
+        walk_files_rel(target.clone(), "", include.clone(), false, 0u64, mut files, mut visited, mut tr_flag)
+        files.sort()
+        let truncated: bool = tr_flag
+        for rel in files {
+            if out.len() >= MAX_GREP_LINES {
+                return (out, true)
+            }
+            if a1code.policy.is_sensitive(rel.clone()) {
+                continue
+            }
+            let full: str = std.path.join(target, rel.clone())
+            let fst = try { std.sys.Fs.lstat(full.clone())? } catch {
+                std.sys.IoError { .. } => continue,
+            }
+            if fst.len > MAX_GREP_FILE_BYTES {
+                continue
+            }
+            let text: str = try { std.sys.Fs.read_text(full.clone())? } catch {
+                std.sys.IoError { .. } => continue,
+                std.Malformed { .. } => continue,
+            }
+            let remaining: u64 = if out.len() >= MAX_GREP_LINES { 0u64 } else { MAX_GREP_LINES - out.len() }
+            let display: str = if target == "." { rel.clone() } else { full.clone() }
+            let (_added, hit_trunc) = grep_text_into(display, text, needle, case_insensitive, context_lines, mut out, remaining)
+            if hit_trunc {
+                return (out, true)
+            }
+        }
+        (out, truncated)
+    } else {
+        let fst = try { std.sys.Fs.lstat(target.clone())? } catch {
+            std.sys.IoError { .. } => return (out, false),
+        }
+        if fst.len > MAX_GREP_FILE_BYTES {
+            return (out, false)
+        }
+        let text = std.sys.Fs.read_text(target.clone())?
+        let (_added, hit_trunc) = grep_text_into(target, text, needle, case_insensitive, context_lines, mut out, MAX_GREP_LINES)
+        (out, hit_trunc)
+    }
+}
+
 /// Recherche la sous-chaîne FIXE `needle` (pas de regex tant qu'aucune
 /// dépendance regex n'est ajoutée) dans `haystack_path` et retourne au plus
 /// `MAX_GREP_LINES` lignes au format `<path>:<ligne>:<contenu>`, ligne 1-indexée.
-pub fn grep_text(haystack_path: str, needle: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let text = std.sys.Fs.read_text(haystack_path)?
-    let lines = text.split("\n")
-    let out: Vec<str> = []
-    for i in 0..lines.len() {
-        if out.len() >= MAX_GREP_LINES {
-            break
-        }
-        let line = lines[i].clone()
-        if line.contains(needle) {
-            out.push("${haystack_path}:${i + 1}:${line}")
-        }
-    }
-    out
+priv fn grep_text(haystack_path: str, needle: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let (hits, _trunc) = grep_search(haystack_path, needle, "", false, 0u64)?
+    hits
 }
 
 /// Borne de sortie de l'outil `bash` : 32_000 caractères par flot (stdout, stderr).
@@ -585,6 +1053,67 @@ pub fn bash_spilled(argv: Vec<str>, cwd: str, timeout_s: u64, call_id: str) -> B
     }
     let effective_spill: str = if written { spill_path } else { "" }
     BashResult { ok: raw.ok, stdout: render_spilled_stream(raw.stdout, effective_spill.clone()), stderr: render_spilled_stream(raw.stderr, effective_spill.clone()), spill: effective_spill, code: raw.code, timed_out: raw.timed_out }
+}
+
+/// Backend de sandbox disponible pour `bash` (Linux/WSL2).
+@derive(Copy, Eq, Show)
+pub enum SandboxKind {
+    None
+    Bwrap
+}
+
+/// Détecte `bwrap` dans le PATH puis vérifie qu'il fonctionne réellement
+/// (namespace utilisateur accessible : Ubuntu AppArmor/WSL2 peuvent le bloquer).
+pub fn detect_sandbox() -> SandboxKind needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    match std.sys.which("bwrap", std.sys.WhichMode.BinaryOnly) {
+        .Some(bwrap_path) => {
+            let cmd: std.sys.Command = std.sys.command(bwrap_path)
+            std.sys.arg(mut cmd, "--ro-bind")
+            std.sys.arg(mut cmd, "/")
+            std.sys.arg(mut cmd, "/")
+            std.sys.arg(mut cmd, "/bin/true")
+            std.sys.timeout(mut cmd, 2_000_000_000)
+            let ok: bool = try {
+                let _out = std.sys.Process.run(cmd)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+                std.sys.Nonzero { .. } => false,
+            }
+            if ok { .Bwrap } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+/// Mode configuré (`sandbox = "off" | "auto" | "strict"`) -> backend effectif.
+pub fn sandbox_kind_for_mode(mode: str) -> SandboxKind needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let m: str = std.text.lower(mode.trim())
+    if m == "auto" || m == "strict" {
+        detect_sandbox()
+    } else {
+        .None
+    }
+}
+
+/// Construit l'argv `bwrap` minimal : réseau coupé, système en lecture seule,
+/// workspace monté en lecture/écriture, `/tmp` temporaire, `cwd` à l'intérieur.
+/// Pur (testable) ; `argv_v` est la commande à exécuter.
+pub fn build_sandbox_argv(kind: SandboxKind, argv_v: Vec<str>, cwd: str, workspace_abs: str) -> Vec<str> {
+    match kind {
+        .None => argv_v.clone(),
+        .Bwrap => {
+            let out: Vec<str> = ["bwrap", "--unshare-net", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--bind", workspace_abs.clone(), workspace_abs.clone()]
+            let inside_cwd: str = if cwd.is_empty() { workspace_abs.clone() } else if cwd.starts_with("/") { cwd.clone() } else { std.path.join(workspace_abs.clone(), cwd) }
+            out.push("--chdir")
+            out.push(inside_cwd)
+            out.push("--")
+            for a in argv_v {
+                out.push(a.clone())
+            }
+            out
+        }
+    }
 }
 
 /// job_id sûr pour un nom de fichier : [A-Za-z0-9_-] conservés, autres -> '_'.
@@ -814,6 +1343,7 @@ pub fn run_hook_json(argv: Vec<str>, input_json: str) -> Option<str> needs { std
     if argv.is_empty() {
         return .None
     }
+    std.sys.Process.ignore_sigpipe()
     let cmd: std.sys.Command = std.sys.command(argv[0].clone())
     for i in 1..argv.len() {
         std.sys.arg(mut cmd, argv[i])
@@ -824,15 +1354,13 @@ pub fn run_hook_json(argv: Vec<str>, input_json: str) -> Option<str> needs { std
         std.sys.IoError { .. } => .None,
     }
     let .Some(child) = child_opt else { return .None }
-    let write_err: Option<std.sys.IoError> = try {
+    // Un hook peut répondre sans lire son entrée et sortir avant la fin de
+    // l'écriture : le tube rompu ne doit pas faire perdre sa décision.
+    let _written: Result<(), std.sys.IoError> = try {
         child.write_all(std.bytes.of_str(input_json.clone()))?
-        .None
+        .Ok(())
     } catch {
-        e => .Some(e),
-    }
-    if write_err is .Some(_) {
-        child.abort()
-        return .None
+        e => .Err(e),
     }
     let out_opt: Option<std.sys.Output> = try { .Some(child.close()?) } catch {
         std.sys.IoError { .. } => .None,
@@ -1013,7 +1541,7 @@ priv fn parse_one_framed(raw: [u8], offset: u64) -> Option<(str, u64)> {
 /// avant d'envoyer la suivante (les serveurs LSP refusent/ignorent les
 /// notifications avant la fin de `initialize`). Rend tous les corps
 /// reçus ; `None` si spawn/écriture/lecture échoue. Ferme toujours.
-pub fn stdio_framed_rpc(argv: Vec<str>, frames: Vec<str>) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Env } {
+priv fn stdio_framed_rpc(argv: Vec<str>, frames: Vec<str>) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Env } {
     if argv.is_empty() {
         return .None
     }
@@ -1109,6 +1637,106 @@ pub fn stdio_framed_rpc(argv: Vec<str>, frames: Vec<str>) -> Option<Vec<str>> ne
     .Some(out)
 }
 
+/// Démarre un serveur LSP persistant (stdio piped, env filtré, sans timeout de lancement).
+pub fn lsp_begin(argv: Vec<str>) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Env } {
+    if argv.is_empty() {
+        return .None
+    }
+    std.sys.Process.ignore_sigpipe()
+    let cmd: std.sys.Command = std.sys.command(argv[0].clone())
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i].clone())
+    }
+    cmd.env = .Some(sanitized_env_entries())
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
+    opts.stderr = std.sys.Stream.Null
+    let child_opt: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, opts)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    child_opt
+}
+
+/// Envoie un message LSP encadré `Content-Length`.
+pub fn lsp_send(mut child: std.sys.IoChild, frame: str) -> bool {
+    let payload: str = "Content-Length: ${frame.len()}\r\n\r\n${frame}"
+    let werr: Option<std.sys.IoError> = try {
+        child.write_all(std.bytes.of_str(payload))?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    werr.is_none()
+}
+
+/// Échange un message LSP encadré : écrit `frame` puis lit jusqu'à la réponse
+/// JSON-RPC d'`id` attendu (`wait_id`), en conservant les octets restants dans
+/// `buf`. Rend `(corps, buf_restant)`, ou `None` en cas d'échec.
+pub fn lsp_exchange(mut child: std.sys.IoChild, move buf: std.bytes.Bytes, frame: str, wait_id: u64) -> Option<(str, std.bytes.Bytes)> {
+    if !lsp_send(mut child, frame) {
+        return .None
+    }
+    let idle: u64 = 0u64
+    let found: Option<str> = .None
+    while idle < 3u64 && found.is_none() {
+        let chunk_l: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n_r: Option<u64> = try { .Some(child.read_stdout_within(mut chunk_l, 1_000_000_000u64)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match move n_r {
+            .Some(n_v) => {
+                if n_v == 0u64 {
+                    idle += 1u64
+                } else {
+                    idle = 0u64
+                    buf.push_bytes(chunk_l.view_of())
+                    let progressed: bool = true
+                    while progressed && found.is_none() {
+                        match parse_one_framed(buf.view_of(), 0u64) {
+                            .Some(pair_f) => {
+                                let (body_f, next_f) = pair_f
+                                let rest = std.bytes.Bytes.new()
+                                let view_b = buf.view_of()
+                                if next_f < buf.len() {
+                                    rest.push_bytes(view_b[next_f..view_b.len()])
+                                }
+                                buf = rest
+                                let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(body_f.clone())?) } catch {
+                                    std.json.Bad { .. } => .None,
+                                }
+                                let resp_id: Option<u64> = match parsed {
+                                    .Some(v) => match v.get_view("id") {
+                                        .Some(id_v) => id_v.as_u64(),
+                                        .None => .None,
+                                    },
+                                    .None => .None,
+                                }
+                                if resp_id == .Some(wait_id) {
+                                    found = .Some(body_f.clone())
+                                }
+                            }
+                            .None => {
+                                progressed = false
+                            }
+                        }
+                    }
+                }
+            }
+            .None => {
+                idle = 3u64
+            }
+        }
+    }
+    match move found {
+        .Some(body_f) => .Some((body_f, buf)),
+        .None => .None,
+    }
+}
+
+/// Fin d'un serveur LSP persistant (tue le groupe enfant).
+pub fn lsp_end(move child: std.sys.IoChild) needs { std.sys.Process } {
+    child.abort()
+}
+
 /// Descripteur d'un outil exposé au modèle : nom, description, schéma JSON
 /// de ses paramètres et classe d'effet consommée par la policy.
 @derive(Eq, Show)
@@ -1125,10 +1753,10 @@ pub fn tool_specs() -> Vec<ToolSpec> {
     [
         ToolSpec { name: "read_file", description: "Lit un fichier texte (offset/limit optionnels, 1-based)", parameters_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"chemin du fichier à lire"},"offset":{"type":"integer","description":"première ligne (1-based)"},"limit":{"type":"integer","description":"nombre maximal de lignes"}},"required":["path"],"additionalProperties":false}"#, effect: .Read },
         ToolSpec { name: "write_file", description: "Écrit un fichier texte (crée ou écrase)", parameters_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"chemin du fichier à écrire"},"content":{"type":"string","description":"contenu complet à écrire"}},"required":["path","content"],"additionalProperties":false}"#, effect: .Write },
-        ToolSpec { name: "edit", description: "Remplace l'unique occurrence exacte de old par new dans un fichier", parameters_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"chemin du fichier à modifier"},"old":{"type":"string","description":"texte exact à remplacer, une seule occurrence"},"new":{"type":"string","description":"texte de remplacement"}},"required":["path","old","new"],"additionalProperties":false}"#, effect: .Write },
+        ToolSpec { name: "edit", description: "Remplace old par new dans un fichier (occurrence unique, ou toutes avec replace_all=true ; tolère CRLF et espaces de fin de ligne)", parameters_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"chemin du fichier à modifier"},"old":{"type":"string","description":"texte à remplacer (une seule occurrence sauf replace_all)"},"new":{"type":"string","description":"texte de remplacement"},"replace_all":{"type":"boolean","description":"remplacer toutes les occurrences"}},"required":["path","old","new"],"additionalProperties":false}"#, effect: .Write },
         ToolSpec { name: "list_dir", description: "Liste les noms des entrées d'un répertoire, triés", parameters_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"chemin du répertoire à lister"}},"required":["path"],"additionalProperties":false}"#, effect: .Read },
-        ToolSpec { name: "grep", description: "Cherche une sous-chaîne fixe dans un fichier et rend les lignes numérotées", parameters_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"chemin du fichier à chercher"},"needle":{"type":"string","description":"sous-chaîne fixe cherchée (pas une regex)"}},"required":["path","needle"],"additionalProperties":false}"#, effect: .Read },
-        ToolSpec { name: "bash", description: "Exécute un programme sans shell : argv[0] est le programme, le reste ses arguments tels quels ; cwd et timeout_s optionnels ; background=true démarre un job détaché (log .a1code/jobs/<id>.log)", parameters_json: r#"{"type":"object","properties":{"argv":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"timeout_s":{"type":"integer"},"background":{"type":"boolean"}},"required":["argv"],"additionalProperties":false}"#, effect: .Exec },
+        ToolSpec { name: "grep", description: "Cherche une sous-chaîne fixe dans un fichier ou un dossier (récursif borné) et rend les lignes numérotées", parameters_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"fichier ou dossier à chercher (défaut: racine workspace)"},"needle":{"type":"string","description":"sous-chaîne fixe cherchée (pas une regex)"},"include":{"type":"string","description":"filtre glob des fichiers (ex: *.blood)"},"case_insensitive":{"type":"boolean"},"context":{"type":"integer","description":"lignes de contexte avant/après (0..3)"}},"required":["needle"],"additionalProperties":false}"#, effect: .Read },
+        ToolSpec { name: "bash", description: "Exécute un programme sans shell : argv[0] est le programme, le reste ses arguments tels quels ; cwd et timeout_s optionnels ; background=true démarre un job détaché ; shell=true + command passe par /bin/sh -c (toujours soumis à approbation)", parameters_json: r#"{"type":"object","properties":{"argv":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"timeout_s":{"type":"integer"},"background":{"type":"boolean"},"shell":{"type":"boolean","description":"exécuter via /bin/sh -c (toujours Ask)"},"command":{"type":"string","description":"commande pour shell=true"}},"required":[],"additionalProperties":false}"#, effect: .Exec },
         ToolSpec { name: "todo_write", description: "Gère la liste de tâches de la session : action add (avec text), done (avec index 1-based) ou list", parameters_json: r#"{"type":"object","properties":{"action":{"type":"string","enum":["add","done","list"]},"text":{"type":"string"},"index":{"type":"integer"}},"required":["action"],"additionalProperties":false}"#, effect: .Write },
         ToolSpec { name: "task", description: "Lance un sous-agent en lecture seule sur une sous-tâche bornée (prompt requis) et rend un résumé court de son résultat ; pas d'imbrication", parameters_json: r#"{"type":"object","properties":{"prompt":{"type":"string","description":"mission du sous-agent, autonome et bornée"},"description":{"type":"string"}},"required":["prompt"],"additionalProperties":false}"#, effect: .Read },
         ToolSpec { name: "ask_user_question", description: "Pose une question libre à l'utilisateur et attend sa réponse textuelle (à n'utiliser que pour une ambiguïté qui bloque)", parameters_json: r#"{"type":"object","properties":{"question":{"type":"string","description":"question claire posée à l'utilisateur"}},"required":["question"],"additionalProperties":false}"#, effect: .Read },
@@ -1138,20 +1766,18 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         ToolSpec { name: "job_poll", description: "État (en cours/terminé) et queue bornée du log d'un job détaché démarré par bash background", parameters_json: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#, effect: .Read },
         ToolSpec { name: "job_list", description: "Liste les jobs détachés connus du transcript avec leur état pid", parameters_json: r#"{"type":"object","properties":{},"required":[],"additionalProperties":false}"#, effect: .Read },
         ToolSpec { name: "job_kill", description: "Tue un job détaché démarré par bash background (signal 9 sur son pid)", parameters_json: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#, effect: .Exec },
+        ToolSpec { name: "glob", description: "Liste récursivement les fichiers dont le chemin correspond à un motif glob (**/*.blood, src/*.{ts,tsx})", parameters_json: r#"{"type":"object","properties":{"pattern":{"type":"string","description":"motif glob relatif au dossier"},"path":{"type":"string","description":"dossier racine (défaut: racine workspace)"},"hidden":{"type":"boolean","description":"inclure les fichiers/dossiers cachés"}},"required":["pattern"],"additionalProperties":false}"#, effect: .Read },
     ]
 }
 
 /// Descripteurs d'outils exposés au modèle (phase 1 : branchement dans la boucle agent).
 /// Noms d'outils du harness, exposés tels quels au modèle.
 pub fn tool_names() -> Vec<str> {
-    [
-        "read_file",
-        "write_file",
-        "edit",
-        "bash",
-        "grep",
-        "list_dir",
-    ]
+    let names: Vec<str> = []
+    for spec in tool_specs() {
+        names.push(spec.name.clone())
+    }
+    names
 }
 
 test "read_file lit toute la fenêtre demandée" {
@@ -1192,8 +1818,9 @@ test "read_file fenêtre partielle toujours correcte (offset+limit au milieu, li
 }
 
 test "les noms d'outils du harness" {
-    assert tool_names().len() == 6
+    assert tool_names().len() == 16
     assert tool_names()[0] == "read_file"
+    assert tool_names().contains("glob")
 }
 
 test "write_file puis read_file retrouve le contenu" {
@@ -1318,7 +1945,7 @@ test "grep_text borne le résultat à 100 lignes" {
 
 test "tool_specs décrit read_file, write_file, edit, list_dir et grep" {
     let specs = tool_specs()
-    assert specs.len() == 15
+    assert specs.len() == 16
     assert specs[0].name == "read_file"
     assert specs[0].effect is .Read
     assert specs[0].parameters_json.contains("\"path\"")
@@ -1675,4 +2302,106 @@ test "save_checkpoint : call_id invalide refusé sans échec, restore d'un check
         assert !restore_checkpoint(".a1code/checkpoints/absent.bak", "")
         assert !restore_checkpoint("quelconque.txt", "")
     }
+}
+
+test "build_sandbox_argv : bwrap coupe le réseau, ro-bind /, bind le workspace et chdir" {
+    let a = build_sandbox_argv(.Bwrap, ["echo", "ok"], "src", "/ws")
+    assert a.contains("--unshare-net")
+    assert a.contains("--die-with-parent")
+    assert a.contains("--ro-bind")
+    assert a.contains("--bind")
+    assert a.contains("--chdir")
+    assert a.contains("/ws/src")
+    assert a[a.len() - 1u64] == "ok"
+    assert build_sandbox_argv(.None, ["echo", "ok"], "", "/ws") == ["echo", "ok"]
+}
+
+test "glob_match : **, *, ?, accolades et segments" {
+    assert glob_match("**/*.blood", "main.blood")
+    assert glob_match("**/*.blood", "src/tui.blood")
+    assert glob_match("**/*.blood", "a/b/c/d.blood")
+    assert glob_match("src/*.{ts,tsx}", "src/app.ts")
+    assert glob_match("src/*.{ts,tsx}", "src/app.tsx")
+    assert !glob_match("src/*.{ts,tsx}", "src/app.js")
+    assert glob_match("src/?.blood", "src/a.blood")
+    assert !glob_match("src/*.blood", "src/sub/a.blood")
+    assert !glob_match("**/*.blood", "src/a.txt")
+}
+
+test "glob_files : ignore dossiers lourds, fichiers sensibles, fichiers cachés et préfixe la racine" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("src/sub")?
+        std.sys.Fs.make_dir_all("node_modules/pkg")?
+        std.sys.Fs.make_dir_all(".git")?
+        std.sys.write_text("src/a.blood", "a")?
+        std.sys.write_text("src/sub/b.blood", "b")?
+        std.sys.write_text("src/.cache.blood", "c")?
+        std.sys.write_text("node_modules/pkg/x.blood", "x")?
+        std.sys.write_text(".git/y.blood", "y")?
+        std.sys.write_text("src/id_rsa.blood", "secret")?
+        let (files, trunc) = glob_files(".", "**/*.blood", false)?
+        assert !trunc
+        assert files == ["src/a.blood", "src/sub/b.blood"]
+        let (sub, _) = glob_files("src", "**/*.blood", false)?
+        assert sub == ["src/a.blood", "src/sub/b.blood"]
+        let (hid, _) = glob_files("src", "**/*.blood", true)?
+        assert hid.contains("src/.cache.blood")
+    }
+}
+
+test "edit_file_opts : replace_all, CRLF et tolérance espaces de fin de ligne" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("r.txt", "x\nx\nx\n")?
+        let (bytes, n) = edit_file_opts("r.txt", "x", "y", true)?
+        assert n == 3u64
+        assert bytes == 1u64
+        assert std.sys.Fs.read_text("r.txt")? == "y\ny\ny\n"
+        std.sys.write_text("crlf.txt", "un\r\ndeux\r\ntrois")?
+        let (_b, n2) = edit_file_opts("crlf.txt", "deux\ntrois", "DEUX\nTROIS", false)?
+        assert n2 == 1u64
+        assert std.sys.Fs.read_text("crlf.txt")? == "un\r\nDEUX\r\nTROIS"
+        std.sys.write_text("ws.txt", "alpha   \nbeta\t\ngamma")?
+        let (_b, n3) = edit_file_opts("ws.txt", "beta\ngamma", "BETA\nGAMMA", false)?
+        assert n3 == 1u64
+        assert std.sys.Fs.read_text("ws.txt")? == "alpha   \nBETA\nGAMMA"
+        std.sys.write_text("amb.txt", "same  \nmiddle\nsame\t\n")?
+        let bad = try {
+            let _ = edit_file_opts("amb.txt", "same", "z", false)?
+            false
+        } catch {
+            EditError.NotUnique { count, .. } => count == 2u64,
+            EditError.NotFound { .. } => false,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert bad
+    }
+}
+
+test "grep_search : récursif, include, casse, contexte et exclusion des secrets" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.Fs.make_dir_all("node_modules")?
+        std.sys.write_text("src/a.blood", "un\nCible ici\ntrois\n")?
+        std.sys.write_text("src/b.txt", "cible texte\n")?
+        std.sys.write_text("node_modules/x.blood", "cible ignorée\n")?
+        std.sys.write_text(".env", "TOKEN=cible\n")?
+        let (hits, trunc) = grep_search(".", "cible", "*.blood", true, 1u64)?
+        assert !trunc
+        assert hits == ["src/a.blood:1-un", "src/a.blood:2:Cible ici", "src/a.blood:3-trois"]
+        let (hits2, _) = grep_search(".", "Cible", "", false, 0u64)?
+        assert hits2 == ["src/a.blood:2:Cible ici"]
+        let (safe, _) = grep_search(".", "cible", "", true, 0u64)?
+        assert !safe.contains(".env:1:TOKEN=cible")
+        assert safe.len() == 2u64
+    }
+}
+
+test "glob_match : ** consécutifs et chemins profonds restent bornés et corrects" {
+    assert glob_match("**/**/x", "x")
+    assert glob_match("**/**/**/x", "a/b/c/x")
+    assert !glob_match("**/**/x", "a/b/c/y")
+    assert glob_match("a/**/b", "a/b")
+    assert glob_match("a/**/b", "a/x/y/b")
+    assert !glob_match("a/**/b", "a/x/y/c")
 }

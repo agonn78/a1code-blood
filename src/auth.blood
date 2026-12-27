@@ -14,12 +14,18 @@ pub struct ProviderInfo {
     id: str
     name: str
     api_base: str
+    default_api_kind: str = "chat-completions"
+    requires_key: bool = true
 }
 
 /// Identifiant du fournisseur OpenCode (Zen).
 pub const OPENCODE_ID: str = "opencode"
 /// Identifiant du fournisseur Ollama local (endpoint OpenAI-compatible).
 pub const OLLAMA_ID: str = "ollama"
+pub const ANTHROPIC_ID: str = "anthropic"
+pub const OPENAI_ID: str = "openai"
+pub const OPENROUTER_ID: str = "openrouter"
+pub const LLAMA_SERVER_ID: str = "llama-server"
 
 /// Catalogue des fournisseurs connus, dans l'ordre d'affichage de l'UI :
 /// OpenCode d'abord (fournisseur distant principal, base Chat Completions
@@ -27,9 +33,33 @@ pub const OLLAMA_ID: str = "ollama"
 /// (`http://localhost:11434/v1`, même forme OpenAI-compatible, sans clé requise).
 pub fn providers() -> Vec<ProviderInfo> {
     [
-        ProviderInfo { id: OPENCODE_ID, name: "OpenCode", api_base: "https://opencode.ai/inference/openai/v1" },
-        ProviderInfo { id: OLLAMA_ID, name: "Ollama (local)", api_base: "http://localhost:11434/v1" },
+        ProviderInfo { id: OPENCODE_ID, name: "OpenCode", api_base: "https://opencode.ai/inference/openai/v1", default_api_kind: "chat-completions", requires_key: true },
+        ProviderInfo { id: OLLAMA_ID, name: "Ollama (local)", api_base: "http://localhost:11434/v1", default_api_kind: "chat-completions", requires_key: false },
+        ProviderInfo { id: ANTHROPIC_ID, name: "Anthropic", api_base: "https://api.anthropic.com/v1", default_api_kind: "anthropic", requires_key: true },
+        ProviderInfo { id: OPENAI_ID, name: "OpenAI", api_base: "https://api.openai.com/v1", default_api_kind: "responses", requires_key: true },
+        ProviderInfo { id: OPENROUTER_ID, name: "OpenRouter", api_base: "https://openrouter.ai/api/v1", default_api_kind: "chat-completions", requires_key: true },
+        ProviderInfo { id: LLAMA_SERVER_ID, name: "llama-server (local)", api_base: "http://localhost:8080/v1", default_api_kind: "chat-completions", requires_key: false },
     ]
+}
+
+/// Protocole par défaut du fournisseur `id` (`chat-completions` si inconnu).
+pub fn provider_api_kind(id: str) -> str {
+    for info in providers() {
+        if info.id == id {
+            return info.default_api_kind.clone()
+        }
+    }
+    "chat-completions"
+}
+
+/// Protocole effectif d'un modèle saisi librement (`/model <nom>`) : celui
+/// du registre (`models.toml` + catalogue embarqué) s'il est connu, sinon
+/// `fallback` (protocole courant).
+pub fn api_kind_for_model(model: str, fallback: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    match spec_for_runtime(model) {
+        .Some(spec) => if spec.api_kind.is_empty() { fallback.clone() } else { spec.api_kind.clone() },
+        .None => fallback.clone(),
+    }
 }
 
 /// Nom d'affichage du fournisseur `id` du catalogue ([[providers]]) :
@@ -61,6 +91,12 @@ pub struct ModelSpec {
     context_tokens: u64
     max_output_tokens: u64
     tools_supported: bool = true
+    supports_stream_options: bool = true
+    use_max_completion_tokens: bool = false
+    supports_prompt_cache_key: bool = false
+    input_usd_micros_per_mtok: u64 = 0u64
+    cached_usd_micros_per_mtok: u64 = 0u64
+    output_usd_micros_per_mtok: u64 = 0u64
 }
 
 /// Registre local des modèles connus, rempli **au compte-goutte** : on
@@ -71,7 +107,8 @@ pub struct ModelSpec {
 /// (budgets par défaut côté agent, aucun `max_tokens` forcé).
 pub fn model_catalog() -> Vec<ModelSpec> {
     [
-        ModelSpec { id: "gpt-6-luna", name: "GPT-6 Luna", provider: OPENCODE_ID, api_kind: "chat-completions", context_tokens: 1_000_000u64, max_output_tokens: 128_000u64, tools_supported: true },
+        ModelSpec { id: "gpt-6-luna", name: "GPT-6 Luna", provider: OPENCODE_ID, api_kind: "chat-completions", context_tokens: 1_000_000u64, max_output_tokens: 128_000u64, tools_supported: true, supports_stream_options: true, use_max_completion_tokens: false, supports_prompt_cache_key: true },
+        ModelSpec { id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", provider: ANTHROPIC_ID, api_kind: "anthropic", context_tokens: 200_000u64, max_output_tokens: 64_000u64, tools_supported: true, supports_stream_options: false, use_max_completion_tokens: false, supports_prompt_cache_key: false },
     ]
 }
 
@@ -85,13 +122,114 @@ pub fn spec_for(id: str) -> Option<ModelSpec> {
     .None
 }
 
-/// Modèles du registre pour un fournisseur (vide = tous) : la sélection
-/// `/models` ne fait plus aucun appel réseau.
-pub fn specs_for_provider(provider: str) -> Vec<ModelSpec> {
+/// Chemin du registre utilisateur `models.toml`, frère de `config.toml`.
+pub fn models_path() -> str needs { std.sys.Env } {
+    let dir: str = a1code.config_file.config_dir()
+    if dir == "." { "models.toml" } else { std.path.join(dir, "models.toml") }
+}
+
+/// Charge les modèles personnalisés de `models.toml` (`[[models]]`) et les
+/// fusionne avec le catalogue embarqué : une entrée utilisateur de même `id`
+/// remplace l'entrée embarquée. Infaillible au mieux (absent/invalide => []).
+pub fn load_user_models() -> Vec<ModelSpec> needs { std.sys.Env, std.sys.Fs } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(models_path())?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(raw) = text else { return [] }
+    let .Some(doc) = a1code.toml_mini.parse(raw) else { return [] }
     let out: Vec<ModelSpec> = []
-    for spec in model_catalog() {
-        if provider.is_empty() || spec.provider == provider {
-            out.push(spec.clone())
+    let tables = a1code.toml_mini.get_tables(doc, "models")
+    for tbl in tables {
+        let id: str = a1code.toml_mini.get_str(tbl.clone(), "id") ?? ""
+        if id.is_empty() {
+            continue
+        }
+        let name: str = a1code.toml_mini.get_str(tbl.clone(), "name") ?? id.clone()
+        let provider: str = a1code.toml_mini.get_str(tbl.clone(), "provider") ?? OPENCODE_ID
+        let kind: str = a1code.toml_mini.get_str(tbl.clone(), "api_kind") ?? provider_api_kind(provider.clone())
+        let ctx: u64 = a1code.toml_mini.get_u64(tbl.clone(), "context_tokens") ?? 128_000u64
+        let max_out: u64 = a1code.toml_mini.get_u64(tbl.clone(), "max_output_tokens") ?? 16_000u64
+        out.push(ModelSpec {
+            id: id.clone(),
+            name: name.clone(),
+            provider: provider.clone(),
+            api_kind: kind.clone(),
+            context_tokens: ctx,
+            max_output_tokens: max_out,
+            tools_supported: a1code.toml_mini.get_bool(tbl.clone(), "tools_supported", true),
+            supports_stream_options: a1code.toml_mini.get_bool(tbl.clone(), "supports_stream_options", true),
+            use_max_completion_tokens: a1code.toml_mini.get_bool(tbl.clone(), "use_max_completion_tokens", false),
+            supports_prompt_cache_key: a1code.toml_mini.get_bool(tbl.clone(), "supports_prompt_cache_key", false),
+            input_usd_micros_per_mtok: a1code.toml_mini.get_u64(tbl.clone(), "input_usd_micros_per_mtok") ?? 0u64,
+            cached_usd_micros_per_mtok: a1code.toml_mini.get_u64(tbl.clone(), "cached_usd_micros_per_mtok") ?? 0u64,
+            output_usd_micros_per_mtok: a1code.toml_mini.get_u64(tbl.clone(), "output_usd_micros_per_mtok") ?? 0u64,
+        })
+    }
+    out
+}
+
+/// Catalogue effectif (embarqué + `models.toml`) pour un fournisseur (vide =
+/// tous). Les surcharges utilisateur remplacent l'entrée de même `id`.
+/// Spécification effective d'un modèle : `models.toml` prioritaire, sinon
+/// catalogue embarqué. Utilisée au runtime (agents, HTTP, coût TUI).
+pub fn spec_for_runtime(id: str) -> Option<ModelSpec> needs { std.sys.Env, std.sys.Fs } {
+    for u in load_user_models() {
+        if u.id == id {
+            return .Some(u.clone())
+        }
+    }
+    spec_for(id)
+}
+
+/// Renseigne les capacités/tarifs effectifs du modèle dans `cfg` (les champs
+/// `has_spec`/`*_tokens`/tarifs de `Config`) pour que les couches HTTP et
+/// l'agent n'aient pas besoin de relire `models.toml` à chaque requête.
+pub fn config_with_spec(move cfg: a1code.config.Config) -> a1code.config.Config needs { std.sys.Env, std.sys.Fs } {
+    match spec_for_runtime(cfg.model.clone()) {
+        .Some(spec) => {
+            cfg.has_spec = true
+            cfg.tools_supported = spec.tools_supported
+            cfg.supports_stream_options = spec.supports_stream_options
+            cfg.use_max_completion_tokens = spec.use_max_completion_tokens
+            cfg.supports_prompt_cache_key = spec.supports_prompt_cache_key
+            cfg.context_tokens = spec.context_tokens
+            cfg.max_output_tokens = spec.max_output_tokens
+            cfg.input_usd_micros_per_mtok = spec.input_usd_micros_per_mtok
+            cfg.cached_usd_micros_per_mtok = spec.cached_usd_micros_per_mtok
+            cfg.output_usd_micros_per_mtok = spec.output_usd_micros_per_mtok
+            cfg
+        }
+        .None => cfg,
+    }
+}
+
+pub fn specs_for_provider(provider: str) -> Vec<ModelSpec> needs { std.sys.Env, std.sys.Fs } {
+    let users = load_user_models()
+    let base = model_catalog()
+    let out: Vec<ModelSpec> = []
+    for i in 0..base.len() {
+        let spec: ModelSpec = base[i].clone()
+        let mut_effective: ModelSpec = spec.clone()
+        for j in 0..users.len() {
+            if users[j].id == spec.id {
+                mut_effective = users[j].clone()
+            }
+        }
+        if provider.is_empty() || mut_effective.provider == provider {
+            out.push(mut_effective)
+        }
+    }
+    for j in 0..users.len() {
+        let u = users[j].clone()
+        let mut_known: bool = false
+        for i in 0..base.len() {
+            if base[i].id == u.id {
+                mut_known = true
+            }
+        }
+        if !mut_known && (provider.is_empty() || u.provider == provider) {
+            out.push(u)
         }
     }
     out
@@ -233,8 +371,61 @@ priv fn is_known(id: str) -> bool {
 /// Une clé vide supprime l'entrée ([[clear_key]]) ; un fournisseur vide est
 /// refusé (`false`). Retourne le succès ; ne lève jamais (échec d'E/S =>
 /// `false`, l'appelant décide de l'affichage).
-pub fn save_key(provider: str, key: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+priv fn save_key(provider: str, key: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     if provider.is_empty() { return false }
+    let entries: Vec<(str, str)> = entries_for(provider, key)
+    let path: str = auth_path()
+    let parent: Option<str> = try { .Some(std.path.parent(path)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    let ok: bool = try {
+        match parent {
+            .Some(p) => if !p.is_empty() { std.sys.Fs.make_dir_all(p)? },
+            .None => {},
+        }
+        let tmp_path: str = "${path}.tmp"
+        std.sys.write_text(tmp_path, serialize_entries(entries))?
+        std.sys.Fs.rename(tmp_path, path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+/// Écriture production de `auth.toml` : verrouille d'abord l'existant en
+/// `0600` s'il existe, puis remplace atomiquement via le fichier temporaire
+/// `O_EXCL` créé en `0600` par `std.os.replace_file_bytes_with_mode` (aucune
+/// fenêtre `0644`, mode préservé après le remplacement). Retourne `false` en
+/// cas d'échec sans jamais retomber sur une écriture non sécurisée.
+pub fn save_key_secure(provider: str, key: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if provider.is_empty() { return false }
+    let entries: Vec<(str, str)> = entries_for(provider, key)
+    let path: str = auth_path()
+    let parent: Option<str> = try { .Some(std.path.parent(path.clone())?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    let ok: bool = try {
+        match parent {
+            .Some(p) => if !p.is_empty() { std.sys.Fs.make_dir_all(p)? },
+            .None => {},
+        }
+        if std.sys.Fs.exists(path.clone())? {
+            let fd = std.sys.Fs.open(path.clone(), std.sys.OpenHow.Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.os.fchmod(std.os.Fd.borrow(fd).raw_fd(), 0o600u32)?
+        }
+        let payload: str = serialize_entries(entries)
+        std.os.replace_file_bytes_with_mode(std.bytes.of_str(path.clone()), std.bytes.of_str(payload), std.os.Durability.RenameOnly, 0o600u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.os.Errno { .. } => false,
+    }
+    ok
+}
+
+priv fn entries_for(provider: str, key: str) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } {
     let existing_entries: Vec<(str, str)> = match read_doc() {
         .Some(doc) => doc_entries(doc),
         .None => [],
@@ -262,28 +453,36 @@ pub fn save_key(provider: str, key: str) -> bool needs { std.sys.Env, std.sys.Fs
     if !rewritten && !key.is_empty() {
         entries.push((provider.clone(), key.clone()))
     }
-    let path: str = auth_path()
-    let parent: Option<str> = try { .Some(std.path.parent(path)?) } catch {
-        std.NotFound { .. } => .None,
-    }
-    let ok: bool = try {
-        match parent {
-            .Some(p) => if !p.is_empty() { std.sys.Fs.make_dir_all(p)? },
-            .None => {},
-        }
-        let tmp_path: str = "${path}.tmp"
-        std.sys.write_text(tmp_path, serialize_entries(entries))?
-        std.sys.Fs.rename(tmp_path, path)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    ok
+    entries
 }
 
 /// Efface la clé persistée de `provider` (`save_key(provider, "")`).
-pub fn clear_key(provider: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+priv fn clear_key(provider: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     save_key(provider, "")
+}
+
+/// Variante production de [[clear_key]] (droits `0600`, sans fallback non sécurisé).
+pub fn clear_key_secure(provider: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    save_key_secure(provider, "")
+}
+
+/// Avertit si `auth.toml` existe avec des permissions accessibles au groupe ou
+/// au monde (`mode & 0o077 != 0`). Rend `None` si absent, vide de métadonnées
+/// (FS virtuel) ou déjà restreint. Infaillible au mieux.
+pub fn auth_permissions_warning() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path: str = auth_path()
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(stat) = st else { return .None }
+    if stat.mode == 0u16 {
+        return .None
+    }
+    if (stat.mode & 0o077u16) != 0u16 {
+        .Some("auth.toml lisible par le groupe/autres — recommande : chmod 600 ${path}")
+    } else {
+        .None
+    }
 }
 
 /// Vrai si `api_base` désigne un endpoint local en clair : préfixe
@@ -333,13 +532,16 @@ pub fn is_configured(provider: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     false
 }
 
-test "providers : le catalogue contient OpenCode Zen puis Ollama local, dans cet ordre" {
-    assert a1code.auth.OPENCODE_ID == "opencode"
-    assert a1code.auth.OLLAMA_ID == "ollama"
-    assert a1code.auth.providers() == [
-        a1code.auth.ProviderInfo { id: "opencode", name: "OpenCode", api_base: "https://opencode.ai/inference/openai/v1" },
-        a1code.auth.ProviderInfo { id: "ollama", name: "Ollama (local)", api_base: "http://localhost:11434/v1" },
-    ]
+test "providers : catalogue étendu, OpenCode en tête, protocoles par défaut" {
+    let ps = a1code.auth.providers()
+    assert ps.len() == 6u64
+    assert ps[0u64].id == a1code.auth.OPENCODE_ID
+    assert ps[0u64].default_api_kind == "chat-completions"
+    assert ps[1u64].id == a1code.auth.OLLAMA_ID
+    assert !ps[1u64].requires_key
+    assert a1code.auth.provider_api_kind("anthropic") == "anthropic"
+    assert a1code.auth.provider_api_kind("openai") == "responses"
+    assert a1code.auth.provider_api_kind("inconnu") == "chat-completions"
     assert a1code.auth.provider_name("opencode") == "OpenCode"
     assert a1code.auth.provider_name("ollama") == "Ollama (local)"
     assert a1code.auth.provider_name("inconnu") == "inconnu"
@@ -426,20 +628,60 @@ test "clear_key supprime l'entrée en préservant les autres, jusqu'au fichier v
 }
 
 test "registre local : gpt-6-luna (1M contexte, 128K sortie), filtre par fournisseur" {
-    let spec = spec_for("gpt-6-luna")
-    match spec {
-        .Some(found) => {
-            assert found.provider == OPENCODE_ID
-            assert found.context_tokens == 1_000_000u64
-            assert found.max_output_tokens == 128_000u64
-            assert found.tools_supported
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let spec = spec_for("gpt-6-luna")
+        match spec {
+            .Some(found) => {
+                assert found.provider == OPENCODE_ID
+                assert found.context_tokens == 1_000_000u64
+                assert found.max_output_tokens == 128_000u64
+                assert found.tools_supported
+                assert found.supports_prompt_cache_key
+            }
+            .None => assert false,
         }
-        .None => assert false,
+        assert spec_for("modele-inconnu").is_none()
+        assert specs_for_provider("opencode").len() == 1u64
+        assert specs_for_provider("ollama").is_empty()
+        assert specs_for_provider("anthropic").len() == 1u64
+        assert specs_for_provider("").len() == 2u64
     }
-    assert spec_for("modele-inconnu").is_none()
-    assert specs_for_provider("opencode").len() == 1u64
-    assert specs_for_provider("ollama").is_empty()
-    assert specs_for_provider("").len() == 1u64
+}
+
+test "config_with_spec applique models.toml au runtime (capabilities et tarifs)" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        std.sys.write_text("/cfg/a1code/models.toml", "[[models]]\nid = \"gpt-6-luna\"\nmax_output_tokens = 16000\nuse_max_completion_tokens = true\nsupports_stream_options = false\nsupports_prompt_cache_key = false\ninput_usd_micros_per_mtok = 500000\n")?
+        let cfg = config_with_spec(a1code.config.Config { model: "gpt-6-luna", api_base: "http://x/v1" })
+        assert cfg.has_spec
+        assert cfg.max_output_tokens == 16000u64
+        assert cfg.use_max_completion_tokens
+        assert !cfg.supports_stream_options
+        assert !cfg.supports_prompt_cache_key
+        assert cfg.input_usd_micros_per_mtok == 500000u64
+        let cfg_unknown = config_with_spec(a1code.config.Config { model: "inconnu", api_base: "http://x/v1" })
+        assert !cfg_unknown.has_spec
+    }
+}
+
+test "models.toml : surcharge un modèle embarqué et ajoute un modèle utilisateur" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        std.sys.write_text("/cfg/a1code/models.toml", "[[models]]\nid = \"gpt-6-luna\"\ncontext_tokens = 200000\nmax_output_tokens = 16000\ninput_usd_micros_per_mtok = 1000000\n[[models]]\nid = \"local-coder\"\nname = \"Local Coder\"\nprovider = \"ollama\"\ncontext_tokens = 32000\nmax_output_tokens = 4096\nsupports_stream_options = false\n")?
+        let all = a1code.auth.specs_for_provider("")
+        assert all.len() == 3u64
+        let luna = a1code.auth.specs_for_provider("opencode")[0u64]
+        assert luna.context_tokens == 200000u64
+        assert luna.max_output_tokens == 16000u64
+        assert luna.input_usd_micros_per_mtok == 1000000u64
+        let local = a1code.auth.specs_for_provider("ollama")[0u64]
+        assert local.id == "local-coder"
+        assert local.name == "Local Coder"
+        assert !local.supports_stream_options
+        assert local.context_tokens == 32000u64
+    }
 }
 
 test "save_key refuse un fournisseur vide sans rien écrire" {
@@ -508,5 +750,14 @@ test "is_configured : le preset local Ollama est connecté sans clé ni env, le 
         assert !a1code.auth.is_configured("opencode")
         assert !a1code.auth.is_configured("inconnu")
         assert a1code.auth.load_key("ollama") is .None
+    }
+}
+
+test "api_kind_for_model suit le registre puis retombe sur le protocole courant" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        assert a1code.auth.api_kind_for_model("claude-sonnet-4-5", "chat-completions") == "anthropic"
+        assert a1code.auth.api_kind_for_model("gpt-6-luna", "responses") == "chat-completions"
+        assert a1code.auth.api_kind_for_model("inconnu", "responses") == "responses"
     }
 }

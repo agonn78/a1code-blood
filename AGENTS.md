@@ -8,7 +8,7 @@ l'architecture, les invariants et le workflow de développement.
 ## État du dépôt
 
 - GitHub : `agonn78/a1code-blood` (le dossier local peut porter un autre nom).
-- Version courante : **0.1.0** (tag `v0.1.0`, pre-alpha).
+- Version courante : **0.1.1** (pre-alpha, Phases 0–3 du plan d'évolution).
 - Compilateur épinglé : **Blood 0.0.22** (voir § Installation).
 - Docs locaux NON versionnés (présents seulement sur la machine d'origine, dans
   `.gitignore`) : `DESIGN.md` (conception du harness), `PLAN.md`, `FEATURES.md`
@@ -61,14 +61,14 @@ agent.blood       Machine à états du tour (run_turn), dispatch outils, grants,
 events.blood      Événements du journal + projection d'état (transcript, history, tours)
 store.blood       Journal JSONL : load / append incrémental / load_prefix
 model.blood       Ports Model + StreamingModel + StreamingPull(PullChunk) + Scripted (tests)
-model_http.blood  Adapters HTTP : chat completions bufferisé + SSE pull, extraction tool-calls
-                  textuels de repli, list_models, auth Bearer (omis si clé vide)
-tools.blood       6 outils typés + ToolSpec (source de vérité des descripteurs) + checkpoints
-policy.blood      Allow/Ask/Deny, motifs sensibles, jail workspace (décision en un lieu)
+model_http.blood  Adapters HTTP : chat completions + Responses (SSE pull, cache keys, lecture annulable)
+model_anthropic.blood Adapter natif Anthropic Messages (SSE, cache_control, tool_use)
+tools.blood       16 outils + ToolSpec (source de vérité) + checkpoints + sandbox bwrap + MCP/LSP stdio
+policy.blood      Allow/Ask/Deny, motifs sensibles, profils Default/AutoEdit, règles déclaratives
 prompt.blood      Prompt système : BASE + environnement (cwd, git durci) + outils + AGENTS.md + skills
 skills.blood      Découverte SKILL.md (projet + utilisateur), index injecté au prompt
-config.blood      Config stricte (mode `chat`) : gates env
-config_file.blood Config persistante TOML via toml_mini (modèle, base, provider) + resolve() env>fichier>défauts
+config.blood      Config runtime : modèle, base, api_kind, session_id, effort
+config_file.blood Config persistante TOML via toml_mini (modèle/base/provider/profil/sandbox/permissions) + resolve()
 toml_mini.blood   PUR : mini parseur TOML (remplace pkg/toml)
 auth.blood        Providers prédéfinis (OpenCode Zen, Ollama local) + clés dans auth.toml séparé
 chat.blood        Type de message du protocole (ApiMessage + ToolCall)
@@ -133,12 +133,9 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, Stub 
 
 ## Reste à faire (ordre indicatif)
 
-1. Interruption immédiate d'un `read_body` bloqué (aujourd'hui bornée par
-   l'idle timeout du flux, 15 s — voir `streaming_timeout` dans
-   `model_http.blood` et le chunk `Cancelled`) si le transport expose une
-   lecture non bloquante.
-2. Validation en réel des endpoints Responses (`/v1/responses` Zen et
-   OpenAI) et du champ `stream_options.include_usage` sur les serveurs
-   locaux (Ollama/llama-server peuvent l'ignorer ou le rejeter).
-3. Advice lint restant : `unused_needs` sur `run_loop` (faux positif —
-   retirer `std.tasks.Tasks` de la ligne casse le `provide` interne).
+1. Validation en réel des endpoints Responses (`/v1/responses` Zen/OpenAI) et
+   Anthropic Messages (`/v1/messages`), y compris cache hit et usage.
+2. Sandbox `bwrap` : masquer les secrets utilisateur dans `$HOME` (`.ssh`,
+   `.aws`, etc.) en plus du réseau coupé et du workspace en écriture.
+3. Évaluations reproductibles (`evals/`) : succès, tours moyens, cache hit,
+   tokens et latence sur des tâches de code réelles.

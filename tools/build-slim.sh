@@ -2,7 +2,7 @@
 # Construit un binaire a1code compacté :
 #   1) blood build --release --opt=z --lto=full
 #   2) strip + retrait des sections non-exécutables (.blood_blame, .comment)
-#   3) option --pack : enveloppe auto-extractible xz -9e (avec cache dans $XDG_CACHE_HOME/a1code)
+#   3) option --pack : enveloppe auto-extractible xz (filtre x86 + LZMA2 9e, avec cache dans $XDG_CACHE_HOME/a1code)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -32,7 +32,7 @@ if [ "$PACK" -eq 0 ]; then
     exit 0
 fi
 
-xz -9e -c "$RAW" > "$RAW.xz"
+xz --x86 --lzma2=preset=9e,pb=0 -c "$RAW" > "$RAW.xz"
 SHA="$(sha256sum "$RAW.xz" | awk '{print substr($1,1,16)}')"
 cat > "$OUT" <<EOF
 #!/bin/sh

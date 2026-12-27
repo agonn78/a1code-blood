@@ -83,8 +83,60 @@ pub fn load() -> FileConfig needs { std.sys.Env, std.sys.Fs } {
 /// Clés des hooks d'outils dans `config.toml` : tableaux de chaînes
 /// (argv du hook), ex. `hook_pre_tool_use = ["python3", "hook.py"]`.
 pub const HOOK_PRE_KEY: str = "hook_pre_tool_use"
+/// Mode sandbox de `bash` : `"off"` (défaut), `"auto"` (bwrap si présent),
+/// `"strict"` (refuse si bwrap absent).
+pub fn load_sandbox_mode() -> str needs { std.sys.Env, std.sys.Fs } {
+    let .Some(doc) = read_doc() else { return "off" }
+    let m: str = std.text.lower(a1code.toml_mini.get_str(doc, "sandbox") ?? "off")
+    if m == "auto" || m == "strict" {
+        m
+    } else {
+        "off"
+    }
+}
+
 /// Clé du hook post-exécution (voir [[HOOK_PRE_KEY]]).
 pub const HOOK_POST_KEY: str = "hook_post_tool_use"
+
+/// État de lecture d'un document TOML : absent (création), valide, ou
+/// présent mais illisible/invalide (ne jamais écraser dans ce dernier cas).
+priv enum DocState {
+    Missing
+    Loaded { doc: Vec<(str, a1code.toml_mini.Val)> }
+    Invalid
+}
+
+priv fn read_doc_state_at(path: str) -> DocState needs { std.sys.Fs } {
+    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch {
+        std.sys.IoError { .. } => return .Invalid,
+    }
+    if !exists {
+        return .Missing
+    }
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(raw) = text else { return .Invalid }
+    match a1code.toml_mini.parse(raw) {
+        .Some(doc) => .Loaded { doc },
+        .None => .Invalid,
+    }
+}
+
+priv fn read_doc_state() -> DocState needs { std.sys.Env, std.sys.Fs } {
+    read_doc_state_at(config_path())
+}
+
+/// Document existant, ou vide s'il est absent ; `None` si présent mais
+/// invalide/illisible (l'appelant doit alors refuser la réécriture).
+priv fn existing_doc_or_empty() -> Option<Vec<(str, a1code.toml_mini.Val)>> needs { std.sys.Env, std.sys.Fs } {
+    match read_doc_state() {
+        .Missing => .Some([]),
+        .Loaded { doc } => .Some(doc),
+        .Invalid => .None,
+    }
+}
 
 /// Document TOML de [[config_path]] parsé, `None` si absent/illisible/invalide.
 priv fn read_doc() -> Option<Vec<(str, a1code.toml_mini.Val)>> needs { std.sys.Env, std.sys.Fs } {
@@ -103,6 +155,179 @@ priv fn read_doc() -> Option<Vec<(str, a1code.toml_mini.Val)>> needs { std.sys.E
 pub fn load_hooks() -> (Vec<str>, Vec<str>) needs { std.sys.Env, std.sys.Fs } {
     let .Some(doc) = read_doc() else { return ([], []) }
     (a1code.toml_mini.get_str_array(doc, HOOK_PRE_KEY), a1code.toml_mini.get_str_array(doc, HOOK_POST_KEY))
+}
+
+/// Lit un document TOML à un chemin arbitraire (best-effort).
+priv fn read_doc_at(path: str) -> Option<Vec<(str, a1code.toml_mini.Val)>> needs { std.sys.Fs } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(raw) = text else { return .None }
+    a1code.toml_mini.parse(raw)
+}
+
+/// Profil d'approbation persisté dans `config.toml` (`profile = "auto-edit"`).
+pub fn load_policy_profile() -> a1code.policy.ApprovalProfile needs { std.sys.Env, std.sys.Fs } {
+    let .Some(doc) = read_doc() else { return .Default }
+    match a1code.toml_mini.get_str(doc, "profile") {
+        .Some(name) => a1code.policy.parse_profile(name) ?? .Default,
+        .None => .Default,
+    }
+}
+
+/// Persiste le profil d'approbation dans `config.toml` en préservant toutes les
+/// autres clés/sections (écriture atomique).
+pub fn save_policy_profile(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path: str = config_path()
+    let parent: Option<str> = try { .Some(std.path.parent(path.clone())?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(base_doc) = existing_doc_or_empty() else { return false }
+    let doc_out: Vec<(str, a1code.toml_mini.Val)> = base_doc
+    a1code.toml_mini.upsert_str(mut doc_out, "profile", name.clone())
+    let ok: bool = try {
+        match parent {
+            .Some(p) => if !p.is_empty() { std.sys.Fs.make_dir_all(p)? },
+            .None => {},
+        }
+        let header: str = "# a1code — configuration persistante (la clé API reste dans auth.toml / A1CODE_API_KEY)\n"
+        let payload: str = "${header}${a1code.toml_mini.serialize_doc(doc_out)}"
+        let tmp_path: str = "${path}.tmp"
+        std.sys.write_text(tmp_path, payload)?
+        std.sys.Fs.rename(tmp_path, path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+priv fn rules_from_doc(doc: Vec<(str, a1code.toml_mini.Val)>) -> Vec<a1code.policy.PermissionRule> {
+    let out: Vec<a1code.policy.PermissionRule> = []
+    let tables = a1code.toml_mini.get_tables(doc, "permissions")
+    for tbl_t in tables {
+        let tool: str = a1code.toml_mini.get_str(tbl_t.clone(), "tool") ?? "*"
+        let pattern: str = a1code.toml_mini.get_str(tbl_t.clone(), "pattern") ?? "*"
+        let action: str = std.text.lower(a1code.toml_mini.get_str(tbl_t.clone(), "action") ?? "")
+        if action == "allow" || action == "ask" || action == "deny" {
+            out.push(a1code.policy.PermissionRule { tool, pattern, action })
+        }
+    }
+    out
+}
+
+/// Chemin du fichier de confiance des workspaces (`trusted_workspaces.toml`
+/// dans le dossier de configuration).
+pub fn trust_path() -> str needs { std.sys.Env } {
+    let dir: str = config_dir()
+    if dir == "." { "trusted_workspaces.toml" } else { std.path.join(dir, "trusted_workspaces.toml") }
+}
+
+/// Canonicalise un workspace pour la liste de confiance : chemin absolu
+/// résolu (symlinks), jamais `"."` ni un chemin relatif. `None` si la
+/// résolution est impossible (on refuse alors d'approuver/consulter).
+priv fn canonical_trust_workspace(workspace: str) -> Option<str> needs { std.sys.Fs } {
+    let raw: str = if workspace.is_empty() { "." } else { workspace.clone() }
+    let resolved: Option<str> = try { .Some(std.path.resolve(raw.clone())?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let fallback: str = if raw.starts_with("/") { std.path.normalize(raw.clone()) } else { "" }
+    match resolved {
+        .Some(p) => {
+            if p.is_empty() || p == "." || !p.starts_with("/") {
+                if fallback.starts_with("/") && fallback != "." { .Some(fallback) } else { .None }
+            } else {
+                .Some(p)
+            }
+        }
+        .None => if fallback.starts_with("/") && fallback != "." { .Some(fallback) } else { .None },
+    }
+}
+
+pub fn workspace_trusted(workspace: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(canonical) = canonical_trust_workspace(workspace) else { return false }
+    let .Some(doc) = read_doc_at(trust_path()) else { return false }
+    let trusted = a1code.toml_mini.get_str_array(doc, "trusted")
+    trusted.contains(canonical)
+}
+
+/// Ajoute `workspace` à la liste des workspaces de confiance (idempotent).
+pub fn trust_workspace(workspace: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(canonical) = canonical_trust_workspace(workspace) else { return false }
+    let path: str = trust_path()
+    let doc_opt: Option<Vec<(str, a1code.toml_mini.Val)>> = match read_doc_state_at(path.clone()) {
+        .Missing => .Some([]),
+        .Loaded { doc } => .Some(doc),
+        .Invalid => .None,
+    }
+    let .Some(doc) = doc_opt else { return false }
+    let existing = a1code.toml_mini.get_str_array(doc, "trusted")
+    if existing.contains(canonical.clone()) {
+        return true
+    }
+    let next: Vec<str> = []
+    for t in existing {
+        if !t.is_empty() && t != "." && !next.contains(t.clone()) {
+            next.push(t.clone())
+        }
+    }
+    next.push(canonical.clone())
+    let vals: Vec<a1code.toml_mini.Val> = []
+    for t in next {
+        vals.push(.Str { v: t.clone() })
+    }
+    let new_doc: Vec<(str, a1code.toml_mini.Val)> = []
+    a1code.toml_mini.upsert(mut new_doc, "trusted", .Some(.Arr { items: vals }))
+    let parent: Option<str> = try { .Some(std.path.parent(path.clone())?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    let ok: bool = try {
+        match parent {
+            .Some(p) => if !p.is_empty() { std.sys.Fs.make_dir_all(p)? },
+            .None => {},
+        }
+        let tmp_path: str = "${path}.tmp"
+        std.sys.write_text(tmp_path, a1code.toml_mini.serialize_doc(new_doc))?
+        std.sys.Fs.rename(tmp_path, path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+/// Charge la politique effective : profil global + règles globales de
+/// `config.toml` + règles du workspace (`.a1code/permissions.toml`). Les
+/// règles `allow` d'un workspace non listé dans `trusted_workspaces.toml` sont
+/// ignorées (un dépôt hostile ne peut pas s'auto-autoriser) ; ses règles
+/// `deny`/`ask` restent appliquées.
+pub fn load_policy_config(workspace: str) -> a1code.policy.PolicyConfig needs { std.sys.Env, std.sys.Fs } {
+    let profile = load_policy_profile()
+    let rules: Vec<a1code.policy.PermissionRule> = []
+    match read_doc() {
+        .Some(doc) => {
+            for r in rules_from_doc(doc) {
+                rules.push(r.clone())
+            }
+        }
+        .None => {}
+    }
+    let ws: str = if workspace.is_empty() { "." } else { workspace.clone() }
+    let ws_path: str = if ws == "." { ".a1code/permissions.toml" } else { std.path.join(ws.clone(), ".a1code/permissions.toml") }
+    match read_doc_at(ws_path) {
+        .Some(wdoc) => {
+            let trusted: bool = workspace_trusted(ws)
+            for r in rules_from_doc(wdoc) {
+                if r.action == "allow" && !trusted {
+                    continue
+                }
+                rules.push(r.clone())
+            }
+        }
+        .None => {}
+    }
+    a1code.policy.PolicyConfig { profile, rules }
 }
 
 /// Un serveur MCP configuré (`mcp_servers` de `config.toml`) : nom court
@@ -158,12 +383,15 @@ pub fn save(fc: FileConfig) -> bool needs { std.sys.Env, std.sys.Fs } {
     let parent: Option<str> = try { .Some(std.path.parent(path)?) } catch {
         std.NotFound { .. } => .None,
     }
+    let .Some(existing) = existing_doc_or_empty() else { return false }
     let ok: bool = try {
         match parent {
             .Some(p) => if !p.is_empty() { std.sys.Fs.make_dir_all(p)? },
             .None => {},
         }
-        std.sys.write_text(path, serialize(fc))?
+        let tmp_path: str = "${path}.tmp"
+        std.sys.write_text(tmp_path, serialize_preserving(fc, existing))?
+        std.sys.Fs.rename(tmp_path, path)?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -171,7 +399,11 @@ pub fn save(fc: FileConfig) -> bool needs { std.sys.Env, std.sys.Fs } {
     ok
 }
 
-priv fn serialize(fc: FileConfig) -> str {
+/// Sérialise `fc` (champs de base dans un ordre stable, vides omis, en-tête
+/// habituel) puis réémet telles quelles toutes les autres clés/sections du
+/// document existant (`hook_*`, `lsp_server`, `[[mcp_servers]]`, futures clés)
+/// afin qu'un `/model` ou `/connect` ne les efface jamais.
+priv fn serialize_preserving(fc: FileConfig, existing: Vec<(str, a1code.toml_mini.Val)>) -> str {
     let out: str = "# a1code — configuration persistante (la clé API reste dans auth.toml / A1CODE_API_KEY)\n"
     if !fc.model.is_empty() {
         out.push("model = \"")
@@ -193,6 +425,13 @@ priv fn serialize(fc: FileConfig) -> str {
         escape_into(mut out, fc.api_kind)
         out.push("\"\n")
     }
+    let extras: Vec<(str, a1code.toml_mini.Val)> = []
+    for e in existing {
+        if e.0 != "model" && e.0 != "api_base" && e.0 != "provider" && e.0 != "api_kind" {
+            extras.push(e.clone())
+        }
+    }
+    out.push(a1code.toml_mini.serialize_doc(extras))
     out
 }
 
@@ -270,9 +509,9 @@ pub fn resolve() -> (a1code.config.Config, str) needs { std.sys.Env, std.sys.Fs 
     }
     let api_kind: str = match env_nonempty(a1code.config.API_KIND_ENV) {
         .Some(v) => v,
-        .None => if fc.api_kind.is_empty() { "chat-completions" } else { fc.api_kind.clone() },
+        .None => if fc.api_kind.is_empty() { a1code.auth.provider_api_kind(fc.provider.clone()) } else { fc.api_kind.clone() },
     }
-    (a1code.config.Config { model, api_base, api_kind }, key)
+    (a1code.auth.config_with_spec(a1code.config.Config { model, api_base, api_kind }), key)
 }
 
 test "config_path : A1CODE_CONFIG (chemin complet) est prioritaire" {
@@ -345,6 +584,26 @@ test "save omet les champs vides" {
         assert fc.model == "m1"
         assert fc.api_base == ""
         assert fc.provider == ""
+    }
+}
+
+test "save préserve hooks, lsp_server et sections [[mcp_servers]]" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        std.sys.write_text("/cfg/a1code/config.toml", "model = \"ancien\"\nhook_pre_tool_use = [\"echo\", \"hook\"]\nlsp_server = [\"clangd\", \"--background\"]\n[[mcp_servers]]\nname = \"docs\"\ncommand = [\"python3\", \"srv.py\"]\n")?
+        assert a1code.config_file.save(a1code.config_file.FileConfig { model: "nouveau", api_base: "http://h/v1", api_kind: "responses" })
+        assert a1code.config_file.load().model == "nouveau"
+        let (pre, post) = a1code.config_file.load_hooks()
+        assert pre == ["echo", "hook"]
+        assert post.is_empty()
+        assert a1code.config_file.load_lsp_server() == ["clangd", "--background"]
+        let srvs = a1code.config_file.load_mcp_servers()
+        assert srvs.len() == 1u64
+        assert srvs[0u64].name == "docs"
+        assert srvs[0u64].argv == ["python3", "srv.py"]
+        // Pas de fichier temporaire résiduel après le rename atomique.
+        assert !std.sys.Fs.exists("/cfg/a1code/config.toml.tmp")?
     }
 }
 
@@ -493,5 +752,73 @@ test "resolve : un provider inconnu sans base garde la base par défaut locale" 
         let (cfg, key) = a1code.config_file.resolve()
         assert cfg.api_base == a1code.config.DEFAULT_API_BASE
         assert key == ""
+    }
+}
+
+test "permissions projet : allow ignoré sans confiance, deny appliqué, /trust active allow ; profil et sandbox" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        std.sys.Fs.make_dir_all("/ws/.a1code")?
+        std.sys.write_text("/cfg/a1code/config.toml", "model = \"m1\"\nprofile = \"auto-edit\"\nsandbox = \"strict\"\n")?
+        std.sys.write_text("/ws/.a1code/permissions.toml", "[[permissions]]\ntool = \"bash\"\npattern = \"blood test*\"\naction = \"allow\"\n[[permissions]]\ntool = \"bash\"\npattern = \"rm*\"\naction = \"deny\"\n")?
+        assert a1code.config_file.load_policy_profile() == .AutoEdit
+        assert a1code.config_file.load_sandbox_mode() == "strict"
+        let untrusted = a1code.config_file.load_policy_config("/ws")
+        assert untrusted.rules.len() == 1u64
+        assert untrusted.rules[0u64].action == "deny"
+        assert a1code.config_file.trust_workspace("/ws")
+        let trusted = a1code.config_file.load_policy_config("/ws")
+        assert trusted.rules.len() == 2u64
+        assert trusted.rules[0u64].action == "allow"
+        assert trusted.rules[1u64].action == "deny"
+        // save_policy_profile préserve les autres clés de config.toml.
+        assert a1code.config_file.save_policy_profile("default")
+        assert a1code.config_file.load_policy_profile() == .Default
+        assert a1code.config_file.load().model == "m1"
+        assert a1code.config_file.load_sandbox_mode() == "strict"
+    }
+}
+
+test "resolve : sans api_kind explicite, le protocole par défaut du fournisseur s'applique" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        std.sys.write_text("/cfg/a1code/config.toml", "provider = \"anthropic\"\n")?
+        let (cfg_a, _) = a1code.config_file.resolve()
+        assert cfg_a.api_base == "https://api.anthropic.com/v1"
+        assert cfg_a.api_kind == "anthropic"
+        std.sys.write_text("/cfg/a1code/config.toml", "provider = \"openai\"\n")?
+        let (cfg_o, _) = a1code.config_file.resolve()
+        assert cfg_o.api_base == "https://api.openai.com/v1"
+        assert cfg_o.api_kind == "responses"
+    }
+}
+
+test "trust canonicalise le workspace et refuse \".\" (pas de confiance globale implicite)" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        std.sys.Fs.make_dir_all("/ws")?
+        assert a1code.config_file.trust_workspace("/ws")
+        let raw = std.sys.Fs.read_text(a1code.config_file.trust_path())?
+        assert raw.contains("\"/ws\"")
+        assert !raw.contains("\".\"")
+        assert a1code.config_file.workspace_trusted("/ws")
+        assert !a1code.config_file.trust_workspace(".")
+        assert !a1code.config_file.workspace_trusted(".")
+    }
+}
+
+test "save et save_policy_profile refusent d'écraser un config.toml invalide" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        let broken = "[section]\nmodel = \"x\"\n"
+        std.sys.write_text("/cfg/a1code/config.toml", broken)?
+        assert !a1code.config_file.save(a1code.config_file.FileConfig { model: "y", api_base: "http://h/v1" })
+        assert std.sys.Fs.read_text("/cfg/a1code/config.toml")? == broken
+        assert !a1code.config_file.save_policy_profile("auto-edit")
+        assert std.sys.Fs.read_text("/cfg/a1code/config.toml")? == broken
     }
 }

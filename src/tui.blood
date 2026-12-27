@@ -22,6 +22,8 @@ pub struct TurnRequest {
     api_key: str
     api_kind: str
     generation: u64
+    effort: str = ""
+    compact_focus: Option<str> = Option.None
 }
 
 pub const QUEUE_CAP: u64 = 20
@@ -128,13 +130,19 @@ pub struct App {
     api_kind: str
     provider: str
     configured: bool
+    effort: str
+    model_spec: Option<a1code.auth.ModelSpec>
+    pending_was_compact: bool
+    journal: a1code.store.SessionLog
 
-    // Cache unique des rangées settled (invalidé sur session/largeur)
+    // Cache incrémental des rangées settled (invalidé sur session/largeur)
     cache_gen: u64
     cache_rows_gen: u64
     cache_rows_w: u64
     cache_rows_tlen: u64
     cache_rows_hlen: u64
+    cache_rows_sid: str
+    cache_rows_ws: str
     cache_rows_ok: bool
     cache_rows: Vec<RenderRow>
     cache_live_len: u64
@@ -149,6 +157,8 @@ pub struct AppConfig {
     api_kind: str
     provider: str
     configured: bool
+    effort: str = ""
+    model_spec: Option<a1code.auth.ModelSpec> = Option.None
 }
 
 priv fn empty_menu() -> Menu {
@@ -204,11 +214,17 @@ pub fn new_app(move session: a1code.events.State, cfg: AppConfig) -> App {
         api_kind: cfg.api_kind.clone(),
         provider: cfg.provider.clone(),
         configured: cfg.configured,
+        effort: cfg.effort.clone(),
+        model_spec: cfg.model_spec.clone(),
+        pending_was_compact: false,
+        journal: a1code.store.blank_session_log(a1code.SESSION_PATH),
         cache_gen: 0u64,
         cache_rows_gen: 0u64,
         cache_rows_w: 0u64,
         cache_rows_tlen: 0u64,
         cache_rows_hlen: 0u64,
+        cache_rows_sid: "",
+        cache_rows_ws: "",
         cache_rows_ok: false,
         cache_rows: [],
         cache_live_len: 0u64,
@@ -225,6 +241,17 @@ priv fn bump_cache(mut app: App) {
 priv fn set_session(mut app: App, move s: a1code.events.State) {
     app.session = s
     bump_cache(mut app)
+}
+
+priv fn sync_journal(mut app: App) needs { std.sys.Fs } {
+    let res: Result<a1code.store.SessionLog, str> = try { Result<a1code.store.SessionLog, str>.Ok(a1code.store.open_session_log(a1code.SESSION_PATH)?) } catch {
+        std.sys.IoError { .. } => Result<a1code.store.SessionLog, str>.Err(""),
+        std.Malformed { .. } => Result<a1code.store.SessionLog, str>.Err(""),
+    }
+    match move res {
+        .Ok(log) => { app.journal = log },
+        .Err(_) => {}
+    }
 }
 
 priv fn spaces_str(n: u64) -> str {
@@ -300,14 +327,24 @@ pub fn history_chars(session: a1code.events.State) -> u64 {
     total
 }
 
-priv fn context_pct(session: a1code.events.State, model: str) -> u64 {
+priv fn context_pct(session: a1code.events.State, model: str, spec: Option<a1code.auth.ModelSpec>) -> u64 {
     let used: u64 = if session.last_prompt_tokens > 0u64 {
         session.last_prompt_tokens
     } else {
         history_chars(session) / 4u64
     }
-    let limits: (u64, u64) = a1code.agent.context_limits(model)
-    a1code.agent.context_percent_of(used, limits.1)
+    let limit_tokens: u64 = match spec {
+        .Some(sp) => {
+            let budget: u64 = (sp.context_tokens * 80u64) / 100u64
+            if budget > 0u64 { budget } else { a1code.agent.context_limits(model).1 }
+        }
+        .None => a1code.agent.context_limits(model).1,
+    }
+    a1code.agent.context_percent_of(used, limit_tokens)
+}
+
+priv fn refresh_model_spec(mut app: App) needs { std.sys.Env, std.sys.Fs } {
+    app.model_spec = a1code.auth.spec_for_runtime(app.model.clone())
 }
 
 pub fn is_error_notice(line: str) -> bool {
@@ -492,8 +529,15 @@ commandes :
   /sessions          reprendre ou supprimer une session
   /new               archiver et démarrer une nouvelle session
   /fork              dupliquer la session courante
-  /rewind <seq>      revenir à un événement du journal
+  /diff              résumé git des changements du workspace
+  /compact [focus]   compacter l'historique via le modèle
+  /init              créer AGENTS.md dans le workspace
+  /effort [niveau]   effort de raisonnement Responses (low/medium/high/off)
+  /rewind <seq> [--files]  revenir à un événement (+ restaurer les fichiers)
+  /undo              annuler le dernier tour et restaurer ses fichiers
   /plan              basculer le mode plan (lecture seule)
+  /mode [nom]        mode default|plan|auto-edit
+  /trust             approuver .a1code/permissions.toml du workspace
   /todos             afficher les tâches
   /cd <dossier>      changer le répertoire de travail
   /title [texte]     afficher ou définir le titre
@@ -772,13 +816,20 @@ priv fn extract_diff_lines(entry: str) -> Vec<str> {
 
 priv fn build_settled_rows(session: a1code.events.State, width: u64) -> Vec<RenderRow> {
     let out: Vec<RenderRow> = []
-    let w: u64 = if width == 0u64 { 1u64 } else { width }
     // Header minimaliste d'une ligne façon typ0
     out.push(RenderRow { kind: .Header, text: " v${a1code.VERSION} · /help pour les commandes", spans: [], first: true })
+    append_settled_entries(mut out, session, width, 0u64)
+    out
+}
 
-    // Index des appels tool pour relier les résultats
+/// Ajoute les rangées settled des entrées `[start..transcript.len()]` à `out`
+/// (appelé avec `start=0` pour un rebuild complet, ou `start=cache_rows_tlen`
+/// pour un append incrémental : les groupes d'outils ne traversent pas les
+/// tours, la fermeture de fin de plage reste identique).
+priv fn append_settled_entries(mut out: Vec<RenderRow>, session: a1code.events.State, width: u64, start: u64) {
+    let w: u64 = if width == 0u64 { 1u64 } else { width }
     let table: Vec<CallInfo> = []
-    for i in 0..session.transcript.len() {
+    for i in start..session.transcript.len() {
         match a1code.tui_style.parse_tool_line(session.transcript[i].clone()) {
             .Some(triple) => {
                 let (tname, cid, args) = triple
@@ -787,11 +838,9 @@ priv fn build_settled_rows(session: a1code.events.State, width: u64) -> Vec<Rend
             .None => {}
         }
     }
-
     let grp_tools: Vec<str> = []
     let grp_branches: Vec<PendingBranch> = []
-
-    for i in 0..session.transcript.len() {
+    for i in start..session.transcript.len() {
         let entry: str = session.transcript[i].clone()
         if entry.trim().is_empty() || entry.starts_with("session ") || entry.starts_with("approbation ") || entry.trim().starts_with("tour terminé") {
             continue
@@ -848,41 +897,48 @@ priv fn build_settled_rows(session: a1code.events.State, width: u64) -> Vec<Rend
         push_markdown_block(mut out, entry, w, false)
     }
     flush_tool_group(mut out, mut grp_tools, mut grp_branches, w)
-    out
 }
 
-priv fn ensure_settled_cache(mut app: App, width: u64) -> Vec<RenderRow> {
+priv fn ensure_settled_cache(mut app: App, width: u64) {
     let tlen = app.session.transcript.len()
-    let hlen = app.session.history.len()
-    if app.cache_rows_ok && app.cache_rows_gen == app.cache_gen && app.cache_rows_w == width && app.cache_rows_tlen == tlen && app.cache_rows_hlen == hlen {
-        return app.cache_rows.clone()
+    let sid = app.session.session_id.clone()
+    let ws = app.session.workspace.clone()
+    if app.cache_rows_ok && app.cache_rows_w == width && app.cache_rows_sid == sid && app.cache_rows_ws == ws && app.cache_rows_tlen <= tlen {
+        if app.cache_rows_tlen < tlen {
+            let session_snap = app.session.clone()
+            let start_row = app.cache_rows_tlen
+            append_settled_entries(mut app.cache_rows, session_snap, width, start_row)
+            app.cache_rows_tlen = tlen
+            app.cache_rows_hlen = app.session.history.len()
+        }
+        return
     }
     let rows = build_settled_rows(app.session, width)
-    app.cache_rows = rows.clone()
+    app.cache_rows = rows
     app.cache_rows_gen = app.cache_gen
     app.cache_rows_w = width
     app.cache_rows_tlen = tlen
-    app.cache_rows_hlen = hlen
+    app.cache_rows_hlen = app.session.history.len()
+    app.cache_rows_sid = sid
+    app.cache_rows_ws = ws
     app.cache_rows_ok = true
-    rows
 }
 
-priv fn ensure_live_cache(mut app: App, width: u64) -> Vec<RenderRow> {
+priv fn ensure_live_cache(mut app: App, width: u64) {
     if app.live.is_empty() {
         app.cache_live_len = 0u64
         app.cache_live_w = width
         app.cache_live_rows = []
-        return []
+        return
     }
     if app.cache_live_len == app.live.len() && app.cache_live_w == width {
-        return app.cache_live_rows.clone()
+        return
     }
     let out: Vec<RenderRow> = []
     push_markdown_block(mut out, app.live, width, false)
     app.cache_live_len = app.live.len()
     app.cache_live_w = width
-    app.cache_live_rows = out.clone()
-    out
+    app.cache_live_rows = out
 }
 
 pub fn approval_diff_lines(diff_preview: str, max_lines: u64) -> Vec<str> {
@@ -903,6 +959,75 @@ pub fn approval_diff_lines(diff_preview: str, max_lines: u64) -> Vec<str> {
     out
 }
 
+/// Coût estimé en cents USD à partir des tarifs du registre local (0 si le
+/// modèle n'a pas de tarifs ou aucun token comptabilisé).
+pub fn estimate_cost_for(session: a1code.events.State, spec: a1code.auth.ModelSpec) -> u64 {
+    if spec.input_usd_micros_per_mtok == 0u64 && spec.cached_usd_micros_per_mtok == 0u64 && spec.output_usd_micros_per_mtok == 0u64 {
+        return 0u64
+    }
+    let prompt: u64 = session.tokens_prompt
+    let cached: u64 = if session.tokens_cached > prompt { prompt } else { session.tokens_cached }
+    let uncached: u64 = prompt - cached
+    let total_micros: u64 = (uncached * spec.input_usd_micros_per_mtok) / 1_000_000u64 + (cached * spec.cached_usd_micros_per_mtok) / 1_000_000u64 + (session.tokens_completion * spec.output_usd_micros_per_mtok) / 1_000_000u64
+    total_micros / 10_000u64
+}
+
+pub fn estimate_cost_cents(session: a1code.events.State, model: str) -> u64 {
+    match a1code.auth.spec_for(model) {
+        .Some(spec) => estimate_cost_for(session, spec),
+        .None => 0u64,
+    }
+}
+
+priv fn format_cost_cents(cents: u64) -> str {
+    let dollars: u64 = cents / 100u64
+    let rest: u64 = cents % 100u64
+    let sym: str = std.text.from_scalar(36u32)
+    if rest < 10u64 {
+        "${sym}${dollars}.0${rest}"
+    } else {
+        "${sym}${dollars}.${rest}"
+    }
+}
+
+priv fn history_file_path() -> str needs { std.sys.Env } {
+    let dir: str = a1code.config_file.config_dir()
+    if dir == "." { "tui_history.json" } else { std.path.join(dir, "tui_history.json") }
+}
+
+priv fn load_composer_history() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(history_file_path())?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(raw) = text else { return [] }
+    let decoded: Option<Vec<str>> = try { .Some(std.json.decode<Vec<str>>(raw)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match decoded {
+        .Some(v) => v,
+        .None => [],
+    }
+}
+
+priv fn save_composer_history(entries: Vec<str>) needs { std.sys.Env, std.sys.Fs } {
+    let p: str = history_file_path()
+    let ok: bool = try {
+        let parent: Option<str> = try { .Some(std.path.parent(p.clone())?) } catch {
+            std.NotFound { .. } => .None,
+        }
+        match parent {
+            .Some(d) => if !d.is_empty() { std.sys.Fs.make_dir_all(d)? },
+            .None => {},
+        }
+        std.sys.write_text(p, std.json.encode(entries))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = ok
+}
+
 // ---------------------------------------------------------------------------
 // Menu unique minimaliste façon typ0
 // ---------------------------------------------------------------------------
@@ -915,8 +1040,15 @@ priv fn slash_menu_items() -> Vec<MenuItem> {
         MenuItem { name: "/sessions", about: "reprendre une session", tail: "", value: "/sessions" },
         MenuItem { name: "/new", about: "nouvelle session", tail: "", value: "/new" },
         MenuItem { name: "/fork", about: "dupliquer la session", tail: "", value: "/fork" },
-        MenuItem { name: "/rewind", about: "revenir à un événement", tail: "<seq>", value: "/rewind " },
+        MenuItem { name: "/diff", about: "résumé git des changements", tail: "", value: "/diff" },
+        MenuItem { name: "/compact", about: "compacter l'historique", tail: "[focus]", value: "/compact " },
+        MenuItem { name: "/init", about: "créer un AGENTS.md de départ", tail: "", value: "/init" },
+        MenuItem { name: "/effort", about: "effort de raisonnement (Responses)", tail: "[low|medium|high|off]", value: "/effort " },
+        MenuItem { name: "/rewind", about: "revenir à un événement", tail: "<seq> [--files]", value: "/rewind " },
+        MenuItem { name: "/undo", about: "annuler le dernier tour + fichiers", tail: "", value: "/undo" },
         MenuItem { name: "/plan", about: "basculer le mode plan", tail: "", value: "/plan" },
+        MenuItem { name: "/mode", about: "profil default|plan|auto-edit", tail: "[nom]", value: "/mode " },
+        MenuItem { name: "/trust", about: "approuver .a1code/permissions.toml", tail: "", value: "/trust" },
         MenuItem { name: "/todos", about: "afficher les tâches", tail: "", value: "/todos" },
         MenuItem { name: "/cd", about: "changer de dossier", tail: "<dir>", value: "/cd " },
         MenuItem { name: "/title", about: "titre de la session", tail: "[texte]", value: "/title " },
@@ -1017,10 +1149,10 @@ priv fn menu_height(menu: Menu) -> u64 {
 // Providers, modèles, sessions
 // ---------------------------------------------------------------------------
 
-priv fn journal_session_model(mut app: App, model_name: str, kind: str) -> bool needs { std.sys.Fs } {
+priv fn journal_session_model(mut app: App, model_name: str, kind: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     let sid: str = if app.session.session_id.is_empty() { "local" } else { app.session.session_id.clone() }
     let rec_outcome: Result<a1code.events.Record, str> = try {
-        Result<a1code.events.Record, str>.Ok(a1code.store.append(a1code.SESSION_PATH, .SessionStarted { id: sid, model: model_name.clone(), workspace: a1code.session_workspace(app.session) })?)
+        Result<a1code.events.Record, str>.Ok(a1code.store.append_log(mut app.journal, .SessionStarted { id: sid, model: model_name.clone(), workspace: a1code.session_workspace(app.session) })?)
     } catch {
         std.sys.IoError { .. } => Result<a1code.events.Record, str>.Err(""),
         std.Malformed { .. } => Result<a1code.events.Record, str>.Err(""),
@@ -1031,6 +1163,7 @@ priv fn journal_session_model(mut app: App, model_name: str, kind: str) -> bool 
             set_session(mut app, a1code.events.apply(move prev, rec))
             app.model = model_name.clone()
             app.api_kind = kind.clone()
+            refresh_model_spec(mut app)
             true
         }
         .Err(_) => false,
@@ -1055,7 +1188,7 @@ priv fn stored_key_for(app: App, info: a1code.auth.ProviderInfo) -> str needs { 
 
 priv fn complete_connect(mut app: App, info: a1code.auth.ProviderInfo, key: str) -> tui.Action needs { std.sys.Fs, std.sys.Env } {
     let model_keep = app.model.clone()
-    if journal_session_model(mut app, model_keep.clone(), app.api_kind.clone()) {
+    if journal_session_model(mut app, model_keep.clone(), info.default_api_kind.clone()) {
         app.api_base = info.api_base.clone()
         app.api_key = key.clone()
         app.provider = info.id.clone()
@@ -1063,7 +1196,7 @@ priv fn complete_connect(mut app: App, info: a1code.auth.ProviderInfo, key: str)
         close_menu(mut app)
         app.input = a1code.tui_input.clear(move app.input)
         app.notice = "connecté à ${info.name}"
-        let _ = a1code.config_file.save(a1code.config_file.FileConfig { model: model_keep, api_base: info.api_base.clone(), provider: info.id.clone(), api_kind: app.api_kind.clone() })
+        let _ = a1code.config_file.save(a1code.config_file.FileConfig { model: model_keep, api_base: info.api_base.clone(), provider: info.id.clone(), api_kind: info.default_api_kind.clone() })
         return tui.Action.Redraw
     }
     app.notice = "erreur : journal de session non persisté"
@@ -1187,7 +1320,7 @@ priv fn open_sessions_menu(mut app: App) -> tui.Action needs { std.sys.Fs } {
     tui.Action.Redraw
 }
 
-priv fn menu_activate(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc, std.sys.Process } {
+priv fn menu_activate(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let idxs = menu_filtered_indices(app.menu)
     if idxs.is_empty() || app.menu.sel >= idxs.len() {
         close_menu(mut app)
@@ -1254,6 +1387,7 @@ priv fn menu_activate(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> 
                 match move reloaded {
                     .Ok(st) => {
                         set_session(mut app, st)
+                        sync_journal(mut app)
                         app.scroll_back = 0u64
                     }
                     .Err(_) => {}
@@ -1273,6 +1407,8 @@ priv fn menu_activate(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> 
                     app.model = state.model.clone()
                 }
                 set_session(mut app, state)
+                sync_journal(mut app)
+                refresh_model_spec(mut app)
                 app.scroll_back = 0u64
                 close_menu(mut app)
                 app.notice = "session reprise"
@@ -1335,32 +1471,57 @@ priv layer TuiDeltaSink(sink: std.sync.Sink<Msg>, waker: terminal.Waker): a1code
     }
 }
 
-priv fn worker_turn(move session: a1code.events.State, prompt: str, move cfg: a1code.config.Config, api_key: str, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, generation: u64) -> (a1code.events.State, Vec<a1code.events.Event>) needs { http.Client, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { a1code.model.ModelError } {
+priv fn worker_turn(move session: a1code.events.State, prompt: str, move cfg: a1code.config.Config, api_key: str, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, generation: u64, mut procs: a1code.agent.SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { http.Client, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let cancel_handle: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.share(cancel_cell)
     defer { std.sync.Shared.release_mutex<u64>(move cancel_handle) }
+    cfg.session_id = session.session_id.clone()
     if cfg.api_kind == "responses" {
         provide { a1code.model_http.ResponsesModel(move cfg, api_key), TuiCancelToken(cancel_handle, generation) } {
-            a1code.agent.run_turn(move session, prompt, a1code.agent.default_limits())?
+            a1code.agent.run_turn_parallel_with_procs(move session, prompt, a1code.agent.default_limits(), mut procs)?
+        }
+    } else if cfg.api_kind == "anthropic" {
+        provide { a1code.model_anthropic.AnthropicModel(move cfg, api_key), TuiCancelToken(cancel_handle, generation) } {
+            a1code.agent.run_turn_parallel_with_procs(move session, prompt, a1code.agent.default_limits(), mut procs)?
         }
     } else {
         provide { a1code.model_http.HttpModel(move cfg, api_key), TuiCancelToken(cancel_handle, generation) } {
-            a1code.agent.run_turn(move session, prompt, a1code.agent.default_limits())?
+            a1code.agent.run_turn_parallel_with_procs(move session, prompt, a1code.agent.default_limits(), mut procs)?
         }
     }
 }
 
-priv fn worker_loop(prompt_ch: std.sync.Channel<TurnRequest>, done_sink: std.sync.Sink<Msg>, waker: terminal.Waker, move cancel_cell: std.sync.Shared<std.sync.Mutex<u64>>) -> u8 needs { http.Client, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, std.sys.Fs, std.sys.Process, std.sys.Env, terminal.TermWakeSys, std.sys.Clock } {
+priv fn worker_loop(prompt_ch: std.sync.Channel<TurnRequest>, done_sink: std.sync.Sink<Msg>, waker: terminal.Waker, move cancel_cell: std.sync.Shared<std.sync.Mutex<u64>>) -> u8 needs { http.Client, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, std.sys.Fs, std.sys.Process, std.sys.Env, terminal.TermWakeSys, std.sys.Clock, std.tasks.Tasks } {
     defer { std.sync.Shared.release_mutex<u64>(move cancel_cell) }
+    let procs = a1code.agent.new_session_procs()
+    defer a1code.agent.close_session_procs(move procs)
+    let last_sid: str = ""
+    let last_ws: str = ""
     while true {
         let got: Result<TurnRequest, str> = try { Result<TurnRequest, str>.Ok(prompt_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => Result<TurnRequest, str>.Err("closed") }
         match move got {
             .Ok(req) => {
+                if req.session.session_id != last_sid || req.session.workspace != last_ws {
+                    a1code.agent.reset_session_procs_in_place(mut procs)
+                    last_sid = req.session.session_id.clone()
+                    last_ws = req.session.workspace.clone()
+                }
                 let backup = req.session.clone()
-                let req_cfg = a1code.config.Config { model: req.model.clone(), api_base: req.api_base.clone(), api_kind: req.api_kind.clone() }
-                let outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = try {
-                    Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(worker_turn(req.session, req.prompt, move req_cfg, req.api_key, cancel_cell, req.generation)?)
-                } catch {
-                    e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e),
+                let req_cfg = a1code.auth.config_with_spec(a1code.config.Config { model: req.model.clone(), api_base: req.api_base.clone(), api_kind: req.api_kind.clone(), session_id: req.session.session_id.clone(), effort: req.effort.clone() })
+                let outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = match req.compact_focus.clone() {
+                    .Some(focus_w) => {
+                        let cancel_compact: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.share(cancel_cell)
+                        defer { std.sync.Shared.release_mutex<u64>(move cancel_compact) }
+                        Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(
+                            provide { TuiCancelToken(cancel_compact, req.generation) } {
+                                a1code.compact_session_with(req_cfg, req.api_key.clone(), req.session.clone(), focus_w)
+                            }
+                        )
+                    }
+                    .None => try {
+                        Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(worker_turn(req.session, req.prompt, move req_cfg, req.api_key, cancel_cell, req.generation, mut procs)?)
+                    } catch {
+                        e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e),
+                    },
                 }
                 match move outcome {
                     .Ok(pair) => {
@@ -1386,7 +1547,7 @@ priv fn worker_loop(prompt_ch: std.sync.Channel<TurnRequest>, done_sink: std.syn
 // Soumission, file d'attente, messages
 // ---------------------------------------------------------------------------
 
-priv fn submit_text(mut app: App, move text: str, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Action {
+priv fn submit_text(mut app: App, move text: str, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env } {
     app.busy = true
     app.thinking = false
     app.turn_generation += 1u64
@@ -1397,9 +1558,11 @@ priv fn submit_text(mut app: App, move text: str, prompt_sink: std.sync.Sink<Tur
     app.scroll_back = 0u64
     app.turn_started_ns = app.last_now_ns
     app.notice = ""
+    app.pending_was_compact = false
     app.input = a1code.tui_input.push_history(move app.input, text)
+    save_composer_history(a1code.tui_input.history(app.input))
     app.input = a1code.tui_input.clear(move app.input)
-    let req = TurnRequest { prompt: text, session: app.session.clone(), model: app.model.clone(), api_base: app.api_base.clone(), api_key: app.api_key.clone(), api_kind: app.api_kind.clone(), generation: app.turn_generation }
+    let req = TurnRequest { prompt: text, session: app.session.clone(), model: app.model.clone(), api_base: app.api_base.clone(), api_key: app.api_key.clone(), api_kind: app.api_kind.clone(), generation: app.turn_generation, effort: app.effort.clone() }
     match prompt_sink.send(req) {
         .Ok(_) => tui.Action.Redraw,
         .Err(_) => {
@@ -1418,7 +1581,7 @@ priv fn queue_prompt(mut app: App) -> tui.Action {
         return tui.Action.Redraw
     }
     let cmd_name = slash_name(trimmed)
-    if cmd_name == "/new" || cmd_name == "/rewind" || cmd_name == "/sessions" {
+    if cmd_name == "/new" || cmd_name == "/rewind" || cmd_name == "/undo" || cmd_name == "/sessions" {
         app.input = a1code.tui_input.clear(move app.input)
         app.notice = "tour en cours : ${cmd_name} refusé"
         return tui.Action.Redraw
@@ -1433,7 +1596,7 @@ priv fn queue_prompt(mut app: App) -> tui.Action {
     tui.Action.Redraw
 }
 
-priv fn drain_queue_loop(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc, std.sys.Process } {
+priv fn drain_queue_loop(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let act: tui.Action = tui.Action.Redraw
     while !app.queue.is_empty() {
         let next = app.queue[0].clone()
@@ -1448,7 +1611,7 @@ priv fn drain_queue_loop(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) 
     act
 }
 
-priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc, std.sys.Process } {
+priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     if a1code.tui_input.is_empty(app.input) {
         return tui.Action.Redraw
     }
@@ -1458,7 +1621,7 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Act
         return tui.Action.Redraw
     }
     let cmd_name = slash_name(trimmed)
-    if app.busy && (cmd_name == "/new" || cmd_name == "/rewind" || cmd_name == "/sessions") {
+    if app.busy && (cmd_name == "/new" || cmd_name == "/rewind" || cmd_name == "/undo" || cmd_name == "/sessions") {
         app.input = a1code.tui_input.clear(move app.input)
         app.notice = "tour en cours : ${cmd_name} refusé"
         return tui.Action.Redraw
@@ -1466,12 +1629,192 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Act
     if a1code.repl_quit(text) {
         return tui.Action.Quit
     }
+    if trimmed == "/diff" {
+        app.input = a1code.tui_input.clear(move app.input)
+        app.notice = a1code.git_diff_summary(a1code.session_workspace(app.session))
+        return tui.Action.Redraw
+    }
+    if trimmed == "/init" {
+        app.input = a1code.tui_input.clear(move app.input)
+        let (_created_i, msg_i) = a1code.init_agents_md(a1code.session_workspace(app.session))
+        app.notice = msg_i
+        return tui.Action.Redraw
+    }
+    if cmd_name == "/effort" {
+        app.input = a1code.tui_input.clear(move app.input)
+        match slash_arg(trimmed, "/effort") {
+            .None => {
+                app.notice = if app.effort.is_empty() { "effort : défaut" } else { "effort : ${app.effort}" }
+            }
+            .Some(arg_e) => {
+                let lv: str = std.text.lower(arg_e.trim())
+                if lv == "off" || lv == "low" || lv == "medium" || lv == "high" {
+                    app.effort = if lv == "off" { "" } else { lv.clone() }
+                    app.notice = if app.effort.is_empty() { "effort : défaut" } else { "effort : ${app.effort}" }
+                } else {
+                    app.notice = "erreur : /effort low|medium|high|off"
+                }
+            }
+        }
+        return tui.Action.Redraw
+    }
+    if cmd_name == "/compact" {
+        app.input = a1code.tui_input.clear(move app.input)
+        if app.busy {
+            app.notice = "tour en cours : /compact refusé"
+            return tui.Action.Redraw
+        }
+        if app.model.is_empty() {
+            app.notice = "erreur : aucun modèle configuré"
+            return tui.Action.Redraw
+        }
+        let focus_c: str = slash_arg(trimmed, "/compact") ?? ""
+        app.busy = true
+        app.thinking = false
+        app.turn_generation += 1u64
+        app.pending_echo = ""
+        app.live = ""
+        app.cache_live_len = 0u64
+        app.cache_live_rows = []
+        app.scroll_back = 0u64
+        app.turn_started_ns = app.last_now_ns
+        app.notice = "compaction en cours…"
+        app.pending_was_compact = true
+        let req_c = TurnRequest { prompt: "", session: app.session.clone(), model: app.model.clone(), api_base: app.api_base.clone(), api_key: app.api_key.clone(), api_kind: app.api_kind.clone(), generation: app.turn_generation, effort: app.effort.clone(), compact_focus: .Some(focus_c) }
+        match prompt_sink.send(req_c) {
+            .Ok(_) => {}
+            .Err(_) => {
+                app.busy = false
+                app.pending_was_compact = false
+                app.notice = "erreur : worker indisponible"
+            }
+        }
+        return tui.Action.Redraw
+    }
+    if cmd_name == "/undo" {
+        app.input = a1code.tui_input.clear(move app.input)
+        let u_out: Result<(a1code.events.State, Vec<str>, Vec<str>), str> = try { Result<(a1code.events.State, Vec<str>, Vec<str>), str>.Ok(a1code.undo_last_turn(a1code.SESSION_PATH)?) } catch {
+            std.sys.IoError { .. } => Result<(a1code.events.State, Vec<str>, Vec<str>), str>.Err("erreur : undo impossible"),
+            std.Malformed { .. } => Result<(a1code.events.State, Vec<str>, Vec<str>), str>.Err("erreur : journal illisible"),
+        }
+        match move u_out {
+            .Ok(triple_u) => {
+                let (st_u, restored_u, failed_u) = triple_u
+                set_session(mut app, st_u)
+                sync_journal(mut app)
+                app.scroll_back = 0u64
+                app.notice = "dernier tour annulé (${restored_u.len()} fichier(s), ${failed_u.len()} échec(s))"
+            }
+            .Err(msg_u) => app.notice = msg_u,
+        }
+        return tui.Action.Redraw
+    }
+    if cmd_name == "/rewind" {
+        let arg_rw: str = slash_arg(trimmed, "/rewind") ?? ""
+        if arg_rw.trim().ends_with("--files") {
+            app.input = a1code.tui_input.clear(move app.input)
+            let core_rw: str = arg_rw.trim().clone()
+            let seq_part: str = core_rw[0..core_rw.len() - 7u64].trim().clone()
+            match parse_seq_arg(seq_part) {
+                .Some(seq_rw) => {
+                    let rw_out: Result<(a1code.events.State, Vec<str>, Vec<str>), str> = try { Result<(a1code.events.State, Vec<str>, Vec<str>), str>.Ok(a1code.rewind_with_files(a1code.SESSION_PATH, seq_rw, true)?) } catch {
+                        std.sys.IoError { .. } => Result<(a1code.events.State, Vec<str>, Vec<str>), str>.Err("erreur : rewind impossible"),
+                        std.Malformed { .. } => Result<(a1code.events.State, Vec<str>, Vec<str>), str>.Err("erreur : journal illisible"),
+                    }
+                    match move rw_out {
+                        .Ok(triple_rw) => {
+                            let (st_rw, restored_rw, failed_rw) = triple_rw
+                            set_session(mut app, st_rw)
+                            sync_journal(mut app)
+                            app.scroll_back = 0u64
+                            app.notice = "revenu à ${seq_rw} (${restored_rw.len()} fichier(s) restauré(s), ${failed_rw.len()} échec(s))"
+                        }
+                        .Err(msg_rw) => app.notice = msg_rw,
+                    }
+                }
+                .None => app.notice = "usage : /rewind <seq> --files",
+            }
+            return tui.Action.Redraw
+        }
+    }
+    if cmd_name == "/mode" {
+        app.input = a1code.tui_input.clear(move app.input)
+        let cur_prof = a1code.config_file.load_policy_profile()
+        let cur_mode: str = if app.session.plan_mode { "plan" } else { a1code.policy.profile_name(cur_prof) }
+        match slash_arg(trimmed, "/mode") {
+            .None => app.notice = "mode : ${cur_mode}",
+            .Some(arg_m) => {
+                let lv_m: str = std.text.lower(arg_m.trim())
+                if lv_m == "plan" {
+                    let mode_ok: bool = true
+                    if !app.session.plan_mode {
+                        let rec_m: Result<a1code.events.Record, str> = try { Result<a1code.events.Record, str>.Ok(a1code.store.append_log(mut app.journal, .PlanModeChanged { active: true })?) } catch {
+                            std.sys.IoError { .. } => Result<a1code.events.Record, str>.Err("erreur : journal non persisté"),
+                            std.Malformed { .. } => Result<a1code.events.Record, str>.Err("erreur : journal non persisté"),
+                        }
+                        match move rec_m {
+                            .Ok(r_m) => {
+                                let prev_m = app.session.clone()
+                                set_session(mut app, a1code.events.apply(move prev_m, r_m))
+                            }
+                            .Err(msg_m) => {
+                                app.notice = msg_m
+                                mode_ok = false
+                            }
+                        }
+                    }
+                    if mode_ok {
+                        app.notice = "mode : plan"
+                    }
+                } else if lv_m == "default" || lv_m == "auto-edit" {
+                    let mode_ok: bool = true
+                    if app.session.plan_mode {
+                        let rec_m2: Result<a1code.events.Record, str> = try { Result<a1code.events.Record, str>.Ok(a1code.store.append_log(mut app.journal, .PlanModeChanged { active: false })?) } catch {
+                            std.sys.IoError { .. } => Result<a1code.events.Record, str>.Err("erreur : journal non persisté"),
+                            std.Malformed { .. } => Result<a1code.events.Record, str>.Err("erreur : journal non persisté"),
+                        }
+                        match move rec_m2 {
+                            .Ok(r_m2) => {
+                                let prev_m2 = app.session.clone()
+                                set_session(mut app, a1code.events.apply(move prev_m2, r_m2))
+                            }
+                            .Err(msg_m2) => {
+                                app.notice = msg_m2
+                                mode_ok = false
+                            }
+                        }
+                    }
+                    if mode_ok {
+                        if a1code.config_file.save_policy_profile(lv_m.clone()) {
+                            app.notice = "mode : ${lv_m}"
+                        } else {
+                            app.notice = "erreur : profil non enregistré"
+                        }
+                    }
+                } else {
+                    app.notice = "erreur : /mode default|plan|auto-edit"
+                }
+            }
+        }
+        return tui.Action.Redraw
+    }
+    if trimmed == "/trust" {
+        app.input = a1code.tui_input.clear(move app.input)
+        let ws_t: str = a1code.session_workspace(app.session)
+        if a1code.config_file.trust_workspace(ws_t.clone()) {
+            app.notice = "workspace approuvé (règles allow actives) : ${ws_t}"
+        } else {
+            app.notice = "erreur : impossible d'approuver le workspace"
+        }
+        return tui.Action.Redraw
+    }
     match parse_config_cmd(trimmed) {
         .Some(.Model { name }) => {
             app.input = a1code.tui_input.clear(move app.input)
-            if journal_session_model(mut app, name.clone(), app.api_kind.clone()) {
+            let kind_model: str = a1code.auth.api_kind_for_model(name.clone(), app.api_kind.clone())
+            if journal_session_model(mut app, name.clone(), kind_model.clone()) {
                 app.notice = "modèle : ${name}"
-                let _ = a1code.config_file.save(a1code.config_file.FileConfig { model: name.clone(), api_base: app.api_base.clone(), provider: app.provider.clone(), api_kind: app.api_kind.clone() })
+                let _ = a1code.config_file.save(a1code.config_file.FileConfig { model: name.clone(), api_base: app.api_base.clone(), provider: app.provider.clone(), api_kind: kind_model.clone() })
             } else {
                 app.notice = "erreur : journal de session non persisté"
             }
@@ -1507,7 +1850,7 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Act
             app.input = a1code.tui_input.clear(move app.input)
             if app.provider.is_empty() {
                 app.notice = "aucun fournisseur actif"
-            } else if a1code.auth.clear_key(app.provider.clone()) {
+            } else if a1code.auth.clear_key_secure(app.provider.clone()) {
                 app.api_key = ""
                 app.configured = false
                 app.notice = "déconnecté de ${app.provider}"
@@ -1525,7 +1868,7 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Act
         .Some(.Plan) => {
             app.input = a1code.tui_input.clear(move app.input)
             let outcome_p: Result<bool, str> = try {
-                let rec_p = a1code.store.append(a1code.SESSION_PATH, .PlanModeChanged { active: !app.session.plan_mode })?
+                let rec_p = a1code.store.append_log(mut app.journal, .PlanModeChanged { active: !app.session.plan_mode })?
                 let prev_p = app.session.clone()
                 set_session(mut app, a1code.events.apply(move prev_p, rec_p))
                 Result<bool, str>.Ok(app.session.plan_mode)
@@ -1595,6 +1938,7 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Act
             match move loaded {
                 .Ok(pair) => {
                     set_session(mut app, pair.0)
+                    sync_journal(mut app)
                     app.scroll_back = 0u64
                     app.notice = match archived {
                         .Some(p) => "nouvelle session (archive : ${p})",
@@ -1616,6 +1960,7 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Act
             match move rw {
                 .Ok(st) => {
                     set_session(mut app, st)
+                    sync_journal(mut app)
                     app.scroll_back = 0u64
                     app.notice = "revenu à l'événement ${seq}"
                 }
@@ -1629,7 +1974,7 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Act
             app.input = a1code.tui_input.clear(move app.input)
             let target = a1code.resolve_workspace(a1code.session_workspace(app.session), dir)
             if a1code.is_existing_dir(target) {
-                let rec: Result<a1code.events.Record, str> = try { Result<a1code.events.Record, str>.Ok(a1code.store.append(a1code.SESSION_PATH, .WorkspaceChanged { workspace: target.clone() })?) } catch {
+                let rec: Result<a1code.events.Record, str> = try { Result<a1code.events.Record, str>.Ok(a1code.store.append_log(mut app.journal, .WorkspaceChanged { workspace: target.clone() })?) } catch {
                     std.sys.IoError { .. } => Result<a1code.events.Record, str>.Err("erreur : journal non persisté"),
                     std.Malformed { .. } => Result<a1code.events.Record, str>.Err("erreur : journal non persisté"),
                 }
@@ -1652,7 +1997,7 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Act
             if nt.is_empty() {
                 app.notice = if app.session.title.is_empty() { "aucun titre défini" } else { "titre : ${app.session.title}" }
             } else {
-                let rec: Result<a1code.events.Record, str> = try { Result<a1code.events.Record, str>.Ok(a1code.store.append(a1code.SESSION_PATH, .SessionTitled { title: nt.clone() })?) } catch {
+                let rec: Result<a1code.events.Record, str> = try { Result<a1code.events.Record, str>.Ok(a1code.store.append_log(mut app.journal, .SessionTitled { title: nt.clone() })?) } catch {
                     std.sys.IoError { .. } => Result<a1code.events.Record, str>.Err("erreur : journal non persisté"),
                     std.Malformed { .. } => Result<a1code.events.Record, str>.Err("erreur : journal non persisté"),
                 }
@@ -1726,7 +2071,7 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Act
     submit_text(mut app, move text, prompt_sink)
 }
 
-pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<u8>, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc, std.sys.Process } {
+pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<u8>, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     match move msg {
         .ApprovalAsked { call_id, tool, args_json, diff_preview } => {
             app.pending = true
@@ -1761,8 +2106,9 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<u8>, promp
             tui.Action.Redraw
         }
         .TurnDone { session, emitted } => {
-            let modified = a1code.agent.modified_files(emitted)
-            set_session(mut app, session)
+            let modified = a1code.agent.modified_files(emitted.clone())
+            let compact_had_events: bool = !emitted.is_empty()
+            app.session = session
             app.busy = false
             app.thinking = false
             app.pending = false
@@ -1772,13 +2118,16 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<u8>, promp
             app.pending_echo = ""
             app.scroll_back = 0u64
             let persist_ok: bool = try {
-                let _ = a1code.store.append_batch(a1code.SESSION_PATH, emitted)?
+                let _ = a1code.store.append_log_batch(mut app.journal, emitted)?
                 true
             } catch {
                 std.sys.IoError { .. } => false,
                 std.Malformed { .. } => false,
             }
-            if !persist_ok {
+            if app.pending_was_compact {
+                app.pending_was_compact = false
+                app.notice = if !persist_ok { "erreur : journal non persisté" } else if compact_had_events { "contexte compacté" } else { "rien à compacter" }
+            } else if !persist_ok {
                 app.notice = "erreur : journal non persisté"
             } else if !modified.is_empty() {
                 app.notice = "✎ ${std.text.join(modified, ", ")}"
@@ -1786,7 +2135,8 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<u8>, promp
             drain_queue_loop(mut app, prompt_sink)
         }
         .TurnFailed { session, detail } => {
-            set_session(mut app, session)
+            app.session = session
+            app.pending_was_compact = false
             app.busy = false
             app.thinking = false
             app.pending = false
@@ -2003,7 +2353,7 @@ priv fn question_key(mut app: App, code: u32, mods: u8, question_cell: view std.
     }
 }
 
-priv fn key_mode_key(mut app: App, code: u32, mods: u8) -> tui.Action needs { std.sys.Fs, std.sys.Env } {
+priv fn key_mode_key(mut app: App, code: u32, mods: u8) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
     if code == terminal.KEY_ESCAPE {
         app.key_mode = false
         app.input = a1code.tui_input.clear(move app.input)
@@ -2012,15 +2362,26 @@ priv fn key_mode_key(mut app: App, code: u32, mods: u8) -> tui.Action needs { st
     }
     if code == terminal.KEY_ENTER {
         let typed = a1code.tui_input.text(app.input)
-        let info = a1code.auth.ProviderInfo { id: app.key_provider_id.clone(), name: app.key_provider_name.clone(), api_base: app.key_provider_base.clone() }
+        let info = match a1code.provider_by_choice(app.key_provider_id.clone(), a1code.auth.providers()) {
+            .Some(found_p) => found_p,
+            .None => a1code.auth.ProviderInfo { id: app.key_provider_id.clone(), name: app.key_provider_name.clone(), api_base: app.key_provider_base.clone() },
+        }
+        let prov_name = info.name.clone()
+        let key_saved: bool = true
         let key: str = if typed.is_empty() {
             stored_key_for(app, info)
         } else {
-            let _ = a1code.auth.save_key(info.id, typed)
+            if !a1code.auth.save_key_secure(info.id, typed) {
+                key_saved = false
+            }
             typed.clone()
         }
         if a1code.is_local_base(info.api_base) || !key.is_empty() {
-            return complete_connect(mut app, info, key)
+            let action = complete_connect(mut app, info, key)
+            if !key_saved && app.notice.starts_with("connecté") {
+                app.notice = "connecté à ${prov_name} — attention : clé non enregistrée"
+            }
+            return action
         }
         app.key_mode = false
         app.input = a1code.tui_input.clear(move app.input)
@@ -2036,7 +2397,7 @@ priv fn key_mode_key(mut app: App, code: u32, mods: u8) -> tui.Action needs { st
     }
 }
 
-priv fn menu_key(mut app: App, code: u32, mods: u8, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc, std.sys.Process } {
+priv fn menu_key(mut app: App, code: u32, mods: u8, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let idxs = menu_filtered_indices(app.menu)
     if code == terminal.KEY_ESCAPE {
         close_menu(mut app)
@@ -2153,7 +2514,7 @@ priv fn handle_paste(mut app: App, text: str) -> tui.Action {
     tui.Action.Redraw
 }
 
-priv fn handle_event(mut app: App, ev: terminal.Event, buf: [u8], prompt_sink: std.sync.Sink<TurnRequest>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc, std.sys.Process } {
+priv fn handle_event(mut app: App, ev: terminal.Event, buf: [u8], prompt_sink: std.sync.Sink<TurnRequest>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     if ev is terminal.Event.Paste { span } {
         let start = span.off.to_u64()
         let end = start + span.len.to_u64()
@@ -2168,7 +2529,7 @@ priv fn handle_event(mut app: App, ev: terminal.Event, buf: [u8], prompt_sink: s
     handle_key_cancellable(mut app, ev, prompt_sink, answer_sink, cancel_cell, question_cell)
 }
 
-priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: std.sync.Sink<TurnRequest>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc, std.sys.Process } {
+priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: std.sync.Sink<TurnRequest>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, http.Client, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     if ev is terminal.Event.Key { code, mods, kind, key: _, us_key: _ } {
         if kind == terminal.KEY_RELEASE {
             return tui.Action.None
@@ -2494,18 +2855,25 @@ priv fn draw_status_bar(mut v: tui.View<Msg>, app: App, term_w: u64, pal: tui.Th
     } else if !app.queue.is_empty() {
         "en file : ${app.queue.len()}"
     } else {
-        let pct = context_pct(app.session, app.model)
+        let pct = context_pct(app.session.clone(), app.model.clone(), app.model_spec.clone())
         let cache_pct: u64 = if app.session.last_prompt_tokens > 0u64 && app.session.last_cached_tokens > 0u64 {
             (app.session.last_cached_tokens * 100u64) / app.session.last_prompt_tokens
         } else {
             0u64
         }
+        let cost_cents: u64 = match app.model_spec.clone() {
+            .Some(sp) => estimate_cost_for(app.session.clone(), sp),
+            .None => estimate_cost_cents(app.session.clone(), app.model.clone()),
+        }
+        let cost_suffix: str = if cost_cents > 0u64 { " · ${format_cost_cents(cost_cents)}" } else { "" }
         if cache_pct > 0u64 && pct > 0u64 {
-            "cache ${cache_pct}% · ctx ${pct}%"
+            "cache ${cache_pct}% · ctx ${pct}%${cost_suffix}"
         } else if cache_pct > 0u64 {
-            "cache ${cache_pct}%"
+            "cache ${cache_pct}%${cost_suffix}"
         } else if pct > 0u64 {
-            "contexte ${pct}%"
+            "contexte ${pct}%${cost_suffix}"
+        } else if cost_cents > 0u64 {
+            format_cost_cents(cost_cents)
         } else {
             ""
         }
@@ -2582,21 +2950,22 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
     let reserved: u64 = 1u64 + input_h + 1u64 + footer_h + spinner_h
     let conv_h: u64 = if term_h > reserved { term_h - reserved } else { 1u64 }
 
-    // 1. Transcript (avec cache unique)
-    let rows = ensure_settled_cache(mut app, term_w)
+    // 1. Transcript (cache incrémental + overlay live/pending léger)
+    ensure_settled_cache(mut app, term_w)
+    ensure_live_cache(mut app, term_w)
+    let extra_rows: Vec<RenderRow> = []
     if !app.pending_echo.is_empty() {
-        push_blank(mut rows)
-        push_wrapped_text(mut rows, .Prompt, app.pending_echo, if term_w > 2u64 { term_w - 2u64 } else { 1u64 })
+        push_blank(mut extra_rows)
+        push_wrapped_text(mut extra_rows, .Prompt, app.pending_echo, if term_w > 2u64 { term_w - 2u64 } else { 1u64 })
     }
-    let live_rows = ensure_live_cache(mut app, term_w)
-    if !live_rows.is_empty() {
-        push_blank(mut rows)
-        for lr in live_rows {
-            rows.push(lr.clone())
+    if !app.cache_live_rows.is_empty() {
+        push_blank(mut extra_rows)
+        for lr in app.cache_live_rows.clone() {
+            extra_rows.push(lr.clone())
         }
     }
-
-    let total = rows.len()
+    let base_len = app.cache_rows.len()
+    let total = base_len + extra_rows.len()
     let max_back = if total > conv_h { total - conv_h } else { 0u64 }
     if app.scroll_back > max_back {
         app.scroll_back = max_back
@@ -2614,7 +2983,11 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
         // Zone transcript
         v.col_keyed("conv", width: .Fill, height: .fixed(conv_h.to_u16()), background: pal.base, clip: true) { v =>
             for i in start..end {
-                draw_render_row(mut v, rows[i].clone(), pal, term_w)
+                if i < base_len {
+                    draw_render_row(mut v, app.cache_rows[i].clone(), pal, term_w)
+                } else {
+                    draw_render_row(mut v, extra_rows[i - base_len].clone(), pal, term_w)
+                }
             }
         }
 
@@ -2719,7 +3092,14 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str, provider: str
         let answer_sink: std.sync.Sink<u8> = approval_ch.sink()
         let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
         let launch_configured: bool = a1code.auth.is_configured(launch_provider.clone())
-        let app = new_app(move session, AppConfig { model: launch_model, api_base: launch_base, api_key: launch_key, api_kind: launch_kind, provider: launch_provider, configured: launch_configured })
+        let launch_spec = a1code.auth.spec_for_runtime(launch_model.clone())
+        let app = new_app(move session, AppConfig { model: launch_model, api_base: launch_base, api_key: launch_key, api_kind: launch_kind, provider: launch_provider, configured: launch_configured, model_spec: launch_spec })
+        sync_journal(mut app)
+        app.input = a1code.tui_input.with_history(move app.input, load_composer_history())
+        match a1code.auth.auth_permissions_warning() {
+            .Some(warn_a) => { app.notice = warn_a },
+            .None => {}
+        }
         let question_cell: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>> = std.sync.Shared.new_mutex<Option<std.sync.Sink<str>>>(.Some(question_sink))
         let rc: i32 = 1i32
         scope {
@@ -2844,13 +3224,37 @@ test "tui: menu unique minimaliste entre deux règles" {
     assert t.contains("───")
 }
 
-test "tui: cache unique invalidé uniquement quand nécessaire" {
+test "tui: coût estimé en cents selon tarifs et cache hit" {
+    let s = sample_session()
+    s.tokens_prompt = 2_000_000u64
+    s.tokens_cached = 1_000_000u64
+    s.tokens_completion = 500_000u64
+    let spec = a1code.auth.ModelSpec { id: "m", name: "m", provider: "p", context_tokens: 100u64, max_output_tokens: 10u64, input_usd_micros_per_mtok: 1_000_000u64, cached_usd_micros_per_mtok: 100_000u64, output_usd_micros_per_mtok: 2_000_000u64 }
+    assert estimate_cost_for(s, spec) == 210u64
+    assert format_cost_cents(210u64) == "$2.10"
+    assert format_cost_cents(4u64) == "$0.04"
+}
+
+test "tui: cache incrémental append produit les mêmes rangées que le rebuild complet" {
     let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", api_kind: "chat-completions", provider: "ollama", configured: true })
-    let r1 = ensure_settled_cache(mut app, 80u64)
+    ensure_settled_cache(mut app, 80u64)
     assert app.cache_rows_ok
-    let r2 = ensure_settled_cache(mut app, 80u64)
-    assert r1.len() == r2.len()
-    let r3 = ensure_settled_cache(mut app, 40u64)
+    let len1 = app.cache_rows.len()
+    ensure_settled_cache(mut app, 80u64)
+    assert app.cache_rows.len() == len1
+    // Ajout incrémental de deux entrées (sans invalidation complète).
+    app.session.transcript.push("user: suite")
+    app.session.transcript.push("assistant: réponse suite")
+    ensure_settled_cache(mut app, 80u64)
+    assert app.cache_rows_tlen == app.session.transcript.len()
+    let incr = app.cache_rows.clone()
+    let full = build_settled_rows(app.session.clone(), 80u64)
+    assert incr.len() == full.len()
+    for i in 0..incr.len() {
+        assert incr[i].text == full[i].text
+    }
+    // Changement de largeur : rebuild complet.
+    ensure_settled_cache(mut app, 40u64)
     assert app.cache_rows_w == 40u64
-    assert r3.len() >= r1.len()
+    assert app.cache_rows.len() >= len1
 }

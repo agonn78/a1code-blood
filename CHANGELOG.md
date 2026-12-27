@@ -3,6 +3,43 @@
 Toutes les modifications notables de **a1code** sont documentées dans ce fichier.
 Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
+## [0.1.1] - 2026-12-27 (pre-alpha)
+
+Phases 0 à 3 du plan d'évolution : outils agentiques, cache hit actif, sessions persistantes, sécurité et rollback fichiers.
+
+### Phase 0 — socle
+- `config_file.save` préserve désormais toutes les clés/sections existantes (`hook_*`, `lsp_server`, `[[mcp_servers]]`, `permissions`, `profile`, `sandbox`) ; écriture atomique.
+- `auth.toml` : écriture production avec `chmod 0600` avant `rename` (`save_key_secure`/`clear_key_secure`) et avertissement si permissions trop larges.
+- Hooks `pre` (`deny`/`ask`) appliqués à tous les outils, y compris `ask_user_question`, `search_tool`, `todo_write`, `task`.
+- Catalogue providers étendu (6) + registre utilisateur `models.toml` (`[[models]]`).
+- `rewind_session` en une seule lecture + écriture atomique.
+
+### Phase 1 — efficacité agentique & cache
+- Outils `glob` (motifs `**`, `*`, `?`, `{a,b}`, dossiers lourds ignorés) et `grep` récursif (`include`, casse, contexte, exclusion secrets/binaires).
+- `edit` robuste : `replace_all`, repli CRLF/LF, tolérance espaces de fin de ligne, aperçu d'approbation aligné.
+- Lots de lectures pures exécutés en parallèle (`run_turn_parallel`, ordre du journal déterministe).
+- Prompt caching actif : `prompt_cache_key`, capabilities par modèle (`max_completion_tokens`, `stream_options`), **adaptateur Anthropic Messages natif** (`cache_control`, SSE, usage cache).
+- Compaction structurée sur tokens réels (80 % de la fenêtre), tâches conservées, `/compact [focus]`.
+
+### Phase 2 — vitesse, sessions persistantes & TUI
+- Annulation SSE rapide (< 100 ms) via `read_body_cancellable` (jeton de scope annulé).
+- MCP et LSP persistants inter-tours (`SessionProcs`, `initialize`/`didOpen` uniques, rafraîchissement si fichier modifié).
+- Cache des JSON `tool_specs` par couche, `SessionLog` (`append_log`/`append_log_batch` en O(K)), cache TUI incrémental, coût estimé `$` dans la barre de statut.
+- Nouvelles commandes `/diff`, `/compact`, `/init`, `/effort`, `/mode`, `/trust`, `/undo` ; historique du composer persisté.
+
+### Phase 3 — sécurité & rollback
+- Profils `/mode default|plan|auto-edit`, règles `[[permissions]]` globales et `.a1code/permissions.toml` (allow d'un dépôt ignoré tant qu'il n'est pas approuvé par `/trust` — workspaces canonicalisés en chemins absolus, deny/ask toujours actifs, sensible jamais autorisé).
+- Normalisation Anthropic des tours (`user` synthétique si l'historique commence par un assistant après compaction, fusion des rôles consécutifs, blocs vides ignorés) et annulation sûre des lots de lectures parallèles (chaque `ToolRequested` reçoit son `ToolCompleted`).
+- Coupe-circuit anti-boucle sûr en lot : un arrêt (`fail_streak` ou stationnarité) émet d'abord le résultat de chaque appel déjà demandé, et le rappel anti-boucle n'est injecté qu'après le dernier résultat d'outil de la réponse (lot parallèle et chemin séquentiel).
+- `/rewind <seq> --files` et `/undo` : restauration des checkpoints en ordre inverse.
+- Sandbox `bwrap` optionnelle (`sandbox = "off"|"auto"|"strict"`), `bash shell:true` toujours soumis à approbation.
+
+### Correctif de sécurité
+- Un hook qui répond sans lire son entrée n'est plus ignoré (un `deny` pouvait être perdu) et ne tue plus le processus par SIGPIPE.
+
+### Distribution
+- La release fournit par défaut le binaire auto-extractible compressé au maximum (`xz`, filtre x86 + LZMA2 `9e`) ; variante non compressée disponible à part.
+
 ## [0.1.0] - 2026-12-26 (pre-alpha)
 
 Première version **pre-alpha 0.1.0** : refonte minimaliste de l'interface TUI façon `typ0`, audit complet du moteur agent/HTTP/sécurité, instrumentation du cache hit LLM (`cached_tokens`) et allègement du binaire.

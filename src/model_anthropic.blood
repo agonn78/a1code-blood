@@ -1,0 +1,960 @@
+namespace a1code.model_anthropic
+
+// Adapter natif Anthropic Messages API (`POST {api_base}/messages`) :
+// - requête avec `system` en blocs + `cache_control: ephemeral` (prompt caching),
+//   `tools[].input_schema`, `tool_use` / `tool_result` corrélés et regroupés ;
+// - SSE (`message_start`, `content_block_start/delta/stop`, `message_delta`,
+//   `message_stop`) avec usage (`input_tokens`, `cache_read_input_tokens`,
+//   `cache_creation_input_tokens`, `output_tokens`) ;
+// - implémente `Model`, `StreamingModel` et `StreamingPull` comme les autres
+//   adaptateurs HTTP.
+
+priv fn require_model(cfg: a1code.config.Config) -> () fails { a1code.model.ModelError } {
+    if cfg.model.is_empty() {
+        fail a1code.model.ModelError.Unavailable { detail: "aucun modèle configuré : choisissez-en un avec /model <nom>" }
+    }
+}
+
+/// URL Messages API : `{base}/messages`, inchangée si déjà suffixée.
+pub fn anthropic_url(api_base: str) -> str {
+    let base: str = a1code.model_http.trim_trailing_slashes(api_base)
+    if base.ends_with("/messages") {
+        base.clone()
+    } else {
+        "${base}/messages"
+    }
+}
+
+priv fn opt_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(raw) => match raw.as_str_view() {
+            .Some(s) => .Some(s.to_owned()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn opt_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(raw) => raw.as_u64(),
+        .None => .None,
+    }
+}
+
+priv fn spec_max_output(model: str) -> u64 {
+    match a1code.auth.spec_for(model) {
+        .Some(spec) => spec.max_output_tokens,
+        .None => 0u64,
+    }
+}
+
+priv fn should_send_tools(model: str) -> bool {
+    match a1code.auth.spec_for(model) {
+        .Some(spec) => spec.tools_supported,
+        .None => true,
+    }
+}
+
+priv fn tool_use_input_json(arguments: str) -> str {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(arguments.clone())?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some(v) => if v.is_object() { v.encode() } else { "{}" },
+        .None => "{}",
+    }
+}
+
+priv fn anthropic_tools_json() -> str {
+    let out: str = "["
+    let specs = a1code.tools.tool_specs()
+    for k in 0..specs.len() {
+        if k > 0u64 {
+            out.push(",")
+        }
+        out.push(anthropic_tool_def(specs[k].clone(), k + 1u64 == specs.len()))
+    }
+    out.push("]")
+    out
+}
+
+priv fn anthropic_tool_def(spec: a1code.tools.ToolSpec, with_cache: bool) -> str {
+    let def: str = "{\"name\":"
+    def.push(std.json.encode(spec.name))
+    def.push(",\"description\":")
+    def.push(std.json.encode(spec.description))
+    def.push(",\"input_schema\":")
+    def.push(spec.parameters_json)
+    if with_cache {
+        def.push(",\"cache_control\":{\"type\":\"ephemeral\"}")
+    }
+    def.push("}")
+    def
+}
+
+priv fn anth_add_block(mut roles: Vec<str>, mut blocks: Vec<Vec<str>>, role: str, block: str) {
+    let n: u64 = roles.len()
+    if n > 0u64 && roles[n - 1u64] == role {
+        blocks[n - 1u64].push(block.clone())
+    } else {
+        roles.push(role.clone())
+        blocks.push([block.clone()])
+    }
+}
+
+/// Construit le corps JSON Messages API (pur, testable). Normalise les tours
+/// pour l'API Anthropic : rôles alternés (user/assistant fusionnés), premier
+/// tour toujours `user`, blocs vides ignorés.
+priv fn anthropic_request_body(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiMessage>, stream: bool) -> str {
+    anthropic_request_body_with_tools(cfg, messages, stream, anthropic_tools_json())
+}
+
+priv fn anthropic_request_body_with_tools(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiMessage>, stream: bool, tools_json: str) -> str {
+    let system_parts: Vec<str> = []
+    for i in 0..messages.len() {
+        if messages[i].role == "system" {
+            if !messages[i].content.is_empty() {
+                system_parts.push(messages[i].content.clone())
+            }
+        }
+    }
+    let roles: Vec<str> = []
+    let blocks: Vec<Vec<str>> = []
+    for i in 0..messages.len() {
+        let m: a1code.chat.ApiMessage = messages[i].clone()
+        if m.role == "system" {
+            continue
+        }
+        if m.role == "user" {
+            if !m.content.is_empty() {
+                let blk: str = "{\"type\":\"text\",\"text\":${std.json.encode(m.content)}}"
+                anth_add_block(mut roles, mut blocks, "user", blk)
+            }
+            continue
+        }
+        if m.role == "tool" {
+            let cid: str = m.tool_call_id.clone() ?? ""
+            let blk: str = "{\"type\":\"tool_result\",\"tool_use_id\":${std.json.encode(cid)},\"content\":${std.json.encode(m.content)}}"
+            anth_add_block(mut roles, mut blocks, "user", blk)
+            continue
+        }
+        if m.role == "assistant" {
+            if !m.content.is_empty() {
+                let blk: str = "{\"type\":\"text\",\"text\":${std.json.encode(m.content)}}"
+                anth_add_block(mut roles, mut blocks, "assistant", blk)
+            }
+            match m.tool_calls.clone() {
+                .Some(calls) => {
+                    for call in calls {
+                        let input_json: str = tool_use_input_json(call.function.arguments.clone())
+                        let blk: str = "{\"type\":\"tool_use\",\"id\":${std.json.encode(call.id)},\"name\":${std.json.encode(call.function.name)},\"input\":${input_json}}"
+                        anth_add_block(mut roles, mut blocks, "assistant", blk)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    let total_user: u64 = 0u64
+    for r in roles.clone() {
+        if r == "user" {
+            total_user += 1u64
+        }
+    }
+    let starts_assistant: bool = !roles.is_empty() && roles[0] == "assistant"
+    let total_users_all: u64 = total_user + if starts_assistant { 1u64 } else { 0u64 }
+    let cache_target: u64 = if total_users_all >= 2u64 { total_users_all - 2u64 } else { 999_999u64 }
+    let msg_jsons: Vec<str> = []
+    let user_seen: u64 = 0u64
+    if starts_assistant {
+        if cache_target == 0u64 {
+            msg_jsons.push("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"(suite de la conversation)\",\"cache_control\":{\"type\":\"ephemeral\"}}]}")
+        } else {
+            msg_jsons.push("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"(suite de la conversation)\"}]}")
+        }
+        user_seen = 1u64
+    }
+    for ti in 0..roles.len() {
+        let role: str = roles[ti].clone()
+        let turn_blocks: Vec<str> = blocks[ti].clone()
+        if turn_blocks.is_empty() {
+            continue
+        }
+        if role == "user" {
+            let mark: bool = user_seen == cache_target
+            let rendered: Vec<str> = []
+            for bi in 0..turn_blocks.len() {
+                let blk: str = turn_blocks[bi].clone()
+                if mark && bi + 1u64 == turn_blocks.len() && blk.ends_with("}") {
+                    let trimmed: str = blk[0..blk.len() - 1u64].clone()
+                    rendered.push("${trimmed},\"cache_control\":{\"type\":\"ephemeral\"}}")
+                } else {
+                    rendered.push(blk)
+                }
+            }
+            msg_jsons.push("{\"role\":\"user\",\"content\":[${std.text.join(rendered, ",")}]}")
+            user_seen += 1u64
+        } else {
+            msg_jsons.push("{\"role\":\"assistant\",\"content\":[${std.text.join(turn_blocks, ",")}]}")
+        }
+    }
+    if msg_jsons.is_empty() {
+        msg_jsons.push("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"(vide)\"}]}")
+    }
+    let stream_flag: str = if stream { "true" } else { "false" }
+    let max_out: u64 = if cfg.has_spec { cfg.max_output_tokens } else { spec_max_output(cfg.model.clone()) }
+    let max_tokens: u64 = if max_out > 0u64 { max_out } else { 4096u64 }
+    let body: str = "{\"model\":"
+    body.push(std.json.encode(cfg.model))
+    body.push(",\"max_tokens\":${max_tokens},\"stream\":${stream_flag}")
+    if !system_parts.is_empty() {
+        body.push(",\"system\":[{\"type\":\"text\",\"text\":")
+        body.push(std.json.encode(std.text.join(system_parts, "\n\n")))
+        body.push(",\"cache_control\":{\"type\":\"ephemeral\"}}]")
+    }
+    body.push(",\"messages\":[${std.text.join(msg_jsons, ",")}]")
+    let tools_on: bool = if cfg.has_spec { cfg.tools_supported } else { should_send_tools(cfg.model.clone()) }
+    if tools_on {
+        body.push(",\"tools\":")
+        body.push(tools_json)
+    }
+    body.push("}")
+    body
+}
+
+/// Réponse bufferisée Messages API (`content[]` + `usage`) vers [[a1code.model.Reply]].
+priv fn anthropic_reply_from_text(text: str) -> a1code.model.Reply fails { a1code.model.ModelError } {
+    let root: std.json.Value = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail a1code.model.ModelError.BadResponse { detail: "corps de réponse JSON invalide" },
+    }
+    match root.get_view("error") {
+        .Some(err) => fail a1code.model.ModelError.BadResponse { detail: "erreur rapportée : ${a1code.model_http.truncate(err.encode(), 200)}" },
+        .None => {}
+    }
+    let .Some(content) = root.get_view("content") else {
+        fail a1code.model.ModelError.BadResponse { detail: "champ content absent de la réponse Messages" }
+    }
+    if !content.is_array() {
+        fail a1code.model.ModelError.BadResponse { detail: "champ content présent mais non tableau" }
+    }
+    let acc_text: str = ""
+    let calls: Vec<a1code.model.ToolCallReq> = []
+    for i in 0..content.len() {
+        let .Some(block) = content.at_view(i) else {
+            continue
+        }
+        let btype: str = opt_str(block.clone(), "type") ?? ""
+        if btype == "text" {
+            acc_text.push(opt_str(block.clone(), "text") ?? "")
+        } else if btype == "tool_use" {
+            let id: str = opt_str(block.clone(), "id") ?? ""
+            let name: str = opt_str(block.clone(), "name") ?? ""
+            if id.is_empty() || name.is_empty() {
+                fail a1code.model.ModelError.BadResponse { detail: "tool_use incomplet (id ou name manquant)" }
+            }
+            let input_json: str = match block.get_view("input") {
+                .Some(v) => v.encode(),
+                .None => "{}",
+            }
+            calls.push(a1code.model.ToolCallReq { id, name, args_json: input_json })
+        }
+    }
+    if !calls.is_empty() {
+        return a1code.model.Reply.ToolCalls { calls }
+    }
+    if acc_text.is_empty() {
+        fail a1code.model.ModelError.BadResponse { detail: "réponse Messages sans texte ni tool_use" }
+    }
+    a1code.model.Reply.Text { text: acc_text }
+}
+
+// ---------------------------------------------------------------------------
+// Accumulateur SSE Anthropic
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct AnthCall {
+    id: str
+    name: str
+    args: str
+}
+
+priv struct AnthAcc {
+    chunks: Vec<str>
+    text: str
+    calls: Vec<AnthCall>
+    block_slots: Map<u64, u64>
+    pending_thinking: bool
+    input_tokens: u64
+    output_tokens: u64
+    cache_read: u64
+    cache_create: u64
+    usage_seen: bool
+    seen_delta: bool
+}
+
+priv fn anth_acc_new() -> AnthAcc {
+    AnthAcc {
+        chunks: [],
+        text: "",
+        calls: [],
+        block_slots: Map.new(),
+        pending_thinking: false,
+        input_tokens: 0u64,
+        output_tokens: 0u64,
+        cache_read: 0u64,
+        cache_create: 0u64,
+        usage_seen: false,
+        seen_delta: false,
+    }
+}
+
+priv fn anth_apply_usage(mut acc: AnthAcc, usage: std.json.Value) {
+    if !usage.is_object() {
+        return
+    }
+    match opt_u64(usage.clone(), "input_tokens") {
+        .Some(n) => {
+            acc.input_tokens = n
+            acc.usage_seen = true
+        }
+        .None => {}
+    }
+    match opt_u64(usage.clone(), "output_tokens") {
+        .Some(n) => {
+            acc.output_tokens = n
+            acc.usage_seen = true
+        }
+        .None => {}
+    }
+    match opt_u64(usage.clone(), "cache_read_input_tokens") {
+        .Some(n) => {
+            acc.cache_read = n
+            acc.usage_seen = true
+        }
+        .None => {}
+    }
+    match opt_u64(usage.clone(), "cache_creation_input_tokens") {
+        .Some(n) => {
+            acc.cache_create = n
+            acc.usage_seen = true
+        }
+        .None => {}
+    }
+}
+
+/// Applique un payload `data:` SSE Anthropic. Rend `false` sur `message_stop`.
+priv fn anth_apply_payload(mut acc: AnthAcc, payload: str) -> bool fails { a1code.model.ModelError } {
+    let trimmed: str = payload.trim().clone()
+    if trimmed.is_empty() || trimmed == "[DONE]" {
+        return true
+    }
+    let value: std.json.Value = try { std.json.Value.parse(trimmed)? } catch {
+        std.json.Bad { .. } => fail a1code.model.ModelError.BadResponse { detail: "chunk SSE JSON invalide : ${a1code.model_http.truncate(trimmed, 120)}" },
+    }
+    let type_: str = opt_str(value.clone(), "type") ?? ""
+    if type_ == "error" {
+        fail a1code.model.ModelError.BadResponse { detail: "erreur rapportée dans le flux : ${a1code.model_http.truncate(value.encode(), 200)}" }
+    }
+    if type_ == "message_start" {
+        match value.get_view("message") {
+            .Some(msg) => match msg.get_view("usage") {
+                .Some(usage) => anth_apply_usage(mut acc, usage.clone()),
+                .None => {}
+            },
+            .None => match value.get_view("usage") {
+                .Some(usage) => anth_apply_usage(mut acc, usage.clone()),
+                .None => {}
+            },
+        }
+        return true
+    }
+    if type_ == "content_block_start" {
+        let idx: u64 = opt_u64(value.clone(), "index") ?? 0u64
+        match value.get_view("content_block") {
+            .Some(block) => {
+                let btype: str = opt_str(block.clone(), "type") ?? ""
+                if btype == "text" {
+                    let initial: str = opt_str(block.clone(), "text") ?? ""
+                    if !initial.is_empty() {
+                        acc.chunks.push(initial.clone())
+                        acc.text.push(initial)
+                        acc.seen_delta = true
+                    }
+                } else if btype == "thinking" || btype == "redacted_thinking" {
+                    acc.pending_thinking = true
+                    acc.seen_delta = true
+                } else if btype == "tool_use" {
+                    let id: str = opt_str(block.clone(), "id") ?? ""
+                    let name: str = opt_str(block.clone(), "name") ?? ""
+                    let init_args: str = match block.get_view("input") {
+                        .Some(v) => {
+                            let enc = v.encode()
+                            if enc == "{}" { "" } else { enc }
+                        }
+                        .None => "",
+                    }
+                    let slot: u64 = acc.calls.len()
+                    acc.calls.push(AnthCall { id, name, args: init_args })
+                    acc.block_slots.insert(idx, slot)
+                    acc.seen_delta = true
+                }
+            }
+            .None => {}
+        }
+        return true
+    }
+    if type_ == "content_block_delta" {
+        let idx: u64 = opt_u64(value.clone(), "index") ?? 0u64
+        match value.get_view("delta") {
+            .Some(delta) => {
+                let dtype: str = opt_str(delta.clone(), "type") ?? ""
+                if dtype == "text_delta" {
+                    let piece: str = opt_str(delta.clone(), "text") ?? ""
+                    if !piece.is_empty() {
+                        acc.chunks.push(piece.clone())
+                        acc.text.push(piece)
+                        acc.seen_delta = true
+                    }
+                } else if dtype == "thinking_delta" || dtype == "signature_delta" {
+                    acc.pending_thinking = true
+                    acc.seen_delta = true
+                } else if dtype == "input_json_delta" {
+                    let partial: str = opt_str(delta.clone(), "partial_json") ?? ""
+                    match acc.block_slots.lookup(idx) {
+                        .Some(slot) => {
+                            if slot < acc.calls.len() {
+                                acc.calls[slot].args.push(partial)
+                            }
+                        }
+                        .None => {}
+                    }
+                    acc.seen_delta = true
+                }
+            }
+            .None => {}
+        }
+        return true
+    }
+    if type_ == "message_delta" {
+        match value.get_view("usage") {
+            .Some(usage) => anth_apply_usage(mut acc, usage.clone()),
+            .None => {}
+        }
+        if opt_u64(value.clone(), "input_tokens").is_some() || opt_u64(value.clone(), "output_tokens").is_some() {
+            anth_apply_usage(mut acc, value)
+        }
+        acc.seen_delta = true
+        return true
+    }
+    if type_ == "message_stop" {
+        return false
+    }
+    true
+}
+
+priv fn anth_apply_line(mut acc: AnthAcc, line: str) -> bool fails { a1code.model.ModelError } {
+    let trimmed: str = line.trim().clone()
+    if trimmed.is_empty() || trimmed.starts_with(":") {
+        return true
+    }
+    if trimmed.starts_with("event:") || trimmed.starts_with("id:") || trimmed.starts_with("retry:") {
+        return true
+    }
+    if trimmed.starts_with("data:") {
+        let payload: str = trimmed[5u64..trimmed.len()].trim().clone()
+        return anth_apply_payload(mut acc, payload)?
+    }
+    true
+}
+
+priv fn anth_finish(move acc: AnthAcc) -> (Vec<str>, a1code.model.Reply) fails { a1code.model.ModelError } {
+    let chunks: Vec<str> = acc.chunks.clone()
+    let text: str = acc.text.clone()
+    if !acc.calls.is_empty() {
+        let out_calls: Vec<a1code.model.ToolCallReq> = []
+        for i in 0..acc.calls.len() {
+            let c: AnthCall = acc.calls[i].clone()
+            if c.id.is_empty() || c.name.is_empty() {
+                fail a1code.model.ModelError.BadResponse { detail: "tool_use incomplet dans le flux : id ou nom manquant" }
+            }
+            let args_json: str = if c.args.is_empty() { "{}" } else { c.args.clone() }
+            out_calls.push(a1code.model.ToolCallReq { id: c.id, name: c.name, args_json })
+        }
+        return (chunks, a1code.model.Reply.ToolCalls { calls: out_calls })
+    }
+    if !acc.seen_delta {
+        fail a1code.model.ModelError.BadResponse { detail: "flux SSE terminé sans aucun delta exploitable" }
+    }
+    (chunks, a1code.model.Reply.Text { text })
+}
+
+// ---------------------------------------------------------------------------
+// Transport HTTP
+// ---------------------------------------------------------------------------
+
+priv fn anthropic_post(url: str, api_key: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let ua: str = "a1code/${a1code.VERSION}"
+    let req0: http.ClientRequest = http.ClientRequest.post(url).with_header("User-Agent", ua)?.with_header("Accept", "*/*")?.with_header("anthropic-version", "2023-06-01")?
+    if api_key.is_empty() {
+        req0
+    } else {
+        req0.with_header("x-api-key", api_key)?
+    }
+}
+
+priv fn execute_with_retry(url: str, body: str, api_key: str) -> http.ClientResponse needs { http.Client, std.sys.Clock, a1code.agent.CancelToken } fails { a1code.model.ModelError } {
+    let attempt: u64 = 0u64
+    while true {
+        let req: http.ClientRequest = try {
+            anthropic_post(url, api_key)?.with_json_body(body)
+        } catch {
+            e => fail a1code.model.ModelError.Unavailable { detail: a1code.model_http.invalid_header_detail(e) },
+        }
+        let resp_res: Result<http.ClientResponse, http.ClientError> = try { .Ok(http.Client.execute(req)?) } catch { e => .Err(e) }
+        match resp_res {
+            .Err(err) => {
+                if attempt < 3u64 && http.is_retryable_error(err) {
+                    if a1code.model_http.sleep_cancellable(a1code.model_http.retry_delay_ms(Option.None, attempt)) {
+                        fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
+                    }
+                    attempt += 1u64
+                } else {
+                    fail a1code.model.ModelError.Unavailable { detail: a1code.model_http.client_error_detail(err) }
+                }
+            }
+            .Ok(resp) => {
+                if attempt < 3u64 && http.is_retryable_status(resp.status) {
+                    let delay: u64 = a1code.model_http.retry_delay_ms(http.ClientResponse.retry_after_secs(resp), attempt)
+                    if a1code.model_http.sleep_cancellable(delay) {
+                        fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
+                    }
+                    attempt += 1u64
+                } else {
+                    return resp
+                }
+            }
+        }
+    }
+    fail a1code.model.ModelError.Unavailable { detail: "boucle de retry interrompue (invalide)" }
+}
+
+priv fn open_stream_with_retry(url: str, body: str, api_key: str) -> (u16, http.ClientHeaders, http.BodyHandle) needs { http.Client, std.sys.Clock, a1code.agent.CancelToken } fails { a1code.model.ModelError } {
+    let attempt: u64 = 0u64
+    while true {
+        let req: http.ClientRequest = try {
+            anthropic_post(url, api_key)?.with_json_body(body).with_timeout(a1code.model_http.streaming_timeout())
+        } catch {
+            e => fail a1code.model.ModelError.Unavailable { detail: a1code.model_http.invalid_header_detail(e) },
+        }
+        let opened_res: Result<http.OpenedResponse, http.ClientError> = try { .Ok(http.Client.open(req)?) } catch { e => .Err(e) }
+        match opened_res {
+            .Err(err) => {
+                if attempt < 3u64 && http.is_retryable_error(err) {
+                    if a1code.model_http.sleep_cancellable(a1code.model_http.retry_delay_ms(Option.None, attempt)) {
+                        fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
+                    }
+                    attempt += 1u64
+                } else {
+                    fail a1code.model.ModelError.Unavailable { detail: a1code.model_http.client_error_detail(err) }
+                }
+            }
+            .Ok(opened) => {
+                let retry_after: Option<u64> = http.OpenedResponse.retry_after_secs(opened)
+                let (status, headers, handle): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+                if attempt < 3u64 && http.is_retryable_status(status) {
+                    http.Client.close_body_quiet(move handle)
+                    if a1code.model_http.sleep_cancellable(a1code.model_http.retry_delay_ms(retry_after, attempt)) {
+                        fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
+                    }
+                    attempt += 1u64
+                } else if status < 200u16 || status >= 300u16 {
+                    let excerpt: Vec<u8> = []
+                    let err_handle: http.BodyHandle = handle
+                    loop {
+                        let read_res: Result<http.ClientBodyChunk, http.ClientError> = try { .Ok(http.Client.read_body(mut err_handle, 4096u64)?) } catch { e => .Err(e) }
+                        let err_chunk: http.ClientBodyChunk = match read_res {
+                            .Ok(value) => value,
+                            .Err(error) => {
+                                http.Client.close_body_quiet(move err_handle)
+                                fail a1code.model.ModelError.Unavailable { detail: a1code.model_http.client_error_detail(error) }
+                            }
+                        }
+                        let err_done: bool = err_chunk.done
+                        excerpt.push_bytes(err_chunk.data.view_of())
+                        if err_done || excerpt.len() >= 4096u64 {
+                            break
+                        }
+                    }
+                    http.Client.close_body_quiet(move err_handle)
+                    let msg: str = if status == 429u16 {
+                        "HTTP 429 (limite du fournisseur — attends la fenêtre suivante) : ${a1code.model_http.body_excerpt(excerpt)}"
+                    } else {
+                        "HTTP ${status} : ${a1code.model_http.body_excerpt(excerpt)}"
+                    }
+                    fail a1code.model.ModelError.Unavailable { detail: msg }
+                } else {
+                    return (status, headers, handle)
+                }
+            }
+        }
+    }
+    fail a1code.model.ModelError.Unavailable { detail: "boucle de retry interrompue (invalide)" }
+}
+
+priv fn anth_process_lines(move acc: AnthAcc, move pending: Vec<u8>, body_done: bool) -> Result<(AnthAcc, Vec<u8>, bool), a1code.model.ModelError> {
+    loop (start: u64 = 0u64) {
+        let nl: u64 = start
+        while nl < pending.len() && pending[nl] != '\n' {
+            nl += 1u64
+        }
+        if nl >= pending.len() {
+            if body_done && start < pending.len() {
+                let line_res: Result<str, a1code.model.ModelError> = try { .Ok(a1code.model_http.sse_line_text(pending.slice(start, pending.len()))?) } catch { e => .Err(e) }
+                let last_line: str = match move line_res {
+                    .Ok(line) => line,
+                    .Err(error) => return .Err(error),
+                }
+                let apply_res: Result<bool, a1code.model.ModelError> = try { .Ok(anth_apply_line(mut acc, last_line)?) } catch { e => .Err(e) }
+                match apply_res {
+                    .Ok(true) => {}
+                    .Ok(false) => return .Ok((acc, [], true)),
+                    .Err(error) => return .Err(error.clone()),
+                }
+            }
+            if body_done {
+                return .Ok((acc, [], true))
+            }
+            if start > 0u64 {
+                return .Ok((acc, pending.slice(start, pending.len()), false))
+            }
+            return .Ok((acc, pending, false))
+        }
+        let line_res: Result<str, a1code.model.ModelError> = try { .Ok(a1code.model_http.sse_line_text(pending.slice(start, nl))?) } catch { e => .Err(e) }
+        let line: str = match move line_res {
+            .Ok(l) => l,
+            .Err(error) => return .Err(error),
+        }
+        let apply_res: Result<bool, a1code.model.ModelError> = try { .Ok(anth_apply_line(mut acc, line)?) } catch { e => .Err(e) }
+        match apply_res {
+            .Ok(true) => {}
+            .Ok(false) => return .Ok((acc, [], true)),
+            .Err(error) => return .Err(error.clone()),
+        }
+        continue(nl + 1u64)
+    }
+}
+
+priv struct PullAnthStream {
+    priv id: u64
+    priv handle: http.BodyHandle
+    priv acc: AnthAcc
+    priv pending: Vec<u8>
+    priv done: bool
+    priv handed: u64
+    priv usage_handed: bool
+}
+
+priv struct PullAnthState {
+    priv streams: Vec<PullAnthStream>
+    priv next_id: u64
+}
+
+priv fn pull_anth_next_one(move stream: PullAnthStream) -> (PullAnthStream, a1code.model.PullChunk) needs { http.Client, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
+    let PullAnthStream { id, handle, acc, pending, done, handed, usage_handed } = move stream
+    loop {
+        if acc.pending_thinking {
+            acc.pending_thinking = false
+            return (PullAnthStream { id, handle, acc, pending, done, handed, usage_handed }, .Thinking)
+        }
+        if handed < acc.chunks.len() {
+            let text: str = acc.chunks[handed].clone()
+            return (PullAnthStream { id, handle, acc, pending, done, handed: handed + 1u64, usage_handed }, .Text { text })
+        }
+        if done {
+            if acc.usage_seen && !usage_handed {
+                let prompt_total: u64 = acc.input_tokens + acc.cache_read + acc.cache_create
+                let usage_chunk: a1code.model.PullChunk = .Usage { prompt_tokens: prompt_total, completion_tokens: acc.output_tokens, cached_tokens: acc.cache_read }
+                return (PullAnthStream { id, handle, acc, pending, done, handed, usage_handed: true }, usage_chunk)
+            }
+            return (PullAnthStream { id, handle, acc, pending, done, handed, usage_handed }, .Done)
+        }
+        if a1code.agent.CancelToken.cancelled() {
+            return (PullAnthStream { id, handle, acc, pending, done, handed, usage_handed }, .Cancelled)
+        }
+        let read_res: Result<http.ClientBodyChunk, http.ClientError> = a1code.model_http.read_body_cancellable(mut handle, 16384u64)
+        let chunk: http.ClientBodyChunk = match read_res {
+            .Ok(value) => value,
+            .Err(error) => {
+                if a1code.agent.CancelToken.cancelled() {
+                    return (PullAnthStream { id, handle, acc, pending, done, handed, usage_handed }, .Cancelled)
+                }
+                match error {
+                    http.ClientError.Request { kind: http.RequestError.Timeout { .. }, .. } => {
+                        return (PullAnthStream { id, handle, acc, pending, done, handed, usage_handed }, .Cancelled)
+                    }
+                    _ => {
+                        http.Client.close_body_quiet(move handle)
+                        fail a1code.model.ModelError.Unavailable { detail: a1code.model_http.client_error_detail(error) }
+                    }
+                }
+            }
+        }
+        let body_done: bool = chunk.done
+        pending.push_bytes(chunk.data.view_of())
+        let processed: Result<(AnthAcc, Vec<u8>, bool), a1code.model.ModelError> = anth_process_lines(move acc, move pending, body_done)
+        let (next_acc, next_pending, finished): (AnthAcc, Vec<u8>, bool) = match processed {
+            .Ok(triple) => triple,
+            .Err(error) => {
+                http.Client.close_body_quiet(move handle)
+                fail error
+            }
+        }
+        acc = next_acc
+        pending = next_pending
+        done = finished
+    }
+}
+
+priv fn pull_anth_finish_stream(move stream: PullAnthStream) -> a1code.model.Reply needs { http.Client, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
+    let current: PullAnthStream = stream
+    loop {
+        let (next_stream, chunk): (PullAnthStream, a1code.model.PullChunk) = pull_anth_next_one(move current)?
+        current = next_stream
+        match chunk {
+            .Text { .. } => {}
+            .Thinking => {}
+            .Usage { .. } => {}
+            .Cancelled => {
+                http.Client.close_body_quiet(move current.handle)
+                fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
+            }
+            .Done => break,
+        }
+    }
+    let PullAnthStream { id: _, handle, acc, pending: _, done: _, handed: _, usage_handed: _ } = move current
+    http.Client.close_body_quiet(move handle)
+    let (_chunks, reply) = anth_finish(move acc)?
+    reply
+}
+
+priv fn pull_anth_state_drop(move st: std.sync.Mutex<PullAnthState>) needs { http.Client } {
+    let PullAnthState { streams, next_id: _ } = std.sync.Mutex.into_inner(move st)
+    for stream in move streams {
+        let PullAnthStream { id: _, handle, acc: _, pending: _, done: _, handed: _, usage_handed: _ } = move stream
+        http.Client.close_body_quiet(move handle)
+    }
+}
+
+priv fn pull_anth_take(mut st: PullAnthState, id: u64) -> Option<PullAnthStream> {
+    let idx: u64 = 0
+    while idx < st.streams.len() {
+        if st.streams[idx].id == id {
+            return st.streams.try_remove(idx)
+        }
+        idx += 1u64
+    }
+    .None
+}
+
+/// Adapter Anthropic Messages de `Model`, `StreamingModel` et `StreamingPull`.
+pub layer a1code.model_anthropic.AnthropicModel(move cfg: a1code.config.Config, api_key: str): a1code.model.Model, a1code.model.StreamingModel, a1code.model.StreamingPull needs { http.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } {
+    let pull_state: std.sync.Mutex<PullAnthState> = std.sync.Mutex.new<PullAnthState>(PullAnthState { streams: Vec.new_linear<PullAnthStream>(), next_id: 0u64 })
+    defer pull_anth_state_drop(move pull_state)
+    let tools_cached: str = anthropic_tools_json()
+
+    fn reply(messages: Vec<a1code.chat.ApiMessage>) -> a1code.model.Reply fails { a1code.model.ModelError } {
+        require_model(cfg)?
+        let body: str = anthropic_request_body_with_tools(cfg, messages, false, tools_cached)
+        let resp: http.ClientResponse = execute_with_retry(anthropic_url(cfg.api_base), body, api_key)?
+        let ok_resp: http.ClientResponse = try { resp.filter_status_ok()? } catch {
+            e => fail a1code.model.ModelError.Unavailable { detail: a1code.model_http.client_error_detail(e) },
+        }
+        let text: str = try { ok_resp.text()? } catch {
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => fail a1code.model.ModelError.BadResponse { detail: "corps de réponse 2xx non décodable en UTF-8" },
+        }
+        anthropic_reply_from_text(text)?
+    }
+
+    fn reply_streaming(messages: Vec<a1code.chat.ApiMessage>) -> (Vec<str>, a1code.model.Reply) fails { a1code.model.ModelError } {
+        require_model(cfg)?
+        let body: str = anthropic_request_body_with_tools(cfg, messages, true, tools_cached)
+        let (_, _, handle): (u16, http.ClientHeaders, http.BodyHandle) = open_stream_with_retry(anthropic_url(cfg.api_base), body, api_key)?
+        defer http.Client.close_body_quiet(move handle)
+        let acc: AnthAcc = anth_acc_new()
+        let pending: Vec<u8> = []
+        let finished: bool = false
+        loop {
+            if finished {
+                break
+            }
+            let read_res: Result<http.ClientBodyChunk, http.ClientError> = a1code.model_http.read_body_cancellable(mut handle, 16384u64)
+            let chunk: http.ClientBodyChunk = match read_res {
+                .Ok(value) => value,
+                .Err(error) => {
+                    if a1code.agent.CancelToken.cancelled() {
+                        fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
+                    }
+                    fail a1code.model.ModelError.Unavailable { detail: a1code.model_http.client_error_detail(error) }
+                }
+            }
+            let body_done: bool = chunk.done
+            pending.push_bytes(chunk.data.view_of())
+            let processed: Result<(AnthAcc, Vec<u8>, bool), a1code.model.ModelError> = anth_process_lines(move acc, move pending, body_done)
+            let (next_acc, next_pending, next_finished): (AnthAcc, Vec<u8>, bool) = processed?
+            acc = next_acc
+            pending = next_pending
+            finished = next_finished
+            if body_done {
+                break
+            }
+        }
+        anth_finish(move acc)?
+    }
+
+    fn open(messages: Vec<a1code.chat.ApiMessage>) -> u64 fails { a1code.model.ModelError } {
+        require_model(cfg)?
+        let body: str = anthropic_request_body_with_tools(cfg, messages, true, tools_cached)
+        let (_, _, handle): (u16, http.ClientHeaders, http.BodyHandle) = open_stream_with_retry(anthropic_url(cfg.api_base), body, api_key)?
+        let id: u64 = pull_state.with(|mut st: PullAnthState| -> u64 {
+            let new_id: u64 = st.next_id + 1u64
+            st.next_id = new_id
+            new_id
+        })
+        let stream: PullAnthStream = PullAnthStream { id, handle, acc: anth_acc_new(), pending: [], done: false, handed: 0u64, usage_handed: false }
+        pull_state.with(|mut st: PullAnthState| -> () { st.streams.push_linear(move stream) })
+        id
+    }
+
+    fn next_chunk(id: u64) -> a1code.model.PullChunk fails { a1code.model.ModelError } {
+        let taken: Option<PullAnthStream> = pull_state.with(|mut st: PullAnthState| -> Option<PullAnthStream> { pull_anth_take(mut st, id) })
+        let stream: PullAnthStream = match taken {
+            .Some(value) => value,
+            .None => fail a1code.model.ModelError.BadResponse { detail: "stream pull inconnu ou fermé : ${id}" },
+        }
+        let (next_stream, chunk): (PullAnthStream, a1code.model.PullChunk) = pull_anth_next_one(move stream)?
+        pull_state.with(|mut st: PullAnthState| -> () { st.streams.push_linear(move next_stream) })
+        chunk
+    }
+
+    fn finish(id: u64) -> a1code.model.Reply fails { a1code.model.ModelError } {
+        let taken: Option<PullAnthStream> = pull_state.with(|mut st: PullAnthState| -> Option<PullAnthStream> { pull_anth_take(mut st, id) })
+        let stream: PullAnthStream = match taken {
+            .Some(value) => value,
+            .None => fail a1code.model.ModelError.BadResponse { detail: "stream pull inconnu ou fermé : ${id}" },
+        }
+        pull_anth_finish_stream(move stream)?
+    }
+
+    fn close(id: u64) fails { a1code.model.ModelError } {
+        let taken: Option<PullAnthStream> = pull_state.with(|mut st: PullAnthState| -> Option<PullAnthStream> { pull_anth_take(mut st, id) })
+        match taken {
+            .Some(stream) => {
+                let PullAnthStream { id: _, handle, acc: _, pending: _, done: _, handed: _, usage_handed: _ } = move stream
+                http.Client.close_body_quiet(move handle)
+            }
+            .None => fail a1code.model.ModelError.BadResponse { detail: "stream pull inconnu ou fermé : ${id}" },
+        }
+    }
+}
+
+test "anthropic_url retire les slashes finaux et évite /messages/messages" {
+    assert anthropic_url("https://api.anthropic.com/v1") == "https://api.anthropic.com/v1/messages"
+    assert anthropic_url("https://api.anthropic.com/v1///") == "https://api.anthropic.com/v1/messages"
+    assert anthropic_url("https://proxy/messages") == "https://proxy/messages"
+}
+
+test "anthropic_request_body : system + cache_control, tools input_schema, tool_result groupé et tool_use" {
+    let cfg = a1code.config.Config { model: "claude-sonnet-4-5", api_base: "https://api.anthropic.com/v1", api_kind: "anthropic" }
+    let messages: Vec<a1code.chat.ApiMessage> = [
+        a1code.chat.text("system", "tu es un agent"),
+        a1code.chat.text("user", "lis a.txt"),
+        a1code.chat.assistant_tool_calls([a1code.chat.tool_call("call_1", "read_file", "{\"path\":\"a.txt\"}")]),
+        a1code.chat.tool_result("call_1", "CONTENU"),
+        a1code.chat.text("user", "merci"),
+    ]
+    let body = anthropic_request_body(cfg, messages, true)
+    assert body.contains("\"system\":[{\"type\":\"text\",\"text\":\"tu es un agent\",\"cache_control\":{\"type\":\"ephemeral\"}}]")
+    assert body.contains("\"input_schema\":{\"type\":\"object\"")
+    assert body.contains("\"cache_control\":{\"type\":\"ephemeral\"}")
+    assert body.contains("\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"read_file\",\"input\":{\"path\":\"a.txt\"}")
+    assert body.contains("\"type\":\"tool_result\",\"tool_use_id\":\"call_1\",\"content\":\"CONTENU\"")
+    assert body.contains("\"stream\":true")
+    assert body.contains("\"max_tokens\":64000")
+}
+
+test "anthropic_request_body : input tool_use non-objet remplacé par {} et users consécutifs fusionnés" {
+    let cfg = a1code.config.Config { model: "claude-sonnet-4-5", api_base: "https://api.anthropic.com/v1", api_kind: "anthropic" }
+    let messages: Vec<a1code.chat.ApiMessage> = [
+        a1code.chat.text("user", "premier"),
+        a1code.chat.text("user", "second"),
+        a1code.chat.assistant_tool_calls([a1code.chat.tool_call("c1", "read_file", "42")]),
+        a1code.chat.tool_result("c1", "ok"),
+        a1code.chat.text("user", "suite"),
+    ]
+    let body = anthropic_request_body(cfg, messages, false)
+    assert body.contains("\"input\":{}")
+    // Les deux premiers messages user sont fusionnés en un seul message.
+    assert std.text.count(body, "\"role\":\"user\"") == 2u64
+}
+
+test "anthropic_request_body : premier assistant après system -> user synthétique, assistants fusionnés, vides ignorés" {
+    let cfg = a1code.config.Config { model: "claude-sonnet-4-5", api_base: "https://api.anthropic.com/v1", api_kind: "anthropic" }
+    let messages: Vec<a1code.chat.ApiMessage> = [
+        a1code.chat.text("system", "sys"),
+        a1code.chat.assistant_tool_calls([]),
+        a1code.chat.text("assistant", "résumé"),
+        a1code.chat.text("assistant", "suite"),
+        a1code.chat.text("user", ""),
+    ]
+    let body = anthropic_request_body(cfg, messages, false)
+    assert body.contains("(suite de la conversation)")
+    assert std.text.count(body, "\"role\":\"assistant\"") == 1u64
+    assert std.text.count(body, "\"role\":\"user\"") == 1u64
+    assert !body.contains("\"text\":\"\"")
+    assert !body.contains("\"content\":[]")
+    assert !body.contains("tool_use")
+}
+
+test "AnthropicModel pull : texte, thinking ignoré, usage avec cache_read et tool_use fragmenté" {
+    provide { std.tasks.Tasks.Deterministic, http.Client.Stub(.empty()), a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_anthropic.AnthropicModel(a1code.config.Config { model: "claude-sonnet-4-5", api_base: "https://api.anthropic.com/v1", api_kind: "anthropic" }, "test-key") } {
+        http.ClientStubCtrl.set_chunk_size(7u64)
+        let sse: str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":90,\"cache_creation_input_tokens\":5,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"secret\"}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Bon\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"jour\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        http.ClientStubCtrl.on_post("/v1/messages", 200, sse)
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.text("user", "salut")]
+        let id = a1code.model.StreamingPull.open(messages)?
+        let texts: Vec<str> = []
+        let got_usage = false
+        let done = false
+        while !done {
+            match a1code.model.StreamingPull.next_chunk(id)? {
+                .Thinking => {}
+                .Text { text } => texts.push(text),
+                .Usage { prompt_tokens, completion_tokens, cached_tokens } => {
+                    got_usage = true
+                    assert prompt_tokens == 105u64
+                    assert completion_tokens == 7u64
+                    assert cached_tokens == 90u64
+                }
+                .Cancelled => assert false,
+                .Done => done = true,
+            }
+        }
+        assert got_usage
+        assert texts == ["Bon", "jour"]
+        let reply = a1code.model.StreamingPull.finish(id)?
+        assert reply == .Text { text: "Bonjour" }
+    }
+}
+
+test "AnthropicModel pull : tool_use fragmenté en input_json_delta" {
+    provide { std.tasks.Tasks.Deterministic, http.Client.Stub(.empty()), a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_anthropic.AnthropicModel(a1code.config.Config { model: "claude-sonnet-4-5", api_base: "https://api.anthropic.com/v1", api_kind: "anthropic" }, "test-key") } {
+        let sse: str = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":12,\"output_tokens\":0}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"read_file\",\"input\":{}}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"a.txt\\\"}\"}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":3}}\n\ndata: {\"type\":\"message_stop\"}\n\n"
+        http.ClientStubCtrl.on_post("/v1/messages", 200, sse)
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.text("user", "lis")]
+        let reply = a1code.model.StreamingModel.reply_streaming(messages)?
+        assert reply.0.is_empty()
+        assert reply.1 == .ToolCalls { calls: [a1code.model.ToolCallReq { id: "tu_1", name: "read_file", args_json: "{\"path\":\"a.txt\"}" }] }
+    }
+}

@@ -82,6 +82,65 @@ priv fn count_records(text: str) -> (u64, bool) {
     (count, needs_leading_newline)
 }
 
+/// Curseur d'append incrémental d'un journal : mémorise le prochain `seq` et
+/// l'éventuel besoin de newline initial, évitant de relire tout le fichier à
+/// chaque tour (`O(K)` par lot au lieu de `O(N + K)`). À resynchroniser via
+/// [[open_session_log]] après toute mutation externe (rewind, archive, /new…).
+pub struct SessionLog {
+    priv path: str
+    priv next_seq: u64
+    priv needs_nl: bool
+}
+
+/// Curseur non initialisé (utilisé avant la première synchronisation).
+pub fn blank_session_log(path: str) -> SessionLog {
+    SessionLog { path: path.clone(), next_seq: 1u64, needs_nl: false }
+}
+
+/// Ouvre (ou resynchronise) un curseur en comptant les records une seule fois.
+pub fn open_session_log(path: str) -> SessionLog needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let (count, needs_nl) = if std.sys.Fs.exists(path.clone())? {
+        count_records(std.sys.Fs.read_text(path.clone())?)
+    } else {
+        (0u64, false)
+    }
+    SessionLog { path: path.clone(), next_seq: count + 1u64, needs_nl }
+}
+
+/// Ajoute un événement via le curseur (une seule écriture append, aucune relecture).
+pub fn append_log(mut log: SessionLog, event: a1code.events.Event) -> a1code.events.Record needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let rec = a1code.events.Record { seq: log.next_seq, event: event.clone() }
+    let line = std.json.encode(rec.clone())
+    let payload: str = if log.needs_nl { "\n${line}\n" } else { "${line}\n" }
+    let fd = std.sys.Fs.open(log.path.clone(), std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(payload))?
+    log.next_seq += 1u64
+    log.needs_nl = false
+    rec
+}
+
+/// Ajoute tout un lot via le curseur (`O(K)` sans relecture du journal).
+pub fn append_log_batch(mut log: SessionLog, events: Vec<a1code.events.Event>) -> Vec<a1code.events.Record> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if events.is_empty() {
+        return []
+    }
+    let recs: Vec<a1code.events.Record> = []
+    let payload: str = if log.needs_nl { "\n" } else { "" }
+    for i in 0..events.len() {
+        let rec = a1code.events.Record { seq: log.next_seq + i, event: events[i].clone() }
+        payload.push(std.json.encode(rec.clone()))
+        payload.push("\n")
+        recs.push(rec)
+    }
+    let fd = std.sys.Fs.open(log.path.clone(), std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(payload))?
+    log.next_seq += events.len()
+    log.needs_nl = false
+    recs
+}
+
 /// Ajoute `event` à la fin du journal `path` avec `seq` = nombre de records existants + 1,
 /// puis retourne le `Record` écrit. Le `seq` vient d'un comptage des lignes
 /// non vides, sans décodage : en revanche une ligne corrompue n'est détectée
@@ -128,17 +187,22 @@ pub fn append_batch(path: str, events: Vec<a1code.events.Event>) -> Vec<a1code.e
     recs
 }
 
-/// Lit uniquement le préfixe du journal dont les `seq` sont `<= upto`.
-pub fn load_prefix(path: str, upto: u64) -> Vec<a1code.events.Record> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let all = load(path)?
-    let kept: Vec<a1code.events.Record> = []
-    for i in 0..all.len() {
-        let .Some(rec) = all.get_cloned(i) else { continue }
-        if rec.seq <= upto {
-            kept.push(rec)
-        }
+test "SessionLog : append_log et append_log_batch gardent les seqs cohérents sans relecture" {
+    provide { std.sys.MemFs } {
+        let log1 = open_session_log("j.jsonl")?
+        let _r1 = append_log(mut log1, .SessionStarted { id: "s", model: "m", workspace: "." })?
+        let more = append_log_batch(mut log1, [.UserPrompt { text: "un" }, .UserPrompt { text: "deux" }])?
+        assert more[0u64].seq == 2u64
+        assert more[1u64].seq == 3u64
+        let _r4 = append_log(mut log1, .UserPrompt { text: "trois" })?
+        let loaded = load("j.jsonl")?
+        assert loaded.len() == 4u64
+        assert loaded[3u64].seq == 4u64
+        // Resynchronisation après un append externe (rewind/archive).
+        let log2 = open_session_log("j.jsonl")?
+        let r5 = append_log(mut log2, .UserPrompt { text: "quatre" })?
+        assert r5.seq == 5u64
     }
-    kept
 }
 
 test "append deux événements puis load relit les seqs 1 et 2" {
@@ -156,16 +220,6 @@ test "un fichier absent ou vide donne un journal vide" {
         assert load("absent.jsonl")? == []
         std.sys.write_text("vide.jsonl", "")?
         assert load("vide.jsonl")? == []
-    }
-}
-
-test "load_prefix tronque aux seqs demandés" {
-    provide { std.sys.MemFs } {
-        let r1 = append("journal.jsonl", .SessionStarted { id: "s1", model: "m1", workspace: "/ws" })?
-        let r2 = append("journal.jsonl", .UserPrompt { text: "salut" })?
-        assert r2.seq == 2
-        assert load_prefix("journal.jsonl", 1)? == [r1]
-        assert load_prefix("journal.jsonl", 0)? == []
     }
 }
 

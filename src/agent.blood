@@ -113,6 +113,14 @@ pub layer FlagCancelToken(cell: view std.sync.Mutex<bool>): CancelToken {
     }
 }
 
+/// Variante shareable de [[FlagCancelToken]] (les tâches parallèles peuvent
+/// consulter le jeton, ex. surveillance d'annulation dans le transport HTTP).
+pub layer SharedFlagCancelToken(cell: std.sync.Shared<std.sync.Mutex<bool>>): CancelToken {
+    fn cancelled() -> bool {
+        std.sync.Shared.with_mutex<bool, bool>(cell, |mut v: bool| -> bool { v })
+    }
+}
+
 /// Bornes de la boucle agent : au plus `max_turns` allers-retours modèle par prompt.
 @derive(Copy, Eq, Show)
 pub struct Limits {
@@ -152,9 +160,14 @@ pub const TOKEN_CONTEXT_LIMIT: u64 = 24_000
 /// caractères ≈ 4× les tokens, ordre de grandeur code/FR), sinon les
 /// défauts historiques [[CONTEXT_CHAR_LIMIT]] / [[TOKEN_CONTEXT_LIMIT]].
 /// Pur (registre en mémoire, aucun I/O).
+pub fn context_limits_from_spec(spec: a1code.auth.ModelSpec) -> (u64, u64) {
+    let budget: u64 = (spec.context_tokens * 80u64) / 100u64
+    (budget * 4u64, budget)
+}
+
 pub fn context_limits(model: str) -> (u64, u64) {
     match a1code.auth.spec_for(model.clone()) {
-        .Some(spec) => (spec.context_tokens * 4u64, spec.context_tokens),
+        .Some(spec) => context_limits_from_spec(spec),
         .None => (CONTEXT_CHAR_LIMIT, TOKEN_CONTEXT_LIMIT),
     }
 }
@@ -285,20 +298,33 @@ priv struct EditFileArgs {
     path: str
     old: str
     new: str
+    replace_all: Option<bool> = Option.None
 }
 
 @derive(std.Json)
 priv struct GrepArgs {
-    path: str
+    path: Option<str> = Option.None
     needle: str
+    include: Option<str> = Option.None
+    case_insensitive: Option<bool> = Option.None
+    context: Option<u64> = Option.None
+}
+
+@derive(std.Json)
+priv struct GlobArgs {
+    pattern: str
+    path: Option<str> = Option.None
+    hidden: Option<bool> = Option.None
 }
 
 @derive(std.Json)
 priv struct BashArgs {
-    argv: Vec<str>
-    cwd: Option<str>
-    timeout_s: Option<u64>
+    argv: Vec<str> = []
+    cwd: Option<str> = Option.None
+    timeout_s: Option<u64> = Option.None
     background: Option<bool> = Option.None
+    shell: Option<bool> = Option.None
+    command: Option<str> = Option.None
 }
 
 @derive(std.Json)
@@ -410,11 +436,178 @@ priv struct LspHover {
     contents: Option<std.json.Value> = Option.None
 }
 
+/// Document LSP ouvert dans la session persistante (`uri`, version, dernier
+/// texte connu pour décider d'un didClose/didOpen si le fichier change).
+priv struct LspDoc {
+    uri: str
+    version: u64
+    text: str
+}
+
+/// Session LSP persistante (un serveur par argv configuré).
+priv struct LspPersist {
+    argv: Vec<str>
+    child: std.sys.IoChild
+    buf: std.bytes.Bytes
+    next_id: u64
+    docs: Vec<LspDoc>
+}
+
+/// Processus persistants d'une session interactive (TUI/REPL) : sessions MCP
+/// et LSP conservées entre les tours jusqu'à `/new`, `/cd`, changement de
+/// session ou sortie. Les helpers de tour éphémère (tests, `ask`) en créent
+/// et les referment automatiquement.
+pub struct SessionProcs {
+    priv mcp: Vec<McpSession>
+    priv lsp: Vec<LspPersist>
+}
+
+pub fn new_session_procs() -> SessionProcs {
+    SessionProcs { mcp: [], lsp: [] }
+}
+
+priv fn lsp_close_sessions(move sessions: Vec<LspPersist>) needs { std.sys.Process } {
+    for sess_l in move sessions {
+        let LspPersist { argv: _, child: closed_l, buf: _, next_id: _, docs: _ } = move sess_l
+        a1code.tools.lsp_end(move closed_l)
+    }
+}
+
+/// Ferme toutes les sessions persistantes (abort de chaque enfant).
+pub fn close_session_procs(move procs: SessionProcs) needs { std.sys.Process } {
+    let SessionProcs { mcp, lsp } = move procs
+    mcp_close_sessions(move mcp)
+    lsp_close_sessions(move lsp)
+}
+
+/// Ferme et vide les processus persistants en place (invalidation sur `/new`,
+/// `/cd`, changement de session/workspace) sans changer le handle de l'appelant.
+pub fn reset_session_procs_in_place(mut procs: SessionProcs) needs { std.sys.Process } {
+    let old_mcp: Vec<McpSession> = std.mem.take(mut procs.mcp)
+    let old_lsp: Vec<LspPersist> = std.mem.take(mut procs.lsp)
+    mcp_close_sessions(move old_mcp)
+    lsp_close_sessions(move old_lsp)
+}
+
 /// Ferme toutes les sessions MCP d'un tour (abort de chaque enfant).
 priv fn mcp_close_sessions(move sessions: Vec<McpSession>) needs { std.sys.Process } {
     for sess_c in move sessions {
         let McpSession { name: _, child: closed_ch, buf: _, next_id: _, tools_cache: _ } = move sess_c
         a1code.tools.stdio_end(move closed_ch)
+    }
+}
+
+priv fn lsp_session_index(sessions: Vec<LspPersist>, argv: Vec<str>) -> Option<u64> {
+    for i in 0..sessions.len() {
+        if sessions[i].argv == argv {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Démarre (si besoin) la session LSP pour `argv` et fait `initialize` une
+/// seule fois. `false` si le serveur ne démarre pas ou ne répond pas.
+priv fn lsp_ensure_session(mut sessions: Vec<LspPersist>, argv: Vec<str>) -> bool needs { std.sys.Process, std.sys.Env } {
+    match lsp_session_index(sessions, argv.clone()) {
+        .Some(_) => return true,
+        .None => {}
+    }
+    match a1code.tools.lsp_begin(argv.clone()) {
+        .Some(child_i) => {
+            let buf_i: std.bytes.Bytes = std.bytes.Bytes.new()
+            let init_frame: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":null,\"capabilities\":{}}}"
+            match a1code.tools.lsp_exchange(mut child_i, move buf_i, init_frame, 1u64) {
+                .Some(pair_i) => {
+                    let (_resp_i, rest_i) = pair_i
+                    if !a1code.tools.lsp_send(mut child_i, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}") {
+                        a1code.tools.lsp_end(move child_i)
+                        return false
+                    }
+                    sessions.push(LspPersist { argv: argv.clone(), child: child_i, buf: rest_i, next_id: 2u64, docs: [] })
+                    true
+                }
+                .None => {
+                    a1code.tools.lsp_end(move child_i)
+                    false
+                }
+            }
+        }
+        .None => false,
+    }
+}
+
+/// Requête LSP persistante : ouvre/rafraîchit le document si son texte a
+/// changé, envoie la requête avec un id croissant et rend le champ `result`
+/// JSON de la réponse (ou `None` en cas d'échec/fermeture).
+priv fn lsp_request(mut sessions: Vec<LspPersist>, argv_l: Vec<str>, uri_l: str, lang_l: str, content_l: str, method_l: str, line0: u64, character: u64, extra_l: str) -> Option<std.json.Value> needs { std.sys.Process, std.sys.Env } {
+    if !lsp_ensure_session(mut sessions, argv_l.clone()) {
+        return .None
+    }
+    let idx: u64 = match lsp_session_index(sessions, argv_l.clone()) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let removed: Option<LspPersist> = try { .Some(sessions.remove(idx)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    let sess: LspPersist = match move removed {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    // Ouvrir ou rafraîchir le document (didClose + didOpen si le texte a changé).
+    let doc_idx: Option<u64> = .None
+    for di in 0..sess.docs.len() {
+        if sess.docs[di].uri == uri_l && doc_idx.is_none() {
+            doc_idx = .Some(di)
+        }
+    }
+    let mut_doc_ok: bool = true
+    match doc_idx {
+        .Some(di) => {
+            if sess.docs[di].text != content_l {
+                let _ = a1code.tools.lsp_send(mut sess.child, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"${uri_l}\"}}}")
+                let v_new: u64 = sess.docs[di].version + 1u64
+                let open_frame: str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"${uri_l}\",\"languageId\":\"${lang_l}\",\"version\":${v_new},\"text\":\"${json_escape(content_l.clone())}\"}}}"
+                mut_doc_ok = a1code.tools.lsp_send(mut sess.child, open_frame)
+                sess.docs[di].version = v_new
+                sess.docs[di].text = content_l.clone()
+            }
+        }
+        .None => {
+            let open_frame: str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"${uri_l}\",\"languageId\":\"${lang_l}\",\"version\":1,\"text\":\"${json_escape(content_l.clone())}\"}}}"
+            mut_doc_ok = a1code.tools.lsp_send(mut sess.child, open_frame)
+            if mut_doc_ok {
+                sess.docs.push(LspDoc { uri: uri_l.clone(), version: 1u64, text: content_l.clone() })
+            }
+        }
+    }
+    if !mut_doc_ok {
+        a1code.tools.lsp_end(move sess.child)
+        return .None
+    }
+    let req_id: u64 = sess.next_id
+    sess.next_id = req_id + 1u64
+    let req_frame: str = "{\"jsonrpc\":\"2.0\",\"id\":${req_id},\"method\":\"${method_l}\",\"params\":{\"textDocument\":{\"uri\":\"${uri_l}\"},\"position\":{\"line\":${line0},\"character\":${character}}${extra_l}}}"
+    let buf_owned: std.bytes.Bytes = sess.buf
+    let resp: Option<(str, std.bytes.Bytes)> = a1code.tools.lsp_exchange(mut sess.child, move buf_owned, req_frame, req_id)
+    match resp {
+        .Some(pair_r) => {
+            let (body_r, rest_r) = pair_r
+            sess.buf = rest_r
+            sessions.push(sess)
+            let parsed: Option<LspResp> = try { .Some(std.json.decode<LspResp>(body_r.clone())?) } catch {
+                std.json.Bad { .. } => .None,
+            }
+            match parsed {
+                .Some(r) => r.result,
+                .None => .None,
+            }
+        }
+        .None => {
+            a1code.tools.lsp_end(move sess.child)
+            .None
+        }
     }
 }
 
@@ -818,8 +1011,8 @@ priv struct ReadFileArgs {
     limit: Option<u64> = .None
 }
 
-priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: Option<Option<str>>, workspace: str, mut mcp_sessions: Vec<McpSession>, transcript: Vec<str>) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    if name != "read_file" && name != "write_file" && name != "edit" && name != "list_dir" && name != "grep" && name != "bash" && name != "use_tool" && name != "lsp" && name != "job_poll" && name != "job_list" && name != "job_kill" {
+priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: Option<Option<str>>, workspace: str, mut procs: SessionProcs, transcript: Vec<str>) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if name != "read_file" && name != "write_file" && name != "edit" && name != "list_dir" && name != "grep" && name != "glob" && name != "bash" && name != "use_tool" && name != "lsp" && name != "job_poll" && name != "job_list" && name != "job_kill" {
         return (false, "outil inconnu: ${name}")
     }
     let outcome: Result<str, str> = try {
@@ -879,7 +1072,8 @@ priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: 
                 },
                 .None => .None,
             }
-            let n = a1code.tools.edit_file(args.path, args.old, args.new)?
+            let rep_all: bool = args.replace_all ?? false
+            let (n, reps) = a1code.tools.edit_file_opts(args.path, args.old, args.new, rep_all)?
             let after = read_image_opt(args.path)
             let both: Option<(str, str)> = match move diff_old {
                 .Some(old) => match move after {
@@ -888,9 +1082,10 @@ priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: 
                 },
                 .None => .None,
             }
+            let info_n: str = if reps == 1u64 { "${n} octets de nouveau texte" } else { "${n} octets de nouveau texte, ${reps} remplacements" }
             let text: str = match move both {
-                .Some(pair) => "édité: ${args.path} (${n} octets de nouveau texte)${suffix}\n${a1code.tools.unified_diff(pair.0, pair.1, args.path)}",
-                .None => "édité: ${n} octets de nouveau texte${suffix}",
+                .Some(pair) => "édité: ${args.path} (${info_n})${suffix}\n${a1code.tools.unified_diff(pair.0, pair.1, args.path)}",
+                .None => "édité: ${info_n}${suffix}",
             }
             Result<str, str>.Ok(text)
         } else if name == "list_dir" {
@@ -900,9 +1095,38 @@ priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: 
             Result<str, str>.Ok(if names.is_empty() { "(dossier vide)" } else { std.text.join(names, "\n") })
         } else if name == "grep" {
             let args = std.json.decode<GrepArgs>(args_json)?
-            args.path = resolve_tool_path(workspace, args.path)
-            let hits = a1code.tools.grep_text(args.path, args.needle)?
-            Result<str, str>.Ok(if hits.is_empty() { "(aucun résultat)" } else { std.text.join(hits, "\n") })
+            let root_g: str = match args.path.clone() {
+                .Some(p_g) => resolve_tool_path(workspace, p_g),
+                .None => if workspace == "." { "." } else { workspace.clone() },
+            }
+            let inc_g: str = args.include ?? ""
+            let ci_g: bool = args.case_insensitive ?? false
+            let ctx_g: u64 = args.context ?? 0u64
+            let (hits, trunc_g) = a1code.tools.grep_search(root_g, args.needle, inc_g, ci_g, ctx_g)?
+            if hits.is_empty() {
+                Result<str, str>.Ok("(aucun résultat)")
+            } else if trunc_g {
+                let hits_join: str = std.text.join(hits, "\n")
+                Result<str, str>.Ok("${hits_join}\n[tronqué à ${a1code.tools.MAX_GREP_LINES} résultats]")
+            } else {
+                Result<str, str>.Ok(std.text.join(hits, "\n"))
+            }
+        } else if name == "glob" {
+            let args = std.json.decode<GlobArgs>(args_json)?
+            let root_gl: str = match args.path.clone() {
+                .Some(p_gl) => resolve_tool_path(workspace, p_gl),
+                .None => if workspace == "." { "." } else { workspace.clone() },
+            }
+            let hid_gl: bool = args.hidden ?? false
+            let (files, trunc_gl) = a1code.tools.glob_files(root_gl, args.pattern, hid_gl)?
+            if files.is_empty() {
+                Result<str, str>.Ok("(aucun fichier)")
+            } else if trunc_gl {
+                let files_join: str = std.text.join(files, "\n")
+                Result<str, str>.Ok("${files_join}\n[tronqué à ${a1code.tools.MAX_GLOB_RESULTS} fichiers]")
+            } else {
+                Result<str, str>.Ok(std.text.join(files, "\n"))
+            }
         } else if name == "use_tool" {
             let uargs = std.json.decode<UseToolArgs>(args_json)?
             let servers_u = a1code.config_file.load_mcp_servers()
@@ -944,7 +1168,7 @@ priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: 
                             .None => "{}",
                         }
                         let params_u: str = "{\"name\":\"${json_escape(mut_tool.clone())}\",\"arguments\":${args_part}}"
-                        match mcp_session_rpc(mut mcp_sessions, srv_u.clone(), "tools/call", params_u) {
+                        match mcp_session_rpc(mut procs.mcp, srv_u.clone(), "tools/call", params_u) {
                             .Some(result_u) => {
                                 let call_r: Option<McpCallResult> = try { .Some(std.json.decode<McpCallResult>(std.json.encode(result_u.clone()))?) } catch {
                                     std.json.Bad { .. } => .None,
@@ -989,37 +1213,9 @@ priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: 
                 let method_l: str = if largs.action == "hover" { "textDocument/hover" } else if largs.action == "references" { "textDocument/references" } else { "textDocument/definition" }
                 let extra_l: str = if largs.action == "references" { ",\"context\":{\"includeDeclaration\":true}" } else { "" }
                 let line0: u64 = if largs.line >= 1u64 { largs.line - 1u64 } else { 0u64 }
-                let frames_l: Vec<str> = [
-                    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":null,\"capabilities\":{}}}",
-                    "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}",
-                    "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"${uri_l}\",\"languageId\":\"${lang_l}\",\"version\":1,\"text\":\"${json_escape(content_l.clone())}\"}}}",
-                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"${method_l}\",\"params\":{\"textDocument\":{\"uri\":\"${uri_l}\"},\"position\":{\"line\":${line0},\"character\":${largs.character}}${extra_l}}}",
-                    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\",\"params\":null}",
-                    "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}",
-                ]
-                match a1code.tools.stdio_framed_rpc(argv_l, frames_l) {
-                    .Some(bodies_l) => {
-                        let found_l: Option<std.json.Value> = .None
-                        for body_l in bodies_l.clone() {
-                            let resp_l: Option<LspResp> = try { .Some(std.json.decode<LspResp>(body_l.clone())?) } catch {
-                                std.json.Bad { .. } => .None,
-                            }
-                            match move resp_l {
-                                .Some(r_l) => {
-                                    if r_l.id == .Some(2u64) {
-                                        match move r_l.result {
-                                            .Some(v_l) => {
-                                                found_l = .Some(v_l)
-                                            }
-                                            .None => {}
-                                        }
-                                    }
-                                }
-                                .None => {}
-                            }
-                        }
-                        match move found_l {
-                            .Some(result_l) => {
+                let found_l: Option<std.json.Value> = lsp_request(mut procs.lsp, argv_l.clone(), uri_l.clone(), lang_l.clone(), content_l.clone(), method_l.clone(), line0, largs.character, extra_l.clone())
+                match move found_l {
+                    .Some(result_l) => {
                                 if largs.action == "hover" {
                                     let hover_r: Option<LspHover> = try { .Some(std.json.decode<LspHover>(std.json.encode(result_l.clone()))?) } catch {
                                         std.json.Bad { .. } => .None,
@@ -1078,10 +1274,7 @@ priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: 
                                     }
                                 }
                             }
-                            .None => Result<str, str>.Err("LSP en échec : pas de réponse (${largs.action} sur ${path_l})"),
-                        }
-                    }
-                    .None => Result<str, str>.Err("LSP en échec : serveur injoignable"),
+                    .None => Result<str, str>.Err("LSP en échec : serveur injoignable ou pas de réponse (${largs.action} sur ${path_l})"),
                 }
             }
         } else if name == "job_poll" {
@@ -1141,8 +1334,32 @@ priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: 
                 .Some(b_bg) => b_bg,
                 .None => false,
             }
+            let use_shell: bool = args.shell ?? false
+            let effective_argv: Vec<str> = if use_shell {
+                let cmd_str: str = match args.command.clone() {
+                    .Some(c) => c,
+                    .None => std.text.join(args.argv.clone(), " "),
+                }
+                ["/bin/sh", "-c", cmd_str]
+            } else {
+                args.argv.clone()
+            }
+            if !use_shell && effective_argv.is_empty() {
+                Result<str, str>.Err("bash : argv requis")
+            } else {
+            let sb_mode: str = a1code.config_file.load_sandbox_mode()
+            let sb_kind = a1code.tools.sandbox_kind_for_mode(sb_mode.clone())
+            let sb_none: bool = match sb_kind { .None => true, .Bwrap => false }
+            if sb_mode == "strict" && sb_none {
+                Result<str, str>.Err("sandbox strict : bwrap introuvable")
+            } else {
+            let ws_abs: str = try { std.path.resolve(workspace.clone())? } catch {
+                std.sys.IoError { .. } => workspace.clone(),
+            }
+            let run_argv: Vec<str> = if sb_none { effective_argv.clone() } else { a1code.tools.build_sandbox_argv(sb_kind, effective_argv.clone(), cwd.clone(), ws_abs) }
+            let run_cwd: str = if sb_none { cwd.clone() } else { "" }
             if is_background {
-                match a1code.tools.start_background_job(args.argv.clone(), cwd, call_id) {
+                match a1code.tools.start_background_job(run_argv, run_cwd, call_id) {
                     .Ok(triple_bg) => {
                         let (job_id_bg, log_bg, pid_bg) = triple_bg
                         Result<str, str>.Ok("[job ${job_id_bg} démarré pid=${pid_bg} log=${log_bg}]")
@@ -1150,7 +1367,7 @@ priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: 
                     .Err(msg_bg) => Result<str, str>.Err(msg_bg),
                 }
             } else {
-                let r = a1code.tools.bash_spilled(args.argv, cwd, args.timeout_s ?? 0, call_id)?
+                let r = a1code.tools.bash_spilled(run_argv, run_cwd, args.timeout_s ?? 0, call_id)?
                 let spill_note: str = if r.spill.is_empty() { "" } else { "\n[sortie complète conservée dans ${r.spill}]" }
                 let status_note: str = if r.timed_out {
                     "[timed out]\n"
@@ -1171,6 +1388,8 @@ priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: 
                     // Échec avec les deux flots : aucun des deux n'est perdu.
                     Result<str, str>.Err("${status_note}${r.stdout}\n${r.stderr}${spill_note}")
                 }
+            }
+            }
             }
         }
     } catch {
@@ -1228,7 +1447,7 @@ priv fn bash_readonly(name: str, args_json: str, workspace: str) -> bool {
             .Some(b_bg) => b_bg,
             .None => false,
         }
-        if is_background {
+        if is_background || (args.shell ?? false) {
             false
         } else {
             let cwd_r: str = bash_resolved_cwd(args.clone(), workspace)
@@ -1281,19 +1500,28 @@ priv fn write_compaction_segment(messages: Vec<a1code.chat.ApiMessage>, index: u
     if ok { .Some(path) } else { .None }
 }
 
-/// Demande au modèle de résumer les messages accumulés du tour (prompt système
-/// dédié, aucun outil attendu). Tout échec (transport, statut, format) retombe
-/// sur la troncature simple — la compaction ne doit jamais faire échouer un tour.
-priv fn summarize(messages: Vec<a1code.chat.ApiMessage>) -> SummaryOutcome needs { a1code.model.StreamingPull, a1code.agent.CancelToken } {
+/// Demande au modèle un résumé structuré des messages accumulés du tour
+/// (prompt système dédié, aucun outil attendu). `focus` oriente la
+/// compaction et `todos_text` réinjecte les tâches non terminées. Tout échec
+/// retombe sur la troncature simple — la compaction ne fait jamais échouer un tour.
+priv fn summarize_with(messages: Vec<a1code.chat.ApiMessage>, focus: str, todos_text: str) -> SummaryOutcome needs { a1code.model.StreamingPull, a1code.agent.CancelToken } {
     let lines: Vec<str> = []
     for m in messages {
         if m.role != "system" {
             lines.push("${m.role}: ${m.content}")
         }
     }
+    let user_text: str = ""
+    if !focus.trim().is_empty() {
+        user_text.push("Consigne de compaction : ${focus.trim()}\n\n")
+    }
+    if !todos_text.trim().is_empty() {
+        user_text.push("Tâches en cours (à conserver) :\n${todos_text.trim()}\n\n")
+    }
+    user_text.push(std.text.join(lines, "\n"))
     let prompt_msgs: Vec<a1code.chat.ApiMessage> = [
-        a1code.chat.ApiMessage { role: "system", content: "Résume en quelques phrases, en français, l'historique de conversation suivant. Réponds uniquement par le résumé, sans appel d'outil." },
-        a1code.chat.ApiMessage { role: "user", content: std.text.join(lines, "\n") },
+        a1code.chat.ApiMessage { role: "system", content: "Tu compactes l'historique d'un agent de code. Réponds en français, uniquement par un résumé structuré court et factuel avec ces sections : 1. Objectif courant 2. Fichiers lus/modifiés et faits vérifiés (chemins) 3. Décisions et contraintes 4. Erreurs déjà rencontrées (à ne pas répéter) 5. Prochaine étape immédiate. Aucun appel d'outil." },
+        a1code.chat.ApiMessage { role: "user", content: user_text },
     ]
     let outcome: Result<SummaryOutcome, a1code.model.ModelError> = try {
         let id: u64 = a1code.model.StreamingPull.open(prompt_msgs)?
@@ -1326,6 +1554,32 @@ priv fn summarize(messages: Vec<a1code.chat.ApiMessage>) -> SummaryOutcome needs
     match outcome {
         .Ok(o) => o,
         .Err(_) => .Fallback,
+    }
+}
+
+priv fn summarize(messages: Vec<a1code.chat.ApiMessage>) -> SummaryOutcome needs { a1code.model.StreamingPull, a1code.agent.CancelToken } {
+    summarize_with(messages, "", "")
+}
+
+/// Compaction manuelle (`/compact [focus]`) : résume l'historique courant via
+/// le modèle (repli tronqué si échec/annulation) et projette `ContextCompacted`.
+pub fn manual_compact(move state: a1code.events.State, focus: str) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.CancelToken } {
+    let emitted: Vec<a1code.events.Event> = []
+    if state.history.len() <= 2u64 {
+        return (state, emitted)
+    }
+    let todos_text: str = format_todos(state.todos.clone())
+    match summarize_with(state.history.clone(), focus.clone(), todos_text) {
+        .Summarized { summary } => {
+            let next = emit(move state, .ContextCompacted { summary: summary.clone(), covered_up_to: 0u64 }, mut emitted)
+            (next, emitted)
+        }
+        .Fallback => {
+            let next = emit(move state, .ContextCompacted { summary: "contexte tronqué (compaction manuelle)", covered_up_to: 0u64 }, mut emitted)
+            (next, emitted)
+        }
+        .UsesReply { .. } => (state, emitted),
+        .Cancelled => (state, emitted),
     }
 }
 
@@ -1388,15 +1642,12 @@ priv fn approval_diff_preview(name: str, args_json: str, workspace: str) -> (str
         let outcome: Option<str> = try {
             let args = std.json.decode<EditFileArgs>(args_json)?
             args.path = resolve_tool_path(workspace, args.path)
+            let rep_all: bool = args.replace_all ?? false
             let preview: str = match before_image(args.path) {
-                .Some(old) => {
-                    if args.old.is_empty() || !old.contains(args.old) {
-                        "(edit inapplicable : texte d'origine introuvable)"
-                    } else {
-                        let proposed = replace_first(old, args.old, args.new)
-                        truncate_chars(a1code.tools.unified_diff(old, proposed, args.path), 3000)
-                    }
-                }
+                .Some(old) => match a1code.tools.preview_edit(old.clone(), args.old, args.new, rep_all) {
+                    .Some(proposed) => truncate_chars(a1code.tools.unified_diff(old, proposed, args.path), 3000),
+                    .None => "(edit inapplicable : texte d'origine introuvable ou ambigu)",
+                },
                 .None => "",
             }
             .Some(preview)
@@ -1414,8 +1665,21 @@ priv fn approval_diff_preview(name: str, args_json: str, workspace: str) -> (str
 /// Chemin ciblé par un appel d'outil, extrait au mieux des arguments JSON
 /// ("." — racine du workspace — si illisible : la policy reste alors dans le périmètre courant).
 priv fn tool_path(args_json: str) -> str {
-    try { std.json.decode<PathArgs>(args_json)?.path } catch {
-        std.json.Bad { .. } => ".",
+    try {
+        let args = std.json.decode<PathArgs>(args_json)?
+        args.path
+    } catch {
+        std.json.Bad { .. } => {
+            try {
+                let g = std.json.decode<GlobArgs>(args_json)?
+                match g.path {
+                    .Some(p) => p,
+                    .None => ".",
+                }
+            } catch {
+                std.json.Bad { .. } => ".",
+            }
+        },
     }
 }
 
@@ -1754,7 +2018,7 @@ priv fn run_pre_hooks(calls: Vec<a1code.model.ToolCallReq>, hook_pre: Vec<str>) 
         let req_c = calls[i].clone()
         let deny_c: Option<str> = .None
         let force_c: bool = false
-        if !hook_pre.is_empty() && req_c.name != "todo_write" && req_c.name != "task" {
+        if !hook_pre.is_empty() {
             match hook_roundtrip(hook_pre, "pre", req_c.id.clone(), req_c.name.clone(), req_c.args_json.clone(), true, "") {
                 .Some(reply_h) => {
                     match reply_h.decision.clone() {
@@ -1785,8 +2049,20 @@ priv fn run_pre_hooks(calls: Vec<a1code.model.ToolCallReq>, hook_pre: Vec<str>) 
     (pending_calls, exec_calls, hook_denies, hook_forces)
 }
 
+/// Approbation d'un outil spécial (`ask_user_question`, `search_tool`,
+/// `todo_write`, `task`) : normalement auto-approuvé, sauf si un hook `pre`
+/// a forcé `ask`. Retourne vrai si l'exécution est autorisée.
 @inline(never)
-priv fn run_search_tool_exec(args_json: str, mut mcp_sessions: Vec<McpSession>) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+priv fn special_tool_approved(call_id: str, name: str, args_json: str, hook_force: bool) -> bool needs { a1code.agent.Approvals } {
+    if hook_force {
+        a1code.agent.Approvals.approve(call_id, name, "", args_json, "")
+    } else {
+        true
+    }
+}
+
+@inline(never)
+priv fn run_search_tool_exec(args_json: str, mut procs: SessionProcs) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     try {
         let sargs = std.json.decode<SearchToolArgs>(args_json.clone())?
         let query_s: str = match sargs.query.clone() {
@@ -1800,7 +2076,7 @@ priv fn run_search_tool_exec(args_json: str, mut mcp_sessions: Vec<McpSession>) 
             let lines_s: Vec<str> = []
             for si in 0..servers_s.len() {
                 let srv_s = servers_s[si].clone()
-                match mcp_tools_list(mut mcp_sessions, srv_s.clone()) {
+                match mcp_tools_list(mut procs.mcp, srv_s.clone()) {
                     .Some(tools_s) => {
                         for tool_s in tools_s.clone() {
                             let desc_s: str = match tool_s.description.clone() {
@@ -1892,15 +2168,160 @@ priv fn compact_safe_tail(messages: Vec<a1code.chat.ApiMessage>) -> Vec<a1code.c
     safe_tail
 }
 
+/// Exécute un outil de lecture pur (`read_file`, `list_dir`, `grep`, `glob`)
+/// sans MCP ni transcript — utilisé par le lot parallèle borné.
+@inline(never)
+priv fn read_tool_exec_pure(name: str, args_json: str, workspace: str) -> (bool, str) needs { std.sys.Fs } {
+    let outcome: Result<str, str> = try {
+        if name == "read_file" {
+            let args = std.json.decode<ReadFileArgs>(args_json)?
+            let path_r = resolve_tool_path(workspace, args.path)
+            let off: u64 = args.offset ?? 1u64
+            let lim: u64 = args.limit ?? a1code.tools.DEFAULT_LINE_LIMIT
+            Result<str, str>.Ok(a1code.tools.read_file(path_r, off, lim)?)
+        } else if name == "list_dir" {
+            let args = std.json.decode<PathArgs>(args_json)?
+            let path_r = resolve_tool_path(workspace, args.path)
+            let names = a1code.tools.list_dir(path_r)?
+            Result<str, str>.Ok(if names.is_empty() { "(dossier vide)" } else { std.text.join(names, "\n") })
+        } else if name == "grep" {
+            let args = std.json.decode<GrepArgs>(args_json)?
+            let root_g: str = match args.path.clone() {
+                .Some(p_g) => resolve_tool_path(workspace, p_g),
+                .None => if workspace == "." { "." } else { workspace.clone() },
+            }
+            let (hits, trunc_g) = a1code.tools.grep_search(root_g, args.needle, args.include ?? "", args.case_insensitive ?? false, args.context ?? 0u64)?
+            if hits.is_empty() {
+                Result<str, str>.Ok("(aucun résultat)")
+            } else if trunc_g {
+                let joined: str = std.text.join(hits, "\n")
+                Result<str, str>.Ok("${joined}\n[tronqué à ${a1code.tools.MAX_GREP_LINES} résultats]")
+            } else {
+                Result<str, str>.Ok(std.text.join(hits, "\n"))
+            }
+        } else {
+            let args = std.json.decode<GlobArgs>(args_json)?
+            let root_gl: str = match args.path.clone() {
+                .Some(p_gl) => resolve_tool_path(workspace, p_gl),
+                .None => if workspace == "." { "." } else { workspace.clone() },
+            }
+            let (files, trunc_gl) = a1code.tools.glob_files(root_gl, args.pattern, args.hidden ?? false)?
+            if files.is_empty() {
+                Result<str, str>.Ok("(aucun fichier)")
+            } else if trunc_gl {
+                let joined: str = std.text.join(files, "\n")
+                Result<str, str>.Ok("${joined}\n[tronqué à ${a1code.tools.MAX_GLOB_RESULTS} fichiers]")
+            } else {
+                Result<str, str>.Ok(std.text.join(files, "\n"))
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => Result<str, str>.Err("arguments invalides pour ${name}: ${args_json}"),
+        std.sys.IoError { .. } => Result<str, str>.Err("échec d'entrée/sortie pour ${name}"),
+        std.Malformed { .. } => Result<str, str>.Err("fichier illisible (UTF-8 invalide)"),
+    }
+    match move outcome {
+        .Ok(text) => (true, text),
+        .Err(msg) => (false, msg),
+    }
+}
+
+@inline(never)
+priv fn run_read_tool_one(call: a1code.model.ToolCallReq, workspace: str) -> (bool, str) needs { std.sys.Fs } {
+    read_tool_exec_pure(call.name, call.args_json, workspace)
+}
+
+/// Vrai si l'appel `bash` demande explicitement un shell (`shell: true`) :
+/// toujours soumis à approbation, jamais allowlisté ni prouvé lecture-seule.
+priv fn bash_shell_requested(args_json: str) -> bool {
+    try {
+        let args = std.json.decode<BashArgs>(args_json)?
+        args.shell ?? false
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// Texte de commande d'un appel `bash` (argv joints par espaces) pour faire
+/// correspondre les règles de permission `pattern` (ex. `"blood test*"`).
+priv fn bash_command_text(args_json: str) -> str {
+    try {
+        let args = std.json.decode<BashArgs>(args_json)?
+        if args.shell ?? false {
+            match args.command.clone() {
+                .Some(cmd) => if !cmd.trim().is_empty() { cmd.trim().clone() } else { std.text.join(args.argv, " ") },
+                .None => std.text.join(args.argv, " "),
+            }
+        } else {
+            std.text.join(args.argv, " ")
+        }
+    } catch {
+        std.json.Bad { .. } => args_json.clone(),
+    }
+}
+
+pub const MAX_PARALLEL_READ_TOOLS: u64 = 8u64
+
+/// Vrai si tous les appels sont des lectures pures éligibles au lot parallèle
+/// (hook `deny`/`ask` absents, policy effective `Allow`, outils sans état/interaction).
+priv fn batch_read_eligible(calls: Vec<a1code.model.ToolCallReq>, hook_denies: Vec<Option<str>>, hook_forces: Vec<bool>, workspace: str, policy_cfg: a1code.policy.PolicyConfig) -> bool {
+    if calls.len() < 2u64 {
+        return false
+    }
+    for i in 0..calls.len() {
+        let c = calls[i].clone()
+        if c.name != "read_file" && c.name != "list_dir" && c.name != "grep" && c.name != "glob" {
+            return false
+        }
+        if hook_denies[i].is_some() || hook_forces[i] {
+            return false
+        }
+        let tpath: str = resolve_tool_path(workspace, tool_path(c.args_json.clone()))
+        let decision = a1code.policy.decide_with_config(.Read, c.name.clone(), tpath.clone(), tpath, workspace, policy_cfg)
+        match decision {
+            .Allow => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Tour parallèle avec processus persistants fournis par l'appelant (TUI/REPL).
+pub fn run_turn_parallel_with_procs(move state: a1code.events.State, prompt: str, limits: Limits, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
+    run_turn_core(move state, prompt, limits, mut procs)?
+}
+
+pub fn run_turn_parallel(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
+    let procs = new_session_procs()
+    defer close_session_procs(move procs)
+    run_turn_core(move state, prompt, limits, mut procs)?
+}
+
+/// Entrée historique : fournit `std.tasks.Tasks.Deterministic` (largeur 1,
+/// exécution inline) pour que les tests et les chemins hors parallèle gardent
+/// les mêmes services. La production (TUI, REPL) appelle [[run_turn_parallel]]
+/// ou [[run_turn_parallel_with_procs]] avec le pool de tâches de l'hôte.
 pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env } fails { a1code.model.ModelError } {
+    provide { std.tasks.Tasks.Deterministic } {
+        run_turn_inner(move state, prompt, limits)?
+    }
+}
+
+priv fn run_turn_inner(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
+    let procs = new_session_procs()
+    defer close_session_procs(move procs)
+    run_turn_core(move state, prompt, limits, mut procs)?
+}
+
+priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limits, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let emitted: Vec<a1code.events.Event> = []
-    let mcp_sessions: Vec<McpSession> = []
-    defer { mcp_close_sessions(move mcp_sessions) }
     // Répertoire de travail de la session (`/cd`, projeté dans l'état) :
     // policy, résolution des chemins d'outils, cwd bash par défaut et
     // section environnement du prompt système en dépendent. `"."` (défaut)
     // préserve le comportement historique (répertoire de lancement).
     let workspace: str = if state.workspace.is_empty() { "." } else { state.workspace.clone() }
+    let ws_for_batch: str = workspace.clone()
+    let policy_cfg = a1code.config_file.load_policy_config(workspace.clone())
     // Mentions `@fichier` : le texte développé est journalisé et envoyé.
     let expanded_prompt: str = expand_mentions(prompt, workspace)
     state = emit(move state, .UserPrompt { text: expanded_prompt.clone() }, mut emitted)
@@ -1931,7 +2352,10 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
     // Tokens prompt du dernier usage rapporté (jauge + déclencheur de
     // compaction) : état projeté au départ, rafraîchi à chaque `Usage`.
     let last_prompt_tokens: u64 = state.last_prompt_tokens
-    let (char_limit, token_limit): (u64, u64) = context_limits(state.model.clone())
+    let (char_limit, token_limit): (u64, u64) = match a1code.auth.spec_for_runtime(state.model.clone()) {
+        .Some(spec_r) => context_limits_from_spec(spec_r),
+        .None => context_limits(state.model.clone()),
+    }
     let (hook_pre, hook_post): (Vec<str>, Vec<str>) = a1code.config_file.load_hooks()
     while turn < limits.max_turns {
         turn += 1
@@ -1955,7 +2379,7 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
             }
             let safe_tail: Vec<a1code.chat.ApiMessage> = compact_safe_tail(messages)
             let head_msg = messages[0].clone()
-            match summarize(messages) {
+            match summarize_with(messages.clone(), "", format_todos(state.todos.clone())) {
                 .Summarized { summary } => {
                     let full_summary: str = "${summary}${seg_note}"
                     state = emit(move state, .ContextCompacted { summary: full_summary.clone(), covered_up_to: emitted.len() }, mut emitted)
@@ -2092,6 +2516,119 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                 // assistant groupé portant tous les tool_calls du reply.
                 let (pending_calls, exec_calls, hook_denies, hook_forces) = run_pre_hooks(calls, hook_pre)
                 messages.push(a1code.chat.assistant_tool_calls(pending_calls))
+                // Rappel anti-boucle différé : il ne doit être ajouté qu'après
+                // le dernier résultat d'outil de la réponse du modèle, jamais
+                // entre l'appel et ses résultats (API stricte).
+                let pending_nudge: bool = false
+                if batch_read_eligible(exec_calls.clone(), hook_denies.clone(), hook_forces.clone(), workspace, policy_cfg) {
+                    if a1code.agent.CancelToken.cancelled() {
+                        state = emit(move state, .TurnFinished { reason: "annulé" }, mut emitted)
+                        return (state, emitted)
+                    }
+                    let approved_flags: Vec<bool> = []
+                    for i in 0..exec_calls.len() {
+                        let c_i = exec_calls[i].clone()
+                        state = emit(move state, .ToolRequested { call_id: c_i.id.clone(), tool: c_i.name.clone(), args_json: c_i.args_json.clone() }, mut emitted)
+                        let tpath_i: str = resolve_tool_path(workspace, tool_path(c_i.args_json.clone()))
+                        let grant_path_i: str = if tpath_i == "." { "" } else { tpath_i.clone() }
+                        let explicit_i: bool = a1code.policy.explicit_allow(.Read, c_i.name.clone(), tpath_i.clone(), tpath_i, workspace, policy_cfg)
+                        let appr_i: bool = if hook_forces[i] {
+                            a1code.agent.Approvals.approve(c_i.id.clone(), c_i.name.clone(), grant_path_i, c_i.args_json.clone(), "")
+                        } else if explicit_i {
+                            true
+                        } else {
+                            a1code.agent.Approvals.approve(c_i.id.clone(), c_i.name.clone(), grant_path_i, c_i.args_json.clone(), "")
+                        }
+                        state = emit(move state, .ApprovalDecided { call_id: c_i.id.clone(), approved: appr_i }, mut emitted)
+                        approved_flags.push(appr_i)
+                    }
+                    let approved_calls: Vec<a1code.model.ToolCallReq> = []
+                    let approved_idx: Vec<u64> = []
+                    for i in 0..exec_calls.len() {
+                        if approved_flags[i] {
+                            approved_calls.push(exec_calls[i].clone())
+                            approved_idx.push(i)
+                        }
+                    }
+                    let results: Vec<(bool, str)> = []
+                    for i in 0..exec_calls.len() {
+                        if approved_flags[i] {
+                            results.push((false, "annulé"))
+                        } else {
+                            results.push((false, "approbation refusée"))
+                        }
+                    }
+                    let cancelled_batch: bool = false
+                    if !approved_calls.is_empty() {
+                        let batch_start: u64 = 0u64
+                        while batch_start < approved_calls.len() {
+                            if a1code.agent.CancelToken.cancelled() {
+                                cancelled_batch = true
+                                break
+                            }
+                            let batch_end: u64 = if batch_start + MAX_PARALLEL_READ_TOOLS > approved_calls.len() { approved_calls.len() } else { batch_start + MAX_PARALLEL_READ_TOOLS }
+                            let chunk: Vec<a1code.model.ToolCallReq> = []
+                            for k in batch_start..batch_end {
+                                chunk.push(approved_calls[k].clone())
+                            }
+                            let batch_out: Vec<(bool, str)> = std.tasks.par_map(chunk, |call_b: a1code.model.ToolCallReq| -> (bool, str) { run_read_tool_one(call_b, ws_for_batch) })
+                            for j in 0..batch_out.len() {
+                                results[approved_idx[batch_start + j]] = batch_out[j].clone()
+                            }
+                            batch_start = batch_end
+                        }
+                    }
+                    let stop_batch: bool = false
+                    for i in 0..exec_calls.len() {
+                        let c_i = exec_calls[i].clone()
+                        let (ok_i, raw_i) = results[i].clone()
+                        let appr_i: bool = approved_flags[i]
+                        let result_i: str = if appr_i && !hook_post.is_empty() {
+                            match hook_roundtrip(hook_post, "post", c_i.id.clone(), c_i.name.clone(), c_i.args_json.clone(), ok_i, raw_i.clone()) {
+                                .Some(reply_p) => match move reply_p.output {
+                                    .Some(o_p) => o_p,
+                                    .None => raw_i.clone(),
+                                },
+                                .None => raw_i.clone(),
+                            }
+                        } else {
+                            raw_i.clone()
+                        }
+                        state = emit(move state, .ToolCompleted { call_id: c_i.id.clone(), ok: ok_i, summary: result_i.clone() }, mut emitted)
+                        messages.push(a1code.chat.tool_result(c_i.id.clone(), result_i.clone()))
+                        if cancelled_batch || stop_batch {
+                            continue
+                        }
+                        let (next_key, next_count) = fail_streak(fail_key, fail_count, ok_i, "${c_i.name}\n${c_i.args_json}\n${result_i}")
+                        fail_key = next_key
+                        fail_count = next_count
+                        if fail_count >= 3u64 {
+                            stop_batch = true
+                            continue
+                        }
+                        let (sk_b, sc_b, nudge_b, stop_b) = stationarity_update(step_key, step_count, "${c_i.name}\n${c_i.args_json}", true)
+                        step_key = sk_b
+                        step_count = sc_b
+                        if nudge_b {
+                            pending_nudge = true
+                        }
+                        if stop_b {
+                            stop_batch = true
+                        }
+                    }
+                    if cancelled_batch {
+                        state = emit(move state, .TurnFinished { reason: "annulé" }, mut emitted)
+                        return (state, emitted)
+                    }
+                    if stop_batch {
+                        state = emit(move state, .TurnFinished { reason: "boucle" }, mut emitted)
+                        return (state, emitted)
+                    }
+                    if pending_nudge {
+                        messages.push(a1code.chat.text("user", "[anti-boucle] Tu répètes le même appel d'outil plusieurs fois de suite. Varie les paramètres (offset, chemin, requête) ou réponds si tu as l'information."))
+                    }
+                    continue
+                }
                 let call_idx: u64 = 0
                 for call in move exec_calls {
                     let hook_deny: Option<str> = hook_denies[call_idx].clone()
@@ -2102,8 +2639,39 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                         return (state, emitted)
                     }
                     state = emit(move state, .ToolRequested { call_id: call.id.clone(), tool: call.name.clone(), args_json: call.args_json.clone() }, mut emitted)
+                    if hook_deny is .Some(reason_h) {
+                        state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved: false }, mut emitted)
+                        state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok: false, summary: reason_h.clone() }, mut emitted)
+                        messages.push(a1code.chat.tool_result(call.id.clone(), reason_h.clone()))
+                        let (hk, hc) = fail_streak(fail_key, fail_count, false, "${call.name}\n${call.args_json}\n${reason_h}")
+                        fail_key = hk
+                        fail_count = hc
+                        if fail_count >= 3u64 {
+                            state = emit(move state, .TurnFinished { reason: "boucle" }, mut emitted)
+                            return (state, emitted)
+                        }
+                        let hook_ro: bool = tool_effect(call.name) == a1code.policy.Effect.Read || bash_readonly(call.name, call.args_json, workspace)
+                        let (hsk, hsc, hnudge, hstop) = stationarity_update(step_key, step_count, "${call.name}\n${call.args_json}", hook_ro)
+                        step_key = hsk
+                        step_count = hsc
+                        if hnudge {
+                            pending_nudge = true
+                        }
+                        if hstop {
+                            state = emit(move state, .TurnFinished { reason: "boucle" }, mut emitted)
+                            return (state, emitted)
+                        }
+                        continue
+                    }
                     if call.name == "ask_user_question" {
-                        state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved: true }, mut emitted)
+                        let approved_q: bool = special_tool_approved(call.id.clone(), call.name.clone(), call.args_json.clone(), hook_force)
+                        state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved: approved_q }, mut emitted)
+                        if !approved_q {
+                            let denied_q: str = "approbation refusée"
+                            state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok: false, summary: denied_q.clone() }, mut emitted)
+                            messages.push(a1code.chat.tool_result(call.id, denied_q))
+                            continue
+                        }
                         let qa_outcome: Result<str, str> = try {
                             let qargs = std.json.decode<AskArgs>(call.args_json.clone())?
                             if qargs.question.trim().is_empty() {
@@ -2128,8 +2696,15 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                         continue
                     }
                     if call.name == "search_tool" {
-                        state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved: true }, mut emitted)
-                        let search_outcome: Result<str, str> = run_search_tool_exec(call.args_json, mut mcp_sessions)
+                        let approved_s: bool = special_tool_approved(call.id.clone(), call.name.clone(), call.args_json.clone(), hook_force)
+                        state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved: approved_s }, mut emitted)
+                        if !approved_s {
+                            let denied_s: str = "approbation refusée"
+                            state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok: false, summary: denied_s.clone() }, mut emitted)
+                            messages.push(a1code.chat.tool_result(call.id, denied_s))
+                            continue
+                        }
+                        let search_outcome: Result<str, str> = run_search_tool_exec(call.args_json, mut procs)
                         match move search_outcome {
                             .Ok(result_s) => {
                                 state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok: true, summary: result_s.clone() }, mut emitted)
@@ -2143,7 +2718,14 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                         continue
                     }
                     if call.name == "todo_write" {
-                        state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved: true }, mut emitted)
+                        let approved_tw: bool = special_tool_approved(call.id.clone(), call.name.clone(), call.args_json.clone(), hook_force)
+                        state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved: approved_tw }, mut emitted)
+                        if !approved_tw {
+                            let denied_tw: str = "approbation refusée"
+                            state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok: false, summary: denied_tw.clone() }, mut emitted)
+                            messages.push(a1code.chat.tool_result(call.id, denied_tw))
+                            continue
+                        }
                         let todo_outcome: Result<(Vec<a1code.events.TodoItem>, str), str> = run_todo_write_exec(call.args_json, state.todos)
                         match move todo_outcome {
                             .Ok(pair_t) => {
@@ -2162,7 +2744,14 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                         continue
                     }
                     if call.name == "task" {
-                        state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved: true }, mut emitted)
+                        let approved_k: bool = special_tool_approved(call.id.clone(), call.name.clone(), call.args_json.clone(), hook_force)
+                        state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved: approved_k }, mut emitted)
+                        if !approved_k {
+                            let denied_k: str = "approbation refusée"
+                            state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok: false, summary: denied_k.clone() }, mut emitted)
+                            messages.push(a1code.chat.tool_result(call.id, denied_k))
+                            continue
+                        }
                         if state.subagent_depth >= 1u64 {
                             let blocked_t: str = "subagent imbriqué interdit"
                             state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok: false, summary: blocked_t.clone() }, mut emitted)
@@ -2206,10 +2795,23 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                         }
                         continue
                     }
-                    let tpath: str = resolve_tool_path(workspace, tool_path(call.args_json))
+                    let tpath: str = resolve_tool_path(workspace, tool_path(call.args_json.clone()))
                     let effect_c = tool_effect(call.name)
+                    let subject_c: str = if call.name == "bash" { bash_command_text(call.args_json.clone()) } else { tpath.clone() }
                     let plan_block: bool = state.plan_mode && (effect_c == a1code.policy.Effect.Write || (effect_c == a1code.policy.Effect.Exec && !bash_readonly(call.name, call.args_json, workspace)))
-                    let decision = if hook_deny.is_some() { a1code.policy.Decision.Deny { reason: hook_deny.clone() ?? "hook pre-tool : appel refusé" } } else if plan_block { a1code.policy.Decision.Deny { reason: "mode plan : écriture/exécution désactivée — /plan pour désactiver" } } else { a1code.policy.decide_in(effect_c, tpath, workspace) }
+                    let bash_shell_call: bool = call.name == "bash" && bash_shell_requested(call.args_json.clone())
+                    let decision = if hook_deny.is_some() { a1code.policy.Decision.Deny { reason: hook_deny.clone() ?? "hook pre-tool : appel refusé" } } else if plan_block { a1code.policy.Decision.Deny { reason: "mode plan : écriture/exécution désactivée — /plan pour désactiver" } } else {
+                        let base_decision = a1code.policy.decide_with_config(effect_c, call.name.clone(), tpath, subject_c, workspace, policy_cfg)
+                        if bash_shell_call {
+                            match base_decision {
+                                .Allow => a1code.policy.Decision.Ask,
+                                other => other,
+                            }
+                        } else {
+                            base_decision
+                        }
+                    }
+                    let policy_explicit: bool = !plan_block && !bash_shell_call && hook_deny.is_none() && a1code.policy.explicit_allow(effect_c, call.name.clone(), tpath, subject_c, workspace, policy_cfg)
                     match decision {
                         .Deny { reason } => {
                             state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved: false }, mut emitted)
@@ -2227,7 +2829,7 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                             step_key = sk_d
                             step_count = sc_d
                             if nudge_d {
-                                messages.push(a1code.chat.text("user", "[anti-boucle] Tu répètes le même appel d'outil plusieurs fois de suite. Varie les paramètres (offset, chemin, requête) ou réponds si tu as l'information."))
+                                pending_nudge = true
                             }
                             if stop_d {
                                 state = emit(move state, .TurnFinished { reason: "boucle" }, mut emitted)
@@ -2240,9 +2842,9 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                             // ("." = illisible ou racine : le grant retombe
                             // alors sur l'`args_json` exact, jamais plus large).
                             let grant_path: str = if tpath == "." { "" } else { tpath }
-                            let approved: bool = if hook_force { a1code.agent.Approvals.approve(call.id, call.name, grant_path, call.args_json, diff_preview) } else if bash_readonly(call.name, call.args_json, workspace) { true } else { a1code.agent.Approvals.approve(call.id, call.name, grant_path, call.args_json, diff_preview) }
+                            let approved: bool = if hook_force { a1code.agent.Approvals.approve(call.id, call.name, grant_path, call.args_json, diff_preview) } else if bash_readonly(call.name, call.args_json, workspace) || policy_explicit { true } else { a1code.agent.Approvals.approve(call.id, call.name, grant_path, call.args_json, diff_preview) }
                             state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved }, mut emitted)
-                            let (ok, result_raw): (bool, str) = if approved { execute_tool(call.name, call.args_json, call.id, before_hint, workspace, mut mcp_sessions, state.transcript.clone()) } else { (false, "approbation refusée") }
+                            let (ok, result_raw): (bool, str) = if approved { execute_tool(call.name, call.args_json, call.id, before_hint, workspace, mut procs, state.transcript.clone()) } else { (false, "approbation refusée") }
                             let result: str = if approved && !hook_post.is_empty() {
                                 match hook_roundtrip(hook_post, "post", call.id.clone(), call.name.clone(), call.args_json.clone(), ok, result_raw.clone()) {
                                     .Some(reply_p) => match move reply_p.output {
@@ -2268,7 +2870,7 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                             step_key = sk_a
                             step_count = sc_a
                             if nudge_a {
-                                messages.push(a1code.chat.text("user", "[anti-boucle] Tu répètes le même appel d'outil plusieurs fois de suite. Varie les paramètres (offset, chemin, requête) ou réponds si tu as l'information."))
+                                pending_nudge = true
                             }
                             if stop_a {
                                 state = emit(move state, .TurnFinished { reason: "boucle" }, mut emitted)
@@ -2276,6 +2878,9 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
                             }
                         }
                     }
+                }
+                if pending_nudge {
+                    messages.push(a1code.chat.text("user", "[anti-boucle] Tu répètes le même appel d'outil plusieurs fois de suite. Varie les paramètres (offset, chemin, requête) ou réponds si tu as l'information."))
                 }
             }
         }
@@ -2417,6 +3022,141 @@ priv layer ChunkedPull(move chunk_lists: Vec<Vec<str>>, move replies: Vec<a1code
             .Ok(()) => {}
             .Err(error) => fail error,
         }
+    }
+}
+
+/// Variante de test de [[ChunkedPull]] : enregistre, à chaque `open`, un
+/// marqueur `open` puis chaque message reçu sous la forme `role|content`.
+/// Sert à vérifier l'ordre des messages envoyés au modèle (notamment que le
+/// rappel anti-boucle arrive après tous les résultats d'outils).
+priv layer RecordingChunkedPull(recorded: view std.sync.Mutex<Vec<str>>, move chunk_lists: Vec<Vec<str>>, move replies: Vec<a1code.model.Reply>): a1code.model.StreamingPull {
+    let state: std.sync.Mutex<ChunkedState> = chunked_pull_new(move chunk_lists, move replies)
+
+    fn open(messages: Vec<a1code.chat.ApiMessage>) -> u64 fails { a1code.model.ModelError } {
+        recorded.with(|mut v: Vec<str>| -> () {
+            v.push("open")
+            for i in 0..messages.len() {
+                v.push("${messages[i].role}|${messages[i].content}")
+            }
+        })
+        let resp = state.with(|mut st: ChunkedState| -> Result<u64, a1code.model.ModelError> { chunked_pull_open(mut st) })
+        match resp {
+            .Ok(id) => id,
+            .Err(error) => fail error,
+        }
+    }
+
+    fn next_chunk(id: u64) -> a1code.model.PullChunk fails { a1code.model.ModelError } {
+        let resp = state.with(|mut st: ChunkedState| -> Result<a1code.model.PullChunk, a1code.model.ModelError> { chunked_pull_next(mut st, id) })
+        match resp {
+            .Ok(chunk) => chunk,
+            .Err(error) => fail error,
+        }
+    }
+
+    fn finish(id: u64) -> a1code.model.Reply fails { a1code.model.ModelError } {
+        let resp = state.with(|mut st: ChunkedState| -> Result<a1code.model.Reply, a1code.model.ModelError> { chunked_pull_finish(mut st, id) })
+        match resp {
+            .Ok(value) => value,
+            .Err(error) => fail error,
+        }
+    }
+
+    fn close(id: u64) fails { a1code.model.ModelError } {
+        let resp = state.with(|mut st: ChunkedState| -> Result<(), a1code.model.ModelError> { chunked_pull_close(mut st, id) })
+        match resp {
+            .Ok(()) => {}
+            .Err(error) => fail error,
+        }
+    }
+}
+
+/// Dans les messages enregistrés par [[RecordingChunkedPull]] pour
+/// l'ouverture `open_index` (1-based) : exactement `expected_tools` messages
+/// `tool|...` contigus, suivis immédiatement de l'unique rappel anti-boucle
+/// en dernière position.
+priv fn nudge_after_all_tools(sent: Vec<str>, open_index: u64, expected_tools: u64) -> bool {
+    let opens: u64 = 0u64
+    let start: u64 = sent.len()
+    let end: u64 = sent.len()
+    for i in 0..sent.len() {
+        if sent[i] == "open" {
+            opens += 1u64
+            if opens == open_index {
+                start = i + 1u64
+            } else if opens == open_index + 1u64 && start < sent.len() {
+                end = i
+            }
+        }
+    }
+    if start >= sent.len() || start >= end {
+        return false
+    }
+    let tool_n: u64 = 0u64
+    let nudge_n: u64 = 0u64
+    let first_tool: u64 = end
+    let last_tool: u64 = 0u64
+    let nudge_at: u64 = end
+    for i in start..end {
+        let m: str = sent[i].clone()
+        if m.starts_with("tool|") {
+            tool_n += 1u64
+            if first_tool == end {
+                first_tool = i
+            }
+            last_tool = i
+        } else if m.starts_with("user|[anti-boucle]") {
+            nudge_n += 1u64
+            if nudge_at == end {
+                nudge_at = i
+            }
+        }
+    }
+    if tool_n != expected_tools || nudge_n != 1u64 || first_tool >= end {
+        return false
+    }
+    if last_tool + 1u64 != nudge_at || nudge_at + 1u64 != end {
+        return false
+    }
+    for i in first_tool..last_tool + 1u64 {
+        if !sent[i].starts_with("tool|") {
+            return false
+        }
+    }
+    true
+}
+
+test "agent: lot de lectures dans un même reply — événements ordonnés c1..c4 et résultats corrélés" {
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [
+            a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
+            a1code.model.ToolCallReq { id: "c2", name: "read_file", args_json: "{\"path\":\"b.txt\"}" },
+            a1code.model.ToolCallReq { id: "c3", name: "read_file", args_json: "{\"path\":\"c.txt\"}" },
+            a1code.model.ToolCallReq { id: "c4", name: "read_file", args_json: "{\"path\":\"d.txt\"}" },
+        ] },
+        .Text { text: "tout lu" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        std.sys.write_text("a.txt", "A\n")?
+        std.sys.write_text("b.txt", "B\n")?
+        std.sys.write_text("c.txt", "C\n")?
+        std.sys.write_text("d.txt", "D\n")?
+        let (s, emitted) = run_turn(move a1code.events.initial(), "lis les quatre", default_limits())?
+        let req_ids: Vec<str> = []
+        let comp_ids: Vec<str> = []
+        for ev in emitted.clone() {
+            match ev {
+                .ToolRequested { call_id, .. } => req_ids.push(call_id.clone()),
+                .ToolCompleted { call_id, .. } => comp_ids.push(call_id.clone()),
+                _ => {}
+            }
+        }
+        assert req_ids == ["c1", "c2", "c3", "c4"]
+        assert comp_ids == ["c1", "c2", "c3", "c4"]
+        assert transcript_has(s, "A\n")
+        assert transcript_has(s, "B\n")
+        assert transcript_has(s, "C\n")
+        assert transcript_has(s, "D\n")
+        assert s.history.len() == 7u64
     }
 }
 
@@ -2725,6 +3465,26 @@ test "agent: hook_pre_tool_use deny bloque l'appel malgré l'approbation" {
     }
 }
 
+test "agent: un deny de hook qui ne lit pas son entrée reste appliqué (tube rompu)" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml"), ("PATH", "/usr/bin:/bin")])?
+    let chunk: str = "0123456789abcdef"
+    for _i in 0..13u64 {
+        chunk.push(chunk.clone())
+    }
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"x.txt\",\"content\":\"${chunk}\"}" }] },
+        // Les arguments volumineux déclenchent aussi une compaction.
+        .Text { text: "résumé" },
+        .Text { text: "compris" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        std.sys.write_text("/cfg/a1code/config.toml", "hook_pre_tool_use = [\"echo\", \"{\\\"decision\\\": \\\"deny\\\", \\\"reason\\\": \\\"bloqué par hook\\\"}\"]\n")?
+        let (s, _) = run_turn(move a1code.events.initial(), "écris x.txt", default_limits())?
+        assert transcript_has(s, "bloqué par hook")
+        assert !std.sys.Fs.exists("x.txt")?
+    }
+}
+
 test "agent: hook_post_tool_use remplace le résultat vu par le modèle" {
     let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml"), ("PATH", "/usr/bin:/bin")])?
     provide { a1code.model.Scripted([
@@ -2839,6 +3599,242 @@ test "agent: bash en lecture seule est auto-approuvé malgré AlwaysDeny" {
         let (s, _) = run_turn(move a1code.events.initial(), "dis bonjour", default_limits())?
         assert transcript_has(s, "ok=true")
         assert transcript_has(s, "bonjour-bash")
+    }
+}
+
+test "agent: profil auto-edit autorise une écriture workspace sans approbation, refuse .env" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"auto.txt\",\"content\":\"ok\"}" }] },
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w2", name: "write_file", args_json: "{\"path\":\".env\",\"content\":\"secret\"}" }] },
+        .Text { text: "fait" },
+    ]), a1code.agent.AlwaysDeny, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        std.sys.write_text("/cfg/a1code/config.toml", "profile = \"auto-edit\"\n")?
+        let (s, _) = run_turn(move a1code.events.initial(), "écris", default_limits())?
+        assert transcript_has(s, "résultat w1 ok=true")
+        assert transcript_has(s, "résultat w2 ok=false: écriture sur un chemin sensible refusée")
+        assert std.sys.Fs.read_text("auto.txt")? == "ok"
+        assert !std.sys.Fs.exists(".env")?
+    }
+}
+
+test "agent: deux lectures dans un même reply ne contournent pas une règle deny" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [
+            a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
+            a1code.model.ToolCallReq { id: "c2", name: "read_file", args_json: "{\"path\":\"b.txt\"}" },
+        ] },
+        .Text { text: "fin" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        std.sys.write_text("/cfg/a1code/config.toml", "[[permissions]]\ntool = \"read_file\"\npattern = \"*\"\naction = \"deny\"\n")?
+        std.sys.write_text("a.txt", "SECRET_A")?
+        std.sys.write_text("b.txt", "SECRET_B")?
+        let (s, _) = run_turn(move a1code.events.initial(), "lis", default_limits())?
+        assert transcript_has(s, "résultat c1 ok=false: règle de permission deny")
+        assert transcript_has(s, "résultat c2 ok=false: règle de permission deny")
+        assert !transcript_has(s, "SECRET_A")
+        assert !transcript_has(s, "SECRET_B")
+    }
+}
+
+test "agent: règle allow explicite auto-approuve aussi un lot de lectures parallèles" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [
+            a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
+            a1code.model.ToolCallReq { id: "c2", name: "read_file", args_json: "{\"path\":\"b.txt\"}" },
+        ] },
+        .Text { text: "fin" },
+    ]), a1code.agent.AlwaysDeny, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        std.sys.write_text("/cfg/a1code/config.toml", "[[permissions]]\ntool = \"read_file\"\npattern = \"*\"\naction = \"allow\"\n")?
+        std.sys.write_text("a.txt", "CONTENU_A")?
+        std.sys.write_text("b.txt", "CONTENU_B")?
+        let (s, _) = run_turn(move a1code.events.initial(), "lis", default_limits())?
+        assert transcript_has(s, "résultat c1 ok=true")
+        assert transcript_has(s, "résultat c2 ok=true")
+        assert transcript_has(s, "CONTENU_A")
+        assert transcript_has(s, "CONTENU_B")
+        assert !transcript_has(s, "approbation refusée")
+    }
+}
+
+test "agent: annulation pendant un lot de lectures parallèles clôt chaque ToolRequested" {
+    let cell: std.sync.Mutex<bool> = std.sync.Mutex.new<bool>(false)
+    let count: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+    defer { let _flag: bool = std.sync.Mutex.into_inner(move cell) }
+    defer { let _count: u64 = std.sync.Mutex.into_inner(move count) }
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [
+            a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
+            a1code.model.ToolCallReq { id: "c2", name: "read_file", args_json: "{\"path\":\"b.txt\"}" },
+        ] },
+        .Text { text: "jamais" },
+    ]), CancelAfterApprovals(cell, count, 2u64), a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.FlagCancelToken(cell), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        std.sys.write_text("a.txt", "A")?
+        std.sys.write_text("b.txt", "B")?
+        let (s, emitted) = run_turn(move a1code.events.initial(), "lis", default_limits())?
+        assert s.turns == 1
+        assert transcript_has(s, "tour terminé (annulé)")
+        assert transcript_has(s, "résultat c1 ok=false: annulé")
+        assert transcript_has(s, "résultat c2 ok=false: annulé")
+        let req_n: u64 = 0u64
+        let comp_n: u64 = 0u64
+        for ev in move emitted {
+            match move ev {
+                .ToolRequested { .. } => req_n += 1u64,
+                .ToolCompleted { .. } => comp_n += 1u64,
+                _ => {}
+            }
+        }
+        assert req_n == 2u64
+        assert comp_n == 2u64
+    }
+}
+
+test "agent: lot de lectures en échec — l'arrêt anti-boucle laisse un résultat pour chaque appel" {
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [
+            a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"absent.txt\"}" },
+            a1code.model.ToolCallReq { id: "c2", name: "read_file", args_json: "{\"path\":\"absent.txt\"}" },
+            a1code.model.ToolCallReq { id: "c3", name: "read_file", args_json: "{\"path\":\"absent.txt\"}" },
+            a1code.model.ToolCallReq { id: "c4", name: "read_file", args_json: "{\"path\":\"absent.txt\"}" },
+        ] },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let (s, emitted) = run_turn(move a1code.events.initial(), "lis", default_limits())?
+        assert transcript_has(s, "tour terminé (boucle)")
+        let req_n: u64 = 0u64
+        let comp_n: u64 = 0u64
+        let done_c4: bool = false
+        for ev in move emitted {
+            match move ev {
+                .ToolRequested { call_id, .. } => {
+                    let _ = call_id
+                    req_n += 1u64
+                }
+                .ToolCompleted { call_id, .. } => {
+                    if call_id == "c4" {
+                        done_c4 = true
+                    }
+                    comp_n += 1u64
+                }
+                _ => {}
+            }
+        }
+        assert req_n == 4u64
+        assert comp_n == 4u64
+        assert done_c4
+        assert transcript_has(s, "résultat c4 ok=false")
+    }
+}
+
+test "agent: lot de lectures en stationnarité — l'arrêt à 8 laisse un résultat pour le 9e appel" {
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [
+            a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
+            a1code.model.ToolCallReq { id: "c2", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
+            a1code.model.ToolCallReq { id: "c3", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
+            a1code.model.ToolCallReq { id: "c4", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
+            a1code.model.ToolCallReq { id: "c5", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
+            a1code.model.ToolCallReq { id: "c6", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
+            a1code.model.ToolCallReq { id: "c7", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
+            a1code.model.ToolCallReq { id: "c8", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
+            a1code.model.ToolCallReq { id: "c9", name: "read_file", args_json: "{\"path\":\"b.txt\"}" },
+        ] },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        std.sys.write_text("a.txt", "A")?
+        std.sys.write_text("b.txt", "B")?
+        let (s, emitted) = run_turn(move a1code.events.initial(), "lis", default_limits())?
+        assert transcript_has(s, "tour terminé (boucle)")
+        let req_n: u64 = 0u64
+        let comp_n: u64 = 0u64
+        for ev in move emitted {
+            match move ev {
+                .ToolRequested { .. } => req_n += 1u64,
+                .ToolCompleted { .. } => comp_n += 1u64,
+                _ => {}
+            }
+        }
+        assert req_n == 9u64
+        assert comp_n == 9u64
+        assert transcript_has(s, "résultat c9 ok=true")
+    }
+}
+
+test "agent: rappel anti-boucle d'un lot parallèle arrive après tous les résultats" {
+    let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move recorded) }
+    provide { RecordingChunkedPull(recorded, [
+        [],
+        ["fini"],
+    ], [
+        .ToolCalls { calls: [
+            a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
+            a1code.model.ToolCallReq { id: "c2", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
+            a1code.model.ToolCallReq { id: "c3", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
+            a1code.model.ToolCallReq { id: "c4", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
+            a1code.model.ToolCallReq { id: "c5", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
+        ] },
+        .Text { text: "fini" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        std.sys.write_text("a.txt", "A")?
+        let (s, _) = run_turn(move a1code.events.initial(), "lis", default_limits())?
+        assert transcript_has(s, "assistant: fini")
+        let sent: Vec<str> = recorded.with(|mut v: Vec<str>| -> Vec<str> { v.clone() })
+        assert nudge_after_all_tools(sent, 2u64, 5u64)
+    }
+}
+
+test "agent: rappel anti-boucle séquentiel arrive après tous les résultats" {
+    let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move recorded) }
+    provide { RecordingChunkedPull(recorded, [
+        [],
+        ["fini"],
+    ], [
+        .ToolCalls { calls: [
+            a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
+            a1code.model.ToolCallReq { id: "c2", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
+            a1code.model.ToolCallReq { id: "c3", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
+            a1code.model.ToolCallReq { id: "c4", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
+            a1code.model.ToolCallReq { id: "c5", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
+            a1code.model.ToolCallReq { id: "c6", name: "write_file", args_json: "{\"path\":\"b.txt\",\"content\":\"x\"}" },
+        ] },
+        .Text { text: "fini" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        std.sys.write_text("a.txt", "A")?
+        let (s, _) = run_turn(move a1code.events.initial(), "lis et écris", default_limits())?
+        assert transcript_has(s, "assistant: fini")
+        let sent: Vec<str> = recorded.with(|mut v: Vec<str>| -> Vec<str> { v.clone() })
+        assert nudge_after_all_tools(sent, 2u64, 6u64)
+    }
+}
+
+test "agent: bash shell=true ne dégrade pas une règle deny en ask" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "b1", name: "bash", args_json: "{\"argv\":[],\"shell\":true,\"command\":\"rm -rf /tmp/x\"}" }] },
+        .Text { text: "fin" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        std.sys.write_text("/cfg/a1code/config.toml", "[[permissions]]\ntool = \"bash\"\npattern = \"rm*\"\naction = \"deny\"\n")?
+        let (s, _) = run_turn(move a1code.events.initial(), "supprime", default_limits())?
+        assert transcript_has(s, "résultat b1 ok=false: règle de permission deny")
+    }
+}
+
+test "agent: bash shell=true reste toujours soumis à approbation (AlwaysDeny refuse)" {
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "b1", name: "bash", args_json: "{\"argv\":[\"echo\",\"shell-refuse\"],\"shell\":true,\"command\":\"echo shell-refuse\"}" }] },
+        .Text { text: "fait" },
+    ]), a1code.agent.AlwaysDeny, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let (s, _) = run_turn(move a1code.events.initial(), "shell", default_limits())?
+        assert transcript_has(s, "tool bash (b1)")
+        assert transcript_has(s, "résultat b1 ok=false: approbation refusée")
+        assert transcript_has(s, "assistant: fait")
     }
 }
 
@@ -3193,6 +4189,20 @@ test "agent: un write_file de création mentionne le marqueur .created et sa res
     }
 }
 
+/// Double de test : lève le drapeau d'annulation après `after` approbations.
+priv layer CancelAfterApprovals(cell: view std.sync.Mutex<bool>, count: view std.sync.Mutex<u64>, after: u64): Approvals {
+    fn approve(_call_id: str, _tool: str, _path: str, _args_json: str, _diff_preview: str) -> bool {
+        let n: u64 = count.with(|mut v: u64| -> u64 {
+            v += 1u64
+            v
+        })
+        if n >= after {
+            cell.with(|mut v: bool| -> () { v = true })
+        }
+        true
+    }
+}
+
 /// Double de test : enregistre les deltas ET lève le drapeau d'annulation
 /// dès le premier chunk (annulation « entre chunks » déterministe).
 priv layer CancelRecordingDeltaSink(cell: view std.sync.Mutex<bool>, recorded: view std.sync.Mutex<Vec<str>>): DeltaSink {
@@ -3203,8 +4213,8 @@ priv layer CancelRecordingDeltaSink(cell: view std.sync.Mutex<bool>, recorded: v
     fn thinking() {}
 }
 
-test "agent: context_limits lit le registre (gpt-6-luna 1M) et retombe sur les défauts sinon" {
-    assert context_limits("gpt-6-luna") == (4_000_000u64, 1_000_000u64)
+test "agent: context_limits lit le registre (gpt-6-luna 1M → budget 80 %) et retombe sur les défauts sinon" {
+    assert context_limits("gpt-6-luna") == (3_200_000u64, 800_000u64)
     assert context_limits("modele-quelconque") == (CONTEXT_CHAR_LIMIT, TOKEN_CONTEXT_LIMIT)
     assert context_limits("") == (CONTEXT_CHAR_LIMIT, TOKEN_CONTEXT_LIMIT)
 }

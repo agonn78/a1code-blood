@@ -27,11 +27,9 @@ un seul binaire, zéro dépendance runtime autre que le compilateur Blood.
 - **Streaming SSE** — les réponses du modèle arrivent en deltas ; les `tool_calls` sont
   assemblés par index. Les phases de raisonnement sont signalées (« Thinking… »)
   sans jamais en montrer le contenu. Le port `Model` est interchangeable (local ou distant).
-- **6 outils** — `read_file`, `write_file`, `edit`, `list_dir`, `grep`, `bash` (voir le tableau ci-dessous).
-- **Permissions** — une politique centrale (`Allow`/`Ask`/`Deny`) décide avant chaque effet :
-  les chemins sensibles (`.env`, clés privées, credentials…) ne s'écrivent jamais, ne se lisent
-  qu'après confirmation ; toute écriture ou commande est approuvée dans la console, sauf les
-  commandes `bash` en lecture seule de l'allowlist (`ls`, `cat`, `git status`…).
+- **Outils** — `read_file`, `write_file`, `edit` (`replace_all`, tolérance CRLF/espaces), `list_dir`, `grep` (récursif, `include`, casse, contexte), `glob`, `bash` (argv ou `shell:true` toujours approuvé), `todo_write`, `task`, `ask_user_question`, `search_tool`/`use_tool` (MCP), `lsp` (serveur persistant), `job_poll`/`job_list`/`job_kill` (voir le tableau ci-dessous).
+- **Permissions** — politique centrale (`Allow`/`Ask`/`Deny`) + profils `/mode default|plan|auto-edit` + règles déclaratives `[[permissions]]` (globales et `.a1code/permissions.toml`, les `allow` d'un dépôt n'étant actifs qu'après `/trust`). Les chemins sensibles ne s'écrivent jamais, toute règle `deny` prime, et une écriture hors workspace n'est jamais auto-autorisée.
+- **Trois protocoles** — Chat Completions, Responses et **Anthropic Messages** natif (`cache_control`, `tool_use`/`tool_result`, usage cache), avec `prompt_cache_key`, `models.toml` extensible et six fournisseurs préréglés (OpenCode, Ollama, Anthropic, OpenAI, OpenRouter, llama-server).
 - **`bash` sans shell** — les commandes sont exécutées en `argv` (aucune interprétation shell,
   donc pas d'injection), avec capture des sorties tronquée à 32 Ko et timeout configurable.
 - **Journal de session** — chaque événement (prompts, demandes d'outils, approbations,
@@ -42,8 +40,7 @@ un seul binaire, zéro dépendance runtime autre que le compilateur Blood.
   le transcript complet est conservé.
 - **Mémoire inter-tours** — l'historique (questions, réponses et résultats d'outils)
   est reprojeté dans le contexte envoyé au modèle d'un prompt à l'autre.
-- **Commandes de session (REPL)** — `/new` (archive + nouvelle session), `/model`,
-  `/rewind <seq>`, `/usage`, `/tools`, `/help`.
+- **Commandes de session (REPL/TUI)** — `/new`, `/model`, `/rewind <seq> [--files]`, `/undo` (restaure les fichiers du dernier tour), `/mode`, `/diff`, `/compact [focus]`, `/init`, `/effort`, `/trust`, `/usage`, `/tools`, `/help`.
 - **Skills** — les `SKILL.md` de `.a1code/skills/` (projet) et
   `~/.config/a1code/skills/` (utilisateur) sont indexés dans le prompt système ;
   le modèle lit le détail à la demande via `read_file`.
@@ -70,6 +67,16 @@ git clone https://github.com/agonn78/a1code-blood ~/a1code-blood
 cd ~/a1code-blood
 blood pkg lock
 blood build a1code.main -o a1code --release --opt=z --lto=full
+```
+
+Ou, sans compiler, le binaire de la [dernière release](https://github.com/agonn78/a1code-blood/releases)
+(Linux x86_64, auto-extractible : `sh` et `xz` requis ; décompressé au premier lancement
+dans `~/.cache/a1code`) :
+
+```sh
+curl -fsSLO https://github.com/agonn78/a1code-blood/releases/download/v0.1.1/a1code
+chmod +x a1code
+./a1code --version
 ```
 
 Aucune configuration n'est requise pour ouvrir l'interface : lancez simplement
@@ -127,12 +134,13 @@ Un endpoint distant doit rester en `https://` — une clé envoyée en clair y s
 
 | Outil | Effet | Approbation |
 |---|---|---|
-| `read_file` | Lecture bornée (2000 lignes / 64 Ko max) | non, sauf chemin sensible |
+| `read_file` | Lecture bornée (2000 lignes / 64 Ko max, `offset`/`limit`) | non, sauf chemin sensible |
 | `list_dir` | Liste triée d'un dossier | non |
-| `grep` | Recherche de sous-chaîne fixe, 100 lignes max | non |
-| `write_file` | Écriture (écrase/crée), refuse les chemins sensibles | oui |
-| `edit` | Remplacement d'une occurrence exacte unique | oui |
-| `bash` | Commande en `argv`, timeout, sorties tronquées | oui, sauf allowlist lecture seule |
+| `grep` | Recherche fixe récursive (`include`, casse, contexte), 100 lignes max, ignore secrets/binaires | non |
+| `glob` | Liste récursive par motif (`**/*.blood`, `src/*.{ts,tsx}`), 200 résultats max | non |
+| `write_file` | Écriture (écrase/crée), refuse les chemins sensibles | oui (ou auto-edit/allow) |
+| `edit` | Remplacement exact unique ou `replace_all`, tolère CRLF/espaces de fin | oui (ou auto-edit/allow) |
+| `bash` | Commande en `argv`, timeout, sorties tronquées ; `shell:true` passe par `/bin/sh -c` et reste toujours approuvé ; sandbox `bwrap` optionnelle (`sandbox = "off"|"auto"|"strict"`) | oui, sauf allowlist lecture seule |
 
 ## Architecture
 
@@ -156,23 +164,29 @@ remplacent par des doublures (`Scripted`, `MemFs`, `Env.Empty`, Stub HTTP) :
 
 ```
 src/
-  main.blood       CLI + REPL (approbations console, reprise de session)
-  tui.blood        TUI plein écran (pkg/tui) : conversation, modale d'approbation, statut
-  agent.blood      machine à états, dispatch des outils, compaction
-  events.blood     journal événementiel + projection d'état (transcript, historique)
-  model.blood      ports Model / StreamingModel (+ doublure Scripted)
-  model_http.blood adapter SSE réel (tool-calls assemblés par index)
-  tools.blood      les 6 outils + descripteurs ToolSpec
-  policy.blood     Allow / Ask / Deny, motifs sensibles
-  store.blood      journal JSONL (append incrémental, rejeu, préfixe)
-  config.blood     configuration par environnement, agnostique du fournisseur
-  chat.blood       type de message du protocole Chat Completions
+  main.blood           CLI + REPL (approbations console, reprise de session, commandes)
+  tui.blood            TUI minimaliste façon typ0 (cache incrémental, coût estimé, menu unique)
+  tui_input.blood      textarea, keymap, historique/scoreur de palette (pur)
+  tui_style.blood      tons/spans, diffs, markdown, surlignage (pur)
+  agent.blood          machine à états, outils, hooks, compaction, processus persistants MCP/LSP
+  events.blood         journal événementiel + projection d'état (transcript, historique)
+  model.blood          ports Model / StreamingModel / StreamingPull (+ Scripted)
+  model_http.blood     adaptateurs Chat Completions + Responses (SSE, cache, annulation rapide)
+  model_anthropic.blood adaptateur natif Anthropic Messages (SSE, cache_control)
+  tools.blood          outils + ToolSpec + checkpoints + sandbox bwrap + MCP/LSP stdio
+  policy.blood         Allow/Ask/Deny, motifs sensibles, profils, règles déclaratives
+  store.blood          journal JSONL (append/append_batch/SessionLog O(K), rejeu)
+  config.blood         configuration par environnement, agnostique du fournisseur
+  config_file.blood    config.toml persistante (hooks, permissions, sandbox, MCP/LSP)
+  toml_mini.blood      parseur/sérialiseur TOML minimal pur
+  auth.blood           fournisseurs prédéfinis, auth.toml (0600 atomique), catalogue modèles
+  chat.blood           type de message du protocole
 ```
 
 ## Développement
 
 ```sh
-blood test                 # 324 tests, aucun réseau requis (services doublés)
+blood test                 # 433 tests, aucun réseau requis (services doublés)
 blood check                # types, ownership, effets
 blood lint                 # gate bloquant (warnings) ; les advice restent affichés
 blood build a1code.main -o a1code --release --opt=z --lto=full
@@ -188,22 +202,22 @@ réécriture complète initiale. En REPL réelle, la latence reste dominée par 
 
 ## État et limites connues
 
-**Fait** : boucle agent streaming, 6 outils sous permissions, journal persistant avec
-reprise, compaction par résumé modèle, mémoire inter-tours complète (outils inclus),
-REPL + TUI avec parité des commandes de session, configuration persistante,
-`/connect` et `/models` (fournisseurs OpenCode Zen et Ollama local), CI verte
-et release binaire à chaque tag `v*`.
+**Fait** : boucle agent streaming avec annulation rapide (< 100 ms), 16 outils sous
+permissions (dont glob/grep récursif, MCP/LSP persistants, jobs détachés), journal
+persistant avec reprise et checkpoints, compaction structurée sur tokens réels,
+mémoire inter-tours complète, REPL + TUI façon `typ0` (cache incrémental, coût estimé,
+historique du composer), trois protocoles (Chat Completions, Responses, Anthropic),
+prompt caching actif, `models.toml`, règles de permissions `[[permissions]]` + profils,
+sandbox `bwrap` optionnelle, `/rewind --files` + `/undo`, CI verte et release binaire à
+chaque tag `v*`.
 
 **Limites assumées** :
 
-- pas d'affichage token-par-token en direct (les deltas sont journalisés et affichés
-  coalescés à la fin du tour) ;
 - la compaction résume par un appel modèle supplémentaire (consommé dans le budget de tours) ;
-- les sous-processus `bash` héritent de l'environnement du parent (la clé API n'est pas
-  filtrée de leur env) — évitez de lancer des commandes non approuvées ;
-- le transcript projeté reste entièrement en mémoire sur les très longues sessions ;
-- les résultats d'outils sont rejoués entre tours sans le message assistant `tool_calls` d'origine (choix v1) ;
-- pas d'annulation d'un tour en cours (la sortie se fait entre deux tours) ;
+- la sandbox `bwrap` coupe le réseau et rend le système en lecture seule mais ne masque
+  pas encore les secrets utilisateur dans `$HOME` ;
+- le transcript projeté reste entièrement en mémoire (le rendu TUI est incrémental) ;
+- l'agent reste pré-alpha : Blood 0.0.22 et TLS `pkg/tls` ne sont pas audités ;
 
 ## Licence
 

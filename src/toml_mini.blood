@@ -16,7 +16,7 @@ pub enum Val {
     Str { v: str }
     Arr { items: Vec<Val> }
     Tbl { entries: Vec<(str, Val)> }
-    Other
+    Other { raw: str }
 }
 
 priv struct Cursor {
@@ -231,7 +231,7 @@ priv fn parse_value(mut c: Cursor) -> Option<Val> {
                 }
                 c.i += 1u64
             }
-            if c.i == start { .None } else { .Some(.Other) }
+            if c.i == start { .None } else { .Some(.Other { raw: c.s[start..c.i].clone() }) }
         }
         .None => .None,
     }
@@ -361,6 +361,235 @@ pub fn get_str_array(entries: Vec<(str, Val)>, key: str) -> Vec<str> {
         }
     }
     out
+}
+
+pub fn get_u64(entries: Vec<(str, Val)>, key: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].0 == key {
+            match entries[i].1.clone() {
+                .Other { raw } => {
+                    let digits: str = std.text.replace(raw.clone(), "_", "")
+                    return try { .Some(std.num.parse_u64(digits)?) } catch {
+                        std.Malformed { .. } => .None,
+                        std.Overflow { .. } => .None,
+                    }
+                }
+                _ => return .None,
+            }
+        }
+    }
+    .None
+}
+
+pub fn get_bool(entries: Vec<(str, Val)>, key: str, fallback: bool) -> bool {
+    for i in 0..entries.len() {
+        if entries[i].0 == key {
+            match entries[i].1.clone() {
+                .Other { raw } => {
+                    if raw == "true" {
+                        return true
+                    }
+                    if raw == "false" {
+                        return false
+                    }
+                    return fallback
+                }
+                _ => return fallback,
+            }
+        }
+    }
+    fallback
+}
+
+/// Échappe une chaîne en basic string TOML (`"..."` non inclus).
+priv fn escape_basic_into(mut out: str, value: str) {
+    for c in value.chars() {
+        if c == 34u32 { out.push("\\\"") }
+        else if c == 92u32 { out.push("\\\\") }
+        else if c == 10u32 { out.push("\\n") }
+        else if c == 13u32 { out.push("\\r") }
+        else if c == 9u32 { out.push("\\t") }
+        else if c == 8u32 { out.push("\\b") }
+        else if c == 12u32 { out.push("\\f") }
+        else if c < 32u32 || c == 127u32 {
+            out.push("\\u00")
+            let hi = c.to_u64() / 16u64
+            let lo = c.to_u64() % 16u64
+            out.push(hex_char(hi))
+            out.push(hex_char(lo))
+        } else {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+}
+
+priv fn hex_char(n: u64) -> str {
+    match n {
+        0u64 => "0",
+        1u64 => "1",
+        2u64 => "2",
+        3u64 => "3",
+        4u64 => "4",
+        5u64 => "5",
+        6u64 => "6",
+        7u64 => "7",
+        8u64 => "8",
+        9u64 => "9",
+        10u64 => "a",
+        11u64 => "b",
+        12u64 => "c",
+        13u64 => "d",
+        14u64 => "e",
+        15u64 => "f",
+        _ => "0",
+    }
+}
+
+/// Encode une clé TOML : nue si elle ne contient que `[A-Za-z0-9_-]`,
+/// sinon chaîne basic entre guillemets.
+pub fn serialize_key(key: str) -> str {
+    if key.is_empty() {
+        return "\"\""
+    }
+    let bare: bool = true
+    for i in 0..key.len() {
+        if !is_bare_key_byte(key.byte(i)) {
+            bare = false
+            break
+        }
+    }
+    if bare {
+        return key.clone()
+    }
+    let out: str = "\""
+    escape_basic_into(mut out, key)
+    out.push("\"")
+    out
+}
+
+/// Encode une valeur TOML (`Str`, `Arr`, `Tbl` inline, scalaire brut).
+pub fn serialize_val(v: Val) -> str {
+    match v {
+        .Str { v: s } => {
+            let out: str = "\""
+            escape_basic_into(mut out, s)
+            out.push("\"")
+            out
+        }
+        .Arr { items } => {
+            let out: str = "["
+            let first: bool = true
+            for it in items {
+                if !first {
+                    out.push(", ")
+                }
+                first = false
+                out.push(serialize_val(it))
+            }
+            out.push("]")
+            out
+        }
+        .Tbl { entries } => {
+            let out: str = "{ "
+            let first: bool = true
+            for (k, val) in entries {
+                if !first {
+                    out.push(", ")
+                }
+                first = false
+                out.push(serialize_key(k))
+                out.push(" = ")
+                out.push(serialize_val(val))
+            }
+            out.push(" }")
+            out
+        }
+        .Other { raw } => raw.clone(),
+    }
+}
+
+/// Vrai si `items` est non vide et ne contient que des tables (cas d'une
+/// section `[[key]]`).
+priv fn is_table_array(items: Vec<Val>) -> bool {
+    if items.is_empty() {
+        return false
+    }
+    for it in items {
+        match it {
+            .Tbl { .. } => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Sérialise tout un document TOML minimal. Les tableaux de tables non vides
+/// sont émis en sections `[[clé]]` (une par table), le reste en `clé = valeur`.
+pub fn serialize_doc(doc: Vec<(str, Val)>) -> str {
+    let out: str = ""
+    for (key, val) in doc {
+        match val {
+            .Arr { items } if is_table_array(items.clone()) => {
+                for it in items {
+                    match it {
+                        .Tbl { entries } => {
+                            if !out.is_empty() && !out.ends_with("\n\n") {
+                                out.push("\n")
+                            }
+                            out.push("[[${serialize_key(key)}]]\n")
+                            for (k, v) in entries {
+                                out.push(serialize_key(k))
+                                out.push(" = ")
+                                out.push(serialize_val(v))
+                                out.push("\n")
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            other => {
+                out.push(serialize_key(key))
+                out.push(" = ")
+                out.push(serialize_val(other))
+                out.push("\n")
+            }
+        }
+    }
+    out
+}
+
+/// Remplace (ou ajoute en fin) `key` avec la valeur `val`, ou retire l'entrée
+/// quand `val` vaut `.None`.
+pub fn upsert(mut doc: Vec<(str, Val)>, key: str, val: Option<Val>) {
+    for i in 0..doc.len() {
+        if doc[i].0 == key {
+            match val.clone() {
+                .Some(v) => {
+                    doc[i] = (key.clone(), v)
+                }
+                .None => {
+                    let _removed: (str, Val) = try { doc.remove(i)? } catch {
+                        std.NotFound { .. } => (key.clone(), .Other { raw: "" }),
+                    }
+                }
+            }
+            return
+        }
+    }
+    match val.clone() {
+        .Some(v) => doc.push((key.clone(), v)),
+        .None => {}
+    }
+}
+
+/// Raccourci [[upsert]] pour une chaîne (vide = suppression).
+pub fn upsert_str(mut doc: Vec<(str, Val)>, key: str, value: str) {
+    if value.is_empty() {
+        upsert(mut doc, key, .None)
+    } else {
+        upsert(mut doc, key, .Some(.Str { v: value.clone() }))
+    }
 }
 
 pub fn get_tables(entries: Vec<(str, Val)>, key: str) -> Vec<Vec<(str, Val)>> {

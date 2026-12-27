@@ -139,6 +139,129 @@ pub fn is_inside_workspace(path: str, workspace: str) -> bool {
     has_segment_prefix(resolved, ws_segs)
 }
 
+/// Profil d'approbation de session (le mode `plan` reste porté par l'état et
+/// court-circuite tout Write/Exec dans l'agent).
+@derive(Copy, Eq, Show)
+pub enum ApprovalProfile {
+    Default
+    AutoEdit
+}
+
+/// Règle déclarative outil/motif -> action (`allow` | `ask` | `deny`).
+@derive(Eq, Show)
+pub struct PermissionRule {
+    tool: str
+    pattern: str
+    action: str
+}
+
+/// Politique chargée (profil + règles globales/projet).
+@derive(Eq, Show)
+pub struct PolicyConfig {
+    profile: ApprovalProfile = .Default
+    rules: Vec<PermissionRule> = []
+}
+
+pub fn parse_profile(s: str) -> Option<ApprovalProfile> {
+    let low: str = std.text.lower(s.trim())
+    if low == "default" {
+        .Some(.Default)
+    } else if low == "auto-edit" || low == "autoedit" || low == "auto_edit" {
+        .Some(.AutoEdit)
+    } else {
+        .None
+    }
+}
+
+pub fn profile_name(p: ApprovalProfile) -> str {
+    match p {
+        .Default => "default",
+        .AutoEdit => "auto-edit",
+    }
+}
+
+/// Motif simple : `*` = tout, `prefix*` = préfixe, `*suffix` = suffixe,
+/// sinon égalité exacte.
+pub fn permission_pattern_match(pattern: str, text: str) -> bool {
+    if pattern.is_empty() {
+        return text.is_empty()
+    }
+    if pattern == "*" {
+        return true
+    }
+    if pattern.ends_with("*") && !pattern.starts_with("*") {
+        let pref: str = pattern[0..pattern.len() - 1u64].clone()
+        return text.starts_with(pref)
+    }
+    if pattern.starts_with("*") && !pattern.ends_with("*") {
+        let suf: str = pattern[1u64..pattern.len()].clone()
+        return text.ends_with(suf)
+    }
+    text == pattern
+}
+
+/// Décision centralisée avec profil + règles déclaratives (deny > ask >
+/// allow > défaut du profil > décision de base). Invariants absolus :
+/// - écriture sur chemin sensible => TOUJOURS Deny (aucune règle ne contourne) ;
+/// - lecture de chemin sensible => Ask sauf deny explicite ;
+/// - hors workspace => jamais Allow (forcé Ask) ;
+/// - une règle `allow` n'est honorée que dans le workspace.
+pub fn decide_with_config(effect: Effect, tool: str, path: str, subject: str, workspace: str, cfg: PolicyConfig) -> Decision {
+    if effect == .Write && is_sensitive(path) {
+        return .Deny { reason: "écriture sur un chemin sensible refusée" }
+    }
+    for r in cfg.rules.clone() {
+        if (r.tool == "*" || r.tool == tool) && permission_pattern_match(r.pattern.clone(), subject) && r.action == "deny" {
+            return .Deny { reason: "règle de permission deny : ${tool} ${r.pattern}" }
+        }
+    }
+    if effect == .Read && is_sensitive(path) {
+        return .Ask
+    }
+    for r in cfg.rules.clone() {
+        if (r.tool == "*" || r.tool == tool) && permission_pattern_match(r.pattern.clone(), subject) && r.action == "ask" {
+            return .Ask
+        }
+    }
+    for r in cfg.rules.clone() {
+        if (r.tool == "*" || r.tool == tool) && permission_pattern_match(r.pattern.clone(), subject) && r.action == "allow" {
+            if !is_inside_workspace(path, workspace) {
+                return .Ask
+            }
+            return .Allow
+        }
+    }
+    if cfg.profile == .AutoEdit && effect == .Write && is_inside_workspace(path, workspace) {
+        return .Allow
+    }
+    decide_in(effect, path, workspace)
+}
+
+/// Vrai si l'autorisation vient d'une règle `allow` explicite ou du profil
+/// `AutoEdit` (et non du `Allow` par défaut de la lecture) : l'agent peut alors
+/// sauter la demande d'approbation interactive pour cet appel.
+pub fn explicit_allow(effect: Effect, tool: str, path: str, subject: str, workspace: str, cfg: PolicyConfig) -> bool {
+    if effect == .Write && is_sensitive(path) {
+        return false
+    }
+    for r in cfg.rules.clone() {
+        if (r.tool == "*" || r.tool == tool) && permission_pattern_match(r.pattern.clone(), subject) {
+            if r.action == "deny" || r.action == "ask" {
+                return false
+            }
+        }
+    }
+    if effect == .Read && is_sensitive(path) {
+        return false
+    }
+    for r in cfg.rules.clone() {
+        if (r.tool == "*" || r.tool == tool) && permission_pattern_match(r.pattern.clone(), subject) && r.action == "allow" {
+            return is_inside_workspace(path, workspace)
+        }
+    }
+    cfg.profile == .AutoEdit && effect == .Write && is_inside_workspace(path, workspace)
+}
+
 /// Décision de politique v1. Les grants de session (H2+) pourront transformer
 /// certains `Ask` en `Allow` bornés (préfixe de chemin + classe d'effet).
 pub fn decide(effect: Effect, path: str) -> Decision {
@@ -872,4 +995,33 @@ test "bash_readonly_proof négatifs fail-closed" {
     assert !bash_readonly_proof(["cat", ".env/x"], ".", ".")
     assert !bash_readonly_proof(["cat", ".ssh"], ".", ".")
     assert bash_readonly_proof(["git", "show", "--no-ext-diff", "--no-textconv", "--", "src/x"], ".", ".")
+}
+
+test "permissions : deny > allow, sensible toujours Deny, auto-edit borné au workspace" {
+    let rules: Vec<PermissionRule> = [
+        PermissionRule { tool: "bash", pattern: "blood test*", action: "allow" },
+        PermissionRule { tool: "edit", pattern: "*", action: "deny" },
+    ]
+    let cfg = PolicyConfig { profile: .Default, rules }
+    assert decide_with_config(.Exec, "bash", ".", "blood test --all", ".", cfg.clone()) == .Allow
+    assert decide_with_config(.Exec, "bash", ".", "rm -rf /", ".", cfg.clone()) == .Ask
+    assert decide_with_config(.Write, "edit", "a.blood", "a.blood", ".", cfg.clone()) is .Deny { .. }
+    let cfg_allow = PolicyConfig { profile: .Default, rules: [PermissionRule { tool: "write_file", pattern: "*", action: "allow" }] }
+    assert decide_with_config(.Write, "write_file", ".env", ".env", ".", cfg_allow.clone()) is .Deny { .. }
+    assert decide_with_config(.Write, "write_file", "/etc/x", "/etc/x", "/ws", cfg_allow.clone()) == .Ask
+    assert !explicit_allow(.Write, "write_file", ".env", ".env", ".", cfg_allow.clone())
+    let cfg_auto = PolicyConfig { profile: .AutoEdit, rules: [] }
+    assert decide_with_config(.Write, "write_file", "src/a.blood", "src/a.blood", ".", cfg_auto.clone()) == .Allow
+    assert decide_with_config(.Write, "write_file", "/etc/a", "/etc/a", "/ws", cfg_auto.clone()) == .Ask
+    assert explicit_allow(.Write, "write_file", "a.blood", "a.blood", ".", cfg_auto.clone())
+    assert !explicit_allow(.Read, "read_file", "a.blood", "a.blood", ".", cfg_auto.clone())
+    assert decision_name(decide_with_config(.Read, "read_file", "a.blood", "a.blood", ".", cfg_allow)) == "allow"
+}
+
+priv fn decision_name(d: Decision) -> str {
+    match d {
+        .Allow => "allow",
+        .Ask => "ask",
+        .Deny { .. } => "deny",
+    }
 }

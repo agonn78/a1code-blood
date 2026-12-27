@@ -1,6 +1,6 @@
 namespace a1code
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
 
 pub const USAGE: str = """
 usage: a1code <commande> [arguments]
@@ -19,6 +19,12 @@ commandes de session (REPL) :
   /sessions [n°|nom|delete n°|nom|search texte] liste/reprend/supprime/recherche les sessions
   /fork            duplique la session courante (la copie devient une session à part)
   /plan            bascule le mode plan (écritures/exécutions désactivées)
+  /mode [nom]      mode default|plan|auto-edit
+  /diff            résumé git des changements du workspace
+  /compact [focus] compacte l'historique via le modèle
+  /init            crée AGENTS.md dans le workspace
+  /effort [niveau] effort de raisonnement Responses (low|medium|high|off)
+  /trust           approuve .a1code/permissions.toml du workspace
   /todos           liste les tâches de la session (outil todo_write)
   /export [fichier] exporte le transcript (défaut : a1code-export.md)
   /copy            copie la dernière réponse assistant (presse-papiers du terminal)
@@ -28,7 +34,8 @@ commandes de session (REPL) :
   /connect [id]    connecte un fournisseur du catalogue (liste si sans argument)
   /models [texte]  modèles du fournisseur configuré (recherche si texte), en choisit un
   /key <valeur>    met à jour la clé API courante (jamais réaffichée)
-  /rewind <seq>    revient à l'événement <seq> (tronque le journal après <seq>)
+  /rewind <seq> [--files]  revient à l'événement <seq> (+ restaure les fichiers)
+  /undo            annule le dernier tour et restaure ses fichiers
   /simulate        démo éphémère dans le dossier courant (server.py + test*.txt, créés puis supprimés)
   /usage           affiche tours, compactages, historique et transcript
   /tools           liste les noms des outils du harness
@@ -689,7 +696,7 @@ priv fn read_stdin_prompt() -> str needs { std.sys.Stdio } fails { std.sys.IoErr
 /// le reste sur stderr. Exits : 0 (`stop`), 1 (budget/boucle/erreur
 /// modèle — JSON `reason:"error"` si `--json`, rien d'appendu), 2
 /// (usage/config/prompt vide), 130 (`annulé`).
-priv fn run_ask(args: Vec<str>) -> u8 needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+priv fn run_ask(args: Vec<str>) -> u8 needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let parsed = parse_ask_args(args)
     if !parsed.valid {
         std.sys.Stdio.eprintln("usage: a1code ask [--last|-c] [--new] [--approve] [--json] <prompt…>|\"-\"")
@@ -728,15 +735,23 @@ priv fn run_ask(args: Vec<str>) -> u8 needs { http.Client, std.sys.Fs, std.sys.S
     let session_id_before: str = state.session_id.clone()
     let start_ns: u64 = std.sys.Clock.now()
     let outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = if cfg.api_kind == "responses" {
-        let eff_cfg = a1code.config.Config { model: effective_model.clone(), api_base: cfg.api_base.clone(), api_kind: cfg.api_kind.clone() }
+        let eff_cfg = a1code.auth.config_with_spec(a1code.config.Config { model: effective_model.clone(), api_base: cfg.api_base.clone(), api_kind: cfg.api_kind.clone(), session_id: session_id_before.clone() })
         let key_r: str = api_key.clone()
         try {
             Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(provide { a1code.model_http.ResponsesModel(move eff_cfg, key_r), a1code.agent.NeverCancelled } {
                 ask_core(move state, prompt.clone(), parsed.approve_all)?
             })
         } catch { e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e) }
+    } else if cfg.api_kind == "anthropic" {
+        let eff_cfg = a1code.auth.config_with_spec(a1code.config.Config { model: effective_model.clone(), api_base: cfg.api_base.clone(), api_kind: cfg.api_kind.clone(), session_id: session_id_before.clone() })
+        let key_a: str = api_key.clone()
+        try {
+            Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(provide { a1code.model_anthropic.AnthropicModel(move eff_cfg, key_a), a1code.agent.NeverCancelled } {
+                ask_core(move state, prompt.clone(), parsed.approve_all)?
+            })
+        } catch { e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e) }
     } else {
-        let eff_cfg = a1code.config.Config { model: effective_model.clone(), api_base: cfg.api_base.clone(), api_kind: cfg.api_kind.clone() }
+        let eff_cfg = a1code.auth.config_with_spec(a1code.config.Config { model: effective_model.clone(), api_base: cfg.api_base.clone(), api_kind: cfg.api_kind.clone(), session_id: session_id_before.clone() })
         let key_h: str = api_key.clone()
         try {
             Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(provide { a1code.model_http.HttpModel(move eff_cfg, key_h), a1code.agent.NeverCancelled } {
@@ -1346,21 +1361,143 @@ priv fn resolve_session_choice(arg: str, items: Vec<SessionInfo>) -> Option<Sess
     .None
 }
 
-/// Rewind destructif : garde le préfixe `seq <= upto` du journal `path`
-/// (via `store.load_prefix`), réécrit le fichier avec exactement ces records
-/// (un JSON par ligne), et rend la projection jusqu'à `seq` du journal complet.
-/// `pub` : réutilisée par la TUI (`a1code.rewind_session`) pour `/rewind <seq>`.
-pub fn rewind_session(path: str, seq: u64) -> a1code.events.State needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let all = a1code.store.load(path)?
-    let kept = a1code.store.load_prefix(path, seq)?
-    let text: str = ""
-    for i in 0..kept.len() {
-        let .Some(rec) = kept.get_view(i) else { continue }
-        text.push(std.json.encode(rec))
-        text.push("\n")
+/// `call_id` des écritures/éditions réussies après `seq`, en ordre
+/// chronologique (à restaurer en ordre inverse).
+pub fn checkpoints_after_seq(records: Vec<a1code.events.Record>, seq: u64) -> Vec<str> {
+    let write_ids: Vec<str> = []
+    for i in 0..records.len() {
+        match records[i].event.clone() {
+            .ToolRequested { call_id, tool, .. } => {
+                if tool == "write_file" || tool == "edit" {
+                    write_ids.push(call_id)
+                }
+            }
+            _ => {}
+        }
     }
-    std.sys.write_text(path, text)?
-    a1code.events.project_until(all, seq)
+    let out: Vec<str> = []
+    for i in 0..records.len() {
+        if records[i].seq <= seq {
+            continue
+        }
+        match records[i].event.clone() {
+            .ToolCompleted { call_id, ok, .. } => {
+                if ok && write_ids.contains(call_id.clone()) && !out.contains(call_id.clone()) {
+                    out.push(call_id)
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Rewind avec restauration optionnelle des fichiers : garde le préfixe
+/// `seq <= upto`, restaure (ordre inverse) les checkpoints des write/edit
+/// réussis après `upto` si `restore_files`, réécrit le journal atomiquement.
+/// Rend `(état_projeté, call_ids_restaurés, call_ids_en_échec)`.
+pub fn rewind_with_files(path: str, seq: u64, restore_files: bool) -> (a1code.events.State, Vec<str>, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let all = a1code.store.load(path)?
+    let restored: Vec<str> = []
+    let failed: Vec<str> = []
+    if restore_files {
+        let ids = checkpoints_after_seq(all.clone(), seq)
+        let j: u64 = ids.len()
+        while j > 0u64 {
+            j -= 1u64
+            let cid = ids[j].clone()
+            let bak: str = "${a1code.tools.CHECKPOINT_DIR}/${cid}.bak"
+            let created: str = "${a1code.tools.CHECKPOINT_DIR}/${cid}.created"
+            let has_bak: bool = try { std.sys.Fs.exists(bak.clone())? } catch { std.sys.IoError { .. } => false }
+            let has_created: bool = try { std.sys.Fs.exists(created.clone())? } catch { std.sys.IoError { .. } => false }
+            if has_bak {
+                if a1code.tools.restore_checkpoint(bak, "") {
+                    restored.push(cid.clone())
+                } else {
+                    failed.push(cid.clone())
+                }
+            } else if has_created {
+                if a1code.tools.restore_checkpoint(created, "") {
+                    restored.push(cid.clone())
+                } else {
+                    failed.push(cid.clone())
+                }
+            } else {
+                failed.push(cid.clone())
+            }
+        }
+    }
+    let text: str = ""
+    for i in 0..all.len() {
+        let .Some(rec) = all.get_view(i) else { continue }
+        if rec.seq <= seq {
+            text.push(std.json.encode(rec))
+            text.push("\n")
+        }
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+    let st = a1code.events.project_until(all, seq)
+    (st, restored, failed)
+}
+
+/// Rewind destructif simple (conversation seule, sans restauration fichiers).
+pub fn rewind_session(path: str, seq: u64) -> a1code.events.State needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let (st, _restored, _failed) = rewind_with_files(path, seq, false)?
+    st
+}
+
+test "rewind_with_files restaure les checkpoints en ordre inverse et undo_last_turn annule le dernier prompt" {
+    provide { std.sys.MemFs } {
+        let _r1 = a1code.store.append("j.jsonl", .SessionStarted { id: "s", model: "m", workspace: "." })?
+        let _r2 = a1code.store.append("j.jsonl", .UserPrompt { text: "edit" })?
+        let _r3 = a1code.store.append("j.jsonl", .ToolRequested { call_id: "a1", tool: "edit", args_json: "{\"path\":\"a.txt\"}" })?
+        let _r4 = a1code.store.append("j.jsonl", .ToolCompleted { call_id: "a1", ok: true, summary: "édité" })?
+        let _r5 = a1code.store.append("j.jsonl", .ToolRequested { call_id: "a2", tool: "edit", args_json: "{\"path\":\"a.txt\"}" })?
+        let _r6 = a1code.store.append("j.jsonl", .ToolCompleted { call_id: "a2", ok: true, summary: "édité" })?
+        let _r7 = a1code.store.append("j.jsonl", .ToolRequested { call_id: "w1", tool: "write_file", args_json: "{\"path\":\"b.txt\"}" })?
+        let _r8 = a1code.store.append("j.jsonl", .ToolCompleted { call_id: "w1", ok: true, summary: "écrit" })?
+        assert checkpoints_after_seq(a1code.store.load("j.jsonl")?, 2u64) == ["a1", "a2", "w1"]
+        assert a1code.tools.save_checkpoint("a.txt", .Some("v1"), "a1") == .Some(".a1code/checkpoints/a1.bak")
+        assert a1code.tools.save_checkpoint("a.txt", .Some("v2"), "a2") == .Some(".a1code/checkpoints/a2.bak")
+        assert a1code.tools.save_checkpoint("b.txt", .None, "w1") == .Some(".a1code/checkpoints/w1.created")
+        std.sys.write_text("a.txt", "v3")?
+        std.sys.write_text("b.txt", "créé")?
+        let (st_rw, restored, failed) = rewind_with_files("j.jsonl", 2u64, true)?
+        assert restored.len() == 3u64
+        assert failed.is_empty()
+        assert std.sys.Fs.read_text("a.txt")? == "v1"
+        assert !std.sys.Fs.exists("b.txt")?
+        assert a1code.store.load("j.jsonl")?.len() == 2u64
+        assert st_rw.transcript.len() > 0u64
+        // undo_last_turn : retrouve le dernier UserPrompt et restaure aussi.
+        let _r9 = a1code.store.append("j.jsonl", .UserPrompt { text: "encore" })?
+        let _r10 = a1code.store.append("j.jsonl", .ToolRequested { call_id: "w2", tool: "write_file", args_json: "{\"path\":\"c.txt\"}" })?
+        let _r11 = a1code.store.append("j.jsonl", .ToolCompleted { call_id: "w2", ok: true, summary: "écrit" })?
+        assert a1code.tools.save_checkpoint("c.txt", .None, "w2") == .Some(".a1code/checkpoints/w2.created")
+        std.sys.write_text("c.txt", "nouveau")?
+        let (_st_u, restored_u, _failed_u) = undo_last_turn("j.jsonl")?
+        assert restored_u == ["w2"]
+        assert !std.sys.Fs.exists("c.txt")?
+        assert a1code.store.load("j.jsonl")?.len() == 2u64
+    }
+}
+
+/// `/undo` : remonte juste avant le dernier `UserPrompt` et restaure les
+/// fichiers modifiés par ce tour (checkpoints en ordre inverse).
+pub fn undo_last_turn(path: str) -> (a1code.events.State, Vec<str>, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let all = a1code.store.load(path)?
+    let last_user: u64 = 0u64
+    for i in 0..all.len() {
+        match all[i].event.clone() {
+            .UserPrompt { .. } => last_user = all[i].seq,
+            _ => {}
+        }
+    }
+    if last_user == 0u64 {
+        return (a1code.events.project_until(all, 1_000_000_000u64), [], [])
+    }
+    let target: u64 = if last_user > 1u64 { last_user - 1u64 } else { 0u64 }
+    rewind_with_files(path, target, true)?
 }
 
 /// Restaure un checkpoint de fichier (commande `/restore`, REPL et TUI) :
@@ -1390,6 +1527,99 @@ pub fn restore_outcome(arg: Option<str>) -> (bool, str) needs { std.sys.Fs } {
         (true, "checkpoint restauré : ${chosen}")
     } else {
         (false, "échec de la restauration : ${chosen}")
+    }
+}
+
+/// Résumé git court du workspace (`git status --short` borné + dernière ligne
+/// de `git diff --stat`), sur une ligne lisible. Infaillible : si git échoue,
+/// rend `"git indisponible"`.
+pub fn git_diff_summary(workspace: str) -> str needs { std.sys.Process, std.sys.Env } {
+    let cwd: str = if workspace == "." { "" } else { workspace.clone() }
+    let st = try { a1code.tools.bash(["git", "status", "--short"], cwd.clone(), 5u64)? } catch {
+        std.sys.IoError { .. } => return "git indisponible",
+    }
+    let df = try { a1code.tools.bash(["git", "diff", "--stat"], cwd, 5u64)? } catch {
+        std.sys.IoError { .. } => return "git indisponible",
+    }
+    if !st.ok && !df.ok {
+        return "git indisponible"
+    }
+    let parts: Vec<str> = []
+    if st.ok && !st.stdout.trim().is_empty() {
+        let lines = st.stdout.lines()
+        let lim: u64 = if lines.len() > 6u64 { 6u64 } else { lines.len() }
+        for i in 0..lim {
+            parts.push(lines[i].trim().clone())
+        }
+        if lines.len() > lim {
+            parts.push("…")
+        }
+    }
+    if df.ok && !df.stdout.trim().is_empty() {
+        let dlines = df.stdout.lines()
+        let last_idx: u64 = if dlines.is_empty() { 0u64 } else { dlines.len() - 1u64 }
+        parts.push(dlines[last_idx].trim().clone())
+    }
+    if parts.is_empty() {
+        return "git : arbre propre"
+    }
+    let joined: str = std.text.join(parts, " · ")
+    if joined.len() > 240u64 {
+        joined[0..joined.floor_char_boundary(240u64)].clone()
+    } else {
+        joined
+    }
+}
+
+/// `/init` : crée un `AGENTS.md` de départ dans le workspace s'il n'existe
+/// pas déjà. Rend `(créé, message)`.
+pub fn init_agents_md(workspace: str) -> (bool, str) needs { std.sys.Fs } {
+    let base: str = if workspace == "." { "" } else { workspace.clone() }
+    let name: str = if base.is_empty() { "." } else { base.clone() };
+    let target: str = if base.is_empty() { "AGENTS.md" } else { std.path.join(base, "AGENTS.md") }
+    let exists: bool = try { std.sys.Fs.exists(target.clone())? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        return (false, "AGENTS.md existe déjà")
+    }
+    let title: str = if name == "." || name.is_empty() { "projet" } else { name.clone() }
+    let content: str = "# AGENTS.md — ${title}\n\n## Objectif\n- Décrire ici la nature du projet et ce que l'agent doit préserver.\n\n## Commandes utiles\n- build : `blood build` / `make` / autre\n- tests : `blood test` / `npm test` / autre\n- lint : `blood lint` / autre\n\n## Conventions\n- Style, architecture, invariants à ne pas casser.\n- Fichiers générés / à ne pas modifier.\n\n## Sécurité\n- Ne jamais lire ni écrire de secrets (.env, clés privées).\n- Rester dans le workspace.\n"
+    let ok: bool = try {
+        std.sys.write_text(target.clone(), content)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok {
+        (true, "AGENTS.md créé")
+    } else {
+        (false, "erreur : écriture AGENTS.md impossible")
+    }
+}
+
+/// `/compact [focus]` : compacte l'historique de `state` via le modèle du `cfg`
+/// (repli tronqué si échec) et rend l'état projeté + les événements à journaliser.
+pub fn compact_session_with(move cfg: a1code.config.Config, api_key: str, move state: a1code.events.State, focus: str) -> (a1code.events.State, Vec<a1code.events.Event>) needs { http.Client, std.sys.Clock, std.tasks.Tasks, std.sys.Env, std.sys.Fs, a1code.agent.CancelToken } {
+    let cfg = a1code.auth.config_with_spec(cfg)
+    let kind: str = cfg.api_kind.clone()
+    let key_c: str = api_key.clone()
+    if kind == "responses" {
+        provide { a1code.model_http.ResponsesModel(move cfg, key_c) } {
+            a1code.agent.manual_compact(move state, focus)
+        }
+    } else if kind == "anthropic" {
+        provide { a1code.model_anthropic.AnthropicModel(move cfg, key_c) } {
+            a1code.agent.manual_compact(move state, focus)
+        }
+    } else {
+        provide { a1code.model_http.HttpModel(move cfg, key_c) } {
+            a1code.agent.manual_compact(move state, focus)
+        }
+    }
+}
+
+pub fn compact_session(move cfg: a1code.config.Config, api_key: str, move state: a1code.events.State, focus: str) -> (a1code.events.State, Vec<a1code.events.Event>) needs { http.Client, std.sys.Clock, std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    provide { a1code.agent.NeverCancelled } {
+        compact_session_with(move cfg, api_key, move state, focus)
     }
 }
 
@@ -1432,7 +1662,7 @@ pub fn is_local_base(api_base: str) -> bool {
 /// (défaut Chat Completions), `chat-completions` ou `responses`. Pur ;
 /// `pub` pour la TUI.
 pub fn model_supported(info: a1code.model_http.ModelInfo) -> bool {
-    info.api_kind.is_empty() || info.api_kind == "chat-completions" || info.api_kind == "responses"
+    info.api_kind.is_empty() || info.api_kind == "chat-completions" || info.api_kind == "responses" || info.api_kind == "anthropic"
 }
 
 /// Étiquette d'`api_kind` pour l'affichage : vide = défaut Chat Completions.
@@ -1605,13 +1835,18 @@ pub struct ReplSettings {
     provider: str
 }
 
-priv fn repl_loop(settings: ReplSettings) -> u8 needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env , std.sys.Clock, std.os.Libc } fails { std.sys.IoError, std.Malformed } {
+priv fn repl_loop(settings: ReplSettings) -> u8 needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env , std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     std.sys.Fs.make_dir_all(".a1code")?
+    match a1code.auth.auth_permissions_warning() {
+        .Some(warn_a) => std.sys.Stdio.eprintln("attention : ${warn_a}"),
+        .None => {}
+    }
     let current_model: str = settings.model.clone()
     let current_key: str = settings.api_key.clone()
     let current_base: str = settings.api_base.clone()
     let current_api_kind: str = settings.api_kind.clone()
     let current_provider: str = settings.provider.clone()
+    let current_effort: str = ""
     let (state, loaded_count) = load_or_start(current_model)?
     if loaded_count > 0 {
         std.sys.Stdio.write_out("session reprise : ${SESSION_PATH} (${loaded_count} événements)\n")?
@@ -1621,7 +1856,16 @@ priv fn repl_loop(settings: ReplSettings) -> u8 needs { http.Client, std.sys.Fs,
     // `ConsoleApprovals` par tour).
     let grants: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
     defer { let _ = std.sync.Mutex.into_inner(move grants) }
+    let procs = a1code.agent.new_session_procs()
+    defer a1code.agent.close_session_procs(move procs)
+    let last_sid: str = ""
+    let last_ws: str = ""
     while true {
+        if state.session_id != last_sid || state.workspace != last_ws {
+            a1code.agent.reset_session_procs_in_place(mut procs)
+            last_sid = state.session_id.clone()
+            last_ws = state.workspace.clone()
+        }
         std.sys.Stdio.write_out("a1code> ")?
         let .Some(line) = read_line()? else { return 0 }
         if repl_quit(line) {
@@ -1704,10 +1948,94 @@ priv fn repl_loop(settings: ReplSettings) -> u8 needs { http.Client, std.sys.Fs,
                 std.sys.Stdio.write_out("${a1code.agent.format_todos(state.todos.clone())}\n")?
                 continue
             }
+            if cmd == "/diff" {
+                std.sys.Stdio.write_out("${git_diff_summary(session_workspace(state.clone()))}\n")?
+                continue
+            }
+            if cmd == "/init" {
+                let (created_i, msg_i) = init_agents_md(session_workspace(state.clone()))
+                if created_i {
+                    std.sys.Stdio.write_out("${msg_i}\n")?
+                } else {
+                    std.sys.Stdio.eprintln(msg_i)
+                }
+                continue
+            }
+            if cmd == "/effort" {
+                match slash_arg(trimmed, "/effort") {
+                    .None => std.sys.Stdio.write_out(if current_effort.is_empty() { "effort : défaut\n" } else { "effort : ${current_effort}\n" })?,
+                    .Some(arg_e) => {
+                        let lv_e: str = std.text.lower(arg_e.trim())
+                        if lv_e == "off" || lv_e == "low" || lv_e == "medium" || lv_e == "high" {
+                            current_effort = if lv_e == "off" { "" } else { lv_e.clone() }
+                            std.sys.Stdio.write_out(if current_effort.is_empty() { "effort : défaut\n" } else { "effort : ${current_effort}\n" })?
+                        } else {
+                            std.sys.Stdio.eprintln("usage : /effort low|medium|high|off")
+                        }
+                    }
+                }
+                continue
+            }
+            if cmd == "/compact" {
+                if current_model.is_empty() {
+                    std.sys.Stdio.eprintln("aucun modèle : /compact impossible")
+                    continue
+                }
+                let focus_c: str = slash_arg(trimmed, "/compact") ?? ""
+                let cfg_c = a1code.auth.config_with_spec(a1code.config.Config { model: current_model.clone(), api_base: current_base.clone(), api_kind: current_api_kind.clone(), session_id: state.session_id.clone(), effort: current_effort.clone() })
+                let (st_c, evs_c) = compact_session(cfg_c, current_key.clone(), state.clone(), focus_c)
+                if evs_c.is_empty() {
+                    std.sys.Stdio.write_out("rien à compacter\n")?
+                } else {
+                    let n_c: u64 = evs_c.len()
+                    for ev_c in move evs_c {
+                        a1code.store.append(SESSION_PATH, ev_c)?
+                    }
+                    state = st_c
+                    std.sys.Stdio.write_out("contexte compacté (${n_c} événement(s))\n")?
+                }
+                continue
+            }
+            if cmd == "/mode" {
+                let cur_p = a1code.config_file.load_policy_profile()
+                let cur_m: str = if state.plan_mode { "plan" } else { a1code.policy.profile_name(cur_p) }
+                match slash_arg(trimmed, "/mode") {
+                    .None => std.sys.Stdio.write_out("mode : ${cur_m}\n")?,
+                    .Some(arg_m) => {
+                        let lv_m: str = std.text.lower(arg_m.trim())
+                        if lv_m == "plan" {
+                            if !state.plan_mode {
+                                let rec_m = a1code.store.append(SESSION_PATH, .PlanModeChanged { active: true })?
+                                state = a1code.events.apply(move state, rec_m)
+                            }
+                            std.sys.Stdio.write_out("mode : plan\n")?
+                        } else if lv_m == "default" || lv_m == "auto-edit" {
+                            if state.plan_mode {
+                                let rec_m2 = a1code.store.append(SESSION_PATH, .PlanModeChanged { active: false })?
+                                state = a1code.events.apply(move state, rec_m2)
+                            }
+                            let _ = a1code.config_file.save_policy_profile(lv_m.clone())
+                            std.sys.Stdio.write_out("mode : ${lv_m}\n")?
+                        } else {
+                            std.sys.Stdio.eprintln("usage : /mode default|plan|auto-edit")
+                        }
+                    }
+                }
+                continue
+            }
+            if cmd == "/trust" {
+                let ws_t: str = session_workspace(state.clone())
+                if a1code.config_file.trust_workspace(ws_t.clone()) {
+                    std.sys.Stdio.write_out("workspace approuvé (règles allow actives) : ${ws_t}\n")?
+                } else {
+                    std.sys.Stdio.eprintln("impossible d'approuver le workspace")
+                }
+                continue
+            }
             if cmd == "/disconnect" {
                 if current_provider.is_empty() {
                     std.sys.Stdio.eprintln("aucun fournisseur actif à déconnecter")
-                } else if a1code.auth.clear_key(current_provider) {
+                } else if a1code.auth.clear_key_secure(current_provider) {
                     current_key = ""
                     std.sys.Stdio.write_out("déconnecté de ${current_provider} (clé stockée effacée)\n")?
                 } else {
@@ -1873,6 +2201,7 @@ priv fn repl_loop(settings: ReplSettings) -> u8 needs { http.Client, std.sys.Fs,
                 match slash_arg(trimmed, "/model") {
                     .Some(name) => {
                         current_model = name.clone()
+                        current_api_kind = a1code.auth.api_kind_for_model(name.clone(), current_api_kind.clone())
                         let sid: str = if state.session_id.is_empty() { "local" } else { state.session_id.clone() }
                         let rec = a1code.store.append(SESSION_PATH, .SessionStarted { id: sid, model: name.clone(), workspace: session_workspace(state) })?
                         state = a1code.events.apply(move state, rec)
@@ -1957,7 +2286,7 @@ priv fn repl_loop(settings: ReplSettings) -> u8 needs { http.Client, std.sys.Fs,
                             .None => if current_provider == info_c.id { current_key.clone() } else { "" },
                         }
                     } else {
-                        if !a1code.auth.save_key(info_c.id, entered) {
+                        if !a1code.auth.save_key_secure(info_c.id, entered) {
                             std.sys.Stdio.eprintln("attention : clé non enregistrée")
                         }
                         final_key = entered.clone()
@@ -1970,6 +2299,7 @@ priv fn repl_loop(settings: ReplSettings) -> u8 needs { http.Client, std.sys.Fs,
                 current_base = info_c.api_base.clone()
                 current_key = final_key
                 current_provider = info_c.id.clone()
+                current_api_kind = info_c.default_api_kind.clone()
                 let sid_c: str = if state.session_id.is_empty() { "local" } else { state.session_id.clone() }
                 let rec_c = a1code.store.append(SESSION_PATH, .SessionStarted { id: sid_c, model: current_model.clone(), workspace: session_workspace(state) })?
                 state = a1code.events.apply(move state, rec_c)
@@ -2048,19 +2378,42 @@ priv fn repl_loop(settings: ReplSettings) -> u8 needs { http.Client, std.sys.Fs,
                 continue
             }
             if cmd == "/rewind" {
+                let restore_files: bool = match slash_arg(trimmed, "/rewind") {
+                    .Some(a_r) => a_r.trim().ends_with("--files"),
+                    .None => false,
+                }
                 let seq_opt: Option<u64> = match slash_arg(trimmed, "/rewind") {
-                    .Some(arg) => parse_seq_arg(arg),
+                    .Some(arg) => {
+                        let tr: str = arg.trim().clone()
+                        if tr.ends_with("--files") {
+                            let core: str = tr[0..tr.len() - 7u64].trim().clone()
+                            parse_seq_arg(core)
+                        } else {
+                            parse_seq_arg(tr)
+                        }
+                    }
                     .None => .None,
                 }
                 match seq_opt {
                     .Some(seq) => {
-                        state = rewind_session(SESSION_PATH, seq)?
-                        std.sys.Stdio.write_out("session revenue à l'événement ${seq}\n")?
+                        let (st_new, restored, failed) = rewind_with_files(SESSION_PATH, seq, restore_files)?
+                        state = st_new
+                        if restore_files {
+                            std.sys.Stdio.write_out("session revenue à l'événement ${seq} (${restored.len()} fichier(s) restauré(s), ${failed.len()} échec(s))\n")?
+                        } else {
+                            std.sys.Stdio.write_out("session revenue à l'événement ${seq}\n")?
+                        }
                     }
                     .None => {
-                        std.sys.Stdio.eprintln("usage : /rewind <seq>")
+                        std.sys.Stdio.eprintln("usage : /rewind <seq> [--files]")
                     }
                 }
+                continue
+            }
+            if cmd == "/undo" {
+                let (st_u, restored_u, failed_u) = undo_last_turn(SESSION_PATH)?
+                state = st_u
+                std.sys.Stdio.write_out("dernier tour annulé (${restored_u.len()} fichier(s) restauré(s), ${failed_u.len()} échec(s))\n")?
                 continue
             }
             if cmd == "/simulate" {
@@ -2119,18 +2472,26 @@ priv fn repl_loop(settings: ReplSettings) -> u8 needs { http.Client, std.sys.Fs,
         }
         let before = state.transcript.len()
         let backup = state.clone()
+        let sid_repl: str = state.session_id.clone()
         let outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = if current_api_kind == "responses" {
-            let cfg = a1code.config.Config { model: current_model.clone(), api_base: current_base.clone(), api_kind: current_api_kind.clone() }
+            let cfg = a1code.auth.config_with_spec(a1code.config.Config { model: current_model.clone(), api_base: current_base.clone(), api_kind: current_api_kind.clone(), session_id: sid_repl.clone(), effort: current_effort.clone() })
             try {
                 Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(provide { a1code.model_http.ResponsesModel(move cfg, current_key), ConsoleApprovals(grants), ConsoleQuestions, ConsoleDeltaSink, a1code.agent.NeverCancelled } {
-                    a1code.agent.run_turn(move state, line, a1code.agent.default_limits())?
+                    a1code.agent.run_turn_parallel_with_procs(move state, line, a1code.agent.default_limits(), mut procs)?
+                })
+            } catch { e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e) }
+        } else if current_api_kind == "anthropic" {
+            let cfg = a1code.auth.config_with_spec(a1code.config.Config { model: current_model.clone(), api_base: current_base.clone(), api_kind: current_api_kind.clone(), session_id: sid_repl.clone(), effort: current_effort.clone() })
+            try {
+                Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(provide { a1code.model_anthropic.AnthropicModel(move cfg, current_key), ConsoleApprovals(grants), ConsoleQuestions, ConsoleDeltaSink, a1code.agent.NeverCancelled } {
+                    a1code.agent.run_turn_parallel_with_procs(move state, line, a1code.agent.default_limits(), mut procs)?
                 })
             } catch { e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e) }
         } else {
-            let cfg = a1code.config.Config { model: current_model.clone(), api_base: current_base.clone(), api_kind: current_api_kind.clone() }
+            let cfg = a1code.auth.config_with_spec(a1code.config.Config { model: current_model.clone(), api_base: current_base.clone(), api_kind: current_api_kind.clone(), session_id: sid_repl.clone(), effort: current_effort.clone() })
             try {
                 Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(provide { a1code.model_http.HttpModel(move cfg, current_key), ConsoleApprovals(grants), ConsoleQuestions, ConsoleDeltaSink, a1code.agent.NeverCancelled } {
-                    a1code.agent.run_turn(move state, line, a1code.agent.default_limits())?
+                    a1code.agent.run_turn_parallel_with_procs(move state, line, a1code.agent.default_limits(), mut procs)?
                 })
             } catch { e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e) }
         }
@@ -2196,17 +2557,22 @@ fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, http.Client, std.
             return 2
         }
         let prompt = std.text.join(args.slice(1, args.len()), " ")
-        let .Some(cfg) = a1code.config.from_env() else {
+        let .Some(cfg0) = a1code.config.from_env() else {
             std.sys.Stdio.eprintln("erreur : ${a1code.config.MODEL_ENV} est absente de l'environnement")
             return 2
         }
+        let cfg = a1code.auth.config_with_spec(cfg0)
         let .Some(api_key) = a1code.config.api_key() else {
             std.sys.Stdio.eprintln("erreur : ${a1code.config.API_KEY_ENV} est absente de l'environnement")
             return 2
         }
-        let (_, reply) = if cfg.api_kind == "responses" {
+        let (_, reply) = if cfg.api_kind == "anthropic" {
+            provide { a1code.agent.NeverCancelled, a1code.model_anthropic.AnthropicModel(move cfg, api_key) } {
+                a1code.model.StreamingModel.reply_streaming([a1code.chat.ApiMessage { role: "user", content: prompt.clone() }])?
+            }
+        } else if cfg.api_kind == "responses" {
             provide { a1code.agent.NeverCancelled, a1code.model_http.ResponsesModel(move cfg, api_key) } {
-                a1code.model.StreamingModel.reply_streaming([a1code.chat.ApiMessage { role: "user", content: prompt }])?
+                a1code.model.StreamingModel.reply_streaming([a1code.chat.ApiMessage { role: "user", content: prompt.clone() }])?
             }
         } else {
             provide { a1code.agent.NeverCancelled, a1code.model_http.HttpModel(move cfg, api_key) } {
@@ -2715,7 +3081,8 @@ test "configured_models et filter_models : fournisseur non configuré exclu, rec
         assert configured_models("ollama", false).is_empty()
         // Clé de session éphémère (`/key`, lancement) : configuré aussi.
         assert configured_models("opencode", true).len() == 1u64
-        assert a1code.auth.save_key("opencode", "cle-test")
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        std.sys.write_text("/cfg/a1code/auth.toml", "\"opencode\" = \"cle-test\"\n")?
         let items = configured_models("opencode", false)
         assert items.len() == 1u64
         assert items[0].id == "gpt-6-luna"
