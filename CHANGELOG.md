@@ -16,7 +16,7 @@ Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 - `/copy` et `!<commande>` portés dans la TUI (OSC 52 pour la dernière réponse assistant ; commande shell directe avec approbation sauf lecture seule, sortie dans le transcript éphémère) ; aide, menu et `USAGE` mis à jour.
 - Code mort retiré : couches `HttpModel`/`ResponsesModel`/`AnthropicModel`, `kind_of`, `base64_encode` déplacé dans `tui.blood` ; tests migrés vers `ProviderModel`. `StubClient`/`StubCtrl` déplacés dans `src/wire_tests.blood` (batch de tests, exclus du binaire).
 - Test d'intégration `CurlClient` contre un serveur local (`tools/wire_test_server.py`) : POST/en-têtes/corps, SSE, 429, retry `flaky`, coupure sans retry, timeout d'en-têtes, connexion refusée.
-- `tools/size-report.sh` ne compte plus les thunks `par_map` (36 octets, préfixe mangled commun) comme des copies de `run_turn_core` : **3 copies réelles** (cible ≤ 4). Sous-agent `task` appelé directement via `run_turn_core` avec la pile de services parente (une copie de moins, ~57 Ko bruts).
+- `tools/size-report.sh` ne compte plus les thunks `par_map` (36 octets, préfixe mangled commun) comme des copies de `run_turn_core` : **3 copies réelles** (cible ≤ 4). Sous-agent `task` appelé directement via `run_turn_core` avec la pile de services parente (une copie de moins, ~57 Ko bruts). Plafond CI mesuré sur l'annotation du run (865 707 octets) + 3 % = 891 679 octets.
 - Documentation des proxys : `curl` honore `http_proxy`/`https_proxy`/`all_proxy`/`no_proxy` (minuscules), y compris pour un endpoint local sans `no_proxy`.
 
 ## [0.1.1] - 2026-12-27 (pre-alpha)
