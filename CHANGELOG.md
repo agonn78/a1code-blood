@@ -3,6 +3,13 @@
 Toutes les modifications notables de **a1code** sont documentées dans ce fichier.
 Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
+## [Unreleased]
+
+### Réduction du binaire
+- Rapport de taille `tools/size-report.sh` et plafond bloquant dans la CI.
+- Couche modèle unique `ProviderModel` (`src/model_provider.blood`) qui aiguille à l'exécution entre Chat Completions, Responses et Anthropic : la boucle agent n'est plus monomorphisée par protocole (32 → 12 copies de `run_turn_core`).
+- Retrait du REPL `run` (`repl_loop`, couches console et helpers d'affichage associés) ; `a1code run` affiche un message invitant à utiliser la TUI ou `ask`. Le smoke CI passe par `ask --approve`.
+
 ## [0.1.1] - 2026-12-27 (pre-alpha)
 
 Phases 0 à 3 du plan d'évolution : outils agentiques, cache hit actif, sessions persistantes, sécurité et rollback fichiers.

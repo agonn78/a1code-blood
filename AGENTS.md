@@ -53,7 +53,7 @@ blood build a1code.main -o a1code
 ## Architecture
 
 ```
-main.blood        CLI + REPL (run) : slash-commands, approbations console, persistance
+main.blood        CLI + modes ask/chat + commandes de session (TUI), persistance
 tui.blood         TUI minimaliste façon typ0 (pkg/tui) : worker fork, menu unique, approval/question inline, cache unique
 tui_input.blood   PUR : textarea multiligne, keymap chord->commande, filtre palette
 tui_style.blood   PUR : tons/span, classification diff contextuelle, wrap_spans, surlignage code
@@ -124,7 +124,7 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, Stub 
 ## Endpoints de test locaux
 
 - **Stub SSE de CI** : `tools/ci_stub_server.py` (127.0.0.1:11499) — le smoke e2e
-  du workflow pilote la REPL contre lui.
+  du workflow pilote `ask` contre lui.
 - **Ollama** : `ollama serve` sur 127.0.0.1:11434, modèle `qwen2.5-coder:7b`,
   `A1CODE_API_BASE=http://localhost:11434/v1`, aucune clé requise.
 - **llama-server** : GGUF sous `~/models/`, `--jinja` requis pour les outils ;

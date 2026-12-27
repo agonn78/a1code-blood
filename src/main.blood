@@ -9,12 +9,11 @@ commandes:
   chat <prompt…>   pose une question au modèle (clé API : A1CODE_API_KEY)
   ask [--last|-c] [--new] [--approve] [--json] <prompt…>|"-"   tour one-shot en session, stdout = réponse finale
   read <fichier>   affiche un fichier via l'outil read_file (phase 0)
-  run              REPL interactive (modèle optionnel au lancement : /model en session)
   tui              interface terminal plein écran (tty requis ; modèle optionnel au lancement)
   --help           cette aide
   --version        version du programme
 
-commandes de session (REPL) :
+commandes de session (TUI) :
   /new             archive la session courante puis démarre une session vierge
   /sessions [n°|nom|delete n°|nom|search texte] liste/reprend/supprime/recherche les sessions
   /fork            duplique la session courante (la copie devient une session à part)
@@ -40,12 +39,11 @@ commandes de session (REPL) :
   /usage           affiche tours, compactages, historique et transcript
   /tools           liste les noms des outils du harness
   /help            cette aide
-  /exit            quitte la REPL
-  !<commande>      exécute une commande shell directe sans passer par le modèle (approbation sauf lecture seule)
+  /exit            quitte la session
 
 variables d'environnement :
   A1CODE_API_KEY    clé du fournisseur (obligatoire pour chat distant)
-  A1CODE_MODEL      modèle à utiliser (optionnel pour run/tui : /model en session)
+  A1CODE_MODEL      modèle à utiliser (optionnel pour tui : /model en session)
   A1CODE_API_BASE   base API (défaut : http://localhost:11434/v1)
   A1CODE_API_KIND   protocole du modèle : chat-completions (défaut) ou responses
 """
@@ -89,372 +87,10 @@ priv fn read_line() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoErr
     .None
 }
 
-/// Des deltas ont-ils été émis ce tour (donc déjà affichés en direct) ?
-priv fn live_printed(emitted: Vec<a1code.events.Event>) -> bool {
-    for i in 0..emitted.len() {
-        let ev = emitted[i].clone()
-        match move ev {
-            .AssistantDelta { .. } => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
-/// Repli REPL d'une entrée fraîche : une sortie d'outil longue
-/// (`résultat <id> ok=true: …` de plus de
-/// `a1code.tui_style.FOLD_MAX_LINES` lignes physiques, hors
-/// écritures/éditions — même règle que la TUI, corrélation par
-/// `a1code.agent.result_call_id`) devient sa première ligne tronquée
-/// plus « … (+N lignes, sortie complète dans le journal) » ; les
-/// écritures/éditions et les entrées courtes restent intégrales.
-/// Pur.
-priv fn fold_printable_line(line: str) -> str {
-    if !line.starts_with("✓ ") && !line.starts_with("✗ ") {
-        return line.clone()
-    }
-    let folded = a1code.tui_style.folded_first_line(line)
-    let (first, extra) = match folded {
-        .Some(pair) => pair,
-        .None => return line.clone(),
-    }
-    "${first} … (+${extra} lignes, sortie complète dans le journal)"
-}
-
-/// Lignes de transcript à imprimer après le tour : si des deltas ont déjà été
-/// affichés en direct, la ligne `assistant: …` coalescée dupliquera le flux
-/// live et est sautée ; sinon (réponse bufferisée) tout est imprimé.
-/// Les sorties d'outils longues sont repliées ([[fold_printable_line]]),
-/// dans les deux cas.
-priv fn printable_lines(fresh: Vec<str>, live: bool) -> Vec<str> {
-    // Corrélation locale par balayage des lignes fraîches (variante REPL du
-    // helper événements `edit_headers`, documentée : même parsing pur que
-    // la TUI sur le transcript) : call_id -> nom d'outil, et ids d'édition
-    // réussie dont la ligne tool générique est supprimée (l'en-tête ✎ de
-    // `insert_edit_headers` fait office de ligne d'appel).
-    let tool_ids: Vec<str> = []
-    let tool_names: Vec<str> = []
-    let edit_ok_ids: Vec<str> = []
-    for i in 0..fresh.len() {
-        let parsed = a1code.tui_style.parse_tool_line(fresh[i].clone())
-        match parsed {
-            .Some(triple) => {
-                let (tname, cid, _args) = triple
-                tool_ids.push(cid)
-                tool_names.push(tname)
-            }
-            .None => {}
-        }
-    }
-    for i in 0..fresh.len() {
-        let entry = fresh[i].clone()
-        let rparsed = a1code.tui_style.parse_result_line(entry)
-        match rparsed {
-            .Some(triple) => {
-                let (cid, ok, _summary) = triple
-                if ok {
-                    let tname = printable_tool_name(tool_ids, tool_names, cid)
-                    if (tname == "write_file" || tname == "edit") && !edit_ok_ids.contains(cid.clone()) {
-                        edit_ok_ids.push(cid)
-                    }
-                }
-            }
-            .None => {}
-        }
-    }
-    let kept: Vec<str> = []
-    for i in 0..fresh.len() {
-        let line = fresh[i].clone()
-        if line.trim().starts_with("tour terminé") {
-            continue
-        }
-        if line.starts_with("approbation ") {
-            continue
-        }
-        if live && line.starts_with("assistant: ") {
-            continue
-        }
-        let tparsed = a1code.tui_style.parse_tool_line(line)
-        match tparsed {
-            .Some(triple) => {
-                let (_tname, cid, _args) = triple
-                if edit_ok_ids.contains(cid) {
-                    continue
-                }
-                let disp = a1code.tui_style.tool_call_display(line)
-                match disp {
-                    .Some(d) => kept.push(d),
-                    .None => kept.push(line.clone()),
-                }
-                continue
-            }
-            .None => {}
-        }
-        let rparsed2 = a1code.tui_style.parse_result_line(line)
-        match rparsed2 {
-            .Some(triple2) => {
-                let (cid2, _ok2, _s2) = triple2
-                let tname2 = printable_tool_name(tool_ids, tool_names, cid2)
-                let reform = a1code.tui_style.reformulated_result_entry(line, tname2)
-                match reform {
-                    .Some(r) => kept.push(fold_printable_line(r)),
-                    .None => kept.push(fold_printable_line(line)),
-                }
-                continue
-            }
-            .None => {}
-        }
-        kept.push(line)
-    }
-    a1code.tui_style.separate_entries(kept)
-}
-
-priv fn printable_tool_name(ids: Vec<str>, names: Vec<str>, call_id: str) -> str {
-    for i in 0..ids.len() {
-        if ids[i] == call_id {
-            return names[i].clone()
-        }
-    }
-    ""
-}
-
-/// Insère les en-têtes des blocs d'édition (`headers`, voir
-/// `a1code.agent.edit_headers`) dans les lignes fraîches de transcript à
-/// imprimer en REPL : une ligne vide de séparation puis l'en-tête `✎ …`
-/// juste avant l'entrée `résultat <call_id> ok=true: …` correspondante
-/// (corrélation par `a1code.agent.edit_header_for_entry`). Les entrées
-/// ordinaires passent inchangées. Pur.
-priv fn insert_edit_headers(lines: Vec<str>, headers: Vec<a1code.agent.EditHeader>) -> Vec<str> {
-    let out: Vec<str> = []
-    for i in 0..lines.len() {
-        let line: str = lines[i].clone()
-        match a1code.agent.edit_header_for_entry(headers, line) {
-            .Some(header) => {
-                if !out.is_empty() && !out[out.len() - 1u64].is_empty() {
-                    out.push("")
-                }
-                out.push(header)
-            }
-            .None => {}
-        }
-        out.push(line)
-    }
-    out
-}
-
 /// La ligne (après trim) est-elle une commande de sortie de la REPL ?
 pub fn repl_quit(line: str) -> bool {
     let t = line.trim()
     t == "/exit" || t == "/quit" || t == "exit" || t == "quit"
-}
-
-/// La réponse d'approbation vaut-elle oui ? (trim + minuscules : "y" ou "yes").
-priv fn is_yes(line: str) -> bool {
-    let normalized = std.text.lower(line.trim())
-    normalized == "y" || normalized == "yes"
-}
-
-/// La réponse d'approbation vaut-elle « toujours » ? (trim + minuscules :
-/// "a" ou "toujours" — approuve et mémorise un grant de session).
-priv fn is_always(line: str) -> bool {
-    let normalized = std.text.lower(line.trim())
-    normalized == "a" || normalized == "toujours"
-}
-
-/// La ligne (après trim) est-elle une commande shell directe `!cmd` de la REPL ?
-/// Pur : `!` seul compte (il rendra l'usage), `!!…` est exclu et repart au
-/// modèle comme prompt ordinaire ; une ligne `/…` n'est jamais un `!cmd`.
-pub fn is_bang_command(line: str) -> bool {
-    let t = line.trim()
-    t.starts_with("!") && !t.starts_with("!!")
-}
-
-/// Découpe shell-words v1 d'une commande `!cmd` : les espaces et tabulations
-/// séparent les mots ; les quotes simples et doubles regroupent (le quote,
-/// sur place, ne produit rien mais démarre un mot, même vide : `""` donne un
-/// mot vide) et peuvent jouxter un mot (`a"b c"d` -> `ab cd`). Aucun
-/// échappement élaboré en v1 : `\` est un caractère ordinaire, et il n'y a ni
-/// expansion de variables ni opérateurs shell (`|`, `>`, `;` restent des
-/// arguments pour le programme, jamais interprétés ici).
-/// Guillemet non fermé : comportement documenté et testé — le reste de la
-/// ligne est pris tel quel comme contenu du mot en cours, aucun échec.
-/// Pur.
-priv fn shell_split(line: str) -> Vec<str> {
-    a1code.tools.shell_split(line)
-}
-
-/// Écriture stdout qui ne fait jamais échouer l'appelant (même convention que
-/// `ConsoleDeltaSink`) : un pipe fermé ne doit pas tuer la boucle REPL.
-priv fn bang_write(text: str) needs { std.sys.Stdio } {
-    let _written: bool = try {
-        std.sys.Stdio.write_out(text)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-}
-
-/// `args_json` synthétique d'un appel `bash` direct (clé du grant de session :
-/// `bash` + ce JSON exact, jamais un `argv` différent).
-priv fn bang_args_json(argv: Vec<str>) -> str {
-    "{\"argv\":${std.json.encode(argv)}}"
-}
-
-/// Exécute une commande `!cmd` directe de l'utilisateur (corps après le `!`,
-/// déjà dépouillé) SANS passer par le modèle ni journaliser d'événement :
-/// commande utilisateur immédiate, pas un tour — la séquence des événements
-/// du journal reste celle des tours du modèle. La REPL est séquentielle
-/// (aucune saisie pendant `run_turn`), donc aucun gate « busy » à gérer ici.
-/// Découpe [[shell_split]] ; `argv` vide => usage sur stderr. Décision
-/// `a1code.policy.decide_in(.Exec, "", ".")` d'abord (path "" pour bash),
-/// puis approbation via le service `a1code.agent.Approvals` fourni par
-/// l'appelant (`ConsoleApprovals`, grants mémoire réutilisés sur la clé
-/// `bash` + argv exact) — une seule demande, même pour `echo` ; la preuve
-/// lecture-seule [[a1code.policy.bash_readonly_proof]] dispense du prompt.
-/// Exécution par
-/// `a1code.tools.bash(argv, ".", 60)` ; en-tête `$ <commande>` puis stdout
-/// tel quel puis stderr tel quel (si non vide) sur stdout.
-/// Rend `true` ssi la commande a tourné et exit 0 ; refus, usage, échec
-/// d'exécution et exit non-zéro rendent `false` avec une ligne stderr
-/// explicite, et la boucle REPL continue.
-priv fn run_bang_command(body: str) -> bool needs { a1code.agent.Approvals, std.sys.Stdio, std.sys.Process, std.sys.Env } {
-    run_bang_command_in(body, ".")
-}
-
-/// [[run_bang_command]] dans le répertoire de travail de la session (`/cd`) :
-/// la policy et le cwd d'exécution suivent le workspace ; la preuve
-/// lecture-seule est évaluée avec cwd `"."` contre ce workspace.
-priv fn run_bang_command_in(body: str, workspace: str) -> bool needs { a1code.agent.Approvals, std.sys.Stdio, std.sys.Process, std.sys.Env } {
-    let argv = shell_split(body)
-    if argv.is_empty() {
-        std.sys.Stdio.eprintln("usage : !<commande> (ex. !ls -la)")
-        return false
-    }
-    match a1code.policy.decide_in(a1code.policy.Effect.Exec, "", workspace) {
-        .Deny { reason } => {
-            std.sys.Stdio.eprintln("commande refusée par la politique : ${reason}")
-            return false
-        }
-        _ => {}
-    }
-    let approved: bool = if a1code.policy.bash_readonly_proof(argv, ".", workspace) {
-        true
-    } else {
-        a1code.agent.Approvals.approve("bang", "bash", "", bang_args_json(argv), "")
-    }
-    if !approved {
-        std.sys.Stdio.eprintln("approbation refusée : !${body}")
-        return false
-    }
-    let outcome: Result<a1code.tools.BashResult, std.sys.IoError> = try {
-        Result<a1code.tools.BashResult, std.sys.IoError>.Ok(a1code.tools.bash(argv, workspace, 60)?)
-    } catch {
-        e => Result<a1code.tools.BashResult, std.sys.IoError>.Err(e),
-    }
-    match move outcome {
-        .Err(_) => {
-            std.sys.Stdio.eprintln("échec d'exécution : !${body}")
-            false
-        }
-        .Ok(result) => {
-            bang_write("$ ${body}\n")
-            if !result.stdout.is_empty() {
-                bang_write(result.stdout.clone())
-            }
-            if !result.stderr.is_empty() {
-                bang_write(result.stderr.clone())
-            }
-            if !result.ok {
-                std.sys.Stdio.eprintln("commande en échec : !${body}")
-            }
-            result.ok
-        }
-    }
-}
-
-/// Les lignes de transcript apparues depuis l'indice `start` (extraction pure, pour la REPL).
-priv fn new_lines(state: a1code.events.State, start: u64) -> Vec<str> {
-    let fresh: Vec<str> = []
-    for i in start..state.transcript.len() {
-        let .Some(line) = state.transcript.get_cloned(i) else { continue }
-        fresh.push(line)
-    }
-    fresh
-}
-
-/// Approbations console : affiche la demande d'outil sur stderr, lit une ligne
-/// sur stdin, approuve seulement sur "y"/"yes" (trim, minuscules) ; EOF ou
-/// erreur de lecture = refus. "a"/"toujours" approuve et mémorise la clé du
-/// grant (`a1code.agent.grant_key`) dans le `Mutex` emprunté passé en
-/// paramètre : un appel dont la clé y figure est approuvé sans prompt ni
-/// lecture. La mémoire vit le temps de la session REPL (créée une fois par
-/// `repl_loop`, passée en vue à chaque tour).
-/// Le compilateur accepte `needs { std.sys.Stdio }` sur l'en-tête du layer
-/// (les `needs` sur les ops d'un layer sont refusés, d'où la forme ci-dessous).
-priv layer ConsoleApprovals(grants: view std.sync.Mutex<Vec<str>>): a1code.agent.Approvals needs { std.sys.Stdio } {
-    fn approve(_call_id: str, tool: str, path: str, args_json: str, diff_preview: str) -> bool {
-        let key: str = a1code.agent.grant_key(tool, path, args_json)
-        let known: bool = grants.with(|mut v: Vec<str>| -> bool { v.contains(key.clone()) })
-        if known {
-            return true
-        }
-        std.sys.Stdio.eprintln("outil ${tool} args=${args_json}")
-        if !diff_preview.is_empty() {
-            std.sys.Stdio.eprintln(diff_preview)
-        }
-        std.sys.Stdio.eprintln("approuver ? [y/N/a=toujours]")
-        let outcome: Result<Option<str>, str> = try {
-            Result<Option<str>, str>.Ok(read_line()?)
-        } catch {
-            std.sys.IoError { .. } => Result<Option<str>, str>.Err("lecture stdin impossible"),
-            std.Malformed { .. } => Result<Option<str>, str>.Err("entrée stdin illisible"),
-        }
-        match outcome {
-            .Ok(.Some(line)) => {
-                if is_always(line) {
-                    grants.with(|mut v: Vec<str>| -> () { v.push(key.clone()) })
-                    true
-                } else {
-                    is_yes(line)
-                }
-            }
-            _ => false,
-        }
-    }
-}
-
-/// Deltas console : chaque chunk est écrit tel quel sur stdout (affichage
-/// live pendant le tour) ; un échec d'écriture est ignoré localement, il ne
-/// doit jamais faire échouer le tour. `thinking()` écrit « Thinking… » une
-/// fois par fetch (l'agent ne l'appelle qu'une fois par stream, ce layer
-/// reste donc stateless) — jamais le contenu du raisonnement.
-/// Questions console (`ask_user_question`) : la question part sur stderr,
-/// la réponse se lit sur stdin (même machinerie que ConsoleApprovals) ;
-/// EOF ou erreur de lecture = "" (aucune réponse).
-priv layer ConsoleQuestions: a1code.agent.Questions needs { std.sys.Stdio } {
-    fn ask(_call_id: str, question: str) -> str {
-        std.sys.Stdio.eprintln("question : ${question}")
-        std.sys.Stdio.eprintln("réponse : ")
-        let outcome: Result<Option<str>, str> = try {
-            Result<Option<str>, str>.Ok(read_line()?)
-        } catch {
-            std.sys.IoError { .. } => Result<Option<str>, str>.Err("lecture stdin impossible"),
-            std.Malformed { .. } => Result<Option<str>, str>.Err("entrée stdin illisible"),
-        }
-        match outcome {
-            .Ok(.Some(line)) => line.trim().clone(),
-            _ => "",
-        }
-    }
-}
-
-priv layer ConsoleDeltaSink: a1code.agent.DeltaSink needs { std.sys.Stdio } {
-    fn delta(text: str) {
-        let _written: bool = try { std.sys.Stdio.write_out(text)?; true } catch { std.sys.IoError { .. } => false }
-    }
-    fn thinking() {
-        let _written: bool = try { std.sys.Stdio.write_out("Thinking…\n")?; true } catch { std.sys.IoError { .. } => false }
-    }
 }
 
 /// Classe d'effet d'un outil pour la policy de `ask`, lue dans les
@@ -1227,23 +863,6 @@ pub fn delete_session(path: str) -> bool needs { std.sys.Fs } {
     ok
 }
 
-/// Ligne d'affichage d'une session (pur) : `idx` 0-based affiché 1-based,
-/// `●` si courante sinon `○`, modèle `?` si vide, titre explicite sinon
-/// preview, « (vide) » si les deux sont vides.
-pub fn format_session_line(info: SessionInfo, idx: u64) -> str {
-    let marker: str = if info.current { "●" } else { "○" }
-    let base: str = session_basename(info.path)
-    let model: str = if info.model.is_empty() { "?" } else { info.model.clone() }
-    let label: str = if !info.title.is_empty() {
-        info.title.clone()
-    } else if info.preview.is_empty() {
-        "(vide)"
-    } else {
-        info.preview.clone()
-    }
-    "${idx + 1u64}. ${marker} ${base} — ${model} · ${info.events} évén. · « ${label} »"
-}
-
 /// Exporte le transcript projeté en texte (une ligne par entrée, `\n`
 /// final si non vide) : contenu du fichier de `/export`. Pur.
 pub fn transcript_export(state: a1code.events.State) -> str {
@@ -1252,30 +871,6 @@ pub fn transcript_export(state: a1code.events.State) -> str {
     }
     let joined: str = std.text.join(state.transcript.clone(), "\n")
     "${joined}\n"
-}
-
-/// Lignes contenant `query` (insensible à la casse, trimée) dans le
-/// contenu brut d'un journal, tronquées à 100 caractères, bornées à 50
-/// lignes : support de `/sessions search`. Pur.
-pub fn session_search_hits(content: str, query: str) -> Vec<str> {
-    let q: str = std.text.lower(query.trim())
-    let out: Vec<str> = []
-    if q.is_empty() {
-        return out
-    }
-    for line in content.lines() {
-        if std.text.lower(line).contains(q) {
-            if line.len() > 100u64 {
-                out.push("${line[0..line.floor_char_boundary(100u64)]}…")
-            } else {
-                out.push(line.clone())
-            }
-            if out.len() >= 50u64 {
-                break
-            }
-        }
-    }
-    out
 }
 
 /// Duplique le journal `path` vers `<dir>/session-<n>.jsonl` (n = nombre
@@ -1605,13 +1200,6 @@ priv fn model_error_detail(move err: a1code.model.ModelError) -> str {
     }
 }
 
-/// Ligne de la liste `/connect` (pur, partagée REPL/TUI) : `idx` est
-/// l'indice 0-based dans le catalogue, affiché en numéro 1-based.
-pub fn format_connect_line(info: a1code.auth.ProviderInfo, configured: bool, idx: u64) -> str {
-    let statut: str = if configured { "connecté" } else { "non configuré" }
-    "${idx + 1u64}. ${info.name} (${info.api_base}) — ${statut}"
-}
-
 /// Vrai si `api_base` désigne un endpoint local en clair (`http://localhost`
 /// ou `http://127.0.0.1` suivi d'une fin de chaîne, d'un `/` ou d'un `:`) :
 /// même règle que `a1code.auth.is_configured` pour les presets locaux.
@@ -1649,47 +1237,6 @@ pub fn api_kind_label(api_kind: str) -> str {
 /// d'affichage (`provider_name`, ex. `[OpenCode]`) est ajouté.
 pub fn spec_to_info(spec: a1code.auth.ModelSpec) -> a1code.model_http.ModelInfo {
     a1code.model_http.ModelInfo { id: spec.id.clone(), name: spec.name.clone(), api_kind: spec.api_kind.clone(), tools_supported: spec.tools_supported, provider_name: a1code.auth.provider_name(spec.provider) }
-}
-
-/// Ligne de la liste `/models` (pur, partagée REPL/TUI) : `idx` 0-based
-/// affiché en numéro 1-based, badge fournisseur `[OpenCode]` après le
-/// slug quand il est connu (l'id API reste le slug), badges d'api et
-/// d'outils selon le catalogue.
-pub fn format_model_line(info: a1code.model_http.ModelInfo, idx: u64) -> str {
-    let prov: str = if info.provider_name.is_empty() { "" } else { " [${info.provider_name}]" }
-    let head: str = "${idx + 1u64}. ${info.id}${prov} — ${info.name}"
-    if model_supported(info) {
-        let outils: str = if info.tools_supported { " · outils" } else { " · sans outils" }
-        "${head} [${api_kind_label(info.api_kind)}]${outils}"
-    } else {
-        "${head} [${info.api_kind} : non supporté par l'adaptateur actuel]"
-    }
-}
-
-/// Vrai si `info` correspond à la recherche `query` de `/models` (pur,
-/// partagée REPL/TUI, insensible à la casse) : requête vide/blanche =
-/// tout passe ; sinon sous-chaîne de l'`id`, du `name`, du badge
-/// fournisseur ou de l'`api_kind`. L'`id` API du modèle ne change jamais.
-pub fn model_matches_query(info: a1code.model_http.ModelInfo, query: str) -> bool {
-    let q: str = std.text.lower(query.trim())
-    if q.is_empty() {
-        return true
-    }
-    std.text.lower(info.id).contains(q) || std.text.lower(info.name).contains(q) || std.text.lower(info.provider_name).contains(q) || std.text.lower(info.api_kind).contains(q)
-}
-
-/// `items` filtrés par `query` ([[model_matches_query]]), ordre d'origine
-/// conservé. Pur ; partagée REPL (`/models <recherche>`) et TUI (saisie
-/// dans le panneau `/models`).
-pub fn filter_models(query: str, items: Vec<a1code.model_http.ModelInfo>) -> Vec<a1code.model_http.ModelInfo> {
-    let out: Vec<a1code.model_http.ModelInfo> = []
-    for i in 0..items.len() {
-        let info = items[i].clone()
-        if model_matches_query(info, query) {
-            out.push(info)
-        }
-    }
-    out
 }
 
 /// Modèles affichables par `/models` pour `provider` (vide = tous les
@@ -1739,749 +1286,6 @@ pub fn provider_by_choice(arg: str, providers_list: Vec<a1code.auth.ProviderInfo
         }
     }
     .None
-}
-
-/// Modèle désigné par `arg` dans `items` : numéro 1-based, sinon `id`
-/// exact, sinon `name` exact, sinon recherche ([[model_matches_query]])
-/// si elle désigne un seul modèle ; `None` si inconnu ou ambigu. Pur.
-pub fn model_by_choice(arg: str, items: Vec<a1code.model_http.ModelInfo>) -> Option<a1code.model_http.ModelInfo> {
-    match parse_choice(arg, items.len()) {
-        .Some(n) => return .Some(items[n - 1u64].clone()),
-        .None => {}
-    }
-    let wanted = arg.trim()
-    for i in 0..items.len() {
-        let info = items[i].clone()
-        if info.id == wanted {
-            return .Some(info)
-        }
-    }
-    for i in 0..items.len() {
-        let info = items[i].clone()
-        if info.name == wanted {
-            return .Some(info)
-        }
-    }
-    if wanted.is_empty() {
-        return .None
-    }
-    let found: Option<a1code.model_http.ModelInfo> = .None
-    for i in 0..items.len() {
-        let info = items[i].clone()
-        if model_matches_query(info, wanted) {
-            match found {
-                .Some(_) => return .None,
-                .None => {}
-            }
-            found = .Some(info)
-        }
-    }
-    found
-}
-
-/// Boucle REPL : prompt, lecture d'une ligne, tour de modèle, affichage des
-/// nouvelles lignes de transcript. Les slash-commands de session (`/new`,
-/// `/model`, `/rewind`, `/usage`, `/tools`, `/help`) sont traitées localement,
-/// sans appel modèle ; une ligne `/x` inconnue est une erreur sur stderr,
-/// jamais envoyée au modèle. EOF ou `repl_quit` sortent avec le code 0 ;
-/// ligne vide ignorée.
-/// La session est persistée dans `.a1code/session.jsonl` : reprise au
-/// démarrage (`load_or_start`), append de chaque événement émis par `run_turn`.
-/// Le `provide` { HttpModel, ConsoleApprovals(grants), ConsoleQuestions, ConsoleDeltaSink } est refait
-/// à chaque tour autour du seul `run_turn`, avec un `Config` construit depuis
-/// le modèle courant (variable locale, `/model` peut la changer) : c'est ce
-/// qui permet à `/model` de prendre effet au tour suivant.
-/// Une ligne `!cmd` ([[is_bang_command]]) exécute la commande directement via
-/// l'outil bash avec approbation, sans appel modèle ni journalisation, même
-/// sans modèle choisi (voir [[run_bang_command]]).
-/// Démarrage sans modèle/clé (`config_file.resolve`) : tant qu'aucun modèle n'est
-/// choisi, un prompt libre rappelle `/model` sur stderr sans appel réseau ;
-/// un échec `ModelError` d'un tour est rattrapé par tour (état restauré depuis
-/// le clone fait avant l'appel, détail sur stderr) et la boucle continue.
-/// Paramètres de lancement de la REPL groupés (cinq `str` positionnels
-/// seraient transposables aux sites d'appel).
-pub struct ReplSettings {
-    model: str
-    api_key: str
-    api_base: str
-    api_kind: str
-    provider: str
-}
-
-priv fn repl_loop(settings: ReplSettings) -> u8 needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env , std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
-    std.sys.Fs.make_dir_all(".a1code")?
-    match a1code.auth.auth_permissions_warning() {
-        .Some(warn_a) => std.sys.Stdio.eprintln("attention : ${warn_a}"),
-        .None => {}
-    }
-    let current_model: str = settings.model.clone()
-    let current_key: str = settings.api_key.clone()
-    let current_base: str = settings.api_base.clone()
-    let current_api_kind: str = settings.api_kind.clone()
-    let current_provider: str = settings.provider.clone()
-    let current_effort: str = ""
-    let (state, loaded_count) = load_or_start(current_model)?
-    if loaded_count > 0 {
-        std.sys.Stdio.write_out("session reprise : ${SESSION_PATH} (${loaded_count} événements)\n")?
-    }
-    // Grants de session (« toujours ») : créés une fois, la mémoire survit
-    // entre les tours de la même session REPL (vue passée à chaque
-    // `ConsoleApprovals` par tour).
-    let grants: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
-    defer { let _ = std.sync.Mutex.into_inner(move grants) }
-    let procs = a1code.agent.new_session_procs()
-    defer a1code.agent.close_session_procs(move procs)
-    let last_sid: str = ""
-    let last_ws: str = ""
-    while true {
-        if state.session_id != last_sid || state.workspace != last_ws {
-            a1code.agent.reset_session_procs_in_place(mut procs)
-            last_sid = state.session_id.clone()
-            last_ws = state.workspace.clone()
-        }
-        std.sys.Stdio.write_out("a1code> ")?
-        let .Some(line) = read_line()? else { return 0 }
-        if repl_quit(line) {
-            return 0
-        }
-        let trimmed = line.trim()
-        if trimmed.is_empty() {
-            continue
-        }
-        if trimmed.starts_with("/") {
-            let cmd = slash_name(trimmed)
-            if cmd == "/help" {
-                std.sys.Stdio.write_out(USAGE)?
-                continue
-            }
-            if cmd == "/new" {
-                let archived = archive_session(SESSION_PATH)?
-                let (fresh_state, _loaded) = load_or_start(current_model)?
-                state = fresh_state
-                match archived {
-                    .Some(path) => {
-                        std.sys.Stdio.write_out("nouvelle session (archive : ${path})\n")?
-                    }
-                    .None => {
-                        std.sys.Stdio.write_out("nouvelle session (aucune session à archiver)\n")?
-                    }
-                }
-                continue
-            }
-            if cmd == "/export" {
-                let path_x: str = match slash_arg(trimmed, "/export") {
-                    .Some(p_x) => p_x,
-                    .None => "a1code-export.md",
-                }
-                let content_x: str = transcript_export(state.clone())
-                let ok_x: bool = try { std.sys.write_text(path_x.clone(), content_x)?; true } catch {
-                    std.sys.IoError { .. } => false,
-                }
-                if ok_x {
-                    std.sys.Stdio.write_out("exporté : ${path_x} (${state.transcript.len()} lignes)\n")?
-                } else {
-                    std.sys.Stdio.eprintln("échec de l'export : ${path_x}")
-                }
-                continue
-            }
-            if cmd == "/copy" {
-                let last_text: str = ""
-                for m_c in state.history.clone() {
-                    if m_c.role == "assistant" && !m_c.content.is_empty() {
-                        last_text = m_c.content.clone()
-                    }
-                }
-                if last_text.is_empty() {
-                    std.sys.Stdio.eprintln("aucune réponse assistant à copier")
-                } else {
-                    std.sys.Stdio.write_out("\u{1b}]52;c;${base64_encode(last_text.clone())}\u{7}\n")?
-                    std.sys.Stdio.write_out("copié (${last_text.len()} caractères, presse-papiers du terminal)\n")?
-                }
-                continue
-            }
-            if cmd == "/fork" {
-                let forked = fork_session(SESSION_PATH)?
-                match forked {
-                    .Some(p_f) => {
-                        std.sys.Stdio.write_out("session dupliquée : ${p_f} (la courante continue)\n")?
-                    }
-                    .None => {
-                        std.sys.Stdio.eprintln("session vide : rien à dupliquer")
-                    }
-                }
-                continue
-            }
-            if cmd == "/plan" {
-                let rec_p = a1code.store.append(SESSION_PATH, .PlanModeChanged { active: !state.plan_mode })?
-                state = a1code.events.apply(move state, rec_p)
-                std.sys.Stdio.write_out(if state.plan_mode { "mode plan activé (écritures désactivées)\n" } else { "mode plan désactivé\n" })?
-                continue
-            }
-            if cmd == "/todos" {
-                std.sys.Stdio.write_out("${a1code.agent.format_todos(state.todos.clone())}\n")?
-                continue
-            }
-            if cmd == "/diff" {
-                std.sys.Stdio.write_out("${git_diff_summary(session_workspace(state.clone()))}\n")?
-                continue
-            }
-            if cmd == "/init" {
-                let (created_i, msg_i) = init_agents_md(session_workspace(state.clone()))
-                if created_i {
-                    std.sys.Stdio.write_out("${msg_i}\n")?
-                } else {
-                    std.sys.Stdio.eprintln(msg_i)
-                }
-                continue
-            }
-            if cmd == "/effort" {
-                match slash_arg(trimmed, "/effort") {
-                    .None => std.sys.Stdio.write_out(if current_effort.is_empty() { "effort : défaut\n" } else { "effort : ${current_effort}\n" })?,
-                    .Some(arg_e) => {
-                        let lv_e: str = std.text.lower(arg_e.trim())
-                        if lv_e == "off" || lv_e == "low" || lv_e == "medium" || lv_e == "high" {
-                            current_effort = if lv_e == "off" { "" } else { lv_e.clone() }
-                            std.sys.Stdio.write_out(if current_effort.is_empty() { "effort : défaut\n" } else { "effort : ${current_effort}\n" })?
-                        } else {
-                            std.sys.Stdio.eprintln("usage : /effort low|medium|high|off")
-                        }
-                    }
-                }
-                continue
-            }
-            if cmd == "/compact" {
-                if current_model.is_empty() {
-                    std.sys.Stdio.eprintln("aucun modèle : /compact impossible")
-                    continue
-                }
-                let focus_c: str = slash_arg(trimmed, "/compact") ?? ""
-                let cfg_c = a1code.auth.config_with_spec(a1code.config.Config { model: current_model.clone(), api_base: current_base.clone(), api_kind: current_api_kind.clone(), session_id: state.session_id.clone(), effort: current_effort.clone() })
-                let (st_c, evs_c) = compact_session(cfg_c, current_key.clone(), state.clone(), focus_c)
-                if evs_c.is_empty() {
-                    std.sys.Stdio.write_out("rien à compacter\n")?
-                } else {
-                    let n_c: u64 = evs_c.len()
-                    for ev_c in move evs_c {
-                        a1code.store.append(SESSION_PATH, ev_c)?
-                    }
-                    state = st_c
-                    std.sys.Stdio.write_out("contexte compacté (${n_c} événement(s))\n")?
-                }
-                continue
-            }
-            if cmd == "/mode" {
-                let cur_p = a1code.config_file.load_policy_profile()
-                let cur_m: str = if state.plan_mode { "plan" } else { a1code.policy.profile_name(cur_p) }
-                match slash_arg(trimmed, "/mode") {
-                    .None => std.sys.Stdio.write_out("mode : ${cur_m}\n")?,
-                    .Some(arg_m) => {
-                        let lv_m: str = std.text.lower(arg_m.trim())
-                        if lv_m == "plan" {
-                            if !state.plan_mode {
-                                let rec_m = a1code.store.append(SESSION_PATH, .PlanModeChanged { active: true })?
-                                state = a1code.events.apply(move state, rec_m)
-                            }
-                            std.sys.Stdio.write_out("mode : plan\n")?
-                        } else if lv_m == "default" || lv_m == "auto-edit" {
-                            if state.plan_mode {
-                                let rec_m2 = a1code.store.append(SESSION_PATH, .PlanModeChanged { active: false })?
-                                state = a1code.events.apply(move state, rec_m2)
-                            }
-                            let _ = a1code.config_file.save_policy_profile(lv_m.clone())
-                            std.sys.Stdio.write_out("mode : ${lv_m}\n")?
-                        } else {
-                            std.sys.Stdio.eprintln("usage : /mode default|plan|auto-edit")
-                        }
-                    }
-                }
-                continue
-            }
-            if cmd == "/trust" {
-                let ws_t: str = session_workspace(state.clone())
-                if a1code.config_file.trust_workspace(ws_t.clone()) {
-                    std.sys.Stdio.write_out("workspace approuvé (règles allow actives) : ${ws_t}\n")?
-                } else {
-                    std.sys.Stdio.eprintln("impossible d'approuver le workspace")
-                }
-                continue
-            }
-            if cmd == "/disconnect" {
-                if current_provider.is_empty() {
-                    std.sys.Stdio.eprintln("aucun fournisseur actif à déconnecter")
-                } else if a1code.auth.clear_key_secure(current_provider) {
-                    current_key = ""
-                    std.sys.Stdio.write_out("déconnecté de ${current_provider} (clé stockée effacée)\n")?
-                } else {
-                    std.sys.Stdio.eprintln("attention : clé non effacée")
-                }
-                continue
-            }
-            if cmd == "/restore" {
-                let (ok, msg) = restore_outcome(slash_arg(trimmed, "/restore"))
-                if ok {
-                    std.sys.Stdio.write_out("${msg}\n")?
-                } else {
-                    std.sys.Stdio.eprintln(msg)
-                }
-                continue
-            }
-            if cmd == "/sessions" {
-                let items_s = list_sessions()
-                match slash_arg(trimmed, "/sessions") {
-                    .None => {
-                        if items_s.is_empty() {
-                            std.sys.Stdio.write_out("aucune session\n")?
-                        } else {
-                            for i in 0..items_s.len() {
-                                let info_s = items_s[i].clone()
-                                std.sys.Stdio.write_out("${format_session_line(info_s, i)}\n")?
-                            }
-                            std.sys.Stdio.write_out("reprendre : /sessions <numéro|nom> · supprimer : /sessions delete <numéro|nom>\n")?
-                        }
-                    }
-                    .Some(arg_s) => {
-                        if arg_s == "delete" {
-                            std.sys.Stdio.eprintln("usage : /sessions delete <numéro|nom>")
-                        } else if arg_s.starts_with("delete ") {
-                            let target_s: str = arg_s[7u64..arg_s.len()].trim().clone()
-                            if target_s.is_empty() {
-                                std.sys.Stdio.eprintln("usage : /sessions delete <numéro|nom>")
-                            } else {
-                                match resolve_session_choice(target_s, items_s) {
-                                    .Some(info_s) => {
-                                        let was_current_s: bool = info_s.current || info_s.path == SESSION_PATH
-                                        if delete_session(info_s.path) {
-                                            if was_current_s {
-                                                let (fresh_s, _loaded_s) = load_or_start(current_model)?
-                                                state = fresh_s
-                                                std.sys.Stdio.write_out("session supprimée (nouvelle session démarrée)\n")?
-                                            } else {
-                                                std.sys.Stdio.write_out("session supprimée : ${info_s.path}\n")?
-                                            }
-                                        } else {
-                                            std.sys.Stdio.eprintln("échec de la suppression : ${info_s.path}")
-                                        }
-                                    }
-                                    .None => {
-                                        std.sys.Stdio.eprintln("session inconnue : ${target_s}")
-                                    }
-                                }
-                            }
-                        } else if arg_s.starts_with("search ") {
-                            let query_s: str = arg_s[7u64..arg_s.len()].trim().clone()
-                            if query_s.is_empty() {
-                                std.sys.Stdio.eprintln("usage : /sessions search <texte>")
-                            } else {
-                                let found_s: bool = false
-                                for info_h in items_s.clone() {
-                                    let content_h: Option<str> = try { .Some(std.sys.Fs.read_text(info_h.path.clone())?) } catch {
-                                        std.sys.IoError { .. } => .None,
-                                        std.Malformed { .. } => .None,
-                                    }
-                                    match move content_h {
-                                        .Some(text_h) => {
-                                            let hits_h = session_search_hits(text_h, query_s)
-                                            if !hits_h.is_empty() {
-                                                found_s = true
-                                                std.sys.Stdio.write_out("${session_basename(info_h.path)} : ${hits_h.len()} occurrence(s)\n")?
-                                                let shown_h: u64 = 0
-                                                for hit_h in hits_h {
-                                                    if shown_h >= 3u64 {
-                                                        break
-                                                    }
-                                                    std.sys.Stdio.write_out("  ${hit_h}\n")?
-                                                    shown_h += 1u64
-                                                }
-                                            }
-                                        }
-                                        .None => {}
-                                    }
-                                }
-                                if !found_s {
-                                    std.sys.Stdio.write_out("aucune occurrence\n")?
-                                }
-                            }
-                        } else {
-                            match resolve_session_choice(arg_s, items_s) {
-                                .Some(info_s) => {
-                                    let outcome_s: Result<a1code.events.State, str> = try { Result<a1code.events.State, str>.Ok(resume_session(info_s.path)?) } catch {
-                                        std.sys.IoError { .. } => Result<a1code.events.State, str>.Err("erreur d'E/S"),
-                                        std.Malformed { .. } => Result<a1code.events.State, str>.Err("journal illisible"),
-                                    }
-                                    match move outcome_s {
-                                        .Ok(new_state_s) => {
-                                            if !new_state_s.model.is_empty() {
-                                                current_model = new_state_s.model.clone()
-                                            }
-                                            state = new_state_s
-                                            std.sys.Stdio.write_out("session reprise : ${info_s.path}\n")?
-                                        }
-                                        .Err(msg_s) => {
-                                            std.sys.Stdio.eprintln("échec de la reprise : ${info_s.path} (${msg_s})")
-                                        }
-                                    }
-                                }
-                                .None => {
-                                    std.sys.Stdio.eprintln("session inconnue : ${arg_s}")
-                                }
-                            }
-                        }
-                    }
-                }
-                continue
-            }
-            if cmd == "/cd" {
-                match slash_arg(trimmed, "/cd") {
-                    .Some(dir_arg) => {
-                        let target: str = resolve_workspace(session_workspace(state), dir_arg)
-                        if is_existing_dir(target) {
-                            let rec_cd = a1code.store.append(SESSION_PATH, .WorkspaceChanged { workspace: target.clone() })?
-                            state = a1code.events.apply(move state, rec_cd)
-                            std.sys.Stdio.write_out("répertoire : ${target}\n")?
-                        } else {
-                            std.sys.Stdio.eprintln("erreur : répertoire inexistant : ${dir_arg}")
-                        }
-                    }
-                    .None => {
-                        std.sys.Stdio.eprintln("usage : /cd <dossier>")
-                    }
-                }
-                continue
-            }
-            if cmd == "/title" {
-                match slash_arg(trimmed, "/title") {
-                    .Some(title_arg) => {
-                        let new_title: str = a1code.events.derive_title(title_arg)
-                        if new_title.is_empty() {
-                            std.sys.Stdio.eprintln("usage : /title <texte non vide>")
-                        } else {
-                            let rec_t = a1code.store.append(SESSION_PATH, .SessionTitled { title: new_title.clone() })?
-                            state = a1code.events.apply(move state, rec_t)
-                            std.sys.Stdio.write_out("titre : ${new_title}\n")?
-                        }
-                    }
-                    .None => {
-                        if state.title.is_empty() {
-                            std.sys.Stdio.write_out("aucun titre explicite (dérivé du premier prompt à venir)\n")?
-                        } else {
-                            std.sys.Stdio.write_out("titre : ${state.title}\n")?
-                        }
-                    }
-                }
-                continue
-            }
-            if cmd == "/model" {
-                match slash_arg(trimmed, "/model") {
-                    .Some(name) => {
-                        current_model = name.clone()
-                        current_api_kind = a1code.auth.api_kind_for_model(name.clone(), current_api_kind.clone())
-                        let sid: str = if state.session_id.is_empty() { "local" } else { state.session_id.clone() }
-                        let rec = a1code.store.append(SESSION_PATH, .SessionStarted { id: sid, model: name.clone(), workspace: session_workspace(state) })?
-                        state = a1code.events.apply(move state, rec)
-                        std.sys.Stdio.write_out("modèle : ${name}\n")?
-                        let saved: bool = a1code.config_file.save(a1code.config_file.FileConfig { model: name.clone(), api_base: current_base.clone(), provider: current_provider.clone(), api_kind: current_api_kind.clone() })
-                        if !saved {
-                            std.sys.Stdio.eprintln("attention : configuration non enregistrée")
-                        }
-                    }
-                    .None => {
-                        std.sys.Stdio.eprintln("usage : /model <nom>")
-                    }
-                }
-                continue
-            }
-            if cmd == "/connect" {
-                let providers = a1code.auth.providers()
-                let chosen: Option<a1code.auth.ProviderInfo> = .None
-                let cancelled: bool = false
-                match slash_arg(trimmed, "/connect") {
-                    .Some(arg) => {
-                        match provider_by_choice(arg, providers) {
-                            .Some(info) => {
-                                chosen = .Some(info)
-                            }
-                            .None => {
-                                std.sys.Stdio.eprintln("fournisseur inconnu : ${arg}")
-                                cancelled = true
-                            }
-                        }
-                    }
-                    .None => {
-                        for i in 0..providers.len() {
-                            let info_i = providers[i].clone()
-                            let line_out: str = format_connect_line(info_i, a1code.auth.is_configured(providers[i].id.clone()), i)
-                            std.sys.Stdio.write_out("${line_out}\n")?
-                        }
-                        std.sys.Stdio.write_out("choisir (numéro, id ou Entrée pour annuler) : ")?
-                        let pick: Option<str> = read_line()?
-                        match pick {
-                            .Some(raw) => {
-                                let sel = raw.trim()
-                                if sel.is_empty() {
-                                    cancelled = true
-                                } else {
-                                    match provider_by_choice(sel, providers) {
-                                        .Some(info_sel) => {
-                                            chosen = .Some(info_sel)
-                                        }
-                                        .None => {
-                                            std.sys.Stdio.eprintln("fournisseur inconnu : ${sel}")
-                                            cancelled = true
-                                        }
-                                    }
-                                }
-                            }
-                            .None => {
-                                cancelled = true
-                            }
-                        }
-                    }
-                }
-                if cancelled {
-                    continue
-                }
-                let .Some(info_c) = chosen else {
-                    continue
-                }
-                let local_c: bool = is_local_base(info_c.api_base)
-                let final_key: str = ""
-                if local_c {
-                    final_key = a1code.auth.load_key(info_c.id) ?? ""
-                } else {
-                    std.sys.Stdio.write_out("clé API pour ${info_c.name} (Entrée = inchangée) : ")?
-                    let entered: str = match read_line()? {
-                        .Some(value_e) => value_e,
-                        .None => "",
-                    }
-                    if entered.is_empty() {
-                        final_key = match a1code.auth.load_key(info_c.id) {
-                            .Some(k) => k,
-                            .None => if current_provider == info_c.id { current_key.clone() } else { "" },
-                        }
-                    } else {
-                        if !a1code.auth.save_key_secure(info_c.id, entered) {
-                            std.sys.Stdio.eprintln("attention : clé non enregistrée")
-                        }
-                        final_key = entered.clone()
-                    }
-                }
-                if !local_c && final_key.is_empty() {
-                    std.sys.Stdio.eprintln("connexion annulée : clé API requise")
-                    continue
-                }
-                current_base = info_c.api_base.clone()
-                current_key = final_key
-                current_provider = info_c.id.clone()
-                current_api_kind = info_c.default_api_kind.clone()
-                let sid_c: str = if state.session_id.is_empty() { "local" } else { state.session_id.clone() }
-                let rec_c = a1code.store.append(SESSION_PATH, .SessionStarted { id: sid_c, model: current_model.clone(), workspace: session_workspace(state) })?
-                state = a1code.events.apply(move state, rec_c)
-                let saved_c: bool = a1code.config_file.save(a1code.config_file.FileConfig { model: current_model.clone(), api_base: current_base.clone(), provider: current_provider.clone(), api_kind: current_api_kind.clone() })
-                if !saved_c {
-                    std.sys.Stdio.eprintln("attention : configuration non enregistrée")
-                }
-                std.sys.Stdio.write_out("connecté à ${info_c.name} (${info_c.api_base})\n")?
-                continue
-            }
-            if cmd == "/models" {
-                // Registre local uniquement, fournisseurs configurés
-                // seulement : aucun appel au catalogue distant, aucun
-                // modèle d'un fournisseur non configuré (ex. OpenCode
-                // sans clé). `/models <recherche>` filtre la liste ;
-                // le choix accepte aussi une recherche unique.
-                let query_m: str = match slash_arg(trimmed, "/models") {
-                    .Some(q_m) => q_m,
-                    .None => "",
-                }
-                let all_m: Vec<a1code.model_http.ModelInfo> = configured_models(current_provider.clone(), !current_key.is_empty())
-                let items_m: Vec<a1code.model_http.ModelInfo> = filter_models(query_m, all_m)
-                if items_m.is_empty() {
-                    if all_m.is_empty() {
-                        std.sys.Stdio.eprintln("aucun modèle : fournisseur ${current_provider} non configuré (ou aucun au catalogue local) — /connect pour configurer, /model <nom> reste libre")
-                    } else {
-                        std.sys.Stdio.eprintln("aucun modèle pour « ${query_m} »")
-                    }
-                } else {
-                    for i in 0..items_m.len() {
-                        let info_m = items_m[i].clone()
-                        std.sys.Stdio.write_out("${format_model_line(info_m, i)}\n")?
-                    }
-                    std.sys.Stdio.write_out("choisir (numéro, nom, recherche ou Entrée) : ")?
-                    let answer_m: Option<str> = read_line()?
-                    let choice_m: str = match answer_m {
-                        .Some(value_m) => value_m.trim().clone(),
-                        .None => "",
-                    }
-                    if !choice_m.is_empty() {
-                        match model_by_choice(choice_m, items_m) {
-                            .Some(info_m) => {
-                                if !model_supported(info_m) {
-                                    std.sys.Stdio.eprintln("modèle non supporté par l'adaptateur actuel : ${info_m.id} (api : ${info_m.api_kind})")
-                                } else {
-                                    current_model = info_m.id.clone()
-                                    current_api_kind = api_kind_label(info_m.api_kind)
-                                    let sid_m: str = if state.session_id.is_empty() { "local" } else { state.session_id.clone() }
-                                    let rec_m = a1code.store.append(SESSION_PATH, .SessionStarted { id: sid_m, model: info_m.id.clone(), workspace: session_workspace(state) })?
-                                    state = a1code.events.apply(move state, rec_m)
-                                    std.sys.Stdio.write_out("modèle : ${info_m.id}\n")?
-                                    let saved_m: bool = a1code.config_file.save(a1code.config_file.FileConfig { model: info_m.id.clone(), api_base: current_base.clone(), provider: current_provider.clone(), api_kind: current_api_kind.clone() })
-                                    if !saved_m {
-                                        std.sys.Stdio.eprintln("attention : configuration non enregistrée")
-                                    }
-                                }
-                            }
-                            .None => {
-                                std.sys.Stdio.eprintln("modèle inconnu : ${choice_m}")
-                            }
-                        }
-                    }
-                }
-                continue
-            }
-            if cmd == "/key" {
-                match slash_arg(trimmed, "/key") {
-                    .Some(value) => {
-                        current_key = value.clone()
-                        std.sys.Stdio.write_out("clé API mise à jour\n")?
-                    }
-                    .None => {
-                        std.sys.Stdio.eprintln("usage : /key <valeur>")
-                    }
-                }
-                continue
-            }
-            if cmd == "/rewind" {
-                let restore_files: bool = match slash_arg(trimmed, "/rewind") {
-                    .Some(a_r) => a_r.trim().ends_with("--files"),
-                    .None => false,
-                }
-                let seq_opt: Option<u64> = match slash_arg(trimmed, "/rewind") {
-                    .Some(arg) => {
-                        let tr: str = arg.trim().clone()
-                        if tr.ends_with("--files") {
-                            let core: str = tr[0..tr.len() - 7u64].trim().clone()
-                            parse_seq_arg(core)
-                        } else {
-                            parse_seq_arg(tr)
-                        }
-                    }
-                    .None => .None,
-                }
-                match seq_opt {
-                    .Some(seq) => {
-                        let (st_new, restored, failed) = rewind_with_files(SESSION_PATH, seq, restore_files)?
-                        state = st_new
-                        if restore_files {
-                            std.sys.Stdio.write_out("session revenue à l'événement ${seq} (${restored.len()} fichier(s) restauré(s), ${failed.len()} échec(s))\n")?
-                        } else {
-                            std.sys.Stdio.write_out("session revenue à l'événement ${seq}\n")?
-                        }
-                    }
-                    .None => {
-                        std.sys.Stdio.eprintln("usage : /rewind <seq> [--files]")
-                    }
-                }
-                continue
-            }
-            if cmd == "/undo" {
-                let (st_u, restored_u, failed_u) = undo_last_turn(SESSION_PATH)?
-                state = st_u
-                std.sys.Stdio.write_out("dernier tour annulé (${restored_u.len()} fichier(s) restauré(s), ${failed_u.len()} échec(s))\n")?
-                continue
-            }
-            if cmd == "/simulate" {
-                let ws_sim: str = session_workspace(state)
-                match simulate_precheck(ws_sim.clone()) {
-                    .Some(existing_s) => {
-                        std.sys.Stdio.eprintln("simulation annulée : ${existing_s} existe déjà (rien n'est écrasé ni supprimé)")
-                    }
-                    .None => {
-                        let before_s: u64 = state.transcript.len()
-                        let sim_outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = try { .Ok(a1code.agent.simulate_turn(state.clone())?) } catch { e => .Err(e) }
-                        match sim_outcome {
-                            .Ok(pair_s) => {
-                                let (sim_state, emitted_s) = pair_s
-                                let fresh_s = printable_lines(insert_edit_headers(new_lines(sim_state, before_s), a1code.agent.edit_headers(emitted_s)), false)
-                                for fresh_line_s in fresh_s {
-                                    std.sys.Stdio.write_out("${fresh_line_s}\n")?
-                                }
-                            }
-                            .Err(err_s) => {
-                                std.sys.Stdio.eprintln("erreur de simulation : ${model_error_detail(err_s)}")
-                            }
-                        }
-                        let report_s = delete_simulated(ws_sim.clone())
-                        for line_s in report_s {
-                            std.sys.Stdio.write_out("${line_s}\n")?
-                        }
-                    }
-                }
-                continue
-            }
-            if cmd == "/usage" {
-                std.sys.Stdio.write_out("${usage_line(state)}\n")?
-                continue
-            }
-            if cmd == "/tools" {
-                let names = std.text.join(a1code.tools.tool_names(), ", ")
-                std.sys.Stdio.write_out("${names}\n")?
-                continue
-            }
-            std.sys.Stdio.eprintln("commande inconnue : ${cmd} — tapez /help")
-            continue
-        }
-        if is_bang_command(trimmed) {
-            // `!cmd` direct : aucun appel modèle, aucun événement journalisé
-            // (voir `run_bang_command`). Disponible même sans modèle choisi.
-            let body: str = trimmed[1u64..trimmed.len()].trim().clone()
-            let _bang_ok: bool = provide { ConsoleApprovals(grants) } {
-                run_bang_command_in(body, session_workspace(state))
-            }
-            continue
-        }
-        if current_model.is_empty() {
-            std.sys.Stdio.eprintln("aucun modèle : tapez /model <nom> pour en choisir un")
-            continue
-        }
-        let before = state.transcript.len()
-        let backup = state.clone()
-        let sid_repl: str = state.session_id.clone()
-        let outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = {
-            let cfg = a1code.auth.config_with_spec(a1code.config.Config { model: current_model.clone(), api_base: current_base.clone(), api_kind: current_api_kind.clone(), session_id: sid_repl, effort: current_effort.clone() })
-            try {
-                Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(provide { a1code.model_provider.ProviderModel(move cfg, current_key), ConsoleApprovals(grants), ConsoleQuestions, ConsoleDeltaSink, a1code.agent.NeverCancelled } {
-                    a1code.agent.run_turn_parallel_with_procs(move state, line, a1code.agent.default_limits(), mut procs)?
-                })
-            } catch { e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e) }
-        }
-        match move outcome {
-            .Ok(pair) => {
-                let (new_state, emitted) = pair
-                state = new_state
-                let live = live_printed(emitted)
-                let modified = a1code.agent.modified_files(emitted)
-                let edit_headers = a1code.agent.edit_headers(emitted)
-                for ev in move emitted {
-                    a1code.store.append(SESSION_PATH, ev)?
-                }
-                let fresh = printable_lines(insert_edit_headers(new_lines(state, before), edit_headers), live)
-                if live {
-                    std.sys.Stdio.write_out("\n")?
-                }
-                if !modified.is_empty() {
-                    std.sys.Stdio.write_out("✎ fichiers modifiés : ${std.text.join(modified, ", ")}\n")?
-                }
-                for fresh_line in move fresh {
-                    std.sys.Stdio.write_out("${fresh_line}\n")?
-                }
-            }
-            .Err(err) => {
-                state = backup
-                std.sys.Stdio.eprintln("erreur modèle : ${model_error_detail(move err)}")
-            }
-        }
-    }
-    0
 }
 
 fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, http.Client, std.sys.Process, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys, terminal.HostSys, std.os.ExitCleanup, std.tasks.Tasks , std.sys.Clock} fails { std.sys.IoError, std.Malformed, a1code.model.ModelError } {
@@ -2534,7 +1338,7 @@ fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, http.Client, std.
                 return 0
             }
             .ToolCalls { calls: _ } => {
-                std.sys.Stdio.eprintln("erreur : le mode chat one-shot ne prend pas en charge les appels d'outils (utilisez `run`)")
+                std.sys.Stdio.eprintln("erreur : le mode chat one-shot ne prend pas en charge les appels d'outils (utilisez `tui` ou `ask`)")
                 return 1
             }
         }
@@ -2549,13 +1353,8 @@ fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, http.Client, std.
         return 0
     }
     if cmd == "run" {
-        // Sans gate exit 2 : modèle/clé peuvent être absents au lancement et
-        // choisis ensuite dans la REPL (/model, /key) — voir config_file.resolve.
-        let (cfg, api_key) = a1code.config_file.resolve()
-        let model = cfg.model.clone()
-        let api_base = cfg.api_base.clone()
-        let provider_start = a1code.config_file.load().provider
-        return repl_loop(ReplSettings { model, api_key, api_base, api_kind: cfg.api_kind.clone(), provider: provider_start })?
+        std.sys.Stdio.eprintln("erreur : la commande run (REPL) a été retirée — utilisez la TUI (`a1code` ou `a1code tui`) ou `a1code ask`")
+        return 2
     }
     if cmd == "tui" {
         // Même configuration paresseuse que le lancement nu ; le gate tty-est-2
@@ -2599,8 +1398,9 @@ pub fn main() -> u8 {
 
 test "USAGE documente les commandes de la phase 0" {
     assert USAGE.contains("chat <prompt")
-    assert USAGE.contains("run")
+    assert USAGE.contains("ask")
     assert USAGE.contains("tui")
+    assert !USAGE.contains("  run ")
     assert USAGE.contains("A1CODE_API_KEY")
 }
 
@@ -2613,71 +1413,6 @@ test "repl_quit reconnaît les sorties après trim" {
     assert !repl_quit("")
 }
 
-test "is_yes accepte y/yes (trim, minuscules) et refuse le reste" {
-    assert is_yes("y")
-    assert is_yes(" YES ")
-    assert is_yes("Yes")
-    assert !is_yes("")
-    assert !is_yes("oui")
-    assert !is_yes("yes please")
-}
-
-test "is_always accepte a/toujours (trim, minuscules) et refuse le reste" {
-    assert is_always("a")
-    assert is_always(" TOUJOURS ")
-    assert is_always("Toujours")
-    assert !is_always("y")
-    assert !is_always("toujours svp")
-    assert !is_always("")
-}
-
-test "approbations console : oui sur y, refus sinon et sur EOF" {
-    let grants: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
-    provide { std.sys.Stdio.Capture, ConsoleApprovals(grants) } {
-        std.sys.Stdio.Capture.feed_text("y\n")
-        assert a1code.agent.Approvals.approve("c1", "read_file", "", "{}", "") == true
-        std.sys.Stdio.Capture.feed_text("\n")
-        assert a1code.agent.Approvals.approve("c1", "read_file", "", "{}", "") == false
-        assert a1code.agent.Approvals.approve("c1", "read_file", "", "{}", "") == false
-    }
-    let keys: Vec<str> = std.sync.Mutex.into_inner(move grants)
-    assert keys.is_empty()
-}
-
-test "approbations console : grant pré-chargé approuve sans lecture stdin" {
-    let grants: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>(["edit\na.txt"])
-    provide { std.sys.Stdio.Capture, ConsoleApprovals(grants) } {
-        // Capture vide : un prompt lirait EOF et refuserait — true prouve
-        // que la clé en mémoire a court-circuité la demande.
-        assert a1code.agent.Approvals.approve("c1", "edit", "a.txt", "{\"path\":\"a.txt\",\"old\":\"x\",\"new\":\"y\"}", "") == true
-        let keys: Vec<str> = std.sync.Mutex.into_inner(move grants)
-        assert keys == ["edit\na.txt"]
-        let err = std.sys.Stdio.Capture.stderr_text()?
-        assert !err.contains("approuver ?")
-    }
-}
-
-test "approbations console : a mémorise la clé, autre path reprompt" {
-    let grants: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
-    defer { let _ = std.sync.Mutex.into_inner(move grants) }
-    provide { std.sys.Stdio.Capture, ConsoleApprovals(grants) } {
-        std.sys.Stdio.Capture.feed_text("a\n")
-        assert a1code.agent.Approvals.approve("c1", "edit", "a.txt", "{\"path\":\"a.txt\"}", "") == true
-        // Même clé (même tool+path, args différents) : approuvé sans prompt
-        // (plus rien à lire dans Capture : un prompt donnerait EOF/refus).
-        assert a1code.agent.Approvals.approve("c2", "edit", "a.txt", "{\"path\":\"a.txt\",\"old\":\"autre\"}", "") == true
-        let err1 = std.sys.Stdio.Capture.stderr_text()?
-        assert err1.contains("[y/N/a=toujours]")
-        // Autre path : clé différente, prompt à nouveau.
-        std.sys.Stdio.Capture.feed_text("y\n")
-        assert a1code.agent.Approvals.approve("c3", "edit", "b.txt", "{\"path\":\"b.txt\"}", "") == true
-        let err2 = std.sys.Stdio.Capture.stderr_text()?
-        assert err2.contains("args={\"path\":\"b.txt\"}")
-    }
-    let keys: Vec<str> = grants.with(|mut v: Vec<str>| -> Vec<str> { v.clone() })
-    assert keys == ["edit\na.txt"]
-}
-
 test "read_line en pipe : lignes successives puis EOF" {
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text("un\ndeux\ntrois")
@@ -2686,21 +1421,6 @@ test "read_line en pipe : lignes successives puis EOF" {
         assert read_line()? == .Some("trois")
         assert read_line()? == .None
     }
-}
-
-test "new_lines extrait les lignes depuis l'indice donné" {
-    let s = a1code.events.State {
-        session_id: "",
-        model: "",
-        transcript: ["a", "b", "c"],
-        turns: 0,
-        compactions: 0,
-        last_delta: false,
-        history: [],
-    }
-    assert new_lines(s, 0) == ["a", "b", "c"]
-    assert new_lines(s, 1) == ["b", "c"]
-    assert new_lines(s, 3).is_empty()
 }
 
 test "load_or_start crée le journal puis le reprend sans second SessionStarted" {
@@ -2733,64 +1453,6 @@ test "load_or_start crée le journal puis le reprend sans second SessionStarted"
         assert found
         assert a1code.store.load(SESSION_PATH)?.len() == len_before
     }
-}
-
-test "live_printed détecte un AssistantDelta parmi les événements émis" {
-    assert live_printed([.UserPrompt { text: "salut" }, .AssistantDelta { text: "annonce " }, .AssistantDelta { text: "faite" }, .TurnFinished { reason: "stop" }])
-    assert !live_printed([.UserPrompt { text: "salut" }, .AssistantText { text: "bonjour" }, .TurnFinished { reason: "stop" }])
-    assert !live_printed([])
-}
-
-test "printable_lines saute la ligne assistant coalescée seulement si le live a été imprimé" {
-    let fresh: Vec<str> = ["user: salut", "assistant: annonce faite", "tour terminé (stop)"]
-    assert printable_lines(fresh, true) == ["user: salut"]
-    assert printable_lines(fresh, false) == ["user: salut", "", "assistant: annonce faite"]
-    assert printable_lines(fresh, true).len() == 1u64
-}
-
-test "ConsoleDeltaSink écrit les chunks tels quels sur stdout" {
-    provide { std.sys.Stdio.Capture, ConsoleDeltaSink } {
-        a1code.agent.DeltaSink.delta("annonce ")
-        a1code.agent.DeltaSink.delta("faite")
-        assert std.sys.Stdio.Capture.stdout_text()? == "annonce faite"
-    }
-}
-
-test "ConsoleDeltaSink.thinking écrit Thinking… une fois par appel, sans autre contenu" {
-    provide { std.sys.Stdio.Capture, ConsoleDeltaSink } {
-        a1code.agent.DeltaSink.thinking()
-        assert std.sys.Stdio.Capture.stdout_text()? == "Thinking…\n"
-    }
-}
-
-test "insert_edit_headers place l'en-tête ✎ et une ligne vide avant le résultat d'édition, entrées ordinaires inchangées" {
-    let emitted: Vec<a1code.events.Event> = [
-        .ToolRequested { call_id: "e1", tool: "edit", args_json: "{\"path\":\"a.txt\",\"old\":\"ancien\",\"new\":\"nouveau\"}" },
-        .ToolCompleted { call_id: "e1", ok: true, summary: "édité: a.txt\n--- a.txt\n- ancien\n+ nouveau" },
-        .ToolRequested { call_id: "r1", tool: "read_file", args_json: "{\"path\":\"b.txt\"}" },
-        .ToolCompleted { call_id: "r1", ok: true, summary: "contenu" },
-        .ToolRequested { call_id: "w1", tool: "write_file", args_json: "{\"path\":\"c.txt\",\"content\":\"z\"}" },
-        .ToolCompleted { call_id: "w1", ok: false, summary: "refusé" },
-    ]
-    let headers: Vec<a1code.agent.EditHeader> = a1code.agent.edit_headers(emitted)
-    let fresh: Vec<str> = [
-        "user: salut",
-        "tool edit (e1): {\"path\":\"a.txt\"}",
-        "résultat e1 ok=true: édité: a.txt\n--- a.txt\n- ancien\n+ nouveau",
-        "résultat r1 ok=true: contenu",
-        "résultat w1 ok=false: refusé",
-        "assistant: terminé",
-    ]
-    assert insert_edit_headers(fresh, headers) == [
-        "user: salut",
-        "tool edit (e1): {\"path\":\"a.txt\"}",
-        "",
-        "✎ edit — a.txt",
-        "résultat e1 ok=true: édité: a.txt\n--- a.txt\n- ancien\n+ nouveau",
-        "résultat r1 ok=true: contenu",
-        "résultat w1 ok=false: refusé",
-        "assistant: terminé",
-    ]
 }
 
 test "simulate : le tour scripté crée les fichiers, delete_simulated les efface, un pré-existant bloque tout" {
@@ -2886,7 +1548,6 @@ test "sessions : titre explicite lu par scan et préféré à la preview dans fo
         assert items.len() == 1u64
         assert items[0].title == "titre de la session"
         assert items[0].workspace == "."
-        assert format_session_line(items[0].clone(), 0u64) == "1. ○ session-0.jsonl — m-old · 3 évén. · « titre de la session »"
     }
 }
 
@@ -2903,7 +1564,7 @@ test "parse_seq_arg et slash_arg/slash_name pour les arguments de commandes" {
     assert slash_arg("/model foo-ui", "/model") == .Some("foo-ui")
     assert slash_arg("/model", "/model") == .None
     assert slash_arg("/model  ", "/model") == .None
-    assert USAGE.contains("commandes de session (REPL)")
+    assert USAGE.contains("commandes de session (TUI)")
     assert USAGE.contains("/rewind <seq>")
 }
 
@@ -2950,23 +1611,6 @@ test "rewind_session tronque le fichier au préfixe et conserve la session" {
     }
 }
 
-test "printable_lines préserve les résumés multilignes (diff) tels quels en REPL" {
-    let kept = printable_lines(["résultat e1 ok=true: édité: a.txt\n--- a.txt\n- ancien\n+ nouveau", "assistant: caché"], true)
-    assert kept == ["✓ — édité: a.txt\n--- a.txt\n- ancien\n+ nouveau"]
-    let all = printable_lines(["résultat x ok=true: a\nb"], false)
-    assert all == ["✓ — a\nb"]
-}
-
-test "printable_lines replie les sorties longues, jamais les écritures" {
-    let long_read = "résultat r1 ok=true: ligne1\nligne2\nligne3\nligne4\nligne5\nligne6\nligne7\nligne8"
-    assert printable_lines([long_read.clone()], false) == ["✓ — ligne1 … (+7 lignes, sortie complète dans le journal)"]
-    assert printable_lines([long_read.clone()], true) == ["✓ — ligne1 … (+7 lignes, sortie complète dans le journal)"]
-    let long_edit = "résultat e1 ok=true: édité: a.txt\nl2\nl3\nl4\nl5\nl6\nl7\nl8"
-    assert printable_lines([long_edit], false) == ["✓ — édité: a.txt\nl2\nl3\nl4\nl5\nl6\nl7\nl8"]
-    let short = "résultat r2 ok=true: a\nb\nc"
-    assert printable_lines([short], false) == ["✓ — a\nb\nc"]
-}
-
 test "modified_files repéré depuis les events d'un tour (helper REPL)" {
     let emitted: Vec<a1code.events.Event> = [
         .ToolRequested { call_id: "w1", tool: "write_file", args_json: "{\"path\":\"x.txt\",\"content\":\"1\"}" },
@@ -2979,49 +1623,19 @@ test "modified_files repéré depuis les events d'un tour (helper REPL)" {
     assert a1code.agent.modified_files(emitted) == ["x.txt", "y.txt"]
 }
 
-test "approbations console : le diff s'affiche sur stderr avant la question y/N" {
-    let grants: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
-    defer { let _ = std.sync.Mutex.into_inner(move grants) }
-    provide { std.sys.Stdio.Capture, ConsoleApprovals(grants) } {
-        std.sys.Stdio.Capture.feed_text("y\n")
-        assert a1code.agent.Approvals.approve("c1", "edit", "a.txt", "{\"path\":\"a.txt\"}", "- ancien\n+ nouveau") == true
-        let err = std.sys.Stdio.Capture.stderr_text()?
-        assert err.contains("- ancien")
-        assert err.contains("+ nouveau")
-        let idx_diff = err.find("- ancien")?
-        let idx_question = err.find("approuver ?")?
-        assert idx_diff < idx_question
-    }
-    let keys: Vec<str> = grants.with(|mut v: Vec<str>| -> Vec<str> { v.clone() })
-    assert keys.is_empty()
-}
-
-test "format_connect_line : numéro 1-based, statut connecté ou non configuré" {
-    let zen = a1code.auth.ProviderInfo { id: "opencode", name: "OpenCode", api_base: "https://opencode.ai/inference/openai/v1" }
-    let oll = a1code.auth.ProviderInfo { id: "ollama", name: "Ollama (local)", api_base: "http://localhost:11434/v1" }
-    assert format_connect_line(zen, true, 0u64) == "1. OpenCode (https://opencode.ai/inference/openai/v1) — connecté"
-    assert format_connect_line(zen, false, 0u64) == "1. OpenCode (https://opencode.ai/inference/openai/v1) — non configuré"
-    assert format_connect_line(oll, true, 1u64) == "2. Ollama (local) (http://localhost:11434/v1) — connecté"
-}
-
-test "format_model_line : badges chat-completions/outils et kind non supporté" {
+test "model_supported et spec_to_info : support par l'adaptateur et badge fournisseur" {
     let a = a1code.model_http.ModelInfo { id: "glm-5", name: "GLM 5", api_kind: "chat-completions", tools_supported: true }
-    assert format_model_line(a, 0u64) == "1. glm-5 — GLM 5 [chat-completions] · outils"
     let b = a1code.model_http.ModelInfo { id: "qwen3:8b", name: "qwen3:8b", api_kind: "", tools_supported: false }
-    assert format_model_line(b, 1u64) == "2. qwen3:8b — qwen3:8b [chat-completions] · sans outils"
     let c = a1code.model_http.ModelInfo { id: "img-1", name: "Image One", api_kind: "images", tools_supported: false }
-    assert format_model_line(c, 2u64) == "3. img-1 — Image One [images : non supporté par l'adaptateur actuel]"
     assert model_supported(a)
     assert model_supported(b)
     assert !model_supported(c)
-    // Badge fournisseur après le slug, id API inchangé (gpt-6-luna).
     let luna = spec_to_info(a1code.auth.spec_for("gpt-6-luna") ?? a1code.auth.ModelSpec { id: "gpt-6-luna", name: "GPT-6 Luna", provider: "opencode", api_kind: "chat-completions", context_tokens: 1u64, max_output_tokens: 1u64, tools_supported: true })
     assert luna.id == "gpt-6-luna"
     assert luna.provider_name == "OpenCode"
-    assert format_model_line(luna, 0u64) == "1. gpt-6-luna [OpenCode] — GPT-6 Luna [chat-completions] · outils"
 }
 
-test "configured_models et filter_models : fournisseur non configuré exclu, recherche insensible à la casse" {
+test "configured_models : fournisseur non configuré exclu" {
     let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
     provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
         // OpenCode sans clé : aucun modèle affiché, même fournisseur vide.
@@ -3038,15 +1652,6 @@ test "configured_models et filter_models : fournisseur non configuré exclu, rec
         assert items[0].provider_name == "OpenCode"
         assert configured_models("", false).len() == 1u64
         assert configured_models("ollama", false).is_empty()
-        // Recherche : id, nom, fournisseur — casse et trim indifférents.
-        assert filter_models("", items.clone()).len() == 1u64
-        assert filter_models("  LUNA ", items.clone()).len() == 1u64
-        assert filter_models("gpt-6", items.clone()).len() == 1u64
-        assert filter_models("opencode", items.clone()).len() == 1u64
-        assert filter_models("chat", items.clone()).len() == 1u64
-        assert filter_models("zzz", items.clone()).is_empty()
-        assert model_matches_query(items[0].clone(), "GPT")
-        assert !model_matches_query(items[0].clone(), "zzz")
     }
 }
 
@@ -3062,7 +1667,7 @@ test "parse_choice : numéro 1-based borné, trim, refus du reste" {
     assert parse_choice("1", 0u64) == .None
 }
 
-test "provider_by_choice et model_by_choice : numéro, id exact (et nom pour les modèles)" {
+test "provider_by_choice : numéro, id exact" {
     let provs = a1code.auth.providers()
     let p2 = provider_by_choice("2", provs)
     let p2_id: str = match p2 { .Some(info) => info.id, .None => "aucun" }
@@ -3071,21 +1676,6 @@ test "provider_by_choice et model_by_choice : numéro, id exact (et nom pour les
     let p_id_id: str = match p_id { .Some(info) => info.id, .None => "aucun" }
     assert p_id_id == "opencode"
     assert provider_by_choice("inconnu", provs) is .None
-    let items: Vec<a1code.model_http.ModelInfo> = [
-        a1code.model_http.ModelInfo { id: "m1", name: "Modele Un", api_kind: "", tools_supported: true },
-        a1code.model_http.ModelInfo { id: "m2", name: "Modele Deux", api_kind: "images", tools_supported: false },
-    ]
-    let m_num: str = match model_by_choice("2", items) { .Some(i) => i.id, .None => "aucun" }
-    assert m_num == "m2"
-    let m_id: str = match model_by_choice("m1", items) { .Some(i) => i.id, .None => "aucun" }
-    assert m_id == "m1"
-    let m_name: str = match model_by_choice("Modele Deux", items) { .Some(i) => i.id, .None => "aucun" }
-    assert m_name == "m2"
-    // Recherche unique insensible à la casse ; ambiguë ou inconnue => None.
-    let m_search: str = match model_by_choice("UN", items.clone()) { .Some(i) => i.id, .None => "aucun" }
-    assert m_search == "m1"
-    assert model_by_choice("modele", items.clone()) is .None
-    assert model_by_choice("inconnu", items) is .None
     assert is_local_base("http://localhost:11434/v1")
     assert is_local_base("http://127.0.0.1:11434/v1")
     assert !is_local_base("https://opencode.ai/inference/openai/v1")
@@ -3094,16 +1684,11 @@ test "provider_by_choice et model_by_choice : numéro, id exact (et nom pour les
     assert USAGE.contains("/models")
 }
 
-test "transcript_export, session_search_hits, base64_encode (helpers purs) et fork_session" {
+test "transcript_export et base64_encode (helpers purs)" {
     let s0 = a1code.events.initial()
     assert transcript_export(s0.clone()) == ""
     s0.transcript = ["user: salut", "assistant: bonjour"]
     assert transcript_export(s0) == "user: salut\nassistant: bonjour\n"
-    let hits = session_search_hits("Bonjour le monde\nrien\nBONJOUR encore\n", "bonjour")
-    assert hits.len() == 2u64
-    assert hits[0] == "Bonjour le monde"
-    assert session_search_hits("abc", "  ").is_empty()
-    assert session_search_hits("abc", "zzz").is_empty()
     assert base64_encode("hi") == "aGk="
     assert base64_encode("") == ""
     assert base64_encode("abcd") == "YWJjZA=="
@@ -3123,67 +1708,6 @@ test "fork_session duplique sans tronquer, None sur session vide" {
     }
 }
 
-test "is_bang_command : préfixe ! seul (trimé), !! et le reste exclus" {
-    assert is_bang_command("!ls -la")
-    assert is_bang_command("  !echo bonjour  ")
-    assert is_bang_command("!")
-    assert is_bang_command("! echo bonjour")
-    assert !is_bang_command("!!ls")
-    assert !is_bang_command("!!")
-    assert !is_bang_command("/exit")
-    assert !is_bang_command("bonjour")
-    assert !is_bang_command("")
-    assert !is_bang_command("   ")
-    assert USAGE.contains("!<commande>")
-}
-
-test "shell_split : mots, espaces multiples, quotes simples/doubles, mot vide quoté, juxtaposition" {
-    assert shell_split("echo bonjour") == ["echo", "bonjour"]
-    assert shell_split("  ls   -la\t/src  ") == ["ls", "-la", "/src"]
-    assert shell_split("echo 'a b' c") == ["echo", "a b", "c"]
-    assert shell_split("echo \"a b\" c") == ["echo", "a b", "c"]
-    assert shell_split("echo '' \"\"") == ["echo", "", ""]
-    assert shell_split("echo a\"b c\"d") == ["echo", "ab cd"]
-    assert shell_split("echo 'il dit \"salut\"'") == ["echo", "il dit \"salut\""]
-    assert shell_split("") == []
-    assert shell_split("   ") == []
-    // Pas d'opérateurs shell v1 : `|` et `>` sont des arguments ordinaires.
-    assert shell_split("echo a | grep a") == ["echo", "a", "|", "grep", "a"]
-}
-
-test "shell_split : guillemet non fermé prend le reste de la ligne tel quel (documenté)" {
-    assert shell_split("echo \"abc") == ["echo", "abc"]
-    assert shell_split("echo 'abc def") == ["echo", "abc def"]
-}
-
-test "!bash direct : echo (lecture seule) s'exécute sans approbation malgré AlwaysDeny, en-tête $ puis stdout" {
-    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
-    provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env_map), std.sys.SystemProcess, a1code.agent.AlwaysDeny } {
-        assert run_bang_command("echo bonjour-direct")
-        assert std.sys.Stdio.Capture.stdout_text()? == "$ echo bonjour-direct\nbonjour-direct\n"
-    }
-}
-
-test "!bash direct : commande non lecture seule refusée à l'approbation, rien n'est exécuté" {
-    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
-    provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env_map), std.sys.SystemProcess, a1code.agent.AlwaysDeny } {
-        assert !run_bang_command("touch sentinel-bang.txt")
-        assert std.sys.Stdio.Capture.stdout_text()? == ""
-        let err = std.sys.Stdio.Capture.stderr_text()?
-        assert err.contains("approbation refusée : !touch sentinel-bang.txt")
-    }
-}
-
-test "!bash direct : ! seul rend l'usage sur stderr sans exécuter" {
-    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
-    provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env_map), std.sys.SystemProcess, a1code.agent.AlwaysApprove } {
-        assert !run_bang_command("")
-        let err = std.sys.Stdio.Capture.stderr_text()?
-        assert err.contains("usage : !<commande>")
-        assert std.sys.Stdio.Capture.stdout_text()? == ""
-    }
-}
-
 test "restore_outcome : restaure le dernier checkpoint, refuse un argument sans correspondance" {
     provide { std.sys.MemFs } {
         assert restore_outcome(.None) == (false, "aucun checkpoint à restaurer")
@@ -3198,16 +1722,6 @@ test "restore_outcome : restaure le dernier checkpoint, refuse un argument sans 
         let (ok2, msg2) = restore_outcome(.Some("inexistant"))
         assert !ok2
         assert msg2.contains("aucun checkpoint ne correspond")
-    }
-}
-
-test "!bash direct : exit non-zéro affiche l'en-tête et une ligne stderr d'échec explicite" {
-    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
-    provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env_map), std.sys.SystemProcess, a1code.agent.AlwaysApprove } {
-        assert !run_bang_command("false")
-        assert std.sys.Stdio.Capture.stdout_text()? == "$ false\n"
-        let err = std.sys.Stdio.Capture.stderr_text()?
-        assert err.contains("commande en échec : !false")
     }
 }
 
@@ -3291,7 +1805,7 @@ test "resume_session : reprend une archive, l'ancienne courante est archivée" {
     }
 }
 
-test "delete_session vide une archive et refuse hors motif ; format_session_line exact" {
+test "delete_session vide une archive et refuse hors motif ; resolve_session_choice" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all(".a1code")?
         std.sys.write_text(".a1code/session-0.jsonl", "contenu\n")?
@@ -3302,10 +1816,6 @@ test "delete_session vide une archive et refuse hors motif ; format_session_line
         assert !delete_session(".a1code/session-0.txt")
         assert !delete_session("session.jsonl")
     }
-    let info = SessionInfo { path: ".a1code/session-0.jsonl", current: false, events: 12u64, model: "m1", preview: "bonjour" }
-    assert format_session_line(info, 0u64) == "1. ○ session-0.jsonl — m1 · 12 évén. · « bonjour »"
-    let cur = SessionInfo { path: ".a1code/session.jsonl", current: true, events: 0u64, model: "", preview: "" }
-    assert format_session_line(cur, 1u64) == "2. ● session.jsonl — ? · 0 évén. · « (vide) »"
     let items: Vec<SessionInfo> = [SessionInfo { path: ".a1code/session-0.jsonl", current: false, events: 1u64, model: "m", preview: "p" }]
     assert resolve_session_choice("1", items).is_some()
     assert resolve_session_choice("session-0.jsonl", items).is_some()
