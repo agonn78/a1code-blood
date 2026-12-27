@@ -54,10 +54,12 @@ un seul binaire natif autonome, sans bibliothèque à embarquer — seul `curl` 
 
 Prérequis : **WSL2 Ubuntu 24.04** (Blood n'a pas de binaire Windows publié), `clang` 16+, `lld`,
 `curl` (transport HTTP à l'exécution) et `xz-utils` (binaire compressé auto-extractible).
+Pour la suite de tests et les smokes : `python3` (serveur local éphémère du test
+d'intégration `CurlClient` et des smokes TUI/proxy) et `openssl` (smoke proxy/TLS).
 
 ```sh
-# Dépendances système (clients Blood + linkeur)
-sudo apt-get update && sudo apt-get install -y clang lld curl xz-utils
+# Dépendances système (clients Blood + linkeur + outils de test/smoke)
+sudo apt-get update && sudo apt-get install -y clang lld curl xz-utils python3 openssl
 
 # Compilateur Blood 0.0.22 (archive vérifiée SHA-256, installée dans ~/.blood)
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
@@ -194,7 +196,7 @@ src/
 ## Développement
 
 ```sh
-blood test                 # 423 tests, aucun réseau externe requis (services doublés)
+blood test                 # 425 tests, aucun réseau externe requis (services doublés ; serveur local python3)
 blood check                # types, ownership, effets
 blood lint                 # gate bloquant (warnings) ; les advice restent affichés
 blood build a1code.main -o a1code --release --opt=z --lto=full

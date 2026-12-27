@@ -164,7 +164,7 @@ priv fn bang_args_json(argv: Vec<str>) -> str {
 /// [[a1code.policy.bash_readonly_proof]] dispense du prompt. Rend
 /// `(ok, texte)` : en-tête `$ cmd`, stdout puis stderr, ou un message d'erreur
 /// explicite (usage, refus policy, approbation refusée, échec d'exécution).
-pub fn run_bang_command_in(body: str, workspace: str) -> (bool, str) needs { a1code.agent.Approvals, std.sys.Process, std.sys.Env } {
+pub fn run_bang_command_in(body: str, workspace: str) -> (bool, str) needs { a1code.agent.Approvals, std.sys.Process, std.sys.Env, std.sys.Clock, a1code.wire.Cancel } {
     let argv = shell_split(body)
     if argv.is_empty() {
         return (false, "usage : !<commande> (ex. !ls -la)")
@@ -184,7 +184,7 @@ pub fn run_bang_command_in(body: str, workspace: str) -> (bool, str) needs { a1c
         return (false, "approbation refusée : !${body}")
     }
     let outcome: Result<a1code.tools.BashResult, std.sys.IoError> = try {
-        Result<a1code.tools.BashResult, std.sys.IoError>.Ok(a1code.tools.bash(argv, workspace, 60)?)
+        Result<a1code.tools.BashResult, std.sys.IoError>.Ok(a1code.tools.bash_interruptible(argv, workspace, 60)?)
     } catch {
         e => Result<a1code.tools.BashResult, std.sys.IoError>.Err(e),
     }
@@ -197,6 +197,14 @@ pub fn run_bang_command_in(body: str, workspace: str) -> (bool, str) needs { a1c
             }
             if !result.stderr.is_empty() {
                 out.push(result.stderr.clone())
+            }
+            if result.cancelled {
+                out.push("commande annulée : !${body}\n")
+                return (false, out)
+            }
+            if result.timed_out {
+                out.push("commande en échec (délai dépassé) : !${body}\n")
+                return (false, out)
             }
             if !result.ok {
                 out.push("commande en échec : !${body}\n")
@@ -1379,7 +1387,7 @@ pub fn provider_by_choice(arg: str, providers_list: Vec<a1code.auth.ProviderInfo
     .None
 }
 
-fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, a1code.wire.Client, std.sys.Process, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys, terminal.HostSys, std.os.ExitCleanup, std.tasks.Tasks , std.sys.Clock} fails { std.sys.IoError, std.Malformed, a1code.model.ModelError } {
+fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, a1code.wire.Client, a1code.wire.Cancel, std.sys.Process, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys, terminal.HostSys, std.os.ExitCleanup, std.tasks.Tasks , std.sys.Clock} fails { std.sys.IoError, std.Malformed, a1code.model.ModelError } {
     let args = std.os.args()
     if args.len() == 0 {
         // Lancement nu : en tty (stdin ET stdout), même chemin que `tui` avec
@@ -1467,7 +1475,7 @@ pub fn main() -> u8 {
     // clé jamais dans les arguments ni sur disque) : plus de TLS/crypto
     // compilés dans le binaire. Un endpoint distant doit rester en https://
     // — mettre une clé sur un endpoint http:// distant l'expose en clair.
-    provide { std.sys.Host, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys, terminal.HostSys, std.os.ExitCleanup, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys, terminal.HostSys, std.os.ExitCleanup, std.tasks.PoolTasks, a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)) } {
         provide { a1code.wire.CurlClient(a1code.wire.curl_env_entries()) } {
             try { cli()? } catch {
                 std.sys.IoError { .. } => 1,
@@ -1536,7 +1544,7 @@ test "shell_split : guillemet non fermé prend le reste de la ligne tel quel (do
 
 test "!bash direct : echo (lecture seule) s'exécute sans approbation malgré AlwaysDeny, en-tête $ puis stdout" {
     let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
-    provide { std.sys.Env.Fixed(env_map), std.sys.SystemProcess, a1code.agent.AlwaysDeny } {
+    provide { std.sys.Env.Fixed(env_map), std.sys.SystemProcess, std.sys.Clock.Live, a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), a1code.agent.AlwaysDeny } { 
         let (ok, out) = run_bang_command_in("echo bonjour-direct", ".")
         assert ok
         assert out == "$ echo bonjour-direct\nbonjour-direct\n"
@@ -1545,7 +1553,7 @@ test "!bash direct : echo (lecture seule) s'exécute sans approbation malgré Al
 
 test "!bash direct : commande non lecture seule refusée à l'approbation, rien n'est exécuté" {
     let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
-    provide { std.sys.Env.Fixed(env_map), std.sys.SystemProcess, a1code.agent.AlwaysDeny } {
+    provide { std.sys.Env.Fixed(env_map), std.sys.SystemProcess, std.sys.Clock.Live, a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), a1code.agent.AlwaysDeny } { 
         let (ok, out) = run_bang_command_in("touch sentinel-bang.txt", ".")
         assert !ok
         assert out.contains("approbation refusée : !touch sentinel-bang.txt")
@@ -1554,7 +1562,7 @@ test "!bash direct : commande non lecture seule refusée à l'approbation, rien 
 
 test "!bash direct : ! seul rend l'usage sans exécuter" {
     let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
-    provide { std.sys.Env.Fixed(env_map), std.sys.SystemProcess, a1code.agent.AlwaysApprove } {
+    provide { std.sys.Env.Fixed(env_map), std.sys.SystemProcess, std.sys.Clock.Live, a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), a1code.agent.AlwaysApprove } { 
         let (ok, out) = run_bang_command_in("", ".")
         assert !ok
         assert out.contains("usage : !<commande>")
@@ -1563,11 +1571,21 @@ test "!bash direct : ! seul rend l'usage sans exécuter" {
 
 test "!bash direct : exit non-zéro affiche l'en-tête et une ligne d'échec explicite" {
     let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
-    provide { std.sys.Env.Fixed(env_map), std.sys.SystemProcess, a1code.agent.AlwaysApprove } {
+    provide { std.sys.Env.Fixed(env_map), std.sys.SystemProcess, std.sys.Clock.Live, a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), a1code.agent.AlwaysApprove } { 
         let (ok, out) = run_bang_command_in("false", ".")
         assert !ok
         assert out.contains("$ false\n")
         assert out.contains("commande en échec : !false")
+    }
+}
+
+test "!bash direct : annulation avant lancement (Cancel) n'exécute rien et le signale" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.Env.Fixed(env_map), std.sys.SystemProcess, std.sys.Clock.Live, a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), a1code.agent.AlwaysApprove } {
+        a1code.wire.Cancel.cancel()
+        let (ok, out) = run_bang_command_in("echo jamais", ".")
+        assert !ok
+        assert out == "$ echo jamais\ncommande annulée : !echo jamais\n"
     }
 }
 

@@ -220,8 +220,12 @@ pub fn OpenedResponse.retry_after_secs(r: OpenedResponse) -> Option<u64> {
     retry_after_from_headers(r.headers)
 }
 
+/// Statuts retentables : refus/limite explicites avant traitement (408, 425,
+/// 429, 503). Les 500/502/504 ne sont plus retentés : une passerelle peut
+/// répondre ainsi après que le fournisseur a traité la requête, et rejouer le
+/// POST risquerait une double facturation.
 pub fn is_retryable_status(status: u16) -> bool {
-    status == 408u16 || status == 425u16 || status == 429u16 || status == 500u16 || status == 502u16 || status == 503u16 || status == 504u16
+    status == 408u16 || status == 425u16 || status == 429u16 || status == 503u16
 }
 
 /// Seuls les échecs survenus avant que la requête n'atteigne le serveur
@@ -236,6 +240,32 @@ pub fn is_retryable_error(err: ClientError) -> bool {
             RequestError.Cancelled | RequestError.InvalidUrl { .. } | RequestError.InvalidHeader { .. } | RequestError.Timeout { .. } | RequestError.Transport { .. } | RequestError.TooLarge { .. } => false,
         },
         ClientError.Response { status, .. } => is_retryable_status(status),
+    }
+}
+
+/// Jeton d'annulation partagé entre la TUI (Échap) et le transport curl :
+/// consulté directement dans les boucles de lecture de `CurlClient`, sans
+/// dépendre d'une tâche parallèle (fonctionne aussi avec `BLOOD_THREADS=1`).
+pub shareable service Cancel {
+    fn cancelled() -> bool
+    fn cancel() -> ()
+    fn reset() -> ()
+}
+
+priv fn cancel_cell_release(move cell: std.sync.Shared<std.sync.Mutex<bool>>) {
+    std.sync.Shared.release_mutex<bool>(move cell)
+}
+
+pub layer CancelCell(move cell: std.sync.Shared<std.sync.Mutex<bool>>): Cancel {
+    defer cancel_cell_release(move cell)
+    fn cancelled() -> bool {
+        std.sync.Shared.with_mutex<bool, bool>(cell, |mut v: bool| -> bool { v })
+    }
+    fn cancel() -> () {
+        std.sync.Shared.with_mutex<bool, ()>(cell, |mut v: bool| -> () { v = true })
+    }
+    fn reset() -> () {
+        std.sync.Shared.with_mutex<bool, ()>(cell, |mut v: bool| -> () { v = false })
     }
 }
 
@@ -424,12 +454,66 @@ pub fn describe_exit(code: u8) -> str {
     }
 }
 
-priv fn open_exit_error(exit: std.sys.Exit) -> RequestError {
+/// Première ligne non vide d'un message stderr curl, bornée à 160 octets.
+priv fn first_stderr_line(raw: str) -> str {
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let line: str = lines[i].trim()
+        if !line.is_empty() {
+            if line.len() > 160u64 {
+                return line[0..line.floor_char_boundary(160u64)].clone()
+            }
+            return line.clone()
+        }
+    }
+    ""
+}
+
+/// Lit le stderr déjà disponibles de `child` (après sortie constatée),
+/// borné à `max_bytes`, sans bloquer plus de quelques millisecondes.
+priv fn drain_child_stderr(mut child: std.sys.IoChild, max_bytes: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let rounds: u64 = 0u64
+    while rounds < 8u64 && out.len() < max_bytes {
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+        let res: Result<u64, std.sys.IoError> = try { .Ok(child.read_stderr_within(mut tmp, 2_000_000u64)?) } catch {
+            e => .Err(e),
+        }
+        let got: u64 = match res {
+            .Ok(n) => n,
+            .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) => 0u64,
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => 0u64,
+            .Err(std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, .. }) => 0u64,
+            .Err(_) => 0u64,
+        }
+        if got == 0u64 {
+            break
+        }
+        let view = tmp.view_of()
+        let room: u64 = max_bytes - out.len()
+        let take: u64 = if got > room { room } else { got }
+        out.push_bytes(view[0..take])
+        rounds += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn exit_detail(code: u8, stderr_text: str) -> str {
+    let base: str = describe_exit(code)
+    let extra: str = first_stderr_line(stderr_text)
+    if extra.is_empty() {
+        base
+    } else {
+        "${base} : ${extra}"
+    }
+}
+
+priv fn open_exit_error(exit: std.sys.Exit, stderr_text: str) -> RequestError {
     match exit {
         .Code { code } => if code == 6u8 || code == 7u8 {
-            RequestError.Connect { detail: describe_exit(code) }
+            RequestError.Connect { detail: exit_detail(code, stderr_text) }
         } else {
-            RequestError.Transport { detail: describe_exit(code) }
+            RequestError.Transport { detail: exit_detail(code, stderr_text) }
         },
         .Signal { number } => RequestError.Transport { detail: "curl tué par signal ${number}" },
         .Unknown => RequestError.Transport { detail: "curl terminé sans statut" },
@@ -529,9 +613,12 @@ priv fn curl_take(mut st: CurlState, slot: u32, gen: u32) -> Option<CurlBody> {
     .None
 }
 
-priv fn curl_body_read(move body: CurlBody, max_bytes: u64) -> (CurlBody, Result<ClientBodyChunk, ClientError>) needs { std.sys.Process, std.sys.Clock } {
+priv fn curl_body_read(move body: CurlBody, max_bytes: u64) -> (CurlBody, Result<ClientBodyChunk, ClientError>) needs { std.sys.Process, std.sys.Clock, a1code.wire.Cancel } {
     let body: CurlBody = body
     let limit: u64 = if max_bytes == 0u64 { 16_384u64 } else { max_bytes }
+    if a1code.wire.Cancel.cancelled() || std.tasks.scope_cancelled() {
+        return (body, .Err(ClientError.Request { url: body.url.clone(), kind: RequestError.Cancelled }))
+    }
     if !body.buf.is_empty() {
         let take: u64 = if body.buf.len() > limit { limit } else { body.buf.len() }
         let data: Vec<u8> = body.buf.slice(0u64, take)
@@ -547,7 +634,7 @@ priv fn curl_body_read(move body: CurlBody, max_bytes: u64) -> (CurlBody, Result
         return (body, .Ok(ClientBodyChunk { data: [], done: true }))
     }
     loop {
-        if std.tasks.scope_cancelled() {
+        if a1code.wire.Cancel.cancelled() || std.tasks.scope_cancelled() {
             return (body, .Err(ClientError.Request { url: body.url.clone(), kind: RequestError.Cancelled }))
         }
         let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -584,7 +671,8 @@ priv fn curl_body_read(move body: CurlBody, max_bytes: u64) -> (CurlBody, Result
                 match exit {
                     .Code { code } => {
                         if code != 0u8 {
-                            return (body, .Err(ClientError.Request { url: body.url.clone(), kind: RequestError.Transport { detail: describe_exit(code) } }))
+                            let err_text: str = drain_child_stderr(mut body.child, 512u64)
+                            return (body, .Err(ClientError.Request { url: body.url.clone(), kind: RequestError.Transport { detail: exit_detail(code, err_text) } }))
                         }
                     }
                     .Signal { number } => return (body, .Err(ClientError.Request { url: body.url.clone(), kind: RequestError.Transport { detail: "curl tué par signal ${number}" } })),
@@ -606,17 +694,20 @@ priv fn curl_store_release(move store: std.sync.Shared<std.sync.Mutex<CurlState>
     std.sync.Shared.release_mutex_with<CurlState>(move store, |move st: CurlState| { curl_state_drop(move st) })
 }
 
-pub layer CurlClient(move env_entries: Vec<str>): Client needs { std.sys.Process, std.sys.Clock } {
+pub layer CurlClient(move env_entries: Vec<str>): Client needs { std.sys.Process, std.sys.Clock, a1code.wire.Cancel } {
     let store: std.sync.Shared<std.sync.Mutex<CurlState>> = std.sync.Shared.new_mutex<CurlState>(curl_state_new())
     defer curl_store_release(move store)
 
     fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
+        if a1code.wire.Cancel.cancelled() || std.tasks.scope_cancelled() {
+            fail ClientError.Request { url: req.url.clone(), kind: RequestError.Cancelled }
+        }
         let child: std.sys.IoChild = curl_spawn(req.clone(), env_entries.clone())?
         let start_ns: u64 = std.sys.Clock.now()
         let buf: Vec<u8> = []
         let parsed: Option<(u16, Headers, u64)> = .None
         while parsed.is_none() {
-            if std.tasks.scope_cancelled() {
+            if a1code.wire.Cancel.cancelled() || std.tasks.scope_cancelled() {
                 child.abort()
                 fail ClientError.Request { url: req.url.clone(), kind: RequestError.Cancelled }
             }
@@ -654,8 +745,9 @@ pub layer CurlClient(move env_entries: Vec<str>): Client needs { std.sys.Process
                         match parse_response_head(buf.clone()) {
                             .Some(head) => parsed = .Some(head),
                             .None => {
+                                let err_text: str = drain_child_stderr(mut child, 512u64)
                                 child.abort()
-                                fail ClientError.Request { url: req.url.clone(), kind: open_exit_error(exit) }
+                                fail ClientError.Request { url: req.url.clone(), kind: open_exit_error(exit, err_text) }
                             }
                         }
                     }

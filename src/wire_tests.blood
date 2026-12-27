@@ -202,7 +202,11 @@ test "wire : erreurs retentables limitées aux échecs avant envoi et aux statut
     assert !a1code.wire.is_retryable_error(too_large)
     assert a1code.wire.is_retryable_error(connect)
     assert a1code.wire.is_retryable_error(a1code.wire.ClientError.Response { status: 429u16, body: [] })
+    assert a1code.wire.is_retryable_error(a1code.wire.ClientError.Response { status: 503u16, body: [] })
     assert !a1code.wire.is_retryable_error(a1code.wire.ClientError.Response { status: 401u16, body: [] })
+    assert !a1code.wire.is_retryable_error(a1code.wire.ClientError.Response { status: 500u16, body: [] })
+    assert !a1code.wire.is_retryable_error(a1code.wire.ClientError.Response { status: 502u16, body: [] })
+    assert !a1code.wire.is_retryable_error(a1code.wire.ClientError.Response { status: 504u16, body: [] })
 }
 
 test "wire : curl_config refuse un corps au-delà de la limite de ligne curl" {
@@ -223,6 +227,9 @@ test "wire : retry_after, statuts retryables, url_path et describe_exit" {
     assert a1code.wire.is_retryable_status(429u16)
     assert a1code.wire.is_retryable_status(503u16)
     assert !a1code.wire.is_retryable_status(400u16)
+    assert !a1code.wire.is_retryable_status(500u16)
+    assert !a1code.wire.is_retryable_status(502u16)
+    assert !a1code.wire.is_retryable_status(504u16)
     assert url_path("http://localhost:9999/v1/chat/completions?x=1") == "/v1/chat/completions"
     assert a1code.wire.describe_exit(7u8).contains("connexion")
     assert a1code.wire.describe_exit(99u8).contains("99")
@@ -258,7 +265,7 @@ priv fn wait_server_port(mut child: std.sys.IoChild) -> u16 needs { std.sys.Proc
 }
 
 test "wire : CurlClient réel contre un serveur local (POST, SSE, 429, retry flaky, coupure, timeout, refus)" {
-    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, a1code.agent.NeverCancelled, a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]) } {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, a1code.agent.NeverCancelled, a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]) } {
         let cmd = std.sys.command("/usr/bin/python3")
         std.sys.arg(mut cmd, "-u")
         std.sys.arg(mut cmd, "tools/wire_test_server.py")
@@ -346,5 +353,44 @@ test "wire : CurlClient réel contre un serveur local (POST, SSE, 429, retry fla
                 assert false
             }
         }
+    }
+}
+
+test "wire : Cancel arrête CurlClient avant envoi et pendant la lecture" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, a1code.agent.NeverCancelled, a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]) } {
+        let cmd = std.sys.command("/usr/bin/python3")
+        std.sys.arg(mut cmd, "-u")
+        std.sys.arg(mut cmd, "tools/wire_test_server.py")
+        cmd.env = .Some(["PATH=/usr/local/bin:/usr/bin:/bin"])
+        let opts = std.sys.SpawnOptions.piped()
+        opts.stderr = std.sys.Stream.Capture
+        let child = std.sys.spawn_io(cmd, opts)?
+        let port: u16 = wait_server_port(mut child)
+        defer std.sys.IoChild.abort(move child)
+        assert port > 0u16
+        let base: str = "http://127.0.0.1:${port}/v1"
+        a1code.wire.Cancel.cancel()
+        let pre_res: Result<a1code.wire.OpenedResponse, a1code.wire.ClientError> = try { .Ok(a1code.wire.Client.open(a1code.wire.ClientRequest.post("${base}/echo"))?) } catch { e => .Err(e) }
+        let pre_cancelled: bool = match pre_res {
+            .Err(a1code.wire.ClientError.Request { kind: a1code.wire.RequestError.Cancelled, .. }) => true,
+            .Err(_) => false,
+            .Ok(opened_pre) => {
+                let (_, _, handle_pre) = a1code.wire.OpenedResponse.into_parts(move opened_pre)
+                a1code.wire.Client.close_body_quiet(move handle_pre)
+                false
+            }
+        }
+        assert pre_cancelled
+        a1code.wire.Cancel.reset()
+        let opened = a1code.wire.Client.open(a1code.wire.ClientRequest.post("${base}/stream").with_json_body("{}"))?
+        let (_, _, handle) = a1code.wire.OpenedResponse.into_parts(move opened)
+        a1code.wire.Cancel.cancel()
+        let read_res: Result<a1code.wire.ClientBodyChunk, a1code.wire.ClientError> = try { .Ok(a1code.wire.Client.read_body(mut handle, 64u64)?) } catch { e => .Err(e) }
+        a1code.wire.Client.close_body_quiet(move handle)
+        let read_cancelled: bool = match read_res {
+            .Err(a1code.wire.ClientError.Request { kind: a1code.wire.RequestError.Cancelled, .. }) => true,
+            _ => false,
+        }
+        assert read_cancelled
     }
 }

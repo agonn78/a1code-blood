@@ -921,6 +921,7 @@ pub struct BashResult {
     spill: str = ""
     code: Option<u8> = Option.None
     timed_out: bool = false
+    cancelled: bool = false
 }
 
 /// Tronque `s` à `MAX_BASH_OUTPUT` caractères, frontière UTF-8 respectée.
@@ -1009,7 +1010,117 @@ priv fn bash_raw(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResult needs {
 
 pub fn bash(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResult needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let raw = bash_raw(argv, cwd, timeout_s)?
-    BashResult { ok: raw.ok, stdout: truncate_bash_output(raw.stdout.clone()), stderr: truncate_bash_output(raw.stderr.clone()), code: raw.code, timed_out: raw.timed_out }
+    BashResult { ok: raw.ok, stdout: truncate_bash_output(raw.stdout.clone()), stderr: truncate_bash_output(raw.stderr.clone()), code: raw.code, timed_out: raw.timed_out, cancelled: raw.cancelled }
+}
+
+priv fn append_bounded(mut dst: std.bytes.Bytes, tmp: std.bytes.Bytes, max_bytes: u64) {
+    let view = tmp.view_of()
+    if dst.len() >= max_bytes || view.is_empty() {
+        return
+    }
+    let room: u64 = max_bytes - dst.len()
+    let take: u64 = if view.len() > room { room } else { view.len() }
+    dst.push_bytes(view[0..take])
+}
+
+/// Lit une tranche disponible de stdout/stderr (timeout court) et l'ajoute
+/// borné à `max_bytes` ; rend le nombre d'octets lus (0 = rien/timeout/EOF).
+priv fn drain_child_chunk(mut child: std.sys.IoChild, is_err: bool, timeout_ns: u64, mut dst: std.bytes.Bytes, max_bytes: u64) -> u64 needs { std.sys.Process } {
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let res: Result<u64, std.sys.IoError> = if is_err {
+        try { .Ok(child.read_stderr_within(mut tmp, timeout_ns)?) } catch { e => .Err(e) }
+    } else {
+        try { .Ok(child.read_stdout_within(mut tmp, timeout_ns)?) } catch { e => .Err(e) }
+    }
+    let got: u64 = match res {
+        .Ok(n) => n,
+        .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) => 0u64,
+        .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => 0u64,
+        .Err(std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, .. }) => 0u64,
+        .Err(_) => 0u64,
+    }
+    if got > 0u64 {
+        append_bounded(mut dst, tmp, max_bytes)
+    }
+    got
+}
+
+/// Variante de [[bash]] interruptible via le service `a1code.wire.Cancel`
+/// (Échap TUI pour `!cmd`) : processus dans son propre groupe, lectures par
+/// tranches courtes des deux flots, sorties bornées à [[MAX_BASH_OUTPUT]],
+/// groupe tué sur annulation ou timeout (sorties partielles conservées).
+pub fn bash_interruptible(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResult needs { std.sys.Process, std.sys.Env, std.sys.Clock, a1code.wire.Cancel } fails { std.sys.IoError } {
+    if argv.is_empty() {
+        return BashResult { ok: false, stdout: "", stderr: "argv vide" }
+    }
+    if a1code.wire.Cancel.cancelled() {
+        return BashResult { ok: false, stdout: "", stderr: "", cancelled: true }
+    }
+    let cmd: std.sys.Command = std.sys.command(argv[0].clone())
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    cmd.env = .Some(sanitized_env_entries())
+    std.sys.Process.ignore_sigpipe()
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
+    let child: std.sys.IoChild = std.sys.spawn_io(cmd, opts)?
+    let out_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let err_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let start_ns: u64 = std.sys.Clock.now()
+    let deadline_ns: u64 = if timeout_s > 0u64 { start_ns + timeout_s * 1_000_000_000u64 } else { 0u64 }
+    let cancelled: bool = false
+    let timed_out: bool = false
+    let exit_opt: Option<std.sys.Exit> = .None
+    let done: bool = false
+    while !done {
+        if a1code.wire.Cancel.cancelled() {
+            cancelled = true
+            break
+        }
+        let _g1: u64 = drain_child_chunk(mut child, false, 15_000_000u64, mut out_b, MAX_BASH_OUTPUT)
+        let _g2: u64 = drain_child_chunk(mut child, true, 15_000_000u64, mut err_b, MAX_BASH_OUTPUT)
+        let wait_res: Result<Option<std.sys.Exit>, std.sys.IoError> = try { .Ok(child.try_wait()?) } catch {
+            e => .Err(e),
+        }
+        match wait_res {
+            .Ok(.Some(exit_v)) => {
+                exit_opt = .Some(exit_v)
+                done = true
+            }
+            .Ok(.None) => {}
+            .Err(_) => {
+                done = true
+            }
+        }
+        if !done && deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
+            timed_out = true
+            break
+        }
+    }
+    if done && !cancelled && !timed_out {
+        let rounds: u64 = 0u64
+        while rounds < 64u64 {
+            let g1: u64 = drain_child_chunk(mut child, false, 1_000_000u64, mut out_b, MAX_BASH_OUTPUT)
+            let g2: u64 = drain_child_chunk(mut child, true, 1_000_000u64, mut err_b, MAX_BASH_OUTPUT)
+            if g1 == 0u64 && g2 == 0u64 {
+                break
+            }
+            rounds += 1u64
+        }
+    }
+    child.abort()
+    let code_out: Option<u8> = match exit_opt {
+        .Some(std.sys.Exit.Code { code }) => .Some(code),
+        _ => .None,
+    }
+    let ok: bool = !cancelled && !timed_out && match code_out {
+        .Some(c) => c == 0u8,
+        .None => false,
+    }
+    BashResult { ok, stdout: std.text.from_utf8_lossy(out_b.view_of()), stderr: std.text.from_utf8_lossy(err_b.view_of()), code: code_out, timed_out, cancelled }
 }
 
 /// Dossier des sorties bash complètes conservées ([[bash_spilled]]).
@@ -1052,7 +1163,7 @@ pub fn bash_spilled(argv: Vec<str>, cwd: str, timeout_s: u64, call_id: str) -> B
         std.sys.IoError { .. } => false,
     }
     let effective_spill: str = if written { spill_path } else { "" }
-    BashResult { ok: raw.ok, stdout: render_spilled_stream(raw.stdout, effective_spill.clone()), stderr: render_spilled_stream(raw.stderr, effective_spill.clone()), spill: effective_spill, code: raw.code, timed_out: raw.timed_out }
+    BashResult { ok: raw.ok, stdout: render_spilled_stream(raw.stdout, effective_spill.clone()), stderr: render_spilled_stream(raw.stderr, effective_spill.clone()), spill: effective_spill, code: raw.code, timed_out: raw.timed_out, cancelled: raw.cancelled }
 }
 
 /// Backend de sandbox disponible pour `bash` (Linux/WSL2).

@@ -1,9 +1,10 @@
 # AGENTS.md — a1code
 
-Harness d'agent de code en **Blood** (un seul binaire, zéro dépendance runtime hors
-compilateur). Ce fichier est la passation pour tout agent/humain qui reprend le projet
-sur une autre machine. Le README public fait foi pour l'usage ; ce fichier couvre
-l'architecture, les invariants et le workflow de développement.
+Harness d'agent de code en **Blood** (un seul binaire natif autonome ; `curl` — et
+`xz-utils` pour le binaire compressé — est requis à l'exécution pour le transport HTTP/TLS).
+Ce fichier est la passation pour tout agent/humain qui reprend le projet sur une autre
+machine. Le README public fait foi pour l'usage ; ce fichier couvre l'architecture, les
+invariants et le workflow de développement.
 
 ## État du dépôt
 
@@ -24,6 +25,9 @@ export PATH="$HOME/.blood/bin:$PATH"
 ```
 
 - Dev sous **WSL2 Ubuntu 24.04** uniquement (Blood n'a pas de binaire Windows publié).
+- Prérequis runtime : `curl` (et `xz-utils` pour le binaire compressé). Tests/smokes :
+  `python3` (serveur local éphémère du test d'intégration `CurlClient` et smokes TUI/proxy)
+  et `openssl` (smoke proxy/TLS).
 - **Le store Blood refuse les montages `/mnt/c`** (métadonnées 9p) : travailler dans le
   système de fichiers Linux (`~/a1code-blood`), le clone Windows sert uniquement au git.
 - Skill Blood pour agents de code : `~/.config/opencode/skills/blood/SKILL.md`
@@ -33,7 +37,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 ```sh
 blood pkg lock                 # après tout changement de dépendances (package.blood)
-blood test                     # suite complète, hors-ligne (services doublés)
+blood test                     # suite complète, hors-ligne (services doublés ; serveur local python3)
 blood check                    # types, ownership, effets
 blood lint                     # gate bloquant sur les warnings (les advice ne bloquent pas)
 blood build a1code.main -o a1code
@@ -41,7 +45,9 @@ blood build a1code.main -o a1code
 
 - Boucle interne : `blood test` sur le fichier ciblé (`blood test src/<fichier>.blood`),
   puis suite complète avant commit. `blood check` + `blood lint` avant push.
-- CI GitHub Actions (`.github/workflows/ci.yml`) : mêmes étapes, lint bloquant.
+- CI GitHub Actions (`.github/workflows/ci.yml`) : mêmes étapes, lint bloquant, plus
+  `tools/proxy_smoke.py` (proxy/TLS curl) et `tools/tui_smoke.py` (pty : /copy, !cmd,
+  interruption, Échap avec `BLOOD_THREADS=1`).
   Release (`.github/workflows/release.yml`) : uniquement sur tag `v*` — ne pas taguer
   sans consigne explicite.
 --pattern subagents : copies WSL isolées (`~/ewan-work-<lane>`) par chantier parallèle,
@@ -64,7 +70,7 @@ model.blood       Ports Model + StreamingModel + StreamingPull(PullChunk) + Scri
 model_provider.blood ProviderModel : aiguillage unique Chat/Responses/Anthropic selon cfg.api_kind
 model_http.blood  Chat Completions + Responses (SSE pull, cache keys, lecture annulable, helpers communs)
 model_anthropic.blood Anthropic Messages (SSE, cache_control, tool_use)
-wire.blood        Transport HTTP minimal : client curl (config/corps par stdin)
+wire.blood        Transport HTTP minimal : client curl (config/corps par stdin), service Cancel partagé
 wire_tests.blood  StubClient/StubCtrl + tests wire, dont CurlClient contre un serveur local (hors build)
 tools.blood       16 outils + ToolSpec (source de vérité) + checkpoints + sandbox bwrap + MCP/LSP stdio
 policy.blood      Allow/Ask/Deny, motifs sensibles, profils Default/AutoEdit, règles déclaratives
