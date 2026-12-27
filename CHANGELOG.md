@@ -9,6 +9,7 @@ Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 - Rapport de taille `tools/size-report.sh` et plafond bloquant dans la CI.
 - Couche modèle unique `ProviderModel` (`src/model_provider.blood`) qui aiguille à l'exécution entre Chat Completions, Responses et Anthropic : la boucle agent n'est plus monomorphisée par protocole (32 → 12 copies de `run_turn_core`).
 - Retrait du REPL `run` (`repl_loop`, couches console et helpers d'affichage associés) ; `a1code run` affiche un message invitant à utiliser la TUI ou `ask`. Le smoke CI passe par `ask --approve`.
+- Transport HTTP délégué à `curl` (`src/wire.blood`) : config, en-têtes et corps passés par `stdin` (`curl -q --config -`), clé jamais dans les arguments ni sur disque, protocoles limités à `http,https`, variables d'environnement filtrées (proxy/CA/PATH). Suppression de la dépendance `pkg/http` et de TLS/crypto embarqués ; `curl` (et `xz-utils` pour le binaire compressé) devient un prérequis d'exécution. Binaire compressé : environ 805 Ko contre 1,22 Mo après la phase 2.
 
 ## [0.1.1] - 2026-12-27 (pre-alpha)
 

@@ -61,8 +61,10 @@ agent.blood       Machine à états du tour (run_turn), dispatch outils, grants,
 events.blood      Événements du journal + projection d'état (transcript, history, tours)
 store.blood       Journal JSONL : load / append incrémental / load_prefix
 model.blood       Ports Model + StreamingModel + StreamingPull(PullChunk) + Scripted (tests)
-model_http.blood  Adapters HTTP : chat completions + Responses (SSE pull, cache keys, lecture annulable)
-model_anthropic.blood Adapter natif Anthropic Messages (SSE, cache_control, tool_use)
+model_provider.blood ProviderModel : aiguillage unique Chat/Responses/Anthropic selon cfg.api_kind
+model_http.blood  Chat Completions + Responses (SSE pull, cache keys, lecture annulable, helpers communs)
+model_anthropic.blood Anthropic Messages (SSE, cache_control, tool_use)
+wire.blood        Transport HTTP minimal : client curl (config/corps par stdin) + StubClient de test
 tools.blood       16 outils + ToolSpec (source de vérité) + checkpoints + sandbox bwrap + MCP/LSP stdio
 policy.blood      Allow/Ask/Deny, motifs sensibles, profils Default/AutoEdit, règles déclaratives
 prompt.blood      Prompt système : BASE + environnement (cwd, git durci) + outils + AGENTS.md + skills
@@ -109,7 +111,7 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, Stub 
   plafond de sortie, qui pilotent compaction/jauge/`max_tokens`) — aucun
   appel `GET /models` au fournisseur. Les autres `api_kind` sont refusés
   à la sélection. Les 429/503 sont retentés avec backoff + `Retry-After` via
-  `http.Client.Retry` au root `provide` de `main` (POST inclus). L'extracteur de tool-calls textuels
+  `execute_with_retry`/`open_stream_with_retry` (`model_http`), sur le transport `curl` (`wire.blood`). L'extracteur de tool-calls textuels
   (fence JSON, `<tool_call>`, `<tools>`, `<function/>`, JSON nu intégral) est un repli
   gardé par les noms de `tool_specs()` — ne pas l'élargir sans garde-fou équivalent.
 - **TUI** : `pkg/tui` uniquement (widgets kit, spans, flex natif) — style

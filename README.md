@@ -8,7 +8,7 @@
 **Un harness d'agent de code en [Blood](https://github.com/anomalyco/blood), conçu from scratch.**
 
 Boucle agent en streaming, outils fichiers/shell sous permissions, journal de session événementiel —
-un seul binaire, zéro dépendance runtime autre que le compilateur Blood.
+un seul binaire natif autonome, sans bibliothèque à embarquer — seul `curl` est requis à l'exécution pour le transport HTTP.
 
 [![CI](https://github.com/agonn78/a1code-blood/actions/workflows/ci.yml/badge.svg)](https://github.com/agonn78/a1code-blood/actions/workflows/ci.yml)
 ![Blood](https://img.shields.io/badge/Blood-0.0.22-8b0000)
@@ -16,9 +16,10 @@ un seul binaire, zéro dépendance runtime autre que le compilateur Blood.
 
 </div>
 
-> ⚠️ Blood est en pré-alpha (0.x, sans compatibilité descendante avant 1.0) et son TLS
-> (`pkg/http`) est **non audité**. `a1code` est un outil de développement personnel :
-> ne l'utilisez pas en production, et ne transmettez une clé API qu'à un endpoint en `https://`.
+> ⚠️ Blood est en pré-alpha (0.x, sans compatibilité descendante avant 1.0). Le transport
+> HTTP/TLS est délégué à `curl` (paquet système). `a1code` est un outil de développement
+> personnel : ne l'utilisez pas en production, et ne transmettez une clé API qu'à un
+> endpoint en `https://`.
 
 ## Fonctionnalités
 
@@ -51,11 +52,12 @@ un seul binaire, zéro dépendance runtime autre que le compilateur Blood.
 
 ## Démarrage rapide
 
-Prérequis : **WSL2 Ubuntu 24.04** (Blood n'a pas de binaire Windows publié), `clang` 16+ et `lld`.
+Prérequis : **WSL2 Ubuntu 24.04** (Blood n'a pas de binaire Windows publié), `clang` 16+, `lld`,
+`curl` (transport HTTP à l'exécution) et `xz-utils` (binaire compressé auto-extractible).
 
 ```sh
 # Dépendances système (clients Blood + linkeur)
-sudo apt-get update && sudo apt-get install -y clang lld
+sudo apt-get update && sudo apt-get install -y clang lld curl xz-utils
 
 # Compilateur Blood 0.0.22 (archive vérifiée SHA-256, installée dans ~/.blood)
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
@@ -150,9 +152,9 @@ TUI / CLI (main)
 Agent — machine à états pure : événements → contexte → appels d'outils
       │        ▲                        │
   port Model   │                        ▼
-      │        └──── Policy (Allow/Ask/Deny) + Approvals (console)
+      │        └──── Policy (Allow/Ask/Deny) + Approvals (TUI/ask)
       ▼
-Adapters : HttpModel (SSE) · outils (Fs/Process) · store (journal JSONL)
+Adapters : ProviderModel → wire.Client (curl) · outils (Fs/Process) · store (journal JSONL)
 ```
 
 Le cœur (`events`, `agent`, `policy`) est sans I/O : il transforme des événements en
@@ -170,8 +172,10 @@ src/
   agent.blood          machine à états, outils, hooks, compaction, processus persistants MCP/LSP
   events.blood         journal événementiel + projection d'état (transcript, historique)
   model.blood          ports Model / StreamingModel / StreamingPull (+ Scripted)
-  model_http.blood     adaptateurs Chat Completions + Responses (SSE, cache, annulation rapide)
-  model_anthropic.blood adaptateur natif Anthropic Messages (SSE, cache_control)
+  model_provider.blood couche modèle unique (aiguillage Chat/Responses/Anthropic par api_kind)
+  model_http.blood     Chat Completions + Responses (SSE, cache, lecture annulable)
+  model_anthropic.blood Anthropic Messages (SSE, cache_control, tool_use)
+  wire.blood           transport HTTP minimal : client curl (stdin) + double de test en mémoire
   tools.blood          outils + ToolSpec + checkpoints + sandbox bwrap + MCP/LSP stdio
   policy.blood         Allow/Ask/Deny, motifs sensibles, profils, règles déclaratives
   store.blood          journal JSONL (append/append_batch/SessionLog O(K), rejeu)
@@ -185,7 +189,7 @@ src/
 ## Développement
 
 ```sh
-blood test                 # 408 tests, aucun réseau requis (services doublés)
+blood test                 # 412 tests, aucun réseau requis (services doublés)
 blood check                # types, ownership, effets
 blood lint                 # gate bloquant (warnings) ; les advice restent affichés
 blood build a1code.main -o a1code --release --opt=z --lto=full

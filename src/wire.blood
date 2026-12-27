@@ -1,0 +1,915 @@
+namespace a1code.wire
+
+// Transport HTTP minimal : remplace `pkg/http` en production par un client
+// adossé à `curl` (sous-processus, config et corps passés par stdin, jamais
+// la clé dans les arguments ni sur disque). Le service `Client` garde la même
+// forme que l'ancien seam (`open`/`read_body`/`close_body`) pour que les
+// adaptateurs modèle et leurs tests n'aient pas à connaître le transport.
+// `StubClient` fournit un double en mémoire pour les tests hors-ligne.
+
+@derive(Eq, Show)
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct Headers {
+    pub items: Vec<Header>
+}
+
+pub fn Headers.add(mut h: Headers, name: str, value: str) {
+    h.items.push(Header { name: name.clone(), value: value.clone() })
+}
+
+/// Valeur du premier en-tête `name` (ASCII insensible à la casse).
+pub fn Headers.get(h: Headers, name: str) -> Option<str> {
+    let wanted: str = std.text.lower(name.clone())
+    for i in 0..h.items.len() {
+        if std.text.lower(h.items[i].name.clone()) == wanted {
+            return .Some(h.items[i].value.clone())
+        }
+    }
+    .None
+}
+
+@derive(Eq, Show, Copy)
+pub struct ClientTimeout {
+    pub connect_ms: u64 = 10_000
+    pub headers_ms: u64 = 30_000
+    pub total_ms: u64 = 60_000
+    pub idle_ms: u64 = 30_000
+}
+
+@derive(Eq, Show)
+pub enum InvalidHeader {
+    EmptyName
+    BadNameByte { name: str, at: u64, byte: u8 }
+    BadValueByte { name: str, at: u64, byte: u8 }
+    EmptyBearerToken
+}
+
+@derive(Eq, Show, Copy)
+pub enum TimeoutPhase {
+    Connect
+    Header
+    Idle
+    Total
+}
+
+@derive(Eq, Show)
+pub enum RequestError {
+    InvalidUrl { detail: str }
+    InvalidHeader { err: InvalidHeader }
+    Timeout { phase: TimeoutPhase }
+    Cancelled
+    Transport { detail: str }
+}
+
+/// Erreur de transport ou réponse non-2xx (mapping des adaptateurs inchangé).
+@derive(Eq, Show)
+pub enum ClientError {
+    Request { url: str, kind: RequestError }
+    Response { status: u16, body: Vec<u8> }
+}
+
+@derive(Eq, Show)
+pub struct ClientRequest {
+    pub url: str
+    pub headers: Headers
+    pub body: str
+    pub timeout: ClientTimeout
+}
+
+pub fn ClientRequest.post(url: str) -> ClientRequest {
+    ClientRequest {
+        url: url.clone(),
+        headers: Headers { items: [] },
+        body: "",
+        timeout: ClientTimeout {},
+    }
+}
+
+priv fn valid_header_byte(b: u32) -> bool {
+    // token RFC 7230 : visible ASCII sauf séparateurs
+    if b <= 32u32 || b >= 127u32 {
+        return false
+    }
+    b != 34u32 && b != 40u32 && b != 41u32 && b != 44u32 && b != 47u32 && b != 58u32 && b != 59u32 && b != 60u32 && b != 61u32 && b != 62u32 && b != 63u32 && b != 64u32 && b != 91u32 && b != 92u32 && b != 93u32 && b != 123u32 && b != 125u32
+}
+
+pub fn ClientRequest.with_header(move r: ClientRequest, name: str, value: str) -> ClientRequest fails { InvalidHeader } {
+    if name.is_empty() {
+        fail InvalidHeader.EmptyName
+    }
+    let pos: u64 = 0u64
+    for c in name.chars() {
+        if c >= 127u32 || !valid_header_byte(c) {
+            fail InvalidHeader.BadNameByte { name: name.clone(), at: pos, byte: c.to_u8() }
+        }
+        pos += 1u64
+    }
+    let vpos: u64 = 0u64
+    for c in value.chars() {
+        if c == 10u32 || c == 13u32 {
+            fail InvalidHeader.BadValueByte { name: name.clone(), at: vpos, byte: c.to_u8() }
+        }
+        vpos += 1u64
+    }
+    let ClientRequest { url, headers, body, timeout } = move r
+    let items: Vec<Header> = []
+    let lower: str = std.text.lower(name.clone())
+    for i in 0..headers.items.len() {
+        if std.text.lower(headers.items[i].name.clone()) != lower {
+            items.push(headers.items[i].clone())
+        }
+    }
+    items.push(Header { name: name.clone(), value: value.clone() })
+    ClientRequest { url, headers: Headers { items }, body, timeout }
+}
+
+pub fn ClientRequest.with_bearer(move r: ClientRequest, token: str) -> ClientRequest fails { InvalidHeader } {
+    if token.is_empty() {
+        fail InvalidHeader.EmptyBearerToken
+    }
+    let pos: u64 = 0u64
+    for c in token.chars() {
+        if c <= 32u32 || c >= 127u32 {
+            fail InvalidHeader.BadValueByte { name: "Authorization", at: 7u64 + pos, byte: c.to_u8() }
+        }
+        pos += 1u64
+    }
+    let value: str = "Bearer ${token}"
+    let next: ClientRequest = r
+    next.with_header("Authorization", value)?
+}
+
+pub fn ClientRequest.with_json_body(move r: ClientRequest, data: str) -> ClientRequest {
+    let ClientRequest { url, headers, body: _, timeout } = move r
+    let next_headers: Headers = headers
+    if next_headers.get("Content-Type").is_none() {
+        next_headers.add("Content-Type", "application/json")
+    }
+    ClientRequest { url, headers: next_headers, body: data.clone(), timeout }
+}
+
+pub fn ClientRequest.with_timeout(move r: ClientRequest, timeout: ClientTimeout) -> ClientRequest {
+    let ClientRequest { url, headers, body, timeout: old } = move r
+    let _ = old
+    ClientRequest { url, headers, body, timeout }
+}
+
+@derive(Eq)
+pub struct ClientBodyChunk {
+    pub data: Vec<u8> = []
+    pub done: bool = false
+}
+
+@derive(Eq)
+pub struct ClientResponse {
+    pub status: u16
+    pub headers: Headers
+    pub body: Vec<u8>
+}
+
+pub fn ClientResponse.retry_after_secs(r: ClientResponse) -> Option<u64> {
+    retry_after_from_headers(r.headers)
+}
+
+pub fn ClientResponse.filter_status_ok(move r: ClientResponse) -> ClientResponse fails { ClientError } {
+    if r.status >= 200u16 && r.status < 300u16 {
+        r
+    } else {
+        fail ClientError.Response { status: r.status, body: r.body.clone() }
+    }
+}
+
+pub fn ClientResponse.text(r: ClientResponse) -> str fails { ClientError } {
+    try { std.text.from_utf8(r.body.clone())? } catch {
+        std.Malformed { .. } => fail ClientError.Request { url: "", kind: RequestError.Transport { detail: "corps de réponse non UTF-8" } },
+    }
+}
+
+/// Handle linéaire de corps de réponse (slot alloué par la couche `Client`).
+pub linear struct BodyHandle {
+    priv slot: u32
+    priv gen: u32
+}
+
+pub linear struct OpenedResponse {
+    pub status: u16
+    pub headers: Headers
+    pub body: BodyHandle
+}
+
+pub fn OpenedResponse.new(status: u16, move headers: Headers, move body: BodyHandle) -> OpenedResponse {
+    OpenedResponse { status, headers, body }
+}
+
+pub fn OpenedResponse.into_parts(move r: OpenedResponse) -> (u16, Headers, BodyHandle) {
+    match r {
+        OpenedResponse { status, headers, body } => (status, move headers, move body),
+    }
+}
+
+pub fn OpenedResponse.retry_after_secs(r: OpenedResponse) -> Option<u64> {
+    retry_after_from_headers(r.headers)
+}
+
+pub fn is_retryable_status(status: u16) -> bool {
+    status == 408u16 || status == 425u16 || status == 429u16 || status == 500u16 || status == 502u16 || status == 503u16 || status == 504u16
+}
+
+pub fn is_retryable_error(err: ClientError) -> bool {
+    match err {
+        ClientError.Request { kind, .. } => match kind {
+            RequestError.Cancelled | RequestError.InvalidUrl { .. } | RequestError.InvalidHeader { .. } => false,
+            RequestError.Timeout { .. } | RequestError.Transport { .. } => true,
+        },
+        ClientError.Response { status, .. } => is_retryable_status(status),
+    }
+}
+
+pub shareable service Client {
+    fn open(req: ClientRequest) -> OpenedResponse fails { ClientError }
+    fn read_body(mut handle: BodyHandle, max_bytes: u64) -> ClientBodyChunk fails { ClientError }
+    fn close_body(move handle: BodyHandle) fails { ClientError }
+}
+
+/// Exécute une requête et bufferise toute la réponse.
+pub fn Client.execute(req: ClientRequest) -> ClientResponse needs { a1code.wire.Client } fails { ClientError } {
+    let opened: OpenedResponse = Client.open(req)?
+    let (status, headers, handle) = OpenedResponse.into_parts(move opened)
+    defer Client.close_body_quiet(move handle)
+    let body: Vec<u8> = []
+    loop {
+        let chunk: ClientBodyChunk = Client.read_body(mut handle, 16_384u64)?
+        body.push_bytes(chunk.data.view_of())
+        if chunk.done {
+            break
+        }
+    }
+    ClientResponse { status, headers, body }
+}
+
+pub fn Client.close_body_quiet(move handle: BodyHandle) needs { a1code.wire.Client } {
+    let res: Result<(), ClientError> = try { Client.close_body(move handle)?; .Ok(()) } catch {
+        e => .Err(e),
+    }
+    let _ = res
+}
+
+// ---------------------------------------------------------------------------
+// Helpers purs
+// ---------------------------------------------------------------------------
+
+pub fn retry_after_from_headers(headers: Headers) -> Option<u64> {
+    match headers.get("Retry-After") {
+        .Some(raw) => {
+            let trimmed: str = raw.trim()
+            if trimmed.is_empty() {
+                return .None
+            }
+            try { .Some(std.text.parse_u64(trimmed)?) } catch {
+                std.Malformed { .. } | std.Overflow { .. } => .None,
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Extrait le chemin d'une URL `http(s)://hote/chemin?…` (pour le stub).
+priv fn url_path(url: str) -> str {
+    let start: u64 = try { std.text.find(url.clone(), "://")? + 3u64 } catch { std.NotFound { .. } => 0u64 }
+    let rest: str = if start <= url.len() { url[start..url.len()].clone() } else { url.clone() }
+    let slash: u64 = try { std.text.find(rest.clone(), "/")? } catch { std.NotFound { .. } => return "/" }
+    let tail: str = rest[slash..rest.len()].clone()
+    let q: u64 = try { std.text.find(tail.clone(), "?")? } catch { std.NotFound { .. } => tail.len() }
+    tail[0..q].clone()
+}
+
+/// Échappe une valeur pour une ligne `clé = "valeur"` de config curl.
+pub fn curl_quote(s: str) -> str {
+    let a: str = std.text.replace(s.clone(), "\\", "\\\\")
+    std.text.replace(a, "\"", "\\\"")
+}
+
+pub fn curl_timeout_secs(ms: u64) -> u64 {
+    if ms == 0u64 {
+        0u64
+    } else {
+        (ms + 999u64) / 1000u64
+    }
+}
+
+/// Construit la config curl à envoyer sur stdin (`curl -q --config -`).
+pub fn curl_config(req: ClientRequest) -> Result<str, ClientError> {
+    if !req.url.starts_with("http://") && !req.url.starts_with("https://") {
+        return .Err(ClientError.Request { url: req.url.clone(), kind: RequestError.InvalidUrl { detail: "URL http(s) requise" } })
+    }
+    for c in req.url.chars() {
+        if c == 10u32 || c == 13u32 {
+            return .Err(ClientError.Request { url: req.url.clone(), kind: RequestError.InvalidUrl { detail: "URL multiligne interdite" } })
+        }
+    }
+    for c in req.body.chars() {
+        if c == 10u32 || c == 13u32 {
+            return .Err(ClientError.Request { url: req.url.clone(), kind: RequestError.InvalidUrl { detail: "corps de requête multiligne interdit" } })
+        }
+    }
+    let cfg: str = ""
+    cfg.push("url = \"${curl_quote(req.url.clone())}\"\n")
+    cfg.push("request = \"POST\"\n")
+    cfg.push("proto = \"http,https\"\n")
+    cfg.push("globoff\nsilent\nshow-error\ninclude\nno-buffer\n")
+    cfg.push("connect-timeout = \"${curl_timeout_secs(req.timeout.connect_ms)}\"\n")
+    if req.timeout.total_ms > 0u64 {
+        cfg.push("max-time = \"${curl_timeout_secs(req.timeout.total_ms)}\"\n")
+    }
+    for i in 0..req.headers.items.len() {
+        let h: Header = req.headers.items[i].clone()
+        cfg.push("header = \"${curl_quote(h.name.clone())}: ${curl_quote(h.value.clone())}\"\n")
+    }
+    cfg.push("header = \"Expect:\"\n")
+    cfg.push("data-binary = \"${curl_quote(req.body.clone())}\"\n")
+    .Ok(cfg)
+}
+
+priv fn find_header_terminator(raw: [u8], start: u64) -> Option<(u64, u64)> {
+    let i: u64 = start
+    while i < raw.len() {
+        if raw[i] == 13u8 && i + 3u64 < raw.len() && raw[i + 1u64] == 10u8 && raw[i + 2u64] == 13u8 && raw[i + 3u64] == 10u8 {
+            return .Some((i, 4u64))
+        }
+        if raw[i] == 10u8 && i + 1u64 < raw.len() && raw[i + 1u64] == 10u8 {
+            return .Some((i, 2u64))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_head_block(block: str) -> Option<(u16, Headers)> {
+    let lines: Vec<str> = block.split("\n")
+    if lines.is_empty() {
+        return .None
+    }
+    let first: str = lines[0].trim()
+    if !first.starts_with("HTTP/") {
+        return .None
+    }
+    let parts: Vec<str> = first.split(" ")
+    if parts.len() < 2u64 {
+        return .None
+    }
+    let status_u: u64 = try { std.text.parse_u64(parts[1].trim())? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if status_u > 999u64 {
+        return .None
+    }
+    let headers: Headers = Headers { items: [] }
+    for i in 1..lines.len() {
+        let line: str = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let colon: u64 = try { std.text.find(line.clone(), ":")? } catch {
+            std.NotFound { .. } => continue,
+        }
+        let name: str = line[0..colon].trim()
+        let value: str = line[colon + 1u64..line.len()].trim()
+        headers.add(name, value)
+    }
+    .Some((status_u.to_u16(), headers))
+}
+
+/// Parse des en-têtes `HTTP/…` complets au début de `raw` (blocs 1xx sautés).
+/// Rend `(statut, en-têtes, offset_du_corps)` ou `None` si incomplet.
+pub fn parse_response_head(raw: Vec<u8>) -> Option<(u16, Headers, u64)> {
+    let view: [u8] = raw.view_of()
+    let start: u64 = 0u64
+    loop {
+        let (hend, sep_len) = find_header_terminator(view, start)?
+        let block: str = std.text.from_utf8_lossy(view[start..hend])
+        let (status, headers) = parse_head_block(block)?
+        let next: u64 = hend + sep_len
+        if status >= 100u16 && status < 200u16 {
+            if next >= raw.len() {
+                return .None
+            }
+            start = next
+            continue
+        }
+        return .Some((status, headers, next))
+    }
+}
+
+pub fn describe_exit(code: u8) -> str {
+    if code == 6u8 {
+        "curl : nom d'hôte introuvable (code 6)"
+    } else if code == 7u8 {
+        "curl : connexion au serveur impossible (code 7)"
+    } else if code == 28u8 {
+        "curl : délai dépassé (code 28)"
+    } else if code == 60u8 {
+        "curl : certificat TLS refusé (code 60)"
+    } else {
+        "curl a échoué (code ${code})"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Client curl (production)
+// ---------------------------------------------------------------------------
+
+priv fn curl_env_keep(name: str) -> bool {
+    let low: str = std.text.lower(name.clone())
+    low == "path" || low == "http_proxy" || low == "https_proxy" || low == "all_proxy" || low == "no_proxy" || low == "ssl_cert_file" || low == "ssl_cert_dir" || low == "curl_ca_bundle" || low == "home"
+}
+
+pub fn curl_env_entries() -> Vec<str> needs { std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    let entries: Vec<str> = []
+    for i in 0..vars.len() {
+        if curl_env_keep(vars[i].0.clone()) {
+            entries.push("${vars[i].0}=${vars[i].1}")
+        }
+    }
+    entries
+}
+
+priv fn curl_spawn(req: ClientRequest, env_entries: Vec<str>) -> Result<std.sys.IoChild, ClientError> needs { std.sys.Process } {
+    let cfg: str = match curl_config(req.clone()) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e.clone()),
+    }
+    std.sys.Process.ignore_sigpipe()
+    let cmd: std.sys.Command = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-q")
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, "-")
+    cmd.env = .Some(env_entries.clone())
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
+    opts.stderr = std.sys.Stream.Capture
+    let child_opt: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, opts)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let child = match move child_opt {
+        .Some(c) => c,
+        .None => return .Err(ClientError.Request { url: req.url.clone(), kind: RequestError.Transport { detail: "curl introuvable ou lancement impossible" } }),
+    }
+    let werr: Option<std.sys.IoError> = try {
+        child.write_all(std.bytes.of_str(cfg))?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if werr is .Some(_) {
+        child.abort()
+        return .Err(ClientError.Request { url: req.url.clone(), kind: RequestError.Transport { detail: "écriture de la requête vers curl impossible" } })
+    }
+    child.close_stdin()
+    .Ok(child)
+}
+
+priv struct CurlBody {
+    priv slot: u32
+    priv gen: u32
+    priv child: std.sys.IoChild
+    priv buf: Vec<u8>
+    priv eof: bool
+    priv url: str
+    priv idle_ms: u64
+    priv last_ns: u64
+}
+
+priv struct CurlState {
+    priv bodies: Vec<CurlBody>
+    priv next_slot: u32
+}
+
+priv fn curl_state_new() -> CurlState {
+    CurlState { bodies: Vec.new_linear<CurlBody>(), next_slot: 0u32 }
+}
+
+priv fn curl_state_drop(move st: CurlState) needs { std.sys.Process } {
+    let CurlState { bodies, next_slot: _ } = move st
+    for body in move bodies {
+        let CurlBody { slot: _, gen: _, child, buf: _, eof: _, url: _, idle_ms: _, last_ns: _ } = move body
+        child.abort()
+    }
+}
+
+priv fn curl_take(mut st: CurlState, slot: u32, gen: u32) -> Option<CurlBody> {
+    let i: u64 = 0u64
+    while i < st.bodies.len() {
+        if st.bodies[i].slot == slot && st.bodies[i].gen == gen {
+            return st.bodies.try_remove(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn curl_body_read(move body: CurlBody, max_bytes: u64) -> (CurlBody, Result<ClientBodyChunk, ClientError>) needs { std.sys.Process, std.sys.Clock } {
+    let body: CurlBody = body
+    let limit: u64 = if max_bytes == 0u64 { 16_384u64 } else { max_bytes }
+    if !body.buf.is_empty() {
+        let take: u64 = if body.buf.len() > limit { limit } else { body.buf.len() }
+        let data: Vec<u8> = body.buf.slice(0u64, take)
+        let rest: Vec<u8> = []
+        if take < body.buf.len() {
+            rest = body.buf.slice(take, body.buf.len())
+        }
+        body.buf = rest
+        let done: bool = body.eof && body.buf.len() == 0u64
+        return (body, .Ok(ClientBodyChunk { data, done }))
+    }
+    if body.eof {
+        return (body, .Ok(ClientBodyChunk { data: [], done: true }))
+    }
+    loop {
+        if std.tasks.scope_cancelled() {
+            return (body, .Err(ClientError.Request { url: body.url.clone(), kind: RequestError.Cancelled }))
+        }
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n: Result<u64, std.sys.IoError> = try { .Ok(body.child.read_stdout_within(mut tmp, 50_000_000u64)?) } catch {
+            e => .Err(e),
+        }
+        let got: u64 = match n {
+            .Ok(v) => v,
+            .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) => 0u64,
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => 0u64,
+            .Err(std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, .. }) => 0u64,
+            .Err(_) => return (body, .Err(ClientError.Request { url: body.url.clone(), kind: RequestError.Transport { detail: "lecture du flux curl impossible" } })),
+        }
+        if got > 0u64 {
+            let now: u64 = std.sys.Clock.now()
+            body.buf.push_bytes(tmp.view_of())
+            body.last_ns = now
+            let take: u64 = if body.buf.len() > limit { limit } else { body.buf.len() }
+            let data: Vec<u8> = body.buf.slice(0u64, take)
+            let rest: Vec<u8> = []
+            if take < body.buf.len() {
+                rest = body.buf.slice(take, body.buf.len())
+            }
+            body.buf = rest
+            return (body, .Ok(ClientBodyChunk { data, done: false }))
+        }
+        let status_opt: Result<Option<std.sys.Exit>, std.sys.IoError> = try { .Ok(body.child.try_wait()?) } catch {
+            e => .Err(e),
+        }
+        match status_opt {
+            .Err(_) => return (body, .Err(ClientError.Request { url: body.url.clone(), kind: RequestError.Transport { detail: "état de curl indisponible" } })),
+            .Ok(.Some(exit)) => {
+                body.eof = true
+                match exit {
+                    .Code { code } => {
+                        if code != 0u8 {
+                            return (body, .Err(ClientError.Request { url: body.url.clone(), kind: RequestError.Transport { detail: describe_exit(code) } }))
+                        }
+                    }
+                    .Signal { number } => return (body, .Err(ClientError.Request { url: body.url.clone(), kind: RequestError.Transport { detail: "curl tué par signal ${number}" } })),
+                    .Unknown => return (body, .Err(ClientError.Request { url: body.url.clone(), kind: RequestError.Transport { detail: "curl terminé sans statut" } })),
+                }
+                return (body, .Ok(ClientBodyChunk { data: [], done: true }))
+            }
+            .Ok(.None) => {
+                let now: u64 = std.sys.Clock.now()
+                if body.idle_ms > 0u64 && now >= body.last_ns && now - body.last_ns >= body.idle_ms * 1_000_000u64 {
+                    return (body, .Err(ClientError.Request { url: body.url.clone(), kind: RequestError.Timeout { phase: TimeoutPhase.Idle } }))
+                }
+            }
+        }
+    }
+}
+
+priv fn curl_store_release(move store: std.sync.Shared<std.sync.Mutex<CurlState>>) needs { std.sys.Process } {
+    std.sync.Shared.release_mutex_with<CurlState>(move store, |move st: CurlState| { curl_state_drop(move st) })
+}
+
+pub layer CurlClient(move env_entries: Vec<str>): Client needs { std.sys.Process, std.sys.Clock } {
+    let store: std.sync.Shared<std.sync.Mutex<CurlState>> = std.sync.Shared.new_mutex<CurlState>(curl_state_new())
+    defer curl_store_release(move store)
+
+    fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
+        let child: std.sys.IoChild = curl_spawn(req.clone(), env_entries.clone())?
+        let start_ns: u64 = std.sys.Clock.now()
+        let buf: Vec<u8> = []
+        let parsed: Option<(u16, Headers, u64)> = .None
+        while parsed.is_none() {
+            if std.tasks.scope_cancelled() {
+                child.abort()
+                fail ClientError.Request { url: req.url.clone(), kind: RequestError.Cancelled }
+            }
+            let now: u64 = std.sys.Clock.now()
+            if req.timeout.headers_ms > 0u64 && now >= start_ns && now - start_ns >= req.timeout.headers_ms * 1_000_000u64 {
+                child.abort()
+                fail ClientError.Request { url: req.url.clone(), kind: RequestError.Timeout { phase: TimeoutPhase.Header } }
+            }
+            let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+            let n_res: Result<u64, std.sys.IoError> = try { .Ok(child.read_stdout_within(mut tmp, 50_000_000u64)?) } catch {
+                e => .Err(e),
+            }
+            let n: u64 = match n_res {
+                .Ok(v) => v,
+                .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) => 0u64,
+                .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => 0u64,
+                .Err(std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, .. }) => 0u64,
+                .Err(_) => {
+                    child.abort()
+                    fail ClientError.Request { url: req.url.clone(), kind: RequestError.Transport { detail: "lecture des en-têtes curl impossible" } }
+                }
+            }
+            if n > 0u64 {
+                buf.push_bytes(tmp.view_of())
+                match parse_response_head(buf.clone()) {
+                    .Some(head) => parsed = .Some(head),
+                    .None => {}
+                }
+            } else {
+                let wait_res: Result<Option<std.sys.Exit>, std.sys.IoError> = try { .Ok(child.try_wait()?) } catch {
+                    e => .Err(e),
+                }
+                match wait_res {
+                    .Ok(.Some(exit)) => {
+                        match parse_response_head(buf.clone()) {
+                            .Some(head) => parsed = .Some(head),
+                            .None => {
+                                child.abort()
+                                let reason: str = match exit {
+                                    .Code { code } => describe_exit(code),
+                                    .Signal { number } => "curl tué par signal ${number}",
+                                    .Unknown => "curl terminé sans statut",
+                                }
+                                fail ClientError.Request { url: req.url.clone(), kind: RequestError.Transport { detail: reason } }
+                            }
+                        }
+                    }
+                    .Ok(.None) => {}
+                    .Err(_) => {
+                        child.abort()
+                        fail ClientError.Request { url: req.url.clone(), kind: RequestError.Transport { detail: "état de curl indisponible" } }
+                    }
+                }
+            }
+        }
+        let (status, headers, body_offset) = match parsed {
+            .Some(head) => head,
+            .None => {
+                child.abort()
+                fail ClientError.Request { url: req.url.clone(), kind: RequestError.Transport { detail: "réponse curl illisible" } }
+            }
+        }
+        let leftover: Vec<u8> = []
+        if body_offset < buf.len() {
+            leftover = buf.slice(body_offset, buf.len())
+        }
+        let now2: u64 = std.sys.Clock.now()
+        let slot: u32 = std.sync.Shared.with_mutex<CurlState, u32>(store, |mut st: CurlState| -> u32 {
+            let id: u32 = st.next_slot + 1u32
+            st.next_slot = id
+            let body: CurlBody = CurlBody { slot: id, gen: 1u32, child, buf: leftover, eof: false, url: req.url.clone(), idle_ms: req.timeout.idle_ms, last_ns: now2 }
+            st.bodies.push_linear(move body)
+            id
+        })
+        let handle: BodyHandle = BodyHandle { slot, gen: 1u32 }
+        OpenedResponse.new(status, headers, handle)
+    }
+
+    fn read_body(mut handle: BodyHandle, max_bytes: u64) -> ClientBodyChunk fails { ClientError } {
+        let slot: u32 = handle.slot
+        let gen: u32 = handle.gen
+        let taken: Option<CurlBody> = std.sync.Shared.with_mutex<CurlState, Option<CurlBody>>(store, |mut st: CurlState| -> Option<CurlBody> {
+            curl_take(mut st, slot, gen)
+        })
+        let body: CurlBody = match taken {
+            .Some(b) => b,
+            .None => fail ClientError.Request { url: "", kind: RequestError.Transport { detail: "handle de corps curl invalide" } },
+        }
+        let (next_body, chunk_res): (CurlBody, Result<ClientBodyChunk, ClientError>) = curl_body_read(move body, max_bytes)
+        std.sync.Shared.with_mutex<CurlState, ()>(store, |mut st: CurlState| {
+            st.bodies.push_linear(move next_body)
+        })
+        match chunk_res {
+            .Ok(chunk) => chunk,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn close_body(move handle: BodyHandle) fails { ClientError } {
+        let BodyHandle { slot, gen } = move handle
+        let taken: Option<CurlBody> = std.sync.Shared.with_mutex<CurlState, Option<CurlBody>>(store, |mut st: CurlState| -> Option<CurlBody> {
+            curl_take(mut st, slot, gen)
+        })
+        match taken {
+            .Some(body) => {
+                let CurlBody { slot: _, gen: _, child, buf: _, eof: _, url: _, idle_ms: _, last_ns: _ } = move body
+                child.abort()
+            }
+            .None => {},
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Double de test en mémoire
+// ---------------------------------------------------------------------------
+
+pub service StubCtrl {
+    fn on_post(path: str, status: u16, body: str)
+    fn set_chunk_size(bytes: u64)
+    fn requests() -> Vec<ClientRequest>
+    fn request_count() -> u64
+    fn open_body_count() -> u64
+}
+
+priv struct StubBody {
+    priv slot: u32
+    priv gen: u32
+    priv data: Vec<u8>
+    priv pos: u64
+}
+
+priv struct StubState {
+    priv route_path: str
+    priv route_status: u16
+    priv route_body: str
+    priv has_route: bool
+    priv chunk_size: u64
+    priv recorded: Vec<ClientRequest>
+    priv bodies: Vec<StubBody>
+    priv next_slot: u32
+    priv open_count: u64
+}
+
+priv fn stub_state_new() -> StubState {
+    StubState { route_path: "", route_status: 200u16, route_body: "", has_route: false, chunk_size: 0u64, recorded: [], bodies: [], next_slot: 0u32, open_count: 0u64 }
+}
+
+priv fn stub_on_post(store: std.sync.Shared<std.sync.Mutex<StubState>>, path: str, status: u16, body: str) {
+    std.sync.Shared.with_mutex<StubState, ()>(store, |mut st: StubState| {
+        st.route_path = path.clone()
+        st.route_status = status
+        st.route_body = body.clone()
+        st.has_route = true
+    })
+}
+
+priv fn stub_open(store: std.sync.Shared<std.sync.Mutex<StubState>>, req: ClientRequest) -> OpenedResponse fails { ClientError } {
+    let path: str = url_path(req.url.clone())
+    let res: Result<OpenedResponse, ClientError> = std.sync.Shared.with_mutex<StubState, Result<OpenedResponse, ClientError>>(store, |mut st: StubState| -> Result<OpenedResponse, ClientError> {
+        st.recorded.push(req.clone())
+        if !st.has_route || st.route_path != path {
+            return .Err(ClientError.Request { url: req.url.clone(), kind: RequestError.Transport { detail: "aucune route stub pour ${path}" } })
+        }
+        let status: u16 = st.route_status
+        let body: str = st.route_body.clone()
+        let id: u32 = st.next_slot + 1u32
+        st.next_slot = id
+        st.bodies.push(StubBody { slot: id, gen: 1u32, data: std.bytes.of_str(body), pos: 0u64 })
+        st.open_count += 1u64
+        let headers: Headers = Headers { items: [] }
+        headers.add("Content-Type", "text/event-stream")
+        let handle: BodyHandle = BodyHandle { slot: id, gen: 1u32 }
+        .Ok(OpenedResponse.new(status, headers, handle))
+    })
+    match res {
+        .Ok(opened) => opened,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn stub_read(store: std.sync.Shared<std.sync.Mutex<StubState>>, slot: u32, gen: u32, max_bytes: u64) -> Result<ClientBodyChunk, ClientError> {
+    std.sync.Shared.with_mutex<StubState, Result<ClientBodyChunk, ClientError>>(store, |mut st: StubState| -> Result<ClientBodyChunk, ClientError> {
+        let i: u64 = 0u64
+        while i < st.bodies.len() {
+            if st.bodies[i].slot == slot && st.bodies[i].gen == gen {
+                let total: u64 = st.bodies[i].data.len()
+                let pos: u64 = st.bodies[i].pos
+                let limit: u64 = if st.chunk_size > 0u64 { st.chunk_size } else if max_bytes > 0u64 { max_bytes } else { total }
+                let cap: u64 = if max_bytes > 0u64 && (limit == 0u64 || limit > max_bytes) { max_bytes } else { limit }
+                let end: u64 = if pos + cap > total { total } else { pos + cap }
+                let data: Vec<u8> = st.bodies[i].data.slice(pos, end)
+                st.bodies[i].pos = end
+                return .Ok(ClientBodyChunk { data, done: end >= total })
+            }
+            i += 1u64
+        }
+        .Err(ClientError.Request { url: "", kind: RequestError.Transport { detail: "handle de corps stub invalide" } })
+    })
+}
+
+priv fn stub_close(store: std.sync.Shared<std.sync.Mutex<StubState>>, slot: u32, gen: u32) {
+    std.sync.Shared.with_mutex<StubState, ()>(store, |mut st: StubState| {
+        let i: u64 = 0u64
+        while i < st.bodies.len() {
+            if st.bodies[i].slot == slot && st.bodies[i].gen == gen {
+                let _ = st.bodies.try_remove(i)
+                if st.open_count > 0u64 {
+                    st.open_count -= 1u64
+                }
+                return
+            }
+            i += 1u64
+        }
+    })
+}
+
+pub layer StubClient: Client, StubCtrl {
+    let store: std.sync.Shared<std.sync.Mutex<StubState>> = std.sync.Shared.new_mutex<StubState>(stub_state_new())
+
+    fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
+        stub_open(store, req)?
+    }
+
+    fn read_body(mut handle: BodyHandle, max_bytes: u64) -> ClientBodyChunk fails { ClientError } {
+        stub_read(store, handle.slot, handle.gen, max_bytes)?
+    }
+
+    fn close_body(move handle: BodyHandle) fails { ClientError } {
+        let BodyHandle { slot, gen } = move handle
+        stub_close(store, slot, gen)
+    }
+
+    fn on_post(path: str, status: u16, body: str) {
+        stub_on_post(store, path, status, body)
+    }
+
+    fn set_chunk_size(bytes: u64) {
+        std.sync.Shared.with_mutex<StubState, ()>(store, |mut st: StubState| { st.chunk_size = bytes })
+    }
+
+    fn requests() -> Vec<ClientRequest> {
+        std.sync.Shared.with_mutex<StubState, Vec<ClientRequest>>(store, |mut st: StubState| -> Vec<ClientRequest> { st.recorded.clone() })
+    }
+
+    fn request_count() -> u64 {
+        std.sync.Shared.with_mutex<StubState, u64>(store, |mut st: StubState| -> u64 { st.recorded.len() })
+    }
+
+    fn open_body_count() -> u64 {
+        std.sync.Shared.with_mutex<StubState, u64>(store, |mut st: StubState| -> u64 { st.open_count })
+    }
+}
+
+test "wire : curl_config rejette les URL non http(s) et les corps multilignes" {
+    let bad_url: bool = match a1code.wire.curl_config(a1code.wire.ClientRequest.post("ftp://exemple.test/v1")) {
+        .Err(a1code.wire.ClientError.Request { kind: a1code.wire.RequestError.InvalidUrl { .. }, .. }) => true,
+        _ => false,
+    }
+    assert bad_url
+    let bad_body: bool = match a1code.wire.curl_config(a1code.wire.ClientRequest.post("https://exemple.test/v1").with_json_body("a\nb")) {
+        .Err(a1code.wire.ClientError.Request { kind: a1code.wire.RequestError.InvalidUrl { .. }, .. }) => true,
+        _ => false,
+    }
+    assert bad_body
+}
+
+test "wire : curl_config transmet URL, en-têtes et corps JSON échappé, sans nouvelle ligne" {
+    let req: a1code.wire.ClientRequest = a1code.wire.ClientRequest.post("https://exemple.test/v1/chat/completions")
+    let req2: a1code.wire.ClientRequest = try { req.with_bearer("sk-test\"quote")? } catch { e => fail a1code.wire.ClientError.Request { url: "", kind: a1code.wire.RequestError.Transport { detail: "en-tête refusé" } } }
+    let req3: a1code.wire.ClientRequest = req2.with_header("X-Test", "v")?.with_json_body("{\"a\":\"b\"}")
+    let cfg: str = match a1code.wire.curl_config(req3) {
+        .Ok(c) => c,
+        .Err(e) => fail e,
+    }
+    assert cfg.contains("url = \"https://exemple.test/v1/chat/completions\"")
+    assert cfg.contains("request = \"POST\"")
+    assert cfg.contains("proto = \"http,https\"")
+    assert cfg.contains("max-time = \"60\"")
+    assert cfg.contains("header = \"Authorization: Bearer sk-test\\\"quote\"")
+    assert cfg.contains("header = \"X-Test: v\"")
+    assert cfg.contains("data-binary = \"{\\\"a\\\":\\\"b\\\"}\"")
+    assert !cfg.contains("\nheader = \"X-Test: v\"\n\n")
+}
+
+test "wire : parse_response_head gère CRLF, blocs 1xx, en-têtes et offset du corps" {
+    let raw: Vec<u8> = std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nRetry-After: 3\r\nX-Test: a:b\r\n\r\ncorps")
+    let parsed = a1code.wire.parse_response_head(raw.clone())
+    match parsed {
+        .Some(triple) => {
+            let (status, headers, off) = triple
+            assert status == 200u16
+            assert headers.get("retry-after") == .Some("3")
+            assert headers.get("X-TEST") == .Some("a:b")
+            assert raw.slice(off, raw.len()) == std.bytes.of_str("corps")
+        }
+        .None => assert false,
+    }
+    let partial: Vec<u8> = std.bytes.of_str("HTTP/1.1 200 OK\r\nX: y\r\n")
+    assert a1code.wire.parse_response_head(partial).is_none()
+}
+
+test "wire : retry_after, statuts retryables, url_path et describe_exit" {
+    let headers: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    headers.add("Retry-After", "3")
+    assert a1code.wire.retry_after_from_headers(headers) == .Some(3u64)
+    assert a1code.wire.is_retryable_status(429u16)
+    assert a1code.wire.is_retryable_status(503u16)
+    assert !a1code.wire.is_retryable_status(400u16)
+    assert a1code.wire.url_path("http://localhost:9999/v1/chat/completions?x=1") == "/v1/chat/completions"
+    assert a1code.wire.describe_exit(7u8).contains("connexion")
+    assert a1code.wire.describe_exit(99u8).contains("99")
+}
