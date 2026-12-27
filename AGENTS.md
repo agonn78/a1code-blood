@@ -64,7 +64,8 @@ model.blood       Ports Model + StreamingModel + StreamingPull(PullChunk) + Scri
 model_provider.blood ProviderModel : aiguillage unique Chat/Responses/Anthropic selon cfg.api_kind
 model_http.blood  Chat Completions + Responses (SSE pull, cache keys, lecture annulable, helpers communs)
 model_anthropic.blood Anthropic Messages (SSE, cache_control, tool_use)
-wire.blood        Transport HTTP minimal : client curl (config/corps par stdin) + StubClient de test
+wire.blood        Transport HTTP minimal : client curl (config/corps par stdin)
+wire_tests.blood  StubClient/StubCtrl + tests wire, dont CurlClient contre un serveur local (hors build)
 tools.blood       16 outils + ToolSpec (source de vérité) + checkpoints + sandbox bwrap + MCP/LSP stdio
 policy.blood      Allow/Ask/Deny, motifs sensibles, profils Default/AutoEdit, règles déclaratives
 prompt.blood      Prompt système : BASE + environnement (cwd, git durci) + outils + AGENTS.md + skills
@@ -78,9 +79,10 @@ chat.blood        Type de message du protocole (ApiMessage + ToolCall)
 
 Frontières : le cœur (`events`, `agent`, `policy`, modules purs `tui_*`) ne fait **aucune
 I/O directe** ; tout effet passe par des services Blood déclarés en `needs { … }`
-(`http.Client`, `StreamingPull`, `Approvals`, `DeltaSink`, `std.sys.Fs/Process/Env/Stdio`).
-Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, Stub HTTP,
-`Stdio.Capture`) : la suite entière tourne hors-ligne.
+(`wire.Client`, `StreamingPull`, `Approvals`, `DeltaSink`, `std.sys.Fs/Process/Env/Stdio`).
+Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, `StubClient`,
+`Stdio.Capture`) : la suite entière tourne hors-ligne. Un test d'intégration réel
+(`wire_tests.blood`) lance `tools/wire_test_server.py` sur `127.0.0.1` pour valider `CurlClient`.
 
 ## Invariants à ne pas casser
 
@@ -103,10 +105,10 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, Stub 
 - **Anti-boucle** : 3 échecs d'outils identiques consécutifs arrêtent le tour
   (`TurnFinished{boucle}`) ; les deltas ne sont journalisés que pour une réponse texte
   finale (les pseudo-tool-calls textuels ne polluent plus le transcript).
-- **Protocole modèle** : deux adaptateurs derrière les mêmes ports — Chat
-  Completions (Zen, Ollama, llama-server, tout endpoint compatible) et Responses
-  (`api_kind == "responses"`, choisi par `/models` et persisté dans
-  `config.toml`). Le catalogue `/models` est un **registre local**
+- **Protocole modèle** : une couche unique `ProviderModel` derrière les mêmes ports —
+  Chat Completions (Zen, Ollama, llama-server, tout endpoint compatible), Responses
+  (`api_kind == "responses"`) et Anthropic Messages (`api_kind == "anthropic"`),
+  choisis par `/models` et persistés dans `config.toml`. Le catalogue `/models` est un **registre local**
   (`auth.model_catalog`, specs ajoutées une par une : fenêtre de contexte +
   plafond de sortie, qui pilotent compaction/jauge/`max_tokens`) — aucun
   appel `GET /models` au fournisseur. Les autres `api_kind` sont refusés

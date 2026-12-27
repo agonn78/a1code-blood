@@ -41,7 +41,7 @@ un seul binaire natif autonome, sans bibliothèque à embarquer — seul `curl` 
   le transcript complet est conservé.
 - **Mémoire inter-tours** — l'historique (questions, réponses et résultats d'outils)
   est reprojeté dans le contexte envoyé au modèle d'un prompt à l'autre.
-- **Commandes de session (TUI)** — `/new`, `/model`, `/rewind <seq> [--files]`, `/undo` (restaure les fichiers du dernier tour), `/mode`, `/diff`, `/compact [focus]`, `/init`, `/effort`, `/trust`, `/usage`, `/tools`, `/help`.
+- **Commandes de session (TUI)** — `/new`, `/model`, `/rewind <seq> [--files]`, `/undo` (restaure les fichiers du dernier tour), `/mode`, `/diff`, `/compact [focus]`, `/init`, `/effort`, `/trust`, `/usage`, `/tools`, `/copy` (dernière réponse via OSC 52), `/help` ; `!<commande>` exécute une commande shell directe (approbation sauf lecture seule).
 - **Skills** — les `SKILL.md` de `.a1code/skills/` (projet) et
   `~/.config/a1code/skills/` (utilisateur) sont indexés dans le prompt système ;
   le modèle lit le détail à la demande via `read_file`.
@@ -127,9 +127,12 @@ dans `config.toml` que via `/connect` : elle est alors stockée dans un fichier
 **séparé** `auth.toml` (même dossier, en clair — protégez-le), effaçable par
 `/disconnect`. Le mode one-shot `chat` ne persiste rien.
 
-Le client HTTP est configuré pour servir d'abord les endpoints locaux de développement :
-les garde-fous « HTTP clair » et « adresses privées » sont relâchés pour la session.
-Un endpoint distant doit rester en `https://` — une clé envoyée en clair y serait exposée.
+Le transport HTTP est délégué à `curl` : il honore les variables d'environnement
+habituelles (`http_proxy`, `https_proxy`, `all_proxy`, `no_proxy`, en minuscules ;
+`CURL_CA_BUNDLE`/`SSL_CERT_FILE`/`SSL_CERT_DIR`). Pour un serveur local (Ollama sur
+`localhost`/`127.0.0.1`) derrière un proxy d'entreprise, ajoutez
+`no_proxy=localhost,127.0.0.1`. Un endpoint distant doit rester en `https://` — une
+clé envoyée en clair y serait exposée.
 
 ## Les outils du modèle
 
@@ -160,8 +163,9 @@ Adapters : ProviderModel → wire.Client (curl) · outils (Fs/Process) · store 
 Le cœur (`events`, `agent`, `policy`) est sans I/O : il transforme des événements en
 décisions. Les effets passent par des services Blood (`needs { … }`) — `Model`,
 `StreamingModel`, `Approvals`, `std.sys.Fs`, `std.sys.Process` — ce que les tests
-remplacent par des doublures (`Scripted`, `MemFs`, `Env.Empty`, Stub HTTP) :
-**toute la boucle se prouve hors-ligne, sans réseau ni clé.**
+remplacent par des doublures (`Scripted`, `MemFs`, `Env.Empty`, `StubClient`) :
+**toute la boucle se prouve hors-ligne, sans réseau ni clé** (un test d'intégration
+`CurlClient` parle uniquement à un serveur Python sur `127.0.0.1`).
 
 ```
 src/
@@ -175,7 +179,8 @@ src/
   model_provider.blood couche modèle unique (aiguillage Chat/Responses/Anthropic par api_kind)
   model_http.blood     Chat Completions + Responses (SSE, cache, lecture annulable)
   model_anthropic.blood Anthropic Messages (SSE, cache_control, tool_use)
-  wire.blood           transport HTTP minimal : client curl (stdin) + double de test en mémoire
+  wire.blood           transport HTTP minimal : client curl (config/corps par stdin)
+  wire_tests.blood     double de test en mémoire + tests du client curl local (hors build)
   tools.blood          outils + ToolSpec + checkpoints + sandbox bwrap + MCP/LSP stdio
   policy.blood         Allow/Ask/Deny, motifs sensibles, profils, règles déclaratives
   store.blood          journal JSONL (append/append_batch/SessionLog O(K), rejeu)
@@ -189,7 +194,7 @@ src/
 ## Développement
 
 ```sh
-blood test                 # 412 tests, aucun réseau requis (services doublés)
+blood test                 # 423 tests, aucun réseau externe requis (services doublés)
 blood check                # types, ownership, effets
 blood lint                 # gate bloquant (warnings) ; les advice restent affichés
 blood build a1code.main -o a1code --release --opt=z --lto=full
@@ -220,7 +225,7 @@ chaque tag `v*`.
 - la sandbox `bwrap` coupe le réseau et rend le système en lecture seule mais ne masque
   pas encore les secrets utilisateur dans `$HOME` ;
 - le transcript projeté reste entièrement en mémoire (le rendu TUI est incrémental) ;
-- l'agent reste pré-alpha : Blood 0.0.22 et TLS `pkg/tls` ne sont pas audités ;
+- l'agent reste pré-alpha : Blood 0.0.22, le binaire `curl` système et `xz-utils` ne sont pas audités ;
 
 ## Licence
 

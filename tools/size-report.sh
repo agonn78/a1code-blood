@@ -19,10 +19,12 @@ trap 'rm -rf "$TMP"' EXIT
 line="$(./tools/build-slim.sh "$TMP/packed" --pack | tail -n 1)"
 raw="$(printf '%s\n' "$line" | sed -n 's/.*raw \([0-9]*\) bytes.*/\1/p')"
 packed="$(wc -c < "$TMP/packed")"
-copies="$(nm "$TMP/packed" 2>/dev/null | grep -c 'agent\.run_turn_core' || true)"
 
+# Les copies monomorphisées de run_turn_core pèsent ~50 Ko ; les thunks de
+# closure `par_map` (run_read_tool_one) partagent le préfixe mangled mais
+# font quelques dizaines d'octets : ne compter que les vraies copies.
 blood build a1code.main -o "$TMP/sym" --release --opt=z --lto=full --symbols >/dev/null
-copies="$(nm "$TMP/sym" | grep -c 'agent\.run_turn_core' || true)"
+copies="$(nm --size-sort -S -t d "$TMP/sym" | awk '$2 >= 1024 && $4 ~ /agent\.run_turn_core/ {c++} END {print c+0}')"
 
 echo "brut:      ${raw} octets"
 echo "compressé: ${packed} octets"

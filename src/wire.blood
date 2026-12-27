@@ -63,7 +63,11 @@ pub enum RequestError {
     InvalidHeader { err: InvalidHeader }
     Timeout { phase: TimeoutPhase }
     Cancelled
+    /// Échec avant l'envoi de la requête (DNS, connexion refusée) : seule
+    /// catégorie d'erreur transport qu'il est sûr de retenter pour un POST.
+    Connect { detail: str }
     Transport { detail: str }
+    TooLarge { detail: str }
 }
 
 /// Erreur de transport ou réponse non-2xx (mapping des adaptateurs inchangé).
@@ -220,11 +224,16 @@ pub fn is_retryable_status(status: u16) -> bool {
     status == 408u16 || status == 425u16 || status == 429u16 || status == 500u16 || status == 502u16 || status == 503u16 || status == 504u16
 }
 
+/// Seuls les échecs survenus avant que la requête n'atteigne le serveur
+/// (résolution DNS, connexion) sont retentables : retenter un transport
+/// coupé après envoi ou un timeout pourrait rejouer un POST déjà traité
+/// (double facturation). Les statuts explicites 408/425/429/5xx restent
+/// retentables.
 pub fn is_retryable_error(err: ClientError) -> bool {
     match err {
         ClientError.Request { kind, .. } => match kind {
-            RequestError.Cancelled | RequestError.InvalidUrl { .. } | RequestError.InvalidHeader { .. } => false,
-            RequestError.Timeout { .. } | RequestError.Transport { .. } => true,
+            RequestError.Connect { .. } => true,
+            RequestError.Cancelled | RequestError.InvalidUrl { .. } | RequestError.InvalidHeader { .. } | RequestError.Timeout { .. } | RequestError.Transport { .. } | RequestError.TooLarge { .. } => false,
         },
         ClientError.Response { status, .. } => is_retryable_status(status),
     }
@@ -234,22 +243,6 @@ pub shareable service Client {
     fn open(req: ClientRequest) -> OpenedResponse fails { ClientError }
     fn read_body(mut handle: BodyHandle, max_bytes: u64) -> ClientBodyChunk fails { ClientError }
     fn close_body(move handle: BodyHandle) fails { ClientError }
-}
-
-/// Exécute une requête et bufferise toute la réponse.
-pub fn Client.execute(req: ClientRequest) -> ClientResponse needs { a1code.wire.Client } fails { ClientError } {
-    let opened: OpenedResponse = Client.open(req)?
-    let (status, headers, handle) = OpenedResponse.into_parts(move opened)
-    defer Client.close_body_quiet(move handle)
-    let body: Vec<u8> = []
-    loop {
-        let chunk: ClientBodyChunk = Client.read_body(mut handle, 16_384u64)?
-        body.push_bytes(chunk.data.view_of())
-        if chunk.done {
-            break
-        }
-    }
-    ClientResponse { status, headers, body }
 }
 
 pub fn Client.close_body_quiet(move handle: BodyHandle) needs { a1code.wire.Client } {
@@ -294,6 +287,11 @@ pub fn curl_quote(s: str) -> str {
     std.text.replace(a, "\"", "\\\"")
 }
 
+/// Limite de longueur d'une ligne de config curl (`MAX_CONFIG_LINE_LENGTH`
+/// dans tool_parsecfg.c, 10 Mio depuis curl 8.x) : au-delà, curl refuse la
+/// config ; on le signale avant de lancer le sous-processus.
+pub const CURL_CONFIG_LINE_MAX: u64 = 10_485_760u64
+
 pub fn curl_timeout_secs(ms: u64) -> u64 {
     if ms == 0u64 {
         0u64
@@ -312,16 +310,23 @@ pub fn curl_config(req: ClientRequest) -> Result<str, ClientError> {
             return .Err(ClientError.Request { url: req.url.clone(), kind: RequestError.InvalidUrl { detail: "URL multiligne interdite" } })
         }
     }
+    if req.body.len() + 64u64 > CURL_CONFIG_LINE_MAX {
+        return .Err(ClientError.Request { url: req.url.clone(), kind: RequestError.TooLarge { detail: "corps de requête trop volumineux pour curl (limite de 10 Mio par ligne de configuration)" } })
+    }
     for c in req.body.chars() {
         if c == 10u32 || c == 13u32 {
             return .Err(ClientError.Request { url: req.url.clone(), kind: RequestError.InvalidUrl { detail: "corps de requête multiligne interdit" } })
         }
     }
+    let body_escaped: str = curl_quote(req.body.clone())
+    if body_escaped.len() + 64u64 > CURL_CONFIG_LINE_MAX {
+        return .Err(ClientError.Request { url: req.url.clone(), kind: RequestError.TooLarge { detail: "corps de requête trop volumineux pour curl (limite de 10 Mio par ligne de configuration)" } })
+    }
     let cfg: str = ""
     cfg.push("url = \"${curl_quote(req.url.clone())}\"\n")
     cfg.push("request = \"POST\"\n")
     cfg.push("proto = \"http,https\"\n")
-    cfg.push("globoff\nsilent\nshow-error\ninclude\nno-buffer\n")
+    cfg.push("globoff\nsilent\nshow-error\ninclude\nno-buffer\nsuppress-connect-headers\n")
     cfg.push("connect-timeout = \"${curl_timeout_secs(req.timeout.connect_ms)}\"\n")
     if req.timeout.total_ms > 0u64 {
         cfg.push("max-time = \"${curl_timeout_secs(req.timeout.total_ms)}\"\n")
@@ -331,7 +336,7 @@ pub fn curl_config(req: ClientRequest) -> Result<str, ClientError> {
         cfg.push("header = \"${curl_quote(h.name.clone())}: ${curl_quote(h.value.clone())}\"\n")
     }
     cfg.push("header = \"Expect:\"\n")
-    cfg.push("data-binary = \"${curl_quote(req.body.clone())}\"\n")
+    cfg.push("data-binary = \"${body_escaped}\"\n")
     .Ok(cfg)
 }
 
@@ -416,6 +421,18 @@ pub fn describe_exit(code: u8) -> str {
         "curl : certificat TLS refusé (code 60)"
     } else {
         "curl a échoué (code ${code})"
+    }
+}
+
+priv fn open_exit_error(exit: std.sys.Exit) -> RequestError {
+    match exit {
+        .Code { code } => if code == 6u8 || code == 7u8 {
+            RequestError.Connect { detail: describe_exit(code) }
+        } else {
+            RequestError.Transport { detail: describe_exit(code) }
+        },
+        .Signal { number } => RequestError.Transport { detail: "curl tué par signal ${number}" },
+        .Unknown => RequestError.Transport { detail: "curl terminé sans statut" },
     }
 }
 
@@ -638,12 +655,7 @@ pub layer CurlClient(move env_entries: Vec<str>): Client needs { std.sys.Process
                             .Some(head) => parsed = .Some(head),
                             .None => {
                                 child.abort()
-                                let reason: str = match exit {
-                                    .Code { code } => describe_exit(code),
-                                    .Signal { number } => "curl tué par signal ${number}",
-                                    .Unknown => "curl terminé sans statut",
-                                }
-                                fail ClientError.Request { url: req.url.clone(), kind: RequestError.Transport { detail: reason } }
+                                fail ClientError.Request { url: req.url.clone(), kind: open_exit_error(exit) }
                             }
                         }
                     }
@@ -711,205 +723,4 @@ pub layer CurlClient(move env_entries: Vec<str>): Client needs { std.sys.Process
             .None => {},
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Double de test en mémoire
-// ---------------------------------------------------------------------------
-
-pub service StubCtrl {
-    fn on_post(path: str, status: u16, body: str)
-    fn set_chunk_size(bytes: u64)
-    fn requests() -> Vec<ClientRequest>
-    fn request_count() -> u64
-    fn open_body_count() -> u64
-}
-
-priv struct StubBody {
-    priv slot: u32
-    priv gen: u32
-    priv data: Vec<u8>
-    priv pos: u64
-}
-
-priv struct StubState {
-    priv route_path: str
-    priv route_status: u16
-    priv route_body: str
-    priv has_route: bool
-    priv chunk_size: u64
-    priv recorded: Vec<ClientRequest>
-    priv bodies: Vec<StubBody>
-    priv next_slot: u32
-    priv open_count: u64
-}
-
-priv fn stub_state_new() -> StubState {
-    StubState { route_path: "", route_status: 200u16, route_body: "", has_route: false, chunk_size: 0u64, recorded: [], bodies: [], next_slot: 0u32, open_count: 0u64 }
-}
-
-priv fn stub_on_post(store: std.sync.Shared<std.sync.Mutex<StubState>>, path: str, status: u16, body: str) {
-    std.sync.Shared.with_mutex<StubState, ()>(store, |mut st: StubState| {
-        st.route_path = path.clone()
-        st.route_status = status
-        st.route_body = body.clone()
-        st.has_route = true
-    })
-}
-
-priv fn stub_open(store: std.sync.Shared<std.sync.Mutex<StubState>>, req: ClientRequest) -> OpenedResponse fails { ClientError } {
-    let path: str = url_path(req.url.clone())
-    let res: Result<OpenedResponse, ClientError> = std.sync.Shared.with_mutex<StubState, Result<OpenedResponse, ClientError>>(store, |mut st: StubState| -> Result<OpenedResponse, ClientError> {
-        st.recorded.push(req.clone())
-        if !st.has_route || st.route_path != path {
-            return .Err(ClientError.Request { url: req.url.clone(), kind: RequestError.Transport { detail: "aucune route stub pour ${path}" } })
-        }
-        let status: u16 = st.route_status
-        let body: str = st.route_body.clone()
-        let id: u32 = st.next_slot + 1u32
-        st.next_slot = id
-        st.bodies.push(StubBody { slot: id, gen: 1u32, data: std.bytes.of_str(body), pos: 0u64 })
-        st.open_count += 1u64
-        let headers: Headers = Headers { items: [] }
-        headers.add("Content-Type", "text/event-stream")
-        let handle: BodyHandle = BodyHandle { slot: id, gen: 1u32 }
-        .Ok(OpenedResponse.new(status, headers, handle))
-    })
-    match res {
-        .Ok(opened) => opened,
-        .Err(e) => fail e.clone(),
-    }
-}
-
-priv fn stub_read(store: std.sync.Shared<std.sync.Mutex<StubState>>, slot: u32, gen: u32, max_bytes: u64) -> Result<ClientBodyChunk, ClientError> {
-    std.sync.Shared.with_mutex<StubState, Result<ClientBodyChunk, ClientError>>(store, |mut st: StubState| -> Result<ClientBodyChunk, ClientError> {
-        let i: u64 = 0u64
-        while i < st.bodies.len() {
-            if st.bodies[i].slot == slot && st.bodies[i].gen == gen {
-                let total: u64 = st.bodies[i].data.len()
-                let pos: u64 = st.bodies[i].pos
-                let limit: u64 = if st.chunk_size > 0u64 { st.chunk_size } else if max_bytes > 0u64 { max_bytes } else { total }
-                let cap: u64 = if max_bytes > 0u64 && (limit == 0u64 || limit > max_bytes) { max_bytes } else { limit }
-                let end: u64 = if pos + cap > total { total } else { pos + cap }
-                let data: Vec<u8> = st.bodies[i].data.slice(pos, end)
-                st.bodies[i].pos = end
-                return .Ok(ClientBodyChunk { data, done: end >= total })
-            }
-            i += 1u64
-        }
-        .Err(ClientError.Request { url: "", kind: RequestError.Transport { detail: "handle de corps stub invalide" } })
-    })
-}
-
-priv fn stub_close(store: std.sync.Shared<std.sync.Mutex<StubState>>, slot: u32, gen: u32) {
-    std.sync.Shared.with_mutex<StubState, ()>(store, |mut st: StubState| {
-        let i: u64 = 0u64
-        while i < st.bodies.len() {
-            if st.bodies[i].slot == slot && st.bodies[i].gen == gen {
-                let _ = st.bodies.try_remove(i)
-                if st.open_count > 0u64 {
-                    st.open_count -= 1u64
-                }
-                return
-            }
-            i += 1u64
-        }
-    })
-}
-
-pub layer StubClient: Client, StubCtrl {
-    let store: std.sync.Shared<std.sync.Mutex<StubState>> = std.sync.Shared.new_mutex<StubState>(stub_state_new())
-
-    fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
-        stub_open(store, req)?
-    }
-
-    fn read_body(mut handle: BodyHandle, max_bytes: u64) -> ClientBodyChunk fails { ClientError } {
-        stub_read(store, handle.slot, handle.gen, max_bytes)?
-    }
-
-    fn close_body(move handle: BodyHandle) fails { ClientError } {
-        let BodyHandle { slot, gen } = move handle
-        stub_close(store, slot, gen)
-    }
-
-    fn on_post(path: str, status: u16, body: str) {
-        stub_on_post(store, path, status, body)
-    }
-
-    fn set_chunk_size(bytes: u64) {
-        std.sync.Shared.with_mutex<StubState, ()>(store, |mut st: StubState| { st.chunk_size = bytes })
-    }
-
-    fn requests() -> Vec<ClientRequest> {
-        std.sync.Shared.with_mutex<StubState, Vec<ClientRequest>>(store, |mut st: StubState| -> Vec<ClientRequest> { st.recorded.clone() })
-    }
-
-    fn request_count() -> u64 {
-        std.sync.Shared.with_mutex<StubState, u64>(store, |mut st: StubState| -> u64 { st.recorded.len() })
-    }
-
-    fn open_body_count() -> u64 {
-        std.sync.Shared.with_mutex<StubState, u64>(store, |mut st: StubState| -> u64 { st.open_count })
-    }
-}
-
-test "wire : curl_config rejette les URL non http(s) et les corps multilignes" {
-    let bad_url: bool = match a1code.wire.curl_config(a1code.wire.ClientRequest.post("ftp://exemple.test/v1")) {
-        .Err(a1code.wire.ClientError.Request { kind: a1code.wire.RequestError.InvalidUrl { .. }, .. }) => true,
-        _ => false,
-    }
-    assert bad_url
-    let bad_body: bool = match a1code.wire.curl_config(a1code.wire.ClientRequest.post("https://exemple.test/v1").with_json_body("a\nb")) {
-        .Err(a1code.wire.ClientError.Request { kind: a1code.wire.RequestError.InvalidUrl { .. }, .. }) => true,
-        _ => false,
-    }
-    assert bad_body
-}
-
-test "wire : curl_config transmet URL, en-têtes et corps JSON échappé, sans nouvelle ligne" {
-    let req: a1code.wire.ClientRequest = a1code.wire.ClientRequest.post("https://exemple.test/v1/chat/completions")
-    let req2: a1code.wire.ClientRequest = try { req.with_bearer("sk-test\"quote")? } catch { e => fail a1code.wire.ClientError.Request { url: "", kind: a1code.wire.RequestError.Transport { detail: "en-tête refusé" } } }
-    let req3: a1code.wire.ClientRequest = req2.with_header("X-Test", "v")?.with_json_body("{\"a\":\"b\"}")
-    let cfg: str = match a1code.wire.curl_config(req3) {
-        .Ok(c) => c,
-        .Err(e) => fail e,
-    }
-    assert cfg.contains("url = \"https://exemple.test/v1/chat/completions\"")
-    assert cfg.contains("request = \"POST\"")
-    assert cfg.contains("proto = \"http,https\"")
-    assert cfg.contains("max-time = \"60\"")
-    assert cfg.contains("header = \"Authorization: Bearer sk-test\\\"quote\"")
-    assert cfg.contains("header = \"X-Test: v\"")
-    assert cfg.contains("data-binary = \"{\\\"a\\\":\\\"b\\\"}\"")
-    assert !cfg.contains("\nheader = \"X-Test: v\"\n\n")
-}
-
-test "wire : parse_response_head gère CRLF, blocs 1xx, en-têtes et offset du corps" {
-    let raw: Vec<u8> = std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nRetry-After: 3\r\nX-Test: a:b\r\n\r\ncorps")
-    let parsed = a1code.wire.parse_response_head(raw.clone())
-    match parsed {
-        .Some(triple) => {
-            let (status, headers, off) = triple
-            assert status == 200u16
-            assert headers.get("retry-after") == .Some("3")
-            assert headers.get("X-TEST") == .Some("a:b")
-            assert raw.slice(off, raw.len()) == std.bytes.of_str("corps")
-        }
-        .None => assert false,
-    }
-    let partial: Vec<u8> = std.bytes.of_str("HTTP/1.1 200 OK\r\nX: y\r\n")
-    assert a1code.wire.parse_response_head(partial).is_none()
-}
-
-test "wire : retry_after, statuts retryables, url_path et describe_exit" {
-    let headers: a1code.wire.Headers = a1code.wire.Headers { items: [] }
-    headers.add("Retry-After", "3")
-    assert a1code.wire.retry_after_from_headers(headers) == .Some(3u64)
-    assert a1code.wire.is_retryable_status(429u16)
-    assert a1code.wire.is_retryable_status(503u16)
-    assert !a1code.wire.is_retryable_status(400u16)
-    assert a1code.wire.url_path("http://localhost:9999/v1/chat/completions?x=1") == "/v1/chat/completions"
-    assert a1code.wire.describe_exit(7u8).contains("connexion")
-    assert a1code.wire.describe_exit(99u8).contains("99")
 }

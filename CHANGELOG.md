@@ -10,6 +10,14 @@ Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 - Couche modèle unique `ProviderModel` (`src/model_provider.blood`) qui aiguille à l'exécution entre Chat Completions, Responses et Anthropic : la boucle agent n'est plus monomorphisée par protocole (32 → 12 copies de `run_turn_core`).
 - Retrait du REPL `run` (`repl_loop`, couches console et helpers d'affichage associés) ; `a1code run` affiche un message invitant à utiliser la TUI ou `ask`. Le smoke CI passe par `ask --approve`.
 - Transport HTTP délégué à `curl` (`src/wire.blood`) : config, en-têtes et corps passés par `stdin` (`curl -q --config -`), clé jamais dans les arguments ni sur disque, protocoles limités à `http,https`, variables d'environnement filtrées (proxy/CA/PATH). Suppression de la dépendance `pkg/http` et de TLS/crypto embarqués ; `curl` (et `xz-utils` pour le binaire compressé) devient un prérequis d'exécution. Binaire compressé : environ 805 Ko contre 1,22 Mo après la phase 2.
+- Revue du transport `curl` : `suppress-connect-headers` (un `401` derrière un proxy CONNECT n'est plus pris pour la réponse SSE) ; seuls les échecs avant envoi (DNS/connexion) et les statuts 408/425/429/5xx sont retentés — une coupure après envoi ou un timeout ne rejoue plus le POST (fin du risque de double facturation) et `curl` absent échoue immédiatement.
+- Annulation : ouverture des flux et lecture bufferisée (`execute_cancellable`/`open_cancellable`) dans un scope annulable ; Échap interrompt l'attente des en-têtes (jusqu'à 120 s) et `reply_streaming` lit le corps de façon annulable.
+- Requêtes de plus de 10 Mio : erreur explicite `RequestError.TooLarge` (limite de ligne de config curl) au lieu d'un échec générique.
+- `/copy` et `!<commande>` portés dans la TUI (OSC 52 pour la dernière réponse assistant ; commande shell directe avec approbation sauf lecture seule, sortie dans le transcript éphémère) ; aide, menu et `USAGE` mis à jour.
+- Code mort retiré : couches `HttpModel`/`ResponsesModel`/`AnthropicModel`, `kind_of`, `base64_encode` déplacé dans `tui.blood` ; tests migrés vers `ProviderModel`. `StubClient`/`StubCtrl` déplacés dans `src/wire_tests.blood` (batch de tests, exclus du binaire).
+- Test d'intégration `CurlClient` contre un serveur local (`tools/wire_test_server.py`) : POST/en-têtes/corps, SSE, 429, retry `flaky`, coupure sans retry, timeout d'en-têtes, connexion refusée.
+- `tools/size-report.sh` ne compte plus les thunks `par_map` (36 octets, préfixe mangled commun) comme des copies de `run_turn_core` : **3 copies réelles** (cible ≤ 4). Sous-agent `task` appelé directement via `run_turn_core` avec la pile de services parente (une copie de moins, ~57 Ko bruts).
+- Documentation des proxys : `curl` honore `http_proxy`/`https_proxy`/`all_proxy`/`no_proxy` (minuscules), y compris pour un endpoint local sans `no_proxy`.
 
 ## [0.1.1] - 2026-12-27 (pre-alpha)
 

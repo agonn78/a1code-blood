@@ -589,68 +589,10 @@ priv fn responses_apply_payload(mut acc: DeltaAcc, payload: str) -> bool fails {
     true
 }
 
-test "le corps de requête déclare les cinq outils du harness" {
-    let cfg = a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }
-    let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-    let body = request_body(cfg, messages, false)
-    assert body.contains("\"name\":\"read_file\"")
-    assert body.contains("\"name\":\"write_file\"")
-    assert body.contains("\"name\":\"edit\"")
-    assert body.contains("\"name\":\"list_dir\"")
-    assert body.contains("\"name\":\"grep\"")
-    assert body.contains("\"stream\":false")
-}
 
-test "le corps de requête streaming déclare stream:true" {
-    let cfg = a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }
-    let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-    let body = request_body(cfg, messages, true)
-    assert body.contains("\"stream\":true")
-}
 
-test "prompt cache key et capabilities modèle : gpt-6-luna inclut prompt_cache_key, claude omet stream_options" {
-    let cfg = a1code.config.Config { model: "gpt-6-luna", api_base: "https://opencode.ai/inference/openai/v1", session_id: "sess-42" }
-    let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-    let body = request_body(cfg, messages.clone(), true)
-    assert body.contains("\"prompt_cache_key\":\"a1code-sess-42\"")
-    assert body.contains("\"stream_options\":{\"include_usage\":true}")
-    assert body.contains("\"max_tokens\":128000")
-    let cfg2 = a1code.config.Config { model: "claude-sonnet-4-5", api_base: "http://localhost:11434/v1" }
-    let body2 = request_body(cfg2, messages.clone(), true)
-    assert !body2.contains("stream_options")
-    assert !body2.contains("prompt_cache_key")
-    let cfg3 = a1code.config.Config { model: "gpt-6-luna", api_base: "https://opencode.ai/inference/openai/v1", session_id: "" }
-    let body3 = request_body(cfg3, messages, false)
-    assert !body3.contains("prompt_cache_key")
-}
 
-test "request_body respecte les capacités résolues dans Config (models.toml)" {
-    let cfg = a1code.config.Config { model: "custom", api_base: "http://x/v1", session_id: "s", has_spec: true, max_output_tokens: 1234u64, use_max_completion_tokens: true, supports_stream_options: false, supports_prompt_cache_key: true }
-    let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-    let body = request_body(cfg, messages, true)
-    assert body.contains("\"max_completion_tokens\":1234")
-    assert !body.contains("\"max_tokens\"")
-    assert body.contains("\"prompt_cache_key\":\"a1code-s\"")
-    assert !body.contains("stream_options")
-}
 
-test "le corps de requête porte tool_calls et tool_call_id, et un message user simple reste sans clé superflue" {
-    let cfg = a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }
-    let messages: Vec<a1code.chat.ApiMessage> = [
-        a1code.chat.ApiMessage { role: "user", content: "lis data.txt" },
-        a1code.chat.assistant_tool_calls([a1code.chat.tool_call("call_1", "read_file", "{\"path\":\"data.txt\"}")]),
-        a1code.chat.tool_result("call_1", "CONTENU"),
-    ]
-    let body = request_body(cfg, messages, false)
-    assert body.contains("\"role\":\"user\",\"content\":\"lis data.txt\"")
-    assert body.contains("\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"data.txt\\\"}\"}}]")
-    assert body.contains("\"role\":\"tool\",\"content\":\"CONTENU\",\"tool_call_id\":\"call_1\"")
-    let simple: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-    let simple_body = request_body(cfg, simple, false)
-    assert simple_body.contains("\"role\":\"user\",\"content\":\"salut\"")
-    assert !simple_body.contains("tool_calls")
-    assert !simple_body.contains("tool_call_id")
-}
 
 /// Champ textuel requis d'un objet JSON, sinon `BadResponse`.
 priv fn required_str(v: std.json.Value, key: str) -> str fails { a1code.model.ModelError } {
@@ -1312,6 +1254,64 @@ pub fn read_body_cancellable(mut handle: a1code.wire.BodyHandle, max_bytes: u64)
     out
 }
 
+/// Ouvre un flux dans un scope annulable : identique à [[read_body_cancellable]],
+/// le jeton de scope est levé dès que `CancelToken` se lève pour interrompre
+/// l'attente des en-têtes (et le sous-processus curl est alors tué par
+/// `CurlClient.open`). Rendu `Result` pour distinguer annulation et erreur.
+pub fn open_cancellable(req: a1code.wire.ClientRequest) -> Result<a1code.wire.OpenedResponse, a1code.wire.ClientError> needs { a1code.wire.Client, a1code.agent.CancelToken, std.tasks.Tasks } {
+    if std.tasks.Tasks.width() <= 1u64 {
+        let direct: Result<a1code.wire.OpenedResponse, a1code.wire.ClientError> = try { .Ok(a1code.wire.Client.open(req)?) } catch { e => .Err(e) }
+        return direct
+    }
+    let out: Result<a1code.wire.OpenedResponse, a1code.wire.ClientError> = scope {
+        let tok = std.tasks.scope_token()
+        let watcher = fork {
+            while !std.tasks.scope_cancelled() {
+                if a1code.agent.CancelToken.cancelled() {
+                    std.tasks.CancelToken.cancel(tok)
+                    break
+                }
+                let slept: bool = try { std.tasks.sleep(std.time.millis(20i64))?; true } catch {
+                    std.tasks.Cancelled { .. } => false,
+                }
+                if !slept {
+                    break
+                }
+            }
+        }
+        let res: Result<a1code.wire.OpenedResponse, a1code.wire.ClientError> = try { .Ok(a1code.wire.Client.open(req)?) } catch { e => .Err(e) }
+        std.tasks.CancelToken.cancel(tok)
+        let _joined: Result<(), std.tasks.NoError> = std.tasks.Task.join(move watcher)
+        res
+    }
+    out
+}
+
+priv fn is_cancelled_error(err: a1code.wire.ClientError) -> bool {
+    match err {
+        a1code.wire.ClientError.Request { kind: a1code.wire.RequestError.Cancelled, .. } => true,
+        _ => false,
+    }
+}
+
+/// Exécute une requête bufferisée dans un scope annulable (ouverture et
+/// lecture du corps), pour que l'annulation pendant l'attente des en-têtes
+/// comme pendant le corps soit effective.
+pub fn execute_cancellable(req: a1code.wire.ClientRequest) -> Result<a1code.wire.ClientResponse, a1code.wire.ClientError> needs { a1code.wire.Client, a1code.agent.CancelToken, std.tasks.Tasks } {
+    let opened: a1code.wire.OpenedResponse = open_cancellable(req)?
+    let (status, headers, handle): (u16, a1code.wire.Headers, a1code.wire.BodyHandle) = a1code.wire.OpenedResponse.into_parts(move opened)
+    defer a1code.wire.Client.close_body_quiet(move handle)
+    let body: Vec<u8> = []
+    loop {
+        let chunk: a1code.wire.ClientBodyChunk = read_body_cancellable(mut handle, 16_384u64)?
+        body.push_bytes(chunk.data.view_of())
+        if chunk.done {
+            break
+        }
+    }
+    .Ok(a1code.wire.ClientResponse { status, headers, body })
+}
+
 /// Applique un payload `data:` (JSON d'un chunk, hors `[DONE]`) à l'accumulateur.
 /// Rend `false` sur `[DONE]` : fin de flux signalée par le fournisseur.
 priv fn delta_acc_apply_payload(mut acc: DeltaAcc, payload: str) -> bool fails { a1code.model.ModelError } {
@@ -1377,7 +1377,7 @@ pub fn sleep_cancellable(ms_total: u64) -> bool needs { std.sys.Clock, a1code.ag
 /// jeton échoue en `Unavailable` au détail [[a1code.model.CANCELLED_DETAIL]].
 /// La réponse finale (même non-2xx après épuisement) est rendue telle
 /// quelle : l'appelant applique son mapping d'erreur habituel.
-pub fn execute_with_retry(url: str, body: str, api_key: str, anthropic: bool) -> a1code.wire.ClientResponse needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken } fails { a1code.model.ModelError } {
+pub fn execute_with_retry(url: str, body: str, api_key: str, anthropic: bool) -> a1code.wire.ClientResponse needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let attempt: u64 = 0u64
     while true {
         let req: a1code.wire.ClientRequest = try {
@@ -1385,9 +1385,12 @@ pub fn execute_with_retry(url: str, body: str, api_key: str, anthropic: bool) ->
         } catch {
             e => fail a1code.model.ModelError.Unavailable { detail: invalid_header_detail(e) },
         }
-        let resp_res: Result<a1code.wire.ClientResponse, a1code.wire.ClientError> = try { .Ok(a1code.wire.Client.execute(req)?) } catch { e => .Err(e) }
+        let resp_res: Result<a1code.wire.ClientResponse, a1code.wire.ClientError> = execute_cancellable(req)
         match resp_res {
             .Err(err) => {
+                if a1code.agent.CancelToken.cancelled() || is_cancelled_error(err.clone()) {
+                    fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
+                }
                 if attempt < 3u64 && a1code.wire.is_retryable_error(err) {
                     if sleep_cancellable(retry_delay_ms(Option.None, attempt)) {
                         fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
@@ -1419,7 +1422,7 @@ pub fn execute_with_retry(url: str, body: str, api_key: str, anthropic: bool) ->
 /// sinon échoue `Unavailable` (extrait borné du corps, jamais la clé), ou
 /// au détail [[a1code.model.CANCELLED_DETAIL]] si le jeton se lève pendant
 /// l'attente entre tentatives.
-pub fn open_stream_with_retry(url: str, body: str, api_key: str, anthropic: bool) -> (u16, a1code.wire.Headers, a1code.wire.BodyHandle) needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken } fails { a1code.model.ModelError } {
+pub fn open_stream_with_retry(url: str, body: str, api_key: str, anthropic: bool) -> (u16, a1code.wire.Headers, a1code.wire.BodyHandle) needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let attempt: u64 = 0u64
     while true {
         let req: a1code.wire.ClientRequest = try {
@@ -1427,9 +1430,12 @@ pub fn open_stream_with_retry(url: str, body: str, api_key: str, anthropic: bool
         } catch {
             e => fail a1code.model.ModelError.Unavailable { detail: invalid_header_detail(e) },
         }
-        let opened_res: Result<a1code.wire.OpenedResponse, a1code.wire.ClientError> = try { .Ok(a1code.wire.Client.open(req)?) } catch { e => .Err(e) }
+        let opened_res: Result<a1code.wire.OpenedResponse, a1code.wire.ClientError> = open_cancellable(req)
         match opened_res {
             .Err(err) => {
+                if a1code.agent.CancelToken.cancelled() || is_cancelled_error(err.clone()) {
+                    fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
+                }
                 if attempt < 3u64 && a1code.wire.is_retryable_error(err) {
                     if sleep_cancellable(retry_delay_ms(Option.None, attempt)) {
                         fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
@@ -1452,11 +1458,14 @@ pub fn open_stream_with_retry(url: str, body: str, api_key: str, anthropic: bool
                     let excerpt: Vec<u8> = []
                     let handle: a1code.wire.BodyHandle = handle
                     loop {
-                        let read_res: Result<a1code.wire.ClientBodyChunk, a1code.wire.ClientError> = try { .Ok(a1code.wire.Client.read_body(mut handle, 4096u64)?) } catch { e => .Err(e) }
+                        let read_res: Result<a1code.wire.ClientBodyChunk, a1code.wire.ClientError> = read_body_cancellable(mut handle, 4096u64)
                         let err_chunk: a1code.wire.ClientBodyChunk = match read_res {
                             .Ok(value) => value,
                             .Err(error) => {
                                 a1code.wire.Client.close_body_quiet(move handle)
+                                if a1code.agent.CancelToken.cancelled() || is_cancelled_error(error.clone()) {
+                                    fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
+                                }
                                 fail a1code.model.ModelError.Unavailable { detail: client_error_detail(error) }
                             }
                         }
@@ -1590,7 +1599,7 @@ pub struct PullHttpStream {
     priv usage_handed: bool
 }
 
-/// État partagé des flux pull ouverts par un même `HttpModel` : les streams
+/// État partagé des flux pull ouverts par un même `ProviderModel` : les streams
 /// ouverts (chacun porte son id), sous `Mutex` dans le layer (jamais tenu
 /// pendant un `read_body` : le stream est retiré, lu hors verrou, puis remis).
 /// `Vec` linéaire (`new_linear`/`try_remove`) plutôt que `Map` : les valeurs
@@ -1698,7 +1707,7 @@ pub fn pull_http_next_one(move stream: PullHttpStream) -> (PullHttpStream, a1cod
                     return (PullHttpStream { id, handle, acc, pending, done, handed, responses, usage_handed }, .Cancelled)
                 }
                 match error {
-                    a1code.wire.ClientError.Request { kind: a1code.wire.RequestError.Timeout { .. }, .. } => {
+                    a1code.wire.ClientError.Request { kind: a1code.wire.RequestError.Timeout { .. }, .. } | a1code.wire.ClientError.Request { kind: a1code.wire.RequestError.Cancelled, .. } => {
                         return (PullHttpStream { id, handle, acc, pending, done, handed, responses, usage_handed }, .Cancelled)
                     }
                     _ => {
@@ -1801,231 +1810,26 @@ pub fn pull_http_take(mut st: PullHttpState, id: u64) -> Option<PullHttpStream> 
     .None
 }
 
-/// Parse une fixture JSON de test (échec = `Null`, les assertions tombent alors).
-priv fn parse_fixture(text: str) -> std.json.Value {
-    let value: std.json.Value = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => std.json.Value.Null }
-    value
-}
 
-test "accumulateur SSE assemble trois deltas de texte en trois chunks et un texte concaténé" {
-    let acc: DeltaAcc = delta_acc_new()
-    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}"))?
-    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"content\":\"Bon\"}}]}"))?
-    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"content\":\"jour\"}}]}"))?
-    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"content\":\" !\"}}]}"))?
-    let (chunks, reply) = delta_acc_finish(move acc)?
-    assert chunks == ["Bon", "jour", " !"]
-    assert reply == a1code.model.Reply.Text { text: "Bonjour !" }
-}
 
-test "accumulateur SSE assemble un tool_call en trois fragments indexés" {
-    let acc: DeltaAcc = delta_acc_new()
-    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}}]}}]}"))?
-    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\"}}]}}]}"))?
-    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"data.txt\\\"}\"}}]}}]}"))?
-    let (chunks, reply) = delta_acc_finish(move acc)?
-    assert chunks.is_empty()
-    assert reply == a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] }
-}
 
-test "accumulateur SSE traite les lignes, [DONE] et le JSON invalide" {
-    let acc: DeltaAcc = delta_acc_new()
-    assert delta_acc_apply_line(mut acc, "")?
-    assert delta_acc_apply_line(mut acc, ": heartbeat")?
-    assert delta_acc_apply_line(mut acc, "event: message")?
-    assert delta_acc_apply_line(mut acc, "data: {\"choices\":[{\"delta\":{\"content\":\"sal\"}}]}")?
-    assert delta_acc_apply_line(mut acc, "data: {\"choices\":[{\"delta\":{\"content\":\"ut\"}}]}")?
-    assert !delta_acc_apply_line(mut acc, "data: [DONE]")?
-    let (_chunks, reply) = delta_acc_finish(move acc)?
-    assert reply == a1code.model.Reply.Text { text: "salut" }
-    let bad_acc: DeltaAcc = delta_acc_new()
-    let res: Result<bool, a1code.model.ModelError> = try { .Ok(delta_acc_apply_line(mut bad_acc, "data: {oops}")?) } catch { e => .Err(e) }
-    match res {
-        .Err(a1code.model.ModelError.BadResponse { .. }) => assert true,
-        .Err(a1code.model.ModelError.Unavailable { .. }) => assert false,
-        .Ok(_) => assert false,
-    }
-    let empty_acc: DeltaAcc = delta_acc_new()
-    let finish_res: Result<(Vec<str>, a1code.model.Reply), a1code.model.ModelError> = try { .Ok(delta_acc_finish(move empty_acc)?) } catch { e => .Err(e) }
-    match finish_res {
-        .Err(a1code.model.ModelError.BadResponse { .. }) => assert true,
-        .Err(a1code.model.ModelError.Unavailable { .. }) => assert false,
-        .Ok(_) => assert false,
-    }
-}
 
-test "accumulateur SSE : chunk initial llama.cpp avec content null est un delta vide" {
-    let acc: DeltaAcc = delta_acc_new()
-    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}}],\"created\":1798032982,\"id\":\"chatcmpl-zri4vapqIV3MPvUiMRFAribY6gRJ275l\",\"model\":\"/home/emas/models/qwen2.5-coder-7b-instruct-q4_k_m.gguf\",\"system_fingerprint\":\"b13656-0b144e87c\",\"object\":\"chat.completion.chunk\"}"))?
-    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"content\":\"Bonjour\"}}]}"))?
-    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"content\":\" !\"}}]}"))?
-    let (chunks, reply) = delta_acc_finish(move acc)?
-    assert chunks == ["Bonjour", " !"]
-    assert reply == a1code.model.Reply.Text { text: "Bonjour !" }
-}
 
-test "accumulateur SSE : content delta numérique reste BadResponse" {
-    let acc: DeltaAcc = delta_acc_new()
-    let res: Result<bool, a1code.model.ModelError> = try { delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"content\":42}}]}"))?; .Ok(true) } catch { e => .Err(e) }
-    match res {
-        .Err(a1code.model.ModelError.BadResponse { .. }) => assert true,
-        .Err(a1code.model.ModelError.Unavailable { .. }) => assert false,
-        .Ok(_) => assert false,
-    }
-}
 
-test "accumulateur SSE : reasoning_content/reasoning/thinking lèvent pending_thinking sans jamais entrer dans le texte" {
-    let acc: DeltaAcc = delta_acc_new()
-    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"reasoning_content\":\"secret-1\"}}]}"))?
-    assert acc.pending_thinking
-    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"thinking\":\"secret-2\"}}]}"))?
-    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"reasoning\":\"secret-3\",\"content\":\"Bonjour\"}}]}"))?
-    let (chunks, reply) = delta_acc_finish(move acc)?
-    assert chunks == ["Bonjour"]
-    assert reply == a1code.model.Reply.Text { text: "Bonjour" }
-}
 
-test "HttpModel pull : reasoning_content puis texte donne Thinking avant le texte, sans le contenu reasoning" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
-        a1code.wire.StubCtrl.on_post(
-            "/v1/chat/completions",
-            200,
-            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"secret-1\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"secret-2\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"salut\"}}]}\n\ndata: [DONE]\n\n",
-        )
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-        let id: u64 = a1code.model.StreamingPull.open(messages)?
-        assert a1code.model.StreamingPull.next_chunk(id)? == .Thinking
-        let thinking_count: u64 = 1u64
-        let saw_text: bool = false
-        loop {
-            match a1code.model.StreamingPull.next_chunk(id)? {
-                .Usage { .. } => {}
-                .Cancelled => break,
-                .Thinking => thinking_count += 1u64,
-                .Text { text } => {
-                    assert text == "salut"
-                    saw_text = true
-                }
-                .Done => break,
-            }
-        }
-        assert thinking_count >= 1u64
-        assert saw_text
-        let reply = a1code.model.StreamingPull.finish(id)?
-        assert reply == a1code.model.Reply.Text { text: "salut" }
-        assert a1code.wire.StubCtrl.open_body_count() == 0u64
-    }
-}
 
-test "reply_from_text : content null sans tool_calls reste BadResponse" {
-    let res: Result<a1code.model.Reply, a1code.model.ModelError> = try { .Ok(reply_from_text("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null}}]}")?) } catch { e => .Err(e) }
-    match res {
-        .Err(a1code.model.ModelError.BadResponse { .. }) => assert true,
-        .Err(a1code.model.ModelError.Unavailable { .. }) => assert false,
-        .Ok(_) => assert false,
-    }
-}
 
-test "extracteur texte : fixture d, bloc json read_file" {
-    let calls = extract_text_tool_calls("```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"package.blood\"}}\n```")
-    assert calls == [a1code.model.ToolCallReq { id: "call_text_0", name: "read_file", args_json: "{\"path\":\"package.blood\"}" }]
-}
 
-test "extracteur texte : fixture d2, balise function dans un bloc xml" {
-    let calls = extract_text_tool_calls("```xml\n<function name=\"read_file\" arguments='{\"path\": \"package.blood\"}'/>\n```")
-    assert calls == [a1code.model.ToolCallReq { id: "call_text_0", name: "read_file", args_json: "{\"path\":\"package.blood\"}" }]
-}
 
-test "extracteur texte : fixture d6, incise tools" {
-    let calls = extract_text_tool_calls("<tools>\n  {\n    \"name\": \"read_file\",\n    \"arguments\": {\n      \"path\": \"package.blood\"\n    }\n  }\n</tools>")
-    assert calls == [a1code.model.ToolCallReq { id: "call_text_0", name: "read_file", args_json: "{\"path\":\"package.blood\"}" }]
-}
 
-test "extracteur texte : format cible tool_call" {
-    let calls = extract_text_tool_calls("<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"package.blood\"}}\n</tool_call>")
-    assert calls == [a1code.model.ToolCallReq { id: "call_text_0", name: "read_file", args_json: "{\"path\":\"package.blood\"}" }]
-}
 
-test "extracteur texte : nom inconnu ou JSON sans name/arguments ne produit aucun appel" {
-    assert extract_text_tool_calls("```json\n{\"name\": \"inconnu\", \"arguments\": {\"path\": \"x\"}}\n```").is_empty()
-    assert extract_text_tool_calls("```json\n{\"path\": \"x\"}\n```").is_empty()
-    assert extract_text_tool_calls("Bonjour, lis package.blood toi-même.").is_empty()
-}
 
-test "extracteur texte : JSON nu Ollama read_file (fixture d2-tool-nonstream)" {
-    let calls = extract_text_tool_calls("{\"name\": \"read_file\", \"arguments\": {\"path\": \"package.blood\"}}")
-    assert calls == [a1code.model.ToolCallReq { id: "call_text_0", name: "read_file", args_json: "{\"path\":\"package.blood\"}" }]
-    let padded = extract_text_tool_calls("  \n{\"name\": \"read_file\", \"arguments\": {\"path\": \"package.blood\"}}\n")
-    assert padded == [a1code.model.ToolCallReq { id: "call_text_0", name: "read_file", args_json: "{\"path\":\"package.blood\"}" }]
-}
 
-test "extracteur texte : JSON nu Ollama bash (smoke-a-dummy)" {
-    let calls = extract_text_tool_calls("{\"name\": \"bash\", \"arguments\": {\"argv\": [\"echo\", \"Bonjour\"]}}")
-    assert calls == [a1code.model.ToolCallReq { id: "call_text_0", name: "bash", args_json: "{\"argv\":[\"echo\",\"Bonjour\"]}" }]
-}
 
-test "extracteur texte : JSON nu, garde-fous prose, non parsable, sans name/arguments, nom inconnu" {
-    assert extract_text_tool_calls("{ceci n'est pas du JSON}").is_empty()
-    assert extract_text_tool_calls("{\"arguments\": {\"path\": \"package.blood\"}}").is_empty()
-    assert extract_text_tool_calls("{\"name\": \"read_file\"}").is_empty()
-    assert extract_text_tool_calls("{\"name\": \"inconnu\", \"arguments\": {\"path\": \"x\"}}").is_empty()
-    assert extract_text_tool_calls("{\"name\": \"read_file\", \"arguments\": {\"path\": \"package.blood\"}} puis je lis le fichier").is_empty()
-    assert extract_text_tool_calls("Voici le résultat : {\"name\": \"read_file\", \"arguments\": {\"path\": \"package.blood\"}}").is_empty()
-    assert extract_text_tool_calls("{\"name\": \"read_file\", \"arguments\": {\"path\": \"package.blood\"}} {\"name\": \"read_file\", \"arguments\": {\"path\": \"package.blood\"}}").is_empty()
-}
 
-test "reply_from_text convertit un content en JSON nu Ollama en ToolCalls" {
-    let content: str = "{\"name\": \"read_file\", \"arguments\": {\"path\": \"package.blood\"}}"
-    let body: str = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":"
-    body.push(std.json.encode(content))
-    body.push("}}]}")
-    let reply = reply_from_text(body)?
-    assert reply == a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_text_0", name: "read_file", args_json: "{\"path\":\"package.blood\"}" }] }
-}
 
-test "delta_acc_finish reconnaît le JSON nu Ollama arrivé en plusieurs deltas" {
-    let acc: DeltaAcc = delta_acc_new()
-    let pieces: Vec<str> = ["{\"", "name\": \"read", "_file\", \"arguments\": {\"path\": \"package", ".blood\"}}"]
-    for piece in pieces {
-        let chunk: str = "{\"choices\":[{\"delta\":{\"content\":"
-        chunk.push(std.json.encode(piece))
-        chunk.push("}}]}")
-        delta_acc_apply_value(mut acc, parse_fixture(chunk))?
-    }
-    let (_chunks, reply) = delta_acc_finish(move acc)?
-    assert reply == a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_text_0", name: "read_file", args_json: "{\"path\":\"package.blood\"}" }] }
-}
 
-test "delta_acc_finish convertit la fixture d accumulée en ToolCalls" {
-    let text: str = "```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"package.blood\"}}\n```"
-    let acc = DeltaAcc { chunks: [text.clone()], text, calls: [], seen_delta: true, pending_thinking: false, prompt_tokens: 0u64, completion_tokens: 0u64, cached_tokens: 0u64, usage_seen: false, resp_slots: Map.new<str, u64>(), resp_next: 0u64 }
-    let (_chunks, reply) = delta_acc_finish(move acc)?
-    assert reply == a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_text_0", name: "read_file", args_json: "{\"path\":\"package.blood\"}" }] }
-}
 
-test "reply_from_text convertit un content en bloc json (fixture d) en ToolCalls" {
-    let content: str = "```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"package.blood\"}}\n```"
-    let body: str = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":"
-    body.push(std.json.encode(content))
-    body.push("}}]}")
-    let reply = reply_from_text(body)?
-    assert reply == a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_text_0", name: "read_file", args_json: "{\"path\":\"package.blood\"}" }] }
-}
-
-test "HttpModel streaming : content null initial puis fixture d en texte deviennent des ToolCalls" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
-        a1code.wire.StubCtrl.on_post(
-            "/v1/chat/completions",
-            200,
-            "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"```json\\n{\\\"name\\\": \\\"read_file\\\", \\\"arguments\\\": {\\\"path\\\": \\\"package.blood\\\"}}\\n```\"}}]}\n\ndata: [DONE]\n\n",
-        )
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "lis package.blood" }]
-        let (chunks, reply) = a1code.model.StreamingModel.reply_streaming(messages)?
-        assert chunks == ["```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"package.blood\"}}\n```"]
-        assert reply == a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_text_0", name: "read_file", args_json: "{\"path\":\"package.blood\"}" }] }
-        assert a1code.wire.StubCtrl.open_body_count() == 0u64
-    }
-}
 
 /// Texte du corps d'une réponse 2xx (mapping d'erreur commun aux protocoles).
 pub fn response_text(move resp: a1code.wire.ClientResponse) -> str fails { a1code.model.ModelError } {
@@ -2039,7 +1843,7 @@ pub fn response_text(move resp: a1code.wire.ClientResponse) -> str fails { a1cod
 
 /// Réponse non streamée d'un protocole HTTP OpenAI (`responses` choisit
 /// Responses, sinon Chat Completions), transport et erreurs communs.
-pub fn reply_once(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiMessage>, api_key: str, responses: bool, tools_cached: str) -> a1code.model.Reply needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken } fails { a1code.model.ModelError } {
+pub fn reply_once(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiMessage>, api_key: str, responses: bool, tools_cached: str) -> a1code.model.Reply needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
     require_model(cfg)?
     let body: str = if responses {
         responses_request_body_with_tools(cfg, messages, false, tools_cached)
@@ -2058,7 +1862,7 @@ pub fn reply_once(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiMessag
 
 /// Réponse streamée SSE d'un protocole HTTP OpenAI (Chat Completions ou
 /// Responses) : mêmes mappings d'erreur que [[reply_once]].
-pub fn reply_streaming(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiMessage>, api_key: str, responses: bool, tools_cached: str) -> (Vec<str>, a1code.model.Reply) needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken } fails { a1code.model.ModelError } {
+pub fn reply_streaming(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiMessage>, api_key: str, responses: bool, tools_cached: str) -> (Vec<str>, a1code.model.Reply) needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
     require_model(cfg)?
     let body: str = if responses {
         responses_request_body_with_tools(cfg, messages, true, tools_cached)
@@ -2075,8 +1879,15 @@ pub fn reply_streaming(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiM
         if finished {
             break
         }
-        let chunk: a1code.wire.ClientBodyChunk = try { a1code.wire.Client.read_body(mut handle, 16384u64)? } catch {
-            e => fail a1code.model.ModelError.Unavailable { detail: client_error_detail(e) },
+        let read_res: Result<a1code.wire.ClientBodyChunk, a1code.wire.ClientError> = read_body_cancellable(mut handle, 16384u64)
+        let chunk: a1code.wire.ClientBodyChunk = match read_res {
+            .Ok(value) => value,
+            .Err(error) => {
+                if a1code.agent.CancelToken.cancelled() || is_cancelled_error(error.clone()) {
+                    fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
+                }
+                fail a1code.model.ModelError.Unavailable { detail: client_error_detail(error) }
+            }
         }
         let body_done: bool = chunk.done
         pending.push_bytes(chunk.data.view_of())
@@ -2114,611 +1925,4 @@ pub fn reply_streaming(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiM
         }
     }
     delta_acc_finish(move acc)?
-}
-
-/// Adapter HTTP Chat Completions historique (mince enveloppe autour de
-/// [[reply_once]]/[[reply_streaming]]/helpers pull) ; la production passe par
-/// `a1code.model_provider.ProviderModel` qui choisit le protocole à l'exécution.
-pub layer a1code.model_http.HttpModel(move cfg: a1code.config.Config, api_key: str): a1code.model.Model, a1code.model.StreamingModel, a1code.model.StreamingPull needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } {
-    let pull_state: std.sync.Mutex<PullHttpState> = std.sync.Mutex.new<PullHttpState>(pull_http_state_new())
-    defer pull_http_state_drop(move pull_state)
-    let tools_cached: str = chat_tools_json()
-
-    fn reply(messages: Vec<a1code.chat.ApiMessage>) -> a1code.model.Reply fails { a1code.model.ModelError } {
-        reply_once(cfg, messages, api_key, false, tools_cached)?
-    }
-
-    fn reply_streaming(messages: Vec<a1code.chat.ApiMessage>) -> (Vec<str>, a1code.model.Reply) fails { a1code.model.ModelError } {
-        reply_streaming(cfg, messages, api_key, false, tools_cached)?
-    }
-
-    fn open(messages: Vec<a1code.chat.ApiMessage>) -> u64 fails { a1code.model.ModelError } {
-        require_model(cfg)?
-        let body: str = request_body_with_tools(cfg, messages, true, tools_cached)
-        let (_, _, handle): (u16, a1code.wire.Headers, a1code.wire.BodyHandle) = open_stream_with_retry(chat_url(cfg.api_base), body, api_key, false)?
-        pull_state.with(|mut st: PullHttpState| -> u64 { pull_http_insert(mut st, move handle, false) })
-    }
-
-    fn next_chunk(id: u64) -> a1code.model.PullChunk fails { a1code.model.ModelError } {
-        let taken: Option<PullHttpStream> = pull_state.with(|mut st: PullHttpState| -> Option<PullHttpStream> { pull_http_take(mut st, id) })
-        let stream: PullHttpStream = match taken {
-            .Some(value) => value,
-            .None => fail a1code.model.ModelError.BadResponse { detail: "stream pull inconnu ou fermé : ${id}" },
-        }
-        let (next_stream, chunk): (PullHttpStream, a1code.model.PullChunk) = pull_http_next_one(move stream)?
-        pull_state.with(|mut st: PullHttpState| -> () { pull_http_put(mut st, move next_stream) })
-        chunk
-    }
-
-    fn finish(id: u64) -> a1code.model.Reply fails { a1code.model.ModelError } {
-        let taken: Option<PullHttpStream> = pull_state.with(|mut st: PullHttpState| -> Option<PullHttpStream> { pull_http_take(mut st, id) })
-        let stream: PullHttpStream = match taken {
-            .Some(value) => value,
-            .None => fail a1code.model.ModelError.BadResponse { detail: "stream pull inconnu ou fermé : ${id}" },
-        }
-        pull_http_finish_stream(move stream)?
-    }
-
-    fn close(id: u64) fails { a1code.model.ModelError } {
-        let taken: Option<PullHttpStream> = pull_state.with(|mut st: PullHttpState| -> Option<PullHttpStream> { pull_http_take(mut st, id) })
-        match taken {
-            .Some(stream) => pull_http_close_stream(move stream),
-            .None => fail a1code.model.ModelError.BadResponse { detail: "stream pull inconnu ou fermé : ${id}" },
-        }
-    }
-}
-
-/// Adapter HTTP Responses historique : mince enveloppe autour des mêmes
-/// helpers que [[HttpModel]], avec `responses = true`.
-pub layer a1code.model_http.ResponsesModel(move cfg: a1code.config.Config, api_key: str): a1code.model.Model, a1code.model.StreamingModel, a1code.model.StreamingPull needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } {
-    let pull_state: std.sync.Mutex<PullHttpState> = std.sync.Mutex.new<PullHttpState>(pull_http_state_new())
-    defer pull_http_state_drop(move pull_state)
-    let tools_cached: str = responses_tools_json()
-
-    fn reply(messages: Vec<a1code.chat.ApiMessage>) -> a1code.model.Reply fails { a1code.model.ModelError } {
-        reply_once(cfg, messages, api_key, true, tools_cached)?
-    }
-
-    fn reply_streaming(messages: Vec<a1code.chat.ApiMessage>) -> (Vec<str>, a1code.model.Reply) fails { a1code.model.ModelError } {
-        reply_streaming(cfg, messages, api_key, true, tools_cached)?
-    }
-
-    fn open(messages: Vec<a1code.chat.ApiMessage>) -> u64 fails { a1code.model.ModelError } {
-        require_model(cfg)?
-        let body: str = responses_request_body_with_tools(cfg, messages, true, tools_cached)
-        let (_, _, handle): (u16, a1code.wire.Headers, a1code.wire.BodyHandle) = open_stream_with_retry(responses_url(cfg.api_base), body, api_key, false)?
-        pull_state.with(|mut st: PullHttpState| -> u64 { pull_http_insert(mut st, move handle, true) })
-    }
-
-    fn next_chunk(id: u64) -> a1code.model.PullChunk fails { a1code.model.ModelError } {
-        let taken: Option<PullHttpStream> = pull_state.with(|mut st: PullHttpState| -> Option<PullHttpStream> { pull_http_take(mut st, id) })
-        let stream: PullHttpStream = match taken {
-            .Some(value) => value,
-            .None => fail a1code.model.ModelError.BadResponse { detail: "stream pull inconnu ou fermé : ${id}" },
-        }
-        let (next_stream, chunk): (PullHttpStream, a1code.model.PullChunk) = pull_http_next_one(move stream)?
-        pull_state.with(|mut st: PullHttpState| -> () { pull_http_put(mut st, move next_stream) })
-        chunk
-    }
-
-    fn finish(id: u64) -> a1code.model.Reply fails { a1code.model.ModelError } {
-        let taken: Option<PullHttpStream> = pull_state.with(|mut st: PullHttpState| -> Option<PullHttpStream> { pull_http_take(mut st, id) })
-        let stream: PullHttpStream = match taken {
-            .Some(value) => value,
-            .None => fail a1code.model.ModelError.BadResponse { detail: "stream pull inconnu ou fermé : ${id}" },
-        }
-        pull_http_finish_stream(move stream)?
-    }
-
-    fn close(id: u64) fails { a1code.model.ModelError } {
-        let taken: Option<PullHttpStream> = pull_state.with(|mut st: PullHttpState| -> Option<PullHttpStream> { pull_http_take(mut st, id) })
-        match taken {
-            .Some(stream) => pull_http_close_stream(move stream),
-            .None => fail a1code.model.ModelError.BadResponse { detail: "stream pull inconnu ou fermé : ${id}" },
-        }
-    }
-}
-
-test "HttpModel rend le texte de la réponse simulée" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
-        a1code.wire.StubCtrl.on_post(
-            "/v1/chat/completions",
-            200,
-            "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"bonjour\"}}]}",
-        )
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-        let reply = a1code.model.Model.reply(messages)?
-        assert reply == a1code.model.Reply.Text { text: "bonjour" }
-    }
-}
-
-test "HttpModel rend les tool_calls read_file de la réponse simulée" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
-        a1code.wire.StubCtrl.on_post(
-            "/v1/chat/completions",
-            200,
-            "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"data.txt\\\"}\"}}]}}]}",
-        )
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "lis data.txt" }]
-        let reply = a1code.model.Model.reply(messages)?
-        assert reply == a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] }
-    }
-}
-
-test "HttpModel échoue Unavailable sur un statut 500, sans fuiter la clé API" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
-        a1code.wire.StubCtrl.on_post("/v1/chat/completions", 500, "{\"error\":\"boom\"}")
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-        let res: Result<a1code.model.Reply, a1code.model.ModelError> = try { .Ok(a1code.model.Model.reply(messages)?) } catch { e => .Err(e) }
-        match res {
-            .Err(a1code.model.ModelError.Unavailable { detail }) => {
-                assert detail.contains("500")
-                assert !detail.contains("test-key")
-            }
-            .Err(a1code.model.ModelError.BadResponse { detail }) => assert false,
-            .Ok(_) => assert false,
-        }
-    }
-}
-
-test "HttpModel streaming assemble les deltas texte reçus en petits morceaux" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
-        a1code.wire.StubCtrl.on_post(
-            "/v1/chat/completions",
-            200,
-            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"caf\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"é 🦀\"}}]}\n\ndata: [DONE]\n\n",
-        )
-        // Morceaux de 7 octets : lignes — et caractères multi-octets — coupés au milieu.
-        a1code.wire.StubCtrl.set_chunk_size(7u64)
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-        let (chunks, reply) = a1code.model.StreamingModel.reply_streaming(messages)?
-        assert chunks == ["caf", "é 🦀"]
-        assert reply == a1code.model.Reply.Text { text: "café 🦀" }
-        assert a1code.wire.StubCtrl.open_body_count() == 0u64
-    }
-}
-
-test "HttpModel streaming assemble les fragments de tool_call reçus en petits morceaux" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
-        a1code.wire.StubCtrl.on_post(
-            "/v1/chat/completions",
-            200,
-            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"data.txt\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n",
-        )
-        a1code.wire.StubCtrl.set_chunk_size(5u64)
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "lis data.txt" }]
-        let (chunks, reply) = a1code.model.StreamingModel.reply_streaming(messages)?
-        assert chunks.is_empty()
-        assert reply == a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] }
-        assert a1code.wire.StubCtrl.open_body_count() == 0u64
-    }
-}
-
-test "HttpModel streaming échoue Unavailable sur un statut 500, sans fuiter la clé API" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
-        a1code.wire.StubCtrl.on_post("/v1/chat/completions", 500, "{\"error\":\"boom\"}")
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-        let res: Result<(Vec<str>, a1code.model.Reply), a1code.model.ModelError> = try { .Ok(a1code.model.StreamingModel.reply_streaming(messages)?) } catch { e => .Err(e) }
-        match res {
-            .Err(a1code.model.ModelError.Unavailable { detail }) => {
-                assert detail.contains("500")
-                assert !detail.contains("test-key")
-            }
-            .Err(a1code.model.ModelError.BadResponse { detail }) => assert false,
-            .Ok(_) => assert false,
-        }
-        assert a1code.wire.StubCtrl.open_body_count() == 0u64
-    }
-}
-
-test "HttpModel streaming échoue BadResponse sur un chunk JSON invalide" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
-        a1code.wire.StubCtrl.on_post("/v1/chat/completions", 200, "data: {oops}\n\ndata: [DONE]\n\n")
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-        let res: Result<(Vec<str>, a1code.model.Reply), a1code.model.ModelError> = try { .Ok(a1code.model.StreamingModel.reply_streaming(messages)?) } catch { e => .Err(e) }
-        match res {
-            .Err(a1code.model.ModelError.BadResponse { detail }) => assert detail.contains("JSON invalide"),
-            .Err(a1code.model.ModelError.Unavailable { detail }) => assert false,
-            .Ok(_) => assert false,
-        }
-        assert a1code.wire.StubCtrl.open_body_count() == 0u64
-    }
-}
-
-test "HttpModel pull rend les deltas texte dans l'ordre en petits morceaux puis finish Text" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
-        a1code.wire.StubCtrl.on_post(
-            "/v1/chat/completions",
-            200,
-            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"caf\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"é 🦀\"}}]}\n\ndata: [DONE]\n\n",
-        )
-        a1code.wire.StubCtrl.set_chunk_size(7u64)
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-        let id: u64 = a1code.model.StreamingPull.open(messages)?
-        assert id > 0u64
-        assert a1code.wire.StubCtrl.open_body_count() == 1u64
-        assert a1code.model.StreamingPull.next_chunk(id)? == .Text { text: "caf" }
-        assert a1code.model.StreamingPull.next_chunk(id)? == .Text { text: "é 🦀" }
-        assert a1code.model.StreamingPull.next_chunk(id)? == .Done
-        assert a1code.model.StreamingPull.next_chunk(id)? == .Done
-        let reply = a1code.model.StreamingPull.finish(id)?
-        assert reply == a1code.model.Reply.Text { text: "café 🦀" }
-        assert a1code.wire.StubCtrl.open_body_count() == 0u64
-    }
-}
-
-test "HttpModel pull : finish sans tout consommer draine le reste et assemble le texte" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
-        a1code.wire.StubCtrl.on_post(
-            "/v1/chat/completions",
-            200,
-            "data: {\"choices\":[{\"delta\":{\"content\":\"Bon\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"jour\"}}]}\n\ndata: [DONE]\n\n",
-        )
-        a1code.wire.StubCtrl.set_chunk_size(5u64)
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-        let id: u64 = a1code.model.StreamingPull.open(messages)?
-        assert a1code.model.StreamingPull.next_chunk(id)? == .Text { text: "Bon" }
-        let reply = a1code.model.StreamingPull.finish(id)?
-        assert reply == a1code.model.Reply.Text { text: "Bonjour" }
-        assert a1code.wire.StubCtrl.open_body_count() == 0u64
-    }
-}
-
-test "HttpModel pull sur tool_calls : aucun chunk texte, finish assemble les fragments" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
-        a1code.wire.StubCtrl.on_post(
-            "/v1/chat/completions",
-            200,
-            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"data.txt\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n",
-        )
-        a1code.wire.StubCtrl.set_chunk_size(5u64)
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "lis data.txt" }]
-        let id: u64 = a1code.model.StreamingPull.open(messages)?
-        assert a1code.model.StreamingPull.next_chunk(id)? == .Done
-        let reply = a1code.model.StreamingPull.finish(id)?
-        assert reply == a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] }
-        assert a1code.wire.StubCtrl.open_body_count() == 0u64
-    }
-}
-
-test "HttpModel pull : next_chunk et finish après finish sont BadResponse" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
-        a1code.wire.StubCtrl.on_post(
-            "/v1/chat/completions",
-            200,
-            "data: {\"choices\":[{\"delta\":{\"content\":\"salut\"}}]}\n\ndata: [DONE]\n\n",
-        )
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-        let id: u64 = a1code.model.StreamingPull.open(messages)?
-        assert a1code.model.StreamingPull.finish(id)? == a1code.model.Reply.Text { text: "salut" }
-        let next_res: Result<a1code.model.PullChunk, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.next_chunk(id)?) } catch { e => .Err(e) }
-        match next_res {
-            .Err(a1code.model.ModelError.BadResponse { .. }) => assert true,
-            .Err(a1code.model.ModelError.Unavailable { .. }) => assert false,
-            .Ok(_) => assert false,
-        }
-        let finish_res: Result<a1code.model.Reply, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.finish(id)?) } catch { e => .Err(e) }
-        match finish_res {
-            .Err(a1code.model.ModelError.BadResponse { .. }) => assert true,
-            .Err(a1code.model.ModelError.Unavailable { .. }) => assert false,
-            .Ok(_) => assert false,
-        }
-        assert a1code.wire.StubCtrl.open_body_count() == 0u64
-    }
-}
-
-test "HttpModel pull : finish sur id inconnu est BadResponse" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
-        let res: Result<a1code.model.Reply, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.finish(999u64)?) } catch { e => .Err(e) }
-        match res {
-            .Err(a1code.model.ModelError.BadResponse { .. }) => assert true,
-            .Err(a1code.model.ModelError.Unavailable { .. }) => assert false,
-            .Ok(_) => assert false,
-        }
-    }
-}
-
-test "HttpModel pull : open échoue Unavailable sur un statut 500, sans fuiter la clé API" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
-        a1code.wire.StubCtrl.on_post("/v1/chat/completions", 500, "{\"error\":\"boom\"}")
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-        let res: Result<u64, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.open(messages)?) } catch { e => .Err(e) }
-        match res {
-            .Err(a1code.model.ModelError.Unavailable { detail }) => {
-                assert detail.contains("500")
-                assert !detail.contains("test-key")
-            }
-            .Err(a1code.model.ModelError.BadResponse { detail }) => assert false,
-            .Ok(_) => assert false,
-        }
-        assert a1code.wire.StubCtrl.open_body_count() == 0u64
-    }
-}
-
-test "HttpModel pull : chunk JSON invalide en next_chunk est BadResponse et ferme le flux" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
-        a1code.wire.StubCtrl.on_post("/v1/chat/completions", 200, "data: {oops}\n\ndata: [DONE]\n\n")
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-        let id: u64 = a1code.model.StreamingPull.open(messages)?
-        let res: Result<a1code.model.PullChunk, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.next_chunk(id)?) } catch { e => .Err(e) }
-        match res {
-            .Err(a1code.model.ModelError.BadResponse { detail }) => assert detail.contains("JSON invalide"),
-            .Err(a1code.model.ModelError.Unavailable { detail }) => assert false,
-            .Ok(_) => assert false,
-        }
-        assert a1code.wire.StubCtrl.open_body_count() == 0u64
-        let after: Result<a1code.model.PullChunk, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.next_chunk(id)?) } catch { e => .Err(e) }
-        match after {
-            .Err(a1code.model.ModelError.BadResponse { .. }) => assert true,
-            .Err(a1code.model.ModelError.Unavailable { .. }) => assert false,
-            .Ok(_) => assert false,
-        }
-    }
-}
-
-test "HttpModel sans modèle : open, reply et reply_streaming échouent Unavailable avant tout réseau" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "", api_base: "http://localhost:11434/v1" }, "test-key") } {
-        // Même avec une réponse simulée prête, le garde-fou doit court-circuiter.
-        a1code.wire.StubCtrl.on_post("/v1/chat/completions", 200, "data: {\"choices\":[{\"delta\":{\"content\":\"salut\"}}]}\n\ndata: [DONE]\n\n")
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-        let open_res: Result<u64, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.open(messages)?) } catch { e => .Err(e) }
-        match open_res {
-            .Err(a1code.model.ModelError.Unavailable { detail }) => assert detail.contains("aucun modèle"),
-            .Err(a1code.model.ModelError.BadResponse { .. }) => assert false,
-            .Ok(_) => assert false,
-        }
-        let reply_res: Result<a1code.model.Reply, a1code.model.ModelError> = try { .Ok(a1code.model.Model.reply(messages)?) } catch { e => .Err(e) }
-        match reply_res {
-            .Err(a1code.model.ModelError.Unavailable { detail }) => assert detail.contains("aucun modèle"),
-            .Err(a1code.model.ModelError.BadResponse { .. }) => assert false,
-            .Ok(_) => assert false,
-        }
-        let stream_res: Result<(Vec<str>, a1code.model.Reply), a1code.model.ModelError> = try { .Ok(a1code.model.StreamingModel.reply_streaming(messages)?) } catch { e => .Err(e) }
-        match stream_res {
-            .Err(a1code.model.ModelError.Unavailable { detail }) => assert detail.contains("aucun modèle"),
-            .Err(a1code.model.ModelError.BadResponse { .. }) => assert false,
-            .Ok(_) => assert false,
-        }
-        assert a1code.wire.StubCtrl.open_body_count() == 0u64
-    }
-}
-
-test "HttpModel sans clé sur endpoint local : reply part sans en-tête Authorization" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "qwen2.5-coder:7b", api_base: "http://localhost:11434/v1" }, "") } {
-        a1code.wire.StubCtrl.on_post("/v1/chat/completions", 200, "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"bonjour\"}}]}")
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-        let reply = a1code.model.Model.reply(messages)?
-        assert reply == a1code.model.Reply.Text { text: "bonjour" }
-        let recorded = a1code.wire.StubCtrl.requests()
-        assert recorded.len() == 1u64
-        match recorded.get_view(0u64) {
-            .Some(req) => assert req.headers.get("Authorization").is_none(),
-            .None => assert false,
-        }
-    }
-}
-
-test "HttpModel sans clé sur endpoint local : reply_streaming part sans en-tête Authorization" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "qwen2.5-coder:7b", api_base: "http://localhost:11434/v1" }, "") } {
-        a1code.wire.StubCtrl.on_post("/v1/chat/completions", 200, "data: {\"choices\":[{\"delta\":{\"content\":\"salut\"}}]}\n\ndata: [DONE]\n\n")
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-        let (chunks, reply) = a1code.model.StreamingModel.reply_streaming(messages)?
-        assert chunks == ["salut"]
-        assert reply == a1code.model.Reply.Text { text: "salut" }
-        let recorded = a1code.wire.StubCtrl.requests()
-        assert recorded.len() == 1u64
-        match recorded.get_view(0u64) {
-            .Some(req) => assert req.headers.get("Authorization").is_none(),
-            .None => assert false,
-        }
-        assert a1code.wire.StubCtrl.open_body_count() == 0u64
-    }
-}
-
-test "HttpModel sans clé sur endpoint local : le pull open part sans en-tête Authorization" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "qwen2.5-coder:7b", api_base: "http://localhost:11434/v1" }, "") } {
-        a1code.wire.StubCtrl.on_post("/v1/chat/completions", 200, "data: {\"choices\":[{\"delta\":{\"content\":\"salut\"}}]}\n\ndata: [DONE]\n\n")
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-        let id: u64 = a1code.model.StreamingPull.open(messages)?
-        assert a1code.model.StreamingPull.next_chunk(id)? == .Text { text: "salut" }
-        assert a1code.model.StreamingPull.finish(id)? == a1code.model.Reply.Text { text: "salut" }
-        let recorded = a1code.wire.StubCtrl.requests()
-        assert recorded.len() == 1u64
-        match recorded.get_view(0u64) {
-            .Some(req) => assert req.headers.get("Authorization").is_none(),
-            .None => assert false,
-        }
-        assert a1code.wire.StubCtrl.open_body_count() == 0u64
-    }
-}
-
-test "responses_url : générique +/responses, déjà suffixée inchangée, slash finaux retirés" {
-    assert responses_url("https://api.openai.com/v1") == "https://api.openai.com/v1/responses"
-    assert responses_url("http://localhost:11434/v1/") == "http://localhost:11434/v1/responses"
-    assert responses_url("http://localhost:11434/v1/responses") == "http://localhost:11434/v1/responses"
-}
-
-test "corps Responses : instructions séparées, items function_call et function_call_output, outils au format function" {
-    let cfg = a1code.config.Config { model: "gpt-test", api_base: "https://api.openai.com/v1" }
-    let messages: Vec<a1code.chat.ApiMessage> = [
-        a1code.chat.ApiMessage { role: "system", content: "prompt système" },
-        a1code.chat.ApiMessage { role: "user", content: "lis data.txt" },
-        a1code.chat.assistant_tool_calls([a1code.chat.tool_call("call_1", "read_file", "{\"path\":\"data.txt\"}")]),
-        a1code.chat.tool_result("call_1", "CONTENU"),
-        a1code.chat.ApiMessage { role: "assistant", content: "voici" },
-    ]
-    let body = responses_request_body(cfg, messages, false)
-    assert body.contains("\"instructions\":\"prompt système\"")
-    assert body.contains("\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"data.txt\\\"}\"")
-    assert body.contains("\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":\"CONTENU\"")
-    assert body.contains("\"role\":\"user\",\"content\":\"lis data.txt\"")
-    assert !body.contains("\"role\":\"system\"")
-    assert !body.contains("tool_calls")
-    assert body.contains("\"type\":\"function\",\"name\":\"read_file\"")
-}
-
-test "ResponsesModel bufferisé : message et function_call de la réponse simulée" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_provider.ProviderModel(a1code.config.Config { model: "gpt-test", api_base: "http://localhost:9999/v1", api_kind: "responses" }, "test-key") } {
-        a1code.wire.StubCtrl.on_post(
-            "/v1/responses",
-            200,
-            "{\"output\":[{\"type\":\"reasoning\"},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"bonjour \"}]},{\"type\":\"function_call\",\"call_id\":\"call_9\",\"name\":\"grep\",\"arguments\":\"{\\\"path\\\":\\\".\\\",\\\"needle\\\":\\\"x\\\"}\"}]}",
-        )
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-        let reply = a1code.model.Model.reply(messages)?
-        assert reply == .ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_9", name: "grep", args_json: "{\"path\":\".\",\"needle\":\"x\"}" }] }
-        assert a1code.wire.StubCtrl.open_body_count() == 0u64
-    }
-}
-
-test "ResponsesModel pull : deltas texte traduits puis chunk Usage avant Done" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_provider.ProviderModel(a1code.config.Config { model: "gpt-test", api_base: "http://localhost:9999/v1", api_kind: "responses" }, "test-key") } {
-        a1code.wire.StubCtrl.set_chunk_size(7u64)
-        a1code.wire.StubCtrl.on_post(
-            "/v1/responses",
-            200,
-            "data: {\"type\":\"response.created\",\"response\":{}}\n\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"id\":\"msg_1\"}}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"bon\"}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"jour\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":123,\"output_tokens\":45}}}\n\n",
-        )
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-        let id: u64 = a1code.model.StreamingPull.open(messages)?
-        assert a1code.model.StreamingPull.next_chunk(id)? == .Text { text: "bon" }
-        assert a1code.model.StreamingPull.next_chunk(id)? == .Text { text: "jour" }
-        assert a1code.model.StreamingPull.next_chunk(id)? == .Usage { prompt_tokens: 123u64, completion_tokens: 45u64 }
-        assert a1code.model.StreamingPull.next_chunk(id)? == .Done
-        assert a1code.model.StreamingPull.finish(id)? == .Text { text: "bonjour" }
-        assert a1code.wire.StubCtrl.open_body_count() == 0u64
-    }
-}
-
-test "ResponsesModel pull : function_call assemblé par deltas d'arguments d'arguments, reasoning masqué" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_provider.ProviderModel(a1code.config.Config { model: "gpt-test", api_base: "http://localhost:9999/v1", api_kind: "responses" }, "test-key") } {
-        a1code.wire.StubCtrl.on_post(
-            "/v1/responses",
-            200,
-            "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\"}}\n\ndata: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"SECRET\"}\n\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"read_file\",\"arguments\":\"\"}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"path\\\":\"}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"\\\"data.txt\\\"}\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n",
-        )
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "lis" }]
-        let id: u64 = a1code.model.StreamingPull.open(messages)?
-        assert a1code.model.StreamingPull.next_chunk(id)? == .Thinking
-        let reply = a1code.model.StreamingPull.finish(id)?
-        assert reply == .ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] }
-        assert a1code.wire.StubCtrl.open_body_count() == 0u64
-    }
-}
-
-test "HttpModel pull : chunk final usage (stream_options) devient un chunk Usage avant Done" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
-        a1code.wire.StubCtrl.on_post(
-            "/v1/chat/completions",
-            200,
-            "data: {\"choices\":[{\"delta\":{\"content\":\"salut\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":77,\"completion_tokens\":9}}\n\ndata: [DONE]\n\n",
-        )
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-        let id: u64 = a1code.model.StreamingPull.open(messages)?
-        assert a1code.model.StreamingPull.next_chunk(id)? == .Text { text: "salut" }
-        assert a1code.model.StreamingPull.next_chunk(id)? == .Usage { prompt_tokens: 77u64, completion_tokens: 9u64 }
-        assert a1code.model.StreamingPull.next_chunk(id)? == .Done
-        assert a1code.model.StreamingPull.finish(id)? == .Text { text: "salut" }
-        assert a1code.wire.StubCtrl.open_body_count() == 0u64
-    }
-}
-
-test "HttpModel pull : 429 persistant à l'ouverture du flux, retenté aussi (Retry-After/backoff)" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, std.sys.Clock.Live, a1code.agent.NeverCancelled, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
-        a1code.wire.StubCtrl.on_post("/v1/chat/completions", 429, "{\"error\":{\"message\":\"rate limit\"}}")
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-        let res: Result<u64, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.open(messages)?) } catch { e => .Err(e) }
-        match res {
-            .Err(a1code.model.ModelError.Unavailable { detail }) => {
-                assert detail.contains("429")
-                assert !detail.contains("test-key")
-            }
-            _ => assert false,
-        }
-        assert a1code.wire.StubCtrl.request_count() >= 2u64
-        assert a1code.wire.StubCtrl.open_body_count() == 0u64
-    }
-}
-
-test "HttpModel : 429 persistant échoue après tentatives, détail HTTP 429 sans la clé" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, std.sys.Clock.Live, a1code.agent.NeverCancelled, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
-        a1code.wire.StubCtrl.on_post("/v1/chat/completions", 429, "{\"error\":{\"message\":\"rate limit\"}}")
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-        let res: Result<a1code.model.Reply, a1code.model.ModelError> = try { .Ok(a1code.model.Model.reply(messages)?) } catch { e => .Err(e) }
-        match res {
-            .Err(a1code.model.ModelError.Unavailable { detail }) => {
-                assert detail.contains("429")
-                assert !detail.contains("test-key")
-            }
-            _ => assert false,
-        }
-        assert a1code.wire.StubCtrl.request_count() >= 2u64
-        let recorded = a1code.wire.StubCtrl.requests()
-        match recorded.get_view(0u64) {
-            .Some(req) => match req.headers.get("User-Agent") {
-                .Some(ua) => assert ua.contains("a1code/"),
-                .None => assert false,
-            },
-            .None => assert false,
-        }
-    }
-}
-
-
-test "HttpModel pull : jeton levé avant lecture — Cancelled immédiat même sur flux comment-only" {
-    let flag: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
-    defer std.sync.Shared.release_mutex<bool>(move flag)
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.SharedFlagCancelToken(flag), std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
-        a1code.wire.StubCtrl.on_post("/v1/chat/completions", 200, ": ping\n\n: ping\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"salut\"}}]}\n\ndata: [DONE]\n\n")
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-        let id: u64 = a1code.model.StreamingPull.open(messages)?
-        std.sync.Shared.with_mutex<bool, ()>(flag, |mut v: bool| -> () { v = true })
-        assert a1code.model.StreamingPull.next_chunk(id)? == .Cancelled
-        std.sync.Shared.with_mutex<bool, ()>(flag, |mut v: bool| -> () { v = false })
-        assert a1code.model.StreamingPull.next_chunk(id)? == .Text { text: "salut" }
-    }
-}
-
-test "HttpModel pull : annulation pendant le backoff d'ouverture 429 — échec au détail annulé" {
-    let flag: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(true)
-    defer std.sync.Shared.release_mutex<bool>(move flag)
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, std.sys.Clock.Live, a1code.agent.SharedFlagCancelToken(flag), a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
-        a1code.wire.StubCtrl.on_post("/v1/chat/completions", 429, "{\"error\":{\"message\":\"rate limit\"}}")
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-        let res: Result<u64, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.open(messages)?) } catch { e => .Err(e) }
-        match res {
-            .Err(a1code.model.ModelError.Unavailable { detail }) => assert detail == a1code.model.CANCELLED_DETAIL,
-            _ => assert false,
-        }
-        assert a1code.wire.StubCtrl.request_count() == 1u64
-    }
-}
-
-test "max_tokens pilotés par le registre : gpt-6-luna plafonné en chat et en responses" {
-    let cfg = a1code.config.Config { model: "gpt-6-luna", api_base: "https://opencode.ai/inference/openai/v1" }
-    let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-    let chat_body = request_body(cfg, messages.clone(), false)
-    assert chat_body.contains("\"max_tokens\":128000")
-    let resp_body = responses_request_body(cfg, messages, false)
-    assert resp_body.contains("\"max_output_tokens\":128000")
-    let cfg_unknown = a1code.config.Config { model: "modele-inconnu", api_base: "http://localhost:11434/v1" }
-    let plain_body = request_body(cfg_unknown, [a1code.chat.ApiMessage { role: "user", content: "salut" }], false)
-    assert !plain_body.contains("max_tokens")
-}
-
-test "HttpModel avec une clé non vide invalide : Unavailable sans fuiter la clé, comme avant" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "cle\ninterdite") } {
-        a1code.wire.StubCtrl.on_post("/v1/chat/completions", 200, "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"bonjour\"}}]}")
-        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
-        let res: Result<a1code.model.Reply, a1code.model.ModelError> = try { .Ok(a1code.model.Model.reply(messages)?) } catch { e => .Err(e) }
-        match res {
-            .Err(a1code.model.ModelError.Unavailable { detail }) => {
-                assert !detail.contains("interdite")
-                assert !detail.contains("cle")
-            }
-            .Err(a1code.model.ModelError.BadResponse { detail }) => assert false,
-            .Ok(_) => assert false,
-        }
-        assert a1code.wire.StubCtrl.request_count() == 0u64
-    }
 }

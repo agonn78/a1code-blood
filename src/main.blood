@@ -40,6 +40,7 @@ commandes de session (TUI) :
   /tools           liste les noms des outils du harness
   /help            cette aide
   /exit            quitte la session
+  !<commande>      exécute une commande shell directe sans passer par le modèle (approbation sauf lecture seule)
 
 variables d'environnement :
   A1CODE_API_KEY    clé du fournisseur (obligatoire pour chat distant)
@@ -93,6 +94,118 @@ pub fn repl_quit(line: str) -> bool {
     t == "/exit" || t == "/quit" || t == "exit" || t == "quit"
 }
 
+/// La ligne (après trim) est-elle une commande shell directe `!cmd` ?
+/// Pur : `!` seul compte (il rendra l'usage), `!!…` est exclu et repart au
+/// modèle comme prompt ordinaire.
+pub fn is_bang_command(line: str) -> bool {
+    let t = line.trim()
+    t.starts_with("!") && !t.starts_with("!!")
+}
+
+/// Découpe shell-words v1 d'une commande `!cmd` : espaces et tabulations
+/// séparent ; quotes simples/doubles regroupent, peuvent jouxter un mot et
+/// produire un mot vide (`""`) ; `\` ordinaire ; pas d'expansion ni
+/// d'opérateurs interprétés ; guillemet non fermé = reste de la ligne pris
+/// tel quel. Pur.
+priv fn shell_split(line: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let in_token: bool = false
+    let quote: u8 = 0
+    for i in 0..line.len() {
+        let b: u8 = line.byte(i)
+        if quote == '\'' {
+            if b == '\'' {
+                quote = 0
+            } else {
+                cur.push_byte(b)
+            }
+        } else if quote == '"' {
+            if b == '"' {
+                quote = 0
+            } else {
+                cur.push_byte(b)
+            }
+        } else if b == ' ' || b == '\t' {
+            if in_token {
+                let tok: str = std.text.from_utf8_lossy(cur.view_of())
+                tokens.push(tok)
+                cur.clear()
+                in_token = false
+            }
+        } else if b == '\'' {
+            quote = '\''
+            in_token = true
+        } else if b == '"' {
+            quote = '"'
+            in_token = true
+        } else {
+            cur.push_byte(b)
+            in_token = true
+        }
+    }
+    if in_token {
+        let tok: str = std.text.from_utf8_lossy(cur.view_of())
+        tokens.push(tok)
+    }
+    tokens
+}
+
+/// `args_json` synthétique d'un appel `bash` direct (clé de grant de session :
+/// `bash` + ce JSON exact, jamais un `argv` différent).
+priv fn bang_args_json(argv: Vec<str>) -> str {
+    "{\"argv\":${std.json.encode(argv)}}"
+}
+
+/// Exécute une commande `!cmd` directe (corps après le `!`, déjà dépouillé)
+/// sans passer par le modèle ni journaliser d'événement, dans le workspace de
+/// la session (`/cd`). Décision policy `Exec` puis approbation via le service
+/// `Approvals` (grants mémoire réutilisés) — la preuve lecture-seule
+/// [[a1code.policy.bash_readonly_proof]] dispense du prompt. Rend
+/// `(ok, texte)` : en-tête `$ cmd`, stdout puis stderr, ou un message d'erreur
+/// explicite (usage, refus policy, approbation refusée, échec d'exécution).
+pub fn run_bang_command_in(body: str, workspace: str) -> (bool, str) needs { a1code.agent.Approvals, std.sys.Process, std.sys.Env } {
+    let argv = shell_split(body)
+    if argv.is_empty() {
+        return (false, "usage : !<commande> (ex. !ls -la)")
+    }
+    match a1code.policy.decide_in(a1code.policy.Effect.Exec, "", workspace) {
+        .Deny { reason } => {
+            return (false, "commande refusée par la politique : ${reason}")
+        }
+        _ => {}
+    }
+    let approved: bool = if a1code.policy.bash_readonly_proof(argv, ".", workspace) {
+        true
+    } else {
+        a1code.agent.Approvals.approve("bang", "bash", "", bang_args_json(argv), "")
+    }
+    if !approved {
+        return (false, "approbation refusée : !${body}")
+    }
+    let outcome: Result<a1code.tools.BashResult, std.sys.IoError> = try {
+        Result<a1code.tools.BashResult, std.sys.IoError>.Ok(a1code.tools.bash(argv, workspace, 60)?)
+    } catch {
+        e => Result<a1code.tools.BashResult, std.sys.IoError>.Err(e),
+    }
+    match move outcome {
+        .Err(_) => (false, "échec d'exécution : !${body}"),
+        .Ok(result) => {
+            let out: str = "$ ${body}\n"
+            if !result.stdout.is_empty() {
+                out.push(result.stdout.clone())
+            }
+            if !result.stderr.is_empty() {
+                out.push(result.stderr.clone())
+            }
+            if !result.ok {
+                out.push("commande en échec : !${body}\n")
+            }
+            (result.ok, out)
+        }
+    }
+}
+
 /// Classe d'effet d'un outil pour la policy de `ask`, lue dans les
 /// descripteurs [[a1code.tools.tool_specs]] (source unique) ; outil inconnu
 /// => `Exec` par prudence (`Ask` sauf `Deny` sensible, jamais `Allow`).
@@ -134,8 +247,8 @@ priv layer HeadlessApprovals(approve_all: bool, workspace: str): a1code.agent.Ap
 /// ici ([[HeadlessApprovals]] construite avec le workspace de `state`,
 /// `FixedQuestions` qui décide seul faute d'utilisateur, `NullDeltaSink`,
 /// `NeverCancelled`). Le modèle (`StreamingPull`) n'est PAS fourni ici :
-/// le dispatch CLI le branche en `provide` externe (`HttpModel`/
-/// `ResponsesModel`, patron du worker TUI), les tests y branchent
+/// le dispatch CLI le branche en `provide` externe (`ProviderModel`,
+/// patron du worker TUI), les tests y branchent
 /// `Scripted` à la place. Retourne `(state, emitted)` comme `run_turn` ;
 /// le journal n'est pas écrit ici — l'appelant appende chaque `emitted`
 /// après un tour réussi (miroir REPL), rien sur `ModelError`.
@@ -325,9 +438,9 @@ priv fn read_stdin_prompt() -> str needs { std.sys.Stdio } fails { std.sys.IoErr
 /// même défaut, `--new` archive d'abord puis démarre une session vierge),
 /// choisit le modèle (`config_file.resolve()`, repli sur `state.model`
 /// d'une session reprise si le modèle configuré est vide, sinon exit 2),
-/// exécute UN tour via [[ask_core]] sous le modèle externe
-/// (`ResponsesModel` si `api_kind == "responses"`, sinon `HttpModel` —
-/// miroir REPL), appende les événements émis au journal après le tour, et
+/// exécute UN tour via [[ask_core]] sous le modèle externe (`ProviderModel`,
+/// qui choisit le protocole selon `api_kind`), appende les événements émis
+/// au journal après le tour, et
 /// rend stdout = texte final seul (ou le JSON honnête si `--json`), tout
 /// le reste sur stderr. Exits : 0 (`stop`), 1 (budget/boucle/erreur
 /// modèle — JSON `reason:"error"` si `--json`, rien d'appendu), 2
@@ -900,28 +1013,6 @@ pub fn fork_session(path: str) -> Option<str> needs { std.sys.Fs } fails { std.s
     .Some(dest)
 }
 
-/// Encodage base64 standard (avec padding) de `s` : payload de l'OSC 52
-/// de `/copy`. Pur.
-priv fn base64_encode(s: str) -> str {
-    let alphabet: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-    let bytes: [u8] = s
-    let out: str = ""
-    let i: u64 = 0
-    while i < bytes.len() {
-        let rem: u64 = bytes.len() - i
-        let b0: u64 = bytes[i].to_u64()
-        let b1: u64 = if rem > 1u64 { bytes[i + 1u64].to_u64() } else { 0u64 }
-        let b2: u64 = if rem > 2u64 { bytes[i + 2u64].to_u64() } else { 0u64 }
-        let triple: u64 = (b0 << 16u64) | (b1 << 8u64) | b2
-        out.push(std.text.from_scalar(alphabet.byte((triple >> 18u64) & 63u64).to_u32()))
-        out.push(std.text.from_scalar(alphabet.byte((triple >> 12u64) & 63u64).to_u32()))
-        out.push(if rem > 1u64 { std.text.from_scalar(alphabet.byte((triple >> 6u64) & 63u64).to_u32()) } else { "=" })
-        out.push(if rem > 2u64 { std.text.from_scalar(alphabet.byte(triple & 63u64).to_u32()) } else { "=" })
-        i += 3u64
-    }
-    out
-}
-
 /// Session désignée par `arg` dans `items` : numéro 1-based
 /// ([[parse_choice]]), sinon basename exact, sinon chemin complet exact ;
 /// `None` si inconnue. Pur.
@@ -1411,6 +1502,75 @@ test "repl_quit reconnaît les sorties après trim" {
     assert !repl_quit("")
 }
 
+test "is_bang_command : préfixe ! seul (trimé), !! et le reste exclus" {
+    assert is_bang_command("!ls -la")
+    assert is_bang_command("  !echo bonjour  ")
+    assert is_bang_command("!")
+    assert is_bang_command("! echo bonjour")
+    assert !is_bang_command("!!ls")
+    assert !is_bang_command("!!")
+    assert !is_bang_command("/exit")
+    assert !is_bang_command("bonjour")
+    assert !is_bang_command("")
+    assert !is_bang_command("   ")
+    assert USAGE.contains("!<commande>")
+}
+
+test "shell_split : mots, espaces multiples, quotes simples/doubles, mot vide quoté, juxtaposition" {
+    assert shell_split("echo bonjour") == ["echo", "bonjour"]
+    assert shell_split("  ls   -la\t/src  ") == ["ls", "-la", "/src"]
+    assert shell_split("echo 'a b' c") == ["echo", "a b", "c"]
+    assert shell_split("echo \"a b\" c") == ["echo", "a b", "c"]
+    assert shell_split("echo '' \"\"") == ["echo", "", ""]
+    assert shell_split("echo a\"b c\"d") == ["echo", "ab cd"]
+    assert shell_split("echo 'il dit \"salut\"'") == ["echo", "il dit \"salut\""]
+    assert shell_split("") == []
+    assert shell_split("   ") == []
+    assert shell_split("echo a | grep a") == ["echo", "a", "|", "grep", "a"]
+}
+
+test "shell_split : guillemet non fermé prend le reste de la ligne tel quel (documenté)" {
+    assert shell_split("echo \"abc") == ["echo", "abc"]
+    assert shell_split("echo 'abc def") == ["echo", "abc def"]
+}
+
+test "!bash direct : echo (lecture seule) s'exécute sans approbation malgré AlwaysDeny, en-tête $ puis stdout" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.Env.Fixed(env_map), std.sys.SystemProcess, a1code.agent.AlwaysDeny } {
+        let (ok, out) = run_bang_command_in("echo bonjour-direct", ".")
+        assert ok
+        assert out == "$ echo bonjour-direct\nbonjour-direct\n"
+    }
+}
+
+test "!bash direct : commande non lecture seule refusée à l'approbation, rien n'est exécuté" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.Env.Fixed(env_map), std.sys.SystemProcess, a1code.agent.AlwaysDeny } {
+        let (ok, out) = run_bang_command_in("touch sentinel-bang.txt", ".")
+        assert !ok
+        assert out.contains("approbation refusée : !touch sentinel-bang.txt")
+    }
+}
+
+test "!bash direct : ! seul rend l'usage sans exécuter" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.Env.Fixed(env_map), std.sys.SystemProcess, a1code.agent.AlwaysApprove } {
+        let (ok, out) = run_bang_command_in("", ".")
+        assert !ok
+        assert out.contains("usage : !<commande>")
+    }
+}
+
+test "!bash direct : exit non-zéro affiche l'en-tête et une ligne d'échec explicite" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.Env.Fixed(env_map), std.sys.SystemProcess, a1code.agent.AlwaysApprove } {
+        let (ok, out) = run_bang_command_in("false", ".")
+        assert !ok
+        assert out.contains("$ false\n")
+        assert out.contains("commande en échec : !false")
+    }
+}
+
 test "read_line en pipe : lignes successives puis EOF" {
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text("un\ndeux\ntrois")
@@ -1682,14 +1842,11 @@ test "provider_by_choice : numéro, id exact" {
     assert USAGE.contains("/models")
 }
 
-test "transcript_export et base64_encode (helpers purs)" {
+test "transcript_export (helper pur)" {
     let s0 = a1code.events.initial()
     assert transcript_export(s0.clone()) == ""
     s0.transcript = ["user: salut", "assistant: bonjour"]
     assert transcript_export(s0) == "user: salut\nassistant: bonjour\n"
-    assert base64_encode("hi") == "aGk="
-    assert base64_encode("") == ""
-    assert base64_encode("abcd") == "YWJjZA=="
 }
 
 test "fork_session duplique sans tronquer, None sur session vide" {

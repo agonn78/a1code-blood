@@ -10,6 +10,7 @@ pub enum Msg {
     Thinking
     TurnDone { session: a1code.events.State, emitted: Vec<a1code.events.Event> }
     TurnFailed { session: a1code.events.State, detail: str }
+    BangDone { text: str }
 }
 
 /// Demande de tour envoyée au worker. `model`/`api_base`/`api_key`/`api_kind`
@@ -24,6 +25,7 @@ pub struct TurnRequest {
     generation: u64
     effort: str = ""
     compact_focus: Option<str> = Option.None
+    bang: bool = false
 }
 
 pub const QUEUE_CAP: u64 = 20
@@ -70,6 +72,7 @@ priv enum RowKind {
     Diff
     NoticeInfo
     NoticeErr
+    Shell
 }
 
 priv struct RenderRow {
@@ -412,6 +415,7 @@ pub enum ConfigCmd {
     Disconnect
     Restore { arg: Option<str> }
     Export { path: str }
+    Copy
     Fork
     Plan
     Todos
@@ -463,6 +467,39 @@ priv fn parse_seq_arg(arg: str) -> Option<u64> {
     .Some(v)
 }
 
+/// Encodage base64 standard (avec padding) de `s` : payload OSC 52 de `/copy`.
+pub fn base64_encode(s: str) -> str {
+    let alphabet: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let bytes: [u8] = s
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let rem: u64 = bytes.len() - i
+        let b0: u64 = bytes[i].to_u64()
+        let b1: u64 = if rem > 1u64 { bytes[i + 1u64].to_u64() } else { 0u64 }
+        let b2: u64 = if rem > 2u64 { bytes[i + 2u64].to_u64() } else { 0u64 }
+        let triple: u64 = (b0 << 16u64) | (b1 << 8u64) | b2
+        out.push(std.text.from_scalar(alphabet.byte((triple >> 18u64) & 63u64).to_u32()))
+        out.push(std.text.from_scalar(alphabet.byte((triple >> 12u64) & 63u64).to_u32()))
+        out.push(if rem > 1u64 { std.text.from_scalar(alphabet.byte((triple >> 6u64) & 63u64).to_u32()) } else { "=" })
+        out.push(if rem > 2u64 { std.text.from_scalar(alphabet.byte(triple & 63u64).to_u32()) } else { "=" })
+        i += 3u64
+    }
+    out
+}
+
+/// Dernier contenu texte d'un message assistant non vide de l'historique
+/// (source de `/copy`). Pur.
+pub fn last_assistant_text(state: a1code.events.State) -> str {
+    let last_text: str = ""
+    for m in state.history.clone() {
+        if m.role == "assistant" && !m.content.is_empty() {
+            last_text = m.content.clone()
+        }
+    }
+    last_text
+}
+
 pub fn parse_config_cmd(trimmed: str) -> Option<ConfigCmd> {
     let cmd = slash_name(trimmed)
     if cmd == "/model" {
@@ -487,6 +524,7 @@ pub fn parse_config_cmd(trimmed: str) -> Option<ConfigCmd> {
     if cmd == "/disconnect" { return .Some(.Disconnect) }
     if cmd == "/restore" { return .Some(.Restore { arg: slash_arg(trimmed, "/restore") }) }
     if cmd == "/export" { return .Some(.Export { path: slash_arg(trimmed, "/export") ?? "" }) }
+    if cmd == "/copy" { return .Some(.Copy) }
     if cmd == "/fork" { return .Some(.Fork) }
     if cmd == "/plan" { return .Some(.Plan) }
     if cmd == "/todos" { return .Some(.Todos) }
@@ -542,6 +580,8 @@ commandes :
   /cd <dossier>      changer le répertoire de travail
   /title [texte]     afficher ou définir le titre
   /export [fichier]  exporter le transcript en markdown
+  /copy              copier la dernière réponse assistant (OSC 52)
+  !<commande>        exécuter une commande shell directe (approbation sauf lecture seule)
   /restore [chemin]  restaurer un fichier
   /usage             statistiques de session
   /tools             outils disponibles
@@ -893,6 +933,11 @@ priv fn append_settled_entries(mut out: Vec<RenderRow>, session: a1code.events.S
             push_markdown_block(mut out, entry, w, true)
             continue
         }
+        if entry.starts_with("shell: ") {
+            push_blank(mut out)
+            push_wrapped_text(mut out, .Shell, entry[7u64..entry.len()].clone(), w)
+            continue
+        }
         push_blank(mut out)
         push_markdown_block(mut out, entry, w, false)
     }
@@ -1053,6 +1098,7 @@ priv fn slash_menu_items() -> Vec<MenuItem> {
         MenuItem { name: "/cd", about: "changer de dossier", tail: "<dir>", value: "/cd " },
         MenuItem { name: "/title", about: "titre de la session", tail: "[texte]", value: "/title " },
         MenuItem { name: "/export", about: "exporter en markdown", tail: "[fichier]", value: "/export " },
+        MenuItem { name: "/copy", about: "copier la dernière réponse", tail: "", value: "/copy" },
         MenuItem { name: "/restore", about: "restaurer un fichier", tail: "[chemin]", value: "/restore " },
         MenuItem { name: "/base", about: "changer l'URL API", tail: "<url>", value: "/base " },
         MenuItem { name: "/key", about: "définir la clé en session", tail: "<clé>", value: "/key " },
@@ -1320,7 +1366,7 @@ priv fn open_sessions_menu(mut app: App) -> tui.Action needs { std.sys.Fs } {
     tui.Action.Redraw
 }
 
-priv fn menu_activate(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, a1code.wire.Client, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn menu_activate(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let idxs = menu_filtered_indices(app.menu)
     if idxs.is_empty() || app.menu.sel >= idxs.len() {
         close_menu(mut app)
@@ -1490,6 +1536,16 @@ priv fn worker_loop(prompt_ch: std.sync.Channel<TurnRequest>, done_sink: std.syn
         let got: Result<TurnRequest, str> = try { Result<TurnRequest, str>.Ok(prompt_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => Result<TurnRequest, str>.Err("closed") }
         match move got {
             .Ok(req) => {
+                if req.bang {
+                    let trimmed_b: str = req.prompt.trim()
+                    let body_b: str = trimmed_b[1u64..trimmed_b.len()].trim().clone()
+                    let ws_b: str = a1code.session_workspace(req.session.clone())
+                    let (ok_b, text_b): (bool, str) = a1code.run_bang_command_in(body_b, ws_b)
+                    let _ = ok_b
+                    let _ = done_sink.send(.BangDone { text: text_b })
+                    let _ = waker.wake()
+                    continue
+                }
                 if req.session.session_id != last_sid || req.session.workspace != last_ws {
                     a1code.agent.reset_session_procs_in_place(mut procs)
                     last_sid = req.session.session_id.clone()
@@ -1537,7 +1593,7 @@ priv fn worker_loop(prompt_ch: std.sync.Channel<TurnRequest>, done_sink: std.syn
 // Soumission, file d'attente, messages
 // ---------------------------------------------------------------------------
 
-priv fn submit_text(mut app: App, move text: str, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env } {
+priv fn submit_text(mut app: App, move text: str, prompt_sink: std.sync.Sink<TurnRequest>, bang: bool) -> tui.Action needs { std.sys.Fs, std.sys.Env } {
     app.busy = true
     app.thinking = false
     app.turn_generation += 1u64
@@ -1552,7 +1608,7 @@ priv fn submit_text(mut app: App, move text: str, prompt_sink: std.sync.Sink<Tur
     app.input = a1code.tui_input.push_history(move app.input, text)
     save_composer_history(a1code.tui_input.history(app.input))
     app.input = a1code.tui_input.clear(move app.input)
-    let req = TurnRequest { prompt: text, session: app.session.clone(), model: app.model.clone(), api_base: app.api_base.clone(), api_key: app.api_key.clone(), api_kind: app.api_kind.clone(), generation: app.turn_generation, effort: app.effort.clone() }
+    let req = TurnRequest { prompt: text, session: app.session.clone(), model: app.model.clone(), api_base: app.api_base.clone(), api_key: app.api_key.clone(), api_kind: app.api_kind.clone(), generation: app.turn_generation, effort: app.effort.clone(), bang }
     match prompt_sink.send(req) {
         .Ok(_) => tui.Action.Redraw,
         .Err(_) => {
@@ -1586,7 +1642,7 @@ priv fn queue_prompt(mut app: App) -> tui.Action {
     tui.Action.Redraw
 }
 
-priv fn drain_queue_loop(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, a1code.wire.Client, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn drain_queue_loop(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let act: tui.Action = tui.Action.Redraw
     while !app.queue.is_empty() {
         let next = app.queue[0].clone()
@@ -1601,7 +1657,7 @@ priv fn drain_queue_loop(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) 
     act
 }
 
-priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, a1code.wire.Client, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     if a1code.tui_input.is_empty(app.input) {
         return tui.Action.Redraw
     }
@@ -1887,6 +1943,23 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Act
             app.notice = if ok_x { "exporté : ${target_x}" } else { "erreur : export impossible" }
             return tui.Action.Redraw
         }
+        .Some(.Copy) => {
+            app.input = a1code.tui_input.clear(move app.input)
+            let last_text: str = last_assistant_text(app.session.clone())
+            if last_text.is_empty() {
+                app.notice = "aucune réponse assistant à copier"
+            } else {
+                let seq: str = "\u{1b}]52;c;${base64_encode(last_text.clone())}\u{7}"
+                let ok_c: bool = try {
+                    std.sys.Stdio.write_out(seq)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                app.notice = if ok_c { "copié (${last_text.len()} caractères, presse-papiers du terminal)" } else { "erreur : copie impossible" }
+            }
+            return tui.Action.Redraw
+        }
         .Some(.Fork) => {
             app.input = a1code.tui_input.clear(move app.input)
             let outcome_f: Result<Option<str>, str> = try { Result<Option<str>, str>.Ok(a1code.fork_session(a1code.SESSION_PATH)?) } catch {
@@ -2058,10 +2131,13 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Act
             }
         }
     }
-    submit_text(mut app, move text, prompt_sink)
+    if a1code.is_bang_command(trimmed) {
+        return submit_text(mut app, move text, prompt_sink, true)
+    }
+    submit_text(mut app, move text, prompt_sink, false)
 }
 
-pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<u8>, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, a1code.wire.Client, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<u8>, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     match move msg {
         .ApprovalAsked { call_id, tool, args_json, diff_preview } => {
             app.pending = true
@@ -2135,6 +2211,20 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<u8>, promp
             app.cache_live_rows = []
             app.pending_echo = ""
             app.notice = "erreur : ${detail}"
+            drain_queue_loop(mut app, prompt_sink)
+        }
+        .BangDone { text } => {
+            app.busy = false
+            app.thinking = false
+            app.pending = false
+            app.live = ""
+            app.cache_live_len = 0u64
+            app.cache_live_rows = []
+            app.pending_echo = ""
+            app.scroll_back = 0u64
+            app.session.transcript.push("shell: ${text}")
+            bump_cache(mut app)
+            app.notice = ""
             drain_queue_loop(mut app, prompt_sink)
         }
     }
@@ -2387,7 +2477,7 @@ priv fn key_mode_key(mut app: App, code: u32, mods: u8) -> tui.Action needs { st
     }
 }
 
-priv fn menu_key(mut app: App, code: u32, mods: u8, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, a1code.wire.Client, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn menu_key(mut app: App, code: u32, mods: u8, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let idxs = menu_filtered_indices(app.menu)
     if code == terminal.KEY_ESCAPE {
         close_menu(mut app)
@@ -2504,7 +2594,7 @@ priv fn handle_paste(mut app: App, text: str) -> tui.Action {
     tui.Action.Redraw
 }
 
-priv fn handle_event(mut app: App, ev: terminal.Event, buf: [u8], prompt_sink: std.sync.Sink<TurnRequest>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, a1code.wire.Client, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn handle_event(mut app: App, ev: terminal.Event, buf: [u8], prompt_sink: std.sync.Sink<TurnRequest>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     if ev is terminal.Event.Paste { span } {
         let start = span.off.to_u64()
         let end = start + span.len.to_u64()
@@ -2519,7 +2609,7 @@ priv fn handle_event(mut app: App, ev: terminal.Event, buf: [u8], prompt_sink: s
     handle_key_cancellable(mut app, ev, prompt_sink, answer_sink, cancel_cell, question_cell)
 }
 
-priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: std.sync.Sink<TurnRequest>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, a1code.wire.Client, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: std.sync.Sink<TurnRequest>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     if ev is terminal.Event.Key { code, mods, kind, key: _, us_key: _ } {
         if kind == terminal.KEY_RELEASE {
             return tui.Action.None
@@ -2741,6 +2831,9 @@ priv fn draw_render_row(mut v: tui.View<Msg>, row: RenderRow, pal: tui.Theme, te
                 v.span("▪ ", tui.Style { foreground: tui.Color.hex(0xFF5F5F) })
                 v.span(row.text, tui.Style { foreground: dim })
             }
+        }
+        .Shell => {
+            v.text_untrusted(row.text, .{ foreground: pal.text.foreground, wrap: false, width: .Fill })
         }
     }
 }
@@ -3247,4 +3340,28 @@ test "tui: cache incrémental append produit les mêmes rangées que le rebuild 
     ensure_settled_cache(mut app, 40u64)
     assert app.cache_rows_w == 40u64
     assert app.cache_rows.len() >= len1
+}
+
+test "tui: /copy, base64 et dernière réponse assistant" {
+    assert parse_config_cmd("/copy") is .Some(.Copy)
+    assert help_text().contains("/copy")
+    assert help_text().contains("!<commande>")
+    assert base64_encode("hi") == "aGk="
+    assert base64_encode("") == ""
+    assert base64_encode("abcd") == "YWJjZA=="
+    let s = a1code.events.State {
+        session_id: "local",
+        model: "m-test",
+        transcript: [],
+        turns: 2u64,
+        compactions: 0u64,
+        last_delta: false,
+        history: [
+            a1code.chat.text("user", "salut"),
+            a1code.chat.text("assistant", "première"),
+            a1code.chat.text("user", "encore"),
+            a1code.chat.text("assistant", "dernière réponse"),
+        ],
+    }
+    assert last_assistant_text(s) == "dernière réponse"
 }

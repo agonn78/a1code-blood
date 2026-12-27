@@ -1,0 +1,101 @@
+namespace a1code.model_anthropic
+
+test "anthropic_url retire les slashes finaux et évite /messages/messages" {
+    assert anthropic_url("https://api.anthropic.com/v1") == "https://api.anthropic.com/v1/messages"
+    assert anthropic_url("https://api.anthropic.com/v1///") == "https://api.anthropic.com/v1/messages"
+    assert anthropic_url("https://proxy/messages") == "https://proxy/messages"
+}
+
+test "anthropic_request_body : system + cache_control, tools input_schema, tool_result groupé et tool_use" {
+    let cfg = a1code.config.Config { model: "claude-sonnet-4-5", api_base: "https://api.anthropic.com/v1", api_kind: "anthropic" }
+    let messages: Vec<a1code.chat.ApiMessage> = [
+        a1code.chat.text("system", "tu es un agent"),
+        a1code.chat.text("user", "lis a.txt"),
+        a1code.chat.assistant_tool_calls([a1code.chat.tool_call("call_1", "read_file", "{\"path\":\"a.txt\"}")]),
+        a1code.chat.tool_result("call_1", "CONTENU"),
+        a1code.chat.text("user", "merci"),
+    ]
+    let body = anthropic_request_body(cfg, messages, true)
+    assert body.contains("\"system\":[{\"type\":\"text\",\"text\":\"tu es un agent\",\"cache_control\":{\"type\":\"ephemeral\"}}]")
+    assert body.contains("\"input_schema\":{\"type\":\"object\"")
+    assert body.contains("\"cache_control\":{\"type\":\"ephemeral\"}")
+    assert body.contains("\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"read_file\",\"input\":{\"path\":\"a.txt\"}")
+    assert body.contains("\"type\":\"tool_result\",\"tool_use_id\":\"call_1\",\"content\":\"CONTENU\"")
+    assert body.contains("\"stream\":true")
+    assert body.contains("\"max_tokens\":64000")
+}
+
+test "anthropic_request_body : input tool_use non-objet remplacé par {} et users consécutifs fusionnés" {
+    let cfg = a1code.config.Config { model: "claude-sonnet-4-5", api_base: "https://api.anthropic.com/v1", api_kind: "anthropic" }
+    let messages: Vec<a1code.chat.ApiMessage> = [
+        a1code.chat.text("user", "premier"),
+        a1code.chat.text("user", "second"),
+        a1code.chat.assistant_tool_calls([a1code.chat.tool_call("c1", "read_file", "42")]),
+        a1code.chat.tool_result("c1", "ok"),
+        a1code.chat.text("user", "suite"),
+    ]
+    let body = anthropic_request_body(cfg, messages, false)
+    assert body.contains("\"input\":{}")
+    // Les deux premiers messages user sont fusionnés en un seul message.
+    assert std.text.count(body, "\"role\":\"user\"") == 2u64
+}
+
+test "anthropic_request_body : premier assistant après system -> user synthétique, assistants fusionnés, vides ignorés" {
+    let cfg = a1code.config.Config { model: "claude-sonnet-4-5", api_base: "https://api.anthropic.com/v1", api_kind: "anthropic" }
+    let messages: Vec<a1code.chat.ApiMessage> = [
+        a1code.chat.text("system", "sys"),
+        a1code.chat.assistant_tool_calls([]),
+        a1code.chat.text("assistant", "résumé"),
+        a1code.chat.text("assistant", "suite"),
+        a1code.chat.text("user", ""),
+    ]
+    let body = anthropic_request_body(cfg, messages, false)
+    assert body.contains("(suite de la conversation)")
+    assert std.text.count(body, "\"role\":\"assistant\"") == 1u64
+    assert std.text.count(body, "\"role\":\"user\"") == 1u64
+    assert !body.contains("\"text\":\"\"")
+    assert !body.contains("\"content\":[]")
+    assert !body.contains("tool_use")
+}
+
+test "ProviderModel pull : texte, thinking ignoré, usage avec cache_read et tool_use fragmenté" {
+    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_provider.ProviderModel(a1code.config.Config { model: "claude-sonnet-4-5", api_base: "https://api.anthropic.com/v1", api_kind: "anthropic" }, "test-key") } {
+        a1code.wire.StubCtrl.set_chunk_size(7u64)
+        let sse: str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":90,\"cache_creation_input_tokens\":5,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"secret\"}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Bon\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"jour\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        a1code.wire.StubCtrl.on_post("/v1/messages", 200, sse)
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.text("user", "salut")]
+        let id = a1code.model.StreamingPull.open(messages)?
+        let texts: Vec<str> = []
+        let got_usage = false
+        let done = false
+        while !done {
+            match a1code.model.StreamingPull.next_chunk(id)? {
+                .Thinking => {}
+                .Text { text } => texts.push(text),
+                .Usage { prompt_tokens, completion_tokens, cached_tokens } => {
+                    got_usage = true
+                    assert prompt_tokens == 105u64
+                    assert completion_tokens == 7u64
+                    assert cached_tokens == 90u64
+                }
+                .Cancelled => assert false,
+                .Done => done = true,
+            }
+        }
+        assert got_usage
+        assert texts == ["Bon", "jour"]
+        let reply = a1code.model.StreamingPull.finish(id)?
+        assert reply == .Text { text: "Bonjour" }
+    }
+}
+
+test "ProviderModel pull : tool_use fragmenté en input_json_delta" {
+    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_provider.ProviderModel(a1code.config.Config { model: "claude-sonnet-4-5", api_base: "https://api.anthropic.com/v1", api_kind: "anthropic" }, "test-key") } {
+        let sse: str = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":12,\"output_tokens\":0}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"read_file\",\"input\":{}}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"a.txt\\\"}\"}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":3}}\n\ndata: {\"type\":\"message_stop\"}\n\n"
+        a1code.wire.StubCtrl.on_post("/v1/messages", 200, sse)
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.text("user", "lis")]
+        let reply = a1code.model.StreamingModel.reply_streaming(messages)?
+        assert reply.0.is_empty()
+        assert reply.1 == .ToolCalls { calls: [a1code.model.ToolCallReq { id: "tu_1", name: "read_file", args_json: "{\"path\":\"a.txt\"}" }] }
+    }
+}
