@@ -101,8 +101,13 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, `Stub
   journalisés ni affichés en contenu — seul un signal « Thinking… » transite.
 - **Sécurité** : `policy.decide_in` est l'unique lieu de décision ; `Deny` (écriture sur
   chemin sensible) court-circuite tout, y compris l'approbation auto. Les grants
-  « toujours » sont en mémoire de **session UI uniquement** (clés outil+chemin, argv exact
-  pour `bash`), jamais persistés ; le journal garde chaque `ApprovalDecided`.
+  « toujours » sont en mémoire de **session UI uniquement**, jamais persistés ; le
+  journal garde chaque `ApprovalDecided`. Clés : `edit`/`write_file`/`read_file` par
+  chemin exact ; `grep`/`glob` par dossier ; `bash` sans shell par préfixe stable
+  `cwd + programme [+ sous-commande]` (`git status*`, `blood test*`, `ls*`) ; clé
+  exacte pour `shell=true`/`background`, interpréteurs et enveloppes (`sh`, `bash`,
+  `env`, `sudo`, `python3`…), outils destructifs/distants (`rm`, `curl`, `ssh`…) et
+  tout chemin sensible. L'invite affiche la portée exacte (`2  Toujours (session : …)`).
   La clé API ne va **jamais** dans `config.toml` : uniquement `openrouter.key` (créé via
   `/connect`, effaçable via `/disconnect`) ou l'environnement `A1CODE_API_KEY`. L'env des sous-processus
   `bash` est filtré (`*_API_KEY` retirées).
@@ -200,7 +205,11 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, `Stub
   `● résumé ✓ · ctrl+o`, arbre `├ / └` et diffs pleine largeur via `Ctrl+O` /
   `/details`, erreurs toujours visibles, menu unique entre deux règles `─`,
   composer nu sans boîte, barre de statut 1 ligne, `tick_ms: 500`, cache unique
-  des rangées). Messages utilisateur en rouge `#FF5F5F`, réponses modèle en blanc
+  des rangées). Padding global du rendu (`ui_padding`) : 2 colonnes et 1 ligne,
+  replié à zéro sous 24×10 cellules ; les racines `v.col` portent
+  `padding: pad` et tout le rendu travaille dans les dimensions intérieures
+  (`term_w`/`term_h`), règles et fonds calés sur la largeur intérieure.
+  Messages utilisateur en rouge `#FF5F5F`, réponses modèle en blanc
   pur `#FFFFFF`. Markdown rendu sans délimiteurs (`styled_markdown_line` :
   titres H1 rouge sang / H2 blanc / H3 accent, `**`/`__`/`*`/`_`/`~~`/backticks/
   `[texte](url)` → `texte (url)`, échappements, `~~~` et ```` ``` ```` en bloc
