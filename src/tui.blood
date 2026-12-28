@@ -115,6 +115,9 @@ priv struct RenderRow {
 pub struct App {
     session: a1code.events.State
     input: a1code.tui_input.TextArea
+    /// Brouillon mis de côté pendant la saisie d'une clé API (`/connect` sans
+    /// argument) : le mode clé utilise `input` comme tampon dédié puis restaure.
+    key_saved_input: a1code.tui_input.TextArea
     images: Vec<a1code.image_input.ImageAttachment>
     clipboard_pending: bool
     clipboard_seq: u64
@@ -149,6 +152,9 @@ pub struct App {
     menu_auto: bool
     key_mode: bool
     models_cache: Vec<a1code.model_http.ModelInfo>
+    /// Vrai dès qu'un catalogue (disque ou `/models refresh`) a fait autorité,
+    /// y compris vide : `refresh_model_spec` ne retombe alors plus sur le disque.
+    models_cache_loaded: bool
     sessions_cache: Vec<a1code.SessionInfo>
     delete_armed: bool
 
@@ -219,6 +225,7 @@ pub fn new_app(move session: a1code.events.State, cfg: AppConfig) -> App {
     App {
         session,
         input: a1code.tui_input.new(),
+        key_saved_input: a1code.tui_input.new(),
         images: [],
         clipboard_pending: false,
         clipboard_seq: 0u64,
@@ -247,6 +254,7 @@ pub fn new_app(move session: a1code.events.State, cfg: AppConfig) -> App {
         menu_auto: false,
         key_mode: false,
         models_cache: [],
+        models_cache_loaded: false,
         sessions_cache: [],
         delete_armed: false,
         help_open: false,
@@ -642,7 +650,10 @@ priv fn context_pct(session: a1code.events.State, spec: Option<a1code.model_http
 }
 
 priv fn refresh_model_spec(mut app: App) needs { std.sys.Env, std.sys.Fs } {
-    if !app.models_cache.is_empty() {
+    if app.models_cache_loaded {
+        // Catalogue reçu ou chargé en mémoire : il fait autorité, même vide
+        // (un rafraîchissement `data: []` ne doit pas réactiver un ancien
+        // cache disque dont l'écriture a échoué).
         app.model_spec = a1code.model_http.spec_in_catalog(app.models_cache.clone(), app.model.clone(), app.api_base.clone())
     } else {
         app.model_spec = a1code.model_http.spec_for_runtime_from(app.model.clone(), app.api_base.clone())
@@ -656,6 +667,7 @@ priv fn apply_api_base(mut app: App, url: str) {
     app.api_base = url.clone()
     app.model_spec = Option.None
     app.models_cache = []
+    app.models_cache_loaded = false
     app.credits_label = ""
 }
 
@@ -762,15 +774,29 @@ priv fn apply_clipboard_result(mut app: App, id: u64, move result: Result<a1code
     true
 }
 
+/// Renseigne la requête de capture courante (0 = aucune) : le worker ignore
+/// toute entrée devenue obsolète ou annulée.
+priv fn set_clipboard_wanted(cell: view std.sync.Shared<std.sync.Mutex<u64>>, id: u64) {
+    std.sync.Shared.with_mutex<u64, ()>(cell, |mut v: u64| -> () { v = id })
+}
+
+/// Vrai si la requête `id` est encore la capture attendue par l'UI.
+priv fn clipboard_wanted(cell: view std.sync.Shared<std.sync.Mutex<u64>>, id: u64) -> bool {
+    std.sync.Shared.with_mutex<u64, bool>(cell, |mut v: u64| -> bool { v == id })
+}
+
 /// Demande une capture du presse-papiers au worker d'arrière-plan (jamais sur
 /// la boucle UI) : la notice « lecture » s'affiche immédiatement et le résultat
 /// arrive ensuite via `Msg.ClipboardResult` avec son identifiant.
-priv fn request_clipboard(mut app: App, clipboard_sink: std.sync.Sink<ClipboardRequest>) -> tui.Action {
+priv fn request_clipboard(mut app: App, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action {
     if clipboard_busy_notice(mut app) {
         return tui.Action.Redraw
     }
     app.clipboard_seq += 1u64
     let id: u64 = app.clipboard_seq
+    // Publie l'identifiant courant avant l'envoi : le worker ignore ainsi
+    // toute capture précédente devenue obsolète.
+    set_clipboard_wanted(clipboard_cancel_cell, id)
     let req = ClipboardRequest { id }
     match clipboard_sink.try_send(req) {
         .Ok(_) => {
@@ -778,9 +804,50 @@ priv fn request_clipboard(mut app: App, clipboard_sink: std.sync.Sink<ClipboardR
             app.notice = "lecture du presse-papiers…"
         }
         .Err(_) => {
+            set_clipboard_wanted(clipboard_cancel_cell, 0u64)
             app.notice = "erreur : presse-papiers indisponible"
         }
     }
+    tui.Action.Redraw
+}
+
+/// `/queue` (état) ou `/queue pop` (récupérer la tête dans le composer sans
+/// toucher aux éléments suivants). Refuse de pop si le brouillon courant ou
+/// ses images ne sont pas vides pour ne rien écraser.
+priv fn process_queue_command(mut app: App, trimmed: str) -> tui.Action {
+    let action: str = slash_arg(trimmed, "/queue") ?? ""
+    if action.is_empty() {
+        if app.queue.is_empty() {
+            app.notice = "file vide"
+        } else {
+            app.notice = "file : ${app.queue.len()} message(s) — /queue pop récupère la tête"
+        }
+        return tui.Action.Redraw
+    }
+    if action == "pop" {
+        let draft_text = a1code.tui_input.text(app.input)
+        if app.queue.is_empty() || !draft_text.is_empty() || !app.images.is_empty() {
+            app.notice = if app.queue.is_empty() {
+                "file vide"
+            } else {
+                "file : brouillon non vide — envoyez-le ou videz-le avant /queue pop"
+            }
+            return tui.Action.Redraw
+        }
+        let next = app.queue[0u64].clone()
+        let _removed: Option<QueuedPrompt> = try { .Some(app.queue.remove(0u64)?) } catch {
+            std.NotFound { .. } => .None,
+        }
+        app.input = a1code.tui_input.set_text(move app.input, next.text.clone())
+        app.images = next.images.clone()
+        app.notice = if app.queue.is_empty() {
+            "message récupéré depuis la file (elle est vide)"
+        } else {
+            "message récupéré depuis la file (${app.queue.len()} restant(s))"
+        }
+        return tui.Action.Redraw
+    }
+    app.notice = "usage : /queue | /queue pop"
     tui.Action.Redraw
 }
 
@@ -1053,6 +1120,7 @@ commandes :
   /image <chemin>    joindre une image locale (PNG, JPEG, WebP, GIF ; max 4, 8 Mio)
   /image remove <n>  retirer l'image n du brouillon
   /paste-image       coller l'image du presse-papiers (hors boucle UI)
+  /queue [pop]       voir la file d'attente ou récupérer sa tête dans le brouillon
   /model <nom>       définir un modèle libre
   /base <url>        changer l'URL de l'API (défaut OpenRouter)
   /key <valeur>      définir la clé API en session
@@ -1826,6 +1894,7 @@ priv fn slash_menu_items() -> Vec<MenuItem> {
         MenuItem { name: "/models", about: "catalogue chat OpenRouter", tail: "[filtre|refresh|img]", value: "/models" },
         MenuItem { name: "/image", about: "joindre une image locale", tail: "<chemin>|remove <n>", value: "/image " },
         MenuItem { name: "/paste-image", about: "coller l'image du presse-papiers", tail: "alt+v", value: "/paste-image" },
+        MenuItem { name: "/queue", about: "voir ou récupérer la file d'attente", tail: "[pop]", value: "/queue" },
         MenuItem { name: "/model", about: "définir un modèle libre", tail: "<nom>", value: "/model " },
         MenuItem { name: "/sessions", about: "reprendre une session", tail: "", value: "/sessions" },
         MenuItem { name: "/new", about: "nouvelle session", tail: "", value: "/new" },
@@ -2203,8 +2272,9 @@ priv fn open_models_menu(mut app: App, query: str) -> tui.Action needs { std.sys
     let q: str = query.trim().clone()
     let q_low: str = std.text.lower(q.clone())
     let want_refresh: bool = q_low == "refresh"
-    if app.models_cache.is_empty() && !want_refresh {
+    if !app.models_cache_loaded && !want_refresh {
         app.models_cache = a1code.model_http.load_models_cache_for(app.api_base.clone())
+        app.models_cache_loaded = true
     }
     let warning: str = ""
     if app.models_cache.is_empty() || want_refresh {
@@ -2216,6 +2286,7 @@ priv fn open_models_menu(mut app: App, query: str) -> tui.Action needs { std.sys
         match fetched {
             .Ok(list) => {
                 app.models_cache = list.clone()
+                app.models_cache_loaded = true
                 let _ = a1code.model_http.save_models_cache(list)
                 refresh_model_spec(mut app)
                 if !app.effort.is_empty() {
@@ -2318,7 +2389,7 @@ priv fn open_sessions_menu(mut app: App) -> tui.Action needs { std.sys.Fs } {
     tui.Action.Redraw
 }
 
-priv fn menu_activate(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn menu_activate(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let idxs = menu_filtered_indices(app.menu)
     if idxs.is_empty() || app.menu.sel >= idxs.len() {
         close_menu(mut app)
@@ -2331,7 +2402,7 @@ priv fn menu_activate(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, cre
         // brouillon par la commande, comme Alt+V.
         if item.value == "/paste-image" && !app.menu_auto {
             close_menu(mut app)
-            return request_clipboard(mut app, clipboard_sink)
+            return request_clipboard(mut app, clipboard_sink, clipboard_cancel_cell)
         }
         close_menu(mut app)
         if item.value.ends_with(" ") {
@@ -2339,7 +2410,7 @@ priv fn menu_activate(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, cre
             return tui.Action.Redraw
         }
         app.input = a1code.tui_input.set_text(move app.input, item.value)
-        return submit(mut app, prompt_sink, credits_sink, clipboard_sink)
+        return submit(mut app, prompt_sink, credits_sink, clipboard_sink, clipboard_cancel_cell)
     }
     if kind == .Effort {
         close_menu(mut app)
@@ -2518,16 +2589,38 @@ priv fn credits_fetch_loop(req_ch: std.sync.Channel<CreditsRequest>, sink: std.s
 /// crédits ne bloque jamais une capture, et une capture ne bloque jamais les
 /// crédits. Livraison fiable : `Sink.send` attend une place dans l'inbox ;
 /// sa fermeture à la sortie le débloque avant de joindre le worker.
-priv fn clipboard_loop(req_ch: std.sync.Channel<ClipboardRequest>, sink: std.sync.Sink<Msg>, waker: terminal.Waker) -> () needs { std.sys.Env, std.sys.Process, terminal.TermWakeSys } {
+priv layer TuiClipboardCancel(cell: std.sync.Shared<std.sync.Mutex<u64>>, id: u64): a1code.image_input.ClipboardCancel {
+    fn cancelled() -> bool {
+        !clipboard_wanted(cell, id)
+    }
+}
+
+priv fn clipboard_loop(req_ch: std.sync.Channel<ClipboardRequest>, sink: std.sync.Sink<Msg>, waker: terminal.Waker, move cancel_cell: std.sync.Shared<std.sync.Mutex<u64>>) -> () needs { std.sys.Env, std.sys.Process, std.sys.Clock, terminal.TermWakeSys } {
+    defer { std.sync.Shared.release_mutex<u64>(move cancel_cell) }
     while true {
         let got: Result<ClipboardRequest, str> = try { Result<ClipboardRequest, str>.Ok(req_ch.recv()?) } catch {
             std.sync.ChannelClosed { .. } => Result<ClipboardRequest, str>.Err("closed"),
         }
         match move got {
             .Ok(req) => {
-                let result: Result<a1code.image_input.ImageAttachment, str> = a1code.image_input.read_clipboard()
-                let _ = sink.send(.ClipboardResult { id: req.id, result })
-                let _ = waker.wake()
+                // Canal fermé (sortie UI) ou requête remplacée/annulée : ne
+                // lance jamais de nouvelle capture pour ces entrées.
+                if req_ch.is_closed() {
+                    return
+                }
+                if !clipboard_wanted(cancel_cell, req.id) {
+                    continue
+                }
+                let handle: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.share(cancel_cell)
+                defer { std.sync.Shared.release_mutex<u64>(move handle) }
+                let result: Result<a1code.image_input.ImageAttachment, str> = provide { TuiClipboardCancel(handle, req.id) } {
+                    a1code.image_input.read_clipboard()
+                }
+                let still_current: bool = !req_ch.is_closed() && clipboard_wanted(cancel_cell, req.id)
+                if still_current {
+                    let _ = sink.send(.ClipboardResult { id: req.id, result })
+                    let _ = waker.wake()
+                }
             }
             .Err(_) => return,
         }
@@ -2715,7 +2808,7 @@ priv fn submit_text(mut app: App, move text: str, prompt_sink: std.sync.Sink<Tur
     tui.Action.Redraw
 }
 
-priv fn queue_prompt(mut app: App, clipboard_sink: std.sync.Sink<ClipboardRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env } {
+priv fn queue_prompt(mut app: App, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env } {
     if clipboard_busy_notice(mut app) {
         return tui.Action.Redraw
     }
@@ -2731,7 +2824,7 @@ priv fn queue_prompt(mut app: App, clipboard_sink: std.sync.Sink<ClipboardReques
     }
     if cmd_name == "/paste-image" {
         app.input = a1code.tui_input.clear(move app.input)
-        return request_clipboard(mut app, clipboard_sink)
+        return request_clipboard(mut app, clipboard_sink, clipboard_cancel_cell)
     }
     if cmd_name == "/image" {
         app.input = a1code.tui_input.clear(move app.input)
@@ -2757,7 +2850,7 @@ priv fn queue_prompt(mut app: App, clipboard_sink: std.sync.Sink<ClipboardReques
     tui.Action.Redraw
 }
 
-priv fn drain_queue_loop(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn drain_queue_loop(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let act: tui.Action = tui.Action.Redraw
     // Une capture du brouillon courant n'empêche jamais la file de repartir :
     // un message déjà en attente ne dépend pas de cette capture.
@@ -2771,7 +2864,7 @@ priv fn drain_queue_loop(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, 
             // Commande locale exécutée hors brouillon : ne réinjecte pas le
             // texte dans `app.input`, donc curseur, pièces et undo restent
             // intacts. Le premier élément n'est retiré qu'après succès.
-            let cmd_act: tui.Action = dispatch_submit(mut app, next.text.clone(), prompt_sink, clipboard_sink, false)
+            let cmd_act: tui.Action = dispatch_submit(mut app, next.text.clone(), prompt_sink, clipboard_sink, clipboard_cancel_cell, false)
             if cmd_act == tui.Action.Quit {
                 return cmd_act
             }
@@ -2822,7 +2915,7 @@ priv fn consume_composer(mut app: App, consume: bool) {
     }
 }
 
-priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     if clipboard_busy_notice(mut app) {
         return tui.Action.Redraw
     }
@@ -2839,24 +2932,24 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, credits_si
     // lieu de la dépasser ; une commande slash reste immédiate pour pouvoir
     // débloquer la tête (ex. /models refresh, /model).
     if !app.queue.is_empty() && !trimmed.starts_with("/") && !a1code.repl_quit(text) {
-        let queued: tui.Action = queue_prompt(mut app, clipboard_sink)
+        let queued: tui.Action = queue_prompt(mut app, clipboard_sink, clipboard_cancel_cell)
         if queued == tui.Action.Quit {
             return queued
         }
         if !app.busy {
-            let drained: tui.Action = drain_queue_loop(mut app, prompt_sink, clipboard_sink)
+            let drained: tui.Action = drain_queue_loop(mut app, prompt_sink, clipboard_sink, clipboard_cancel_cell)
             if drained == tui.Action.Quit {
                 return drained
             }
         }
         return queued
     }
-    let act: tui.Action = dispatch_submit(mut app, text, prompt_sink, clipboard_sink, true)
+    let act: tui.Action = dispatch_submit(mut app, text, prompt_sink, clipboard_sink, clipboard_cancel_cell, true)
     if act == tui.Action.Quit {
         return act
     }
     if !app.queue.is_empty() && !app.busy {
-        let drained: tui.Action = drain_queue_loop(mut app, prompt_sink, clipboard_sink)
+        let drained: tui.Action = drain_queue_loop(mut app, prompt_sink, clipboard_sink, clipboard_cancel_cell)
         if drained == tui.Action.Quit {
             return drained
         }
@@ -2864,7 +2957,7 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, credits_si
     act
 }
 
-priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink<TurnRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, consume: bool) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink<TurnRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, consume: bool) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let trimmed = text.trim()
     let cmd_name = slash_name(trimmed)
     if app.busy && (cmd_name == "/new" || cmd_name == "/rewind" || cmd_name == "/undo" || cmd_name == "/sessions") {
@@ -2890,9 +2983,13 @@ priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink
         consume_composer(mut app, consume)
         return process_image_command(mut app, trimmed)
     }
+    if cmd_name == "/queue" {
+        consume_composer(mut app, consume)
+        return process_queue_command(mut app, trimmed)
+    }
     if cmd_name == "/paste-image" {
         consume_composer(mut app, consume)
-        return request_clipboard(mut app, clipboard_sink)
+        return request_clipboard(mut app, clipboard_sink, clipboard_cancel_cell)
     }
     if cmd_name == "/effort" {
         consume_composer(mut app, consume)
@@ -3102,8 +3199,11 @@ priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink
                 }
                 .None => {
                     close_menu(mut app)
-                    app.key_mode = true
                     consume_composer(mut app, consume)
+                    // Le brouillon (éventuellement différé) est mis de côté ;
+                    // le mode clé utilise un tampon vide dédié puis le restaure.
+                    app.key_saved_input = std.mem.replace(mut app.input, a1code.tui_input.new())
+                    app.key_mode = true
                     app.notice = "clé API OpenRouter"
                     return tui.Action.Redraw
                 }
@@ -3117,6 +3217,7 @@ priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink
             app.configured = !env_key.is_empty()
             invalidate_credits(mut app)
             app.models_cache = []
+            app.models_cache_loaded = false
             if !cleared {
                 app.notice = "attention : clé non effacée"
             } else if app.configured {
@@ -3208,6 +3309,7 @@ priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink
             if app.clipboard_pending {
                 app.clipboard_pending = false
                 app.clipboard_seq += 1u64
+                set_clipboard_wanted(clipboard_cancel_cell, 0u64)
             }
             let arch: Result<Option<str>, str> = try { Result<Option<str>, str>.Ok(a1code.archive_session(a1code.SESSION_PATH)?) } catch {
                 std.sys.IoError { .. } => Result<Option<str>, str>.Err("erreur : archivage impossible"),
@@ -3384,7 +3486,7 @@ priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink
     submit_text(mut app, move text, prompt_sink, false, move outgoing)
 }
 
-pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<u8>, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<u8>, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     match move msg {
         .ApprovalAsked { call_id, tool, args_json, diff_preview } => {
             app.pending = true
@@ -3447,7 +3549,7 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<u8>, promp
             } else if !modified.is_empty() {
                 app.notice = "✎ ${std.text.join(modified, ", ")}"
             }
-            drain_queue_loop(mut app, prompt_sink, clipboard_sink)
+            drain_queue_loop(mut app, prompt_sink, clipboard_sink, clipboard_cancel_cell)
         }
         .TurnFailed { session, detail } => {
             app.session = session
@@ -3461,7 +3563,7 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<u8>, promp
             app.pending_echo = ""
             app.notice = "erreur : ${detail}"
             refresh_credits(mut app)
-            drain_queue_loop(mut app, prompt_sink, clipboard_sink)
+            drain_queue_loop(mut app, prompt_sink, clipboard_sink, clipboard_cancel_cell)
         }
         .BangDone { text } => {
             app.busy = false
@@ -3475,7 +3577,7 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<u8>, promp
             app.session.transcript.push("shell: ${text}")
             bump_cache(mut app)
             app.notice = ""
-            drain_queue_loop(mut app, prompt_sink, clipboard_sink)
+            drain_queue_loop(mut app, prompt_sink, clipboard_sink, clipboard_cancel_cell)
         }
         .Credits { label, generation } => {
             let _ = apply_credits_label(mut app, label, generation)
@@ -3692,11 +3794,17 @@ priv fn question_key(mut app: App, code: u32, mods: u8, question_cell: view std.
     }
 }
 
+/// Quitte le mode clé : efface la saisie secrète et restaure le brouillon.
+priv fn leave_key_mode(mut app: App) {
+    app.key_mode = false
+    app.input = a1code.tui_input.clear(move app.input)
+    app.input = std.mem.replace(mut app.key_saved_input, a1code.tui_input.new())
+}
+
 priv fn key_mode_key(mut app: App, code: u32, mods: u8) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.os.Libc, a1code.wire.Client, std.sys.Clock, std.tasks.Tasks } {
     if code == terminal.KEY_ESCAPE {
-        app.key_mode = false
-        app.input = a1code.tui_input.clear(move app.input)
         app.notice = ""
+        leave_key_mode(mut app)
         return tui.Action.Redraw
     }
     if code == terminal.KEY_ENTER {
@@ -3707,16 +3815,14 @@ priv fn key_mode_key(mut app: App, code: u32, mods: u8) -> tui.Action needs { st
             typed.clone()
         }
         if key.is_empty() {
-            app.key_mode = false
-            app.input = a1code.tui_input.clear(move app.input)
             app.notice = "erreur : clé API requise"
+            leave_key_mode(mut app)
             return tui.Action.Redraw
         }
         let saved: bool = if typed.is_empty() { true } else { a1code.auth.save_key_secure(typed) }
         app.api_key = key
         app.configured = true
-        app.key_mode = false
-        app.input = a1code.tui_input.clear(move app.input)
+        leave_key_mode(mut app)
         refresh_credits(mut app)
         app.notice = if saved { "connecté à OpenRouter" } else { "connecté à OpenRouter — attention : clé non enregistrée" }
         return tui.Action.Redraw
@@ -3730,7 +3836,7 @@ priv fn key_mode_key(mut app: App, code: u32, mods: u8) -> tui.Action needs { st
     }
 }
 
-priv fn menu_key(mut app: App, code: u32, mods: u8, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn menu_key(mut app: App, code: u32, mods: u8, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let idxs = menu_filtered_indices(app.menu)
     if code == terminal.KEY_ESCAPE {
         close_menu(mut app)
@@ -3751,12 +3857,12 @@ priv fn menu_key(mut app: App, code: u32, mods: u8, prompt_sink: std.sync.Sink<T
         return tui.Action.Redraw
     }
     if code == terminal.KEY_ENTER {
-        let act: tui.Action = menu_activate(mut app, prompt_sink, credits_sink, clipboard_sink)
+        let act: tui.Action = menu_activate(mut app, prompt_sink, credits_sink, clipboard_sink, clipboard_cancel_cell)
         if act == tui.Action.Quit {
             return act
         }
         if !app.queue.is_empty() && !app.busy {
-            let drained: tui.Action = drain_queue_loop(mut app, prompt_sink, clipboard_sink)
+            let drained: tui.Action = drain_queue_loop(mut app, prompt_sink, clipboard_sink, clipboard_cancel_cell)
             if drained == tui.Action.Quit {
                 return drained
             }
@@ -3765,12 +3871,12 @@ priv fn menu_key(mut app: App, code: u32, mods: u8, prompt_sink: std.sync.Sink<T
     }
     if app.menu.kind == .Sessions && (code == terminal.KEY_DELETE || ((mods & terminal.MOD_CTRL) == 0u8 && (code == 'd' || code == 'D'))) {
         if app.delete_armed {
-            let act: tui.Action = menu_activate(mut app, prompt_sink, credits_sink, clipboard_sink)
+            let act: tui.Action = menu_activate(mut app, prompt_sink, credits_sink, clipboard_sink, clipboard_cancel_cell)
             if act == tui.Action.Quit {
                 return act
             }
             if !app.queue.is_empty() && !app.busy {
-                let drained: tui.Action = drain_queue_loop(mut app, prompt_sink, clipboard_sink)
+                let drained: tui.Action = drain_queue_loop(mut app, prompt_sink, clipboard_sink, clipboard_cancel_cell)
                 if drained == tui.Action.Quit {
                     return drained
                 }
@@ -3867,7 +3973,7 @@ priv fn handle_paste(mut app: App, text: str) -> tui.Action {
     tui.Action.Redraw
 }
 
-priv fn handle_event(mut app: App, ev: terminal.Event, buf: [u8], prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn handle_event(mut app: App, ev: terminal.Event, buf: [u8], prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     if ev is terminal.Event.Paste { span } {
         let start = span.off.to_u64()
         let end = start + span.len.to_u64()
@@ -3879,10 +3985,10 @@ priv fn handle_event(mut app: App, ev: terminal.Event, buf: [u8], prompt_sink: s
         }
         return handle_paste(mut app, text)
     }
-    handle_key_cancellable(mut app, ev, prompt_sink, credits_sink, clipboard_sink, answer_sink, cancel_cell, question_cell)
+    handle_key_cancellable(mut app, ev, prompt_sink, credits_sink, clipboard_sink, clipboard_cancel_cell, answer_sink, cancel_cell, question_cell)
 }
 
-priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     if ev is terminal.Event.Key { code, mods, kind, key: _, us_key: _ } {
         if kind == terminal.KEY_RELEASE {
             return tui.Action.None
@@ -3918,10 +4024,10 @@ priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: st
             if app.menu.kind != .None {
                 close_menu(mut app)
             }
-            return request_clipboard(mut app, clipboard_sink)
+            return request_clipboard(mut app, clipboard_sink, clipboard_cancel_cell)
         }
         if app.menu.kind != .None {
-            return menu_key(mut app, code, mods, prompt_sink, credits_sink, clipboard_sink)
+            return menu_key(mut app, code, mods, prompt_sink, credits_sink, clipboard_sink, clipboard_cancel_cell)
         }
         if code == terminal.KEY_PAGE_UP {
             app.scroll_back += 10u64
@@ -3951,6 +4057,7 @@ priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: st
             if app.clipboard_pending {
                 app.clipboard_pending = false
                 app.clipboard_seq += 1u64
+                set_clipboard_wanted(clipboard_cancel_cell, 0u64)
                 app.notice = "lecture du presse-papiers annulée"
                 return tui.Action.Redraw
             }
@@ -3977,9 +4084,9 @@ priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: st
                 return tui.Action.Redraw
             }
             if app.busy {
-                return queue_prompt(mut app, clipboard_sink)
+                return queue_prompt(mut app, clipboard_sink, clipboard_cancel_cell)
             }
-            return submit(mut app, prompt_sink, credits_sink, clipboard_sink)
+            return submit(mut app, prompt_sink, credits_sink, clipboard_sink, clipboard_cancel_cell)
         }
         if code == terminal.KEY_TAB {
             app.input = complete_at_mention(move app.input)
@@ -4733,6 +4840,7 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
         let grants: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
         let cancel_cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
         let credits_cancel_cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+        let clipboard_cancel_cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
         let wch: terminal.WakeChannel = terminal.WakeChannel.open()
         let waker: terminal.Waker = wch.waker()
         let worker_sink: std.sync.Sink<Msg> = inbox.sink()
@@ -4779,19 +4887,19 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
             }
             let clipboard_worker = fork {
                 provide { std.sys.Env.Snapshot } {
-                    clipboard_loop(clipboard_ch, clipboard_out_sink, waker)
+                    clipboard_loop(clipboard_ch, clipboard_out_sink, waker, std.sync.Shared.share(clipboard_cancel_cell))
                 }
             }
             rc = tui.run(
                 mut rt, mut app, config, wch, inbox,
                 { mut s, mut v => draw_app(mut s, mut v, theme_palette()) },
                 { mut s, move msg => {
-                    let act = on_msg(mut s, move msg, answer_sink, msg_prompt_sink, credits_msg_sink, clipboard_msg_sink)
+                    let act = on_msg(mut s, move msg, answer_sink, msg_prompt_sink, credits_msg_sink, clipboard_msg_sink, clipboard_cancel_cell)
                     flush_credits_refresh(mut s, credits_msg_sink)
                     act
                 } },
                 { mut s, ev, buf => {
-                    let act = handle_event(mut s, ev, buf, prompt_sink, credits_event_sink, clipboard_event_sink, answer_sink, cancel_cell, question_cell)
+                    let act = handle_event(mut s, ev, buf, prompt_sink, credits_event_sink, clipboard_event_sink, clipboard_cancel_cell, answer_sink, cancel_cell, question_cell)
                     flush_credits_refresh(mut s, credits_event_sink)
                     act
                 } },
@@ -4800,6 +4908,9 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
             // les GET /credits en vol (worker de crédits) même avec
             // BLOOD_THREADS=1, puis les workers sont joints sans attente réseau.
             a1code.wire.Cancel.cancel()
+            // Invalide la capture courante : le worker ignore les requêtes en
+            // file et ne relance aucun sous-processus après la fermeture.
+            set_clipboard_wanted(clipboard_cancel_cell, 0u64)
             prompt_ch.close()
             credits_ch.close()
             clipboard_ch.close()
@@ -4838,6 +4949,7 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
         std.sync.Shared.release_mutex<Vec<str>>(move grants)
         std.sync.Shared.release_mutex<u64>(move cancel_cell)
         std.sync.Shared.release_mutex<u64>(move credits_cancel_cell)
+        std.sync.Shared.release_mutex<u64>(move clipboard_cancel_cell)
         if rc == 0 { 0u8 } else { 1u8 }
     }
 }
@@ -5921,11 +6033,12 @@ test "tui: file — commandes locales sans images, prompt modèle avec pièces" 
     app.busy = true
     let ch: std.sync.Channel<ClipboardRequest> = std.sync.Channel.new<ClipboardRequest>(4u64)
     let clip_sink = ch.sink()
+    let clip_cancel: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
     provide { std.sys.MemFs, std.sys.Env.Empty } {
         let img = a1code.image_input.ImageAttachment { mime: "image/png", data_base64: "aGk=", size_bytes: 2u64 }
         app.images = [img]
         app.input = a1code.tui_input.set_text(move app.input, "/title Nouveau")
-        let act_cmd = queue_prompt(mut app, clip_sink)
+        let act_cmd = queue_prompt(mut app, clip_sink, clip_cancel)
         assert act_cmd == tui.Action.Redraw
         assert app.queue.len() == 1u64
         assert app.queue[0u64].text == "/title Nouveau"
@@ -5934,7 +6047,7 @@ test "tui: file — commandes locales sans images, prompt modèle avec pièces" 
         assert a1code.tui_input.text(app.input).is_empty()
         // Prompt destiné au modèle : les pièces suivent le message.
         app.input = a1code.tui_input.set_text(move app.input, "décris capture")
-        let act_msg = queue_prompt(mut app, clip_sink)
+        let act_msg = queue_prompt(mut app, clip_sink, clip_cancel)
         assert act_msg == tui.Action.Redraw
         assert app.queue.len() == 2u64
         assert app.queue[1u64].text == "décris capture"
@@ -5946,6 +6059,31 @@ test "tui: file — commandes locales sans images, prompt modèle avec pièces" 
     std.sync.Sink.release(move clip_sink)
     ch.close()
     let _ = std.sync.Channel.into_vec(move ch)
+    std.sync.Shared.release_mutex<u64>(move clip_cancel)
+}
+
+test "tui: /queue pop récupère la tête avec ses images sans toucher au reste" {
+    let app = new_app(empty_session(), AppConfig { model: "vision/m", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+    let img = a1code.image_input.ImageAttachment { mime: "image/png", data_base64: "aGk=", size_bytes: 2u64 }
+    app.queue.push(QueuedPrompt { text: "premier", images: [img], session_epoch: app.session_epoch })
+    app.queue.push(QueuedPrompt { text: "second", session_epoch: app.session_epoch })
+    let act = process_queue_command(mut app, "/queue pop")
+    assert act == tui.Action.Redraw
+    assert a1code.tui_input.text(app.input) == "premier"
+    assert app.images.len() == 1u64
+    assert app.queue.len() == 1u64
+    assert app.queue[0u64].text == "second"
+    assert app.notice.contains("1 restant")
+    // Brouillon non vide : refus sans perdre la tête ni le brouillon.
+    let act_busy = process_queue_command(mut app, "/queue pop")
+    assert act_busy == tui.Action.Redraw
+    assert app.notice.contains("brouillon non vide")
+    assert app.queue.len() == 1u64
+    assert a1code.tui_input.text(app.input) == "premier"
+    let _ = process_queue_command(mut app, "/queue")
+    assert app.notice.contains("1 message")
+    let _ = process_queue_command(mut app, "/queue autre")
+    assert app.notice.contains("usage : /queue")
 }
 
 test "tui: file rattachée à la session — changement de session vide la file et rejette les entrées obsolètes" {
@@ -5976,8 +6114,27 @@ test "tui: /base invalide la fiche active, refresh lit la réponse en mémoire s
         // Réponse /models reçue mais écriture disque jamais faite : la fiche
         // active vient bien de la liste en mémoire.
         app.models_cache = [a1code.model_http.ModelInfo { id: "vision/m", name: "Vision", supports_image: true, image_capability_known: true, catalog_base: "https://autre.test/v1" }]
+        app.models_cache_loaded = true
         refresh_model_spec(mut app)
         assert app.model_spec is .Some(_)
         assert image_model_status(app) == .Ready
+    }
+}
+
+test "tui: catalogue reçu vide fait autorité même si le cache disque garde une ancienne capacité image" {
+    let env_map = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/xdg")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        let stale = a1code.model_http.ModelInfo { id: "vision/m", name: "Vision", supports_image: true, image_capability_known: true, catalog_base: "https://openrouter.ai/api/v1" }
+        assert a1code.model_http.save_models_cache([stale.clone()])
+        let app = new_app(empty_session(), AppConfig { model: "vision/m", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true, model_spec: .Some(stale) })
+        assert image_model_status(app) == .Ready
+        // Simule un GET /models réussi avec `data: []` dont l'écriture du
+        // cache a échoué : la liste en mémoire, vide, doit primer sur le disque.
+        app.models_cache = []
+        app.models_cache_loaded = true
+        refresh_model_spec(mut app)
+        assert app.model_spec is .None
+        assert image_model_status(app) == .Unknown
+        assert a1code.model_http.load_models_cache_for("https://openrouter.ai/api/v1").len() == 1u64
     }
 }

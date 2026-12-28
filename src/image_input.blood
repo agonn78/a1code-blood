@@ -19,6 +19,12 @@ pub const MAX_TOTAL_BYTES: u64 = 8_388_608u64
 pub const MAX_BASE64_CHARS: u64 = 5_592_408u64
 pub const CLIPBOARD_TIMEOUT_NS: u64 = 4_000_000_000u64
 
+/// Jeton consulté pendant la capture : vrai quand la requête n'est plus
+/// courante (Échap, nouvelle capture, sortie de l'UI).
+pub service ClipboardCancel {
+    fn cancelled() -> bool
+}
+
 /// Signature binaire -> MIME des formats acceptés par OpenRouter.
 pub fn detect_mime(bytes: [u8]) -> Option<str> {
     if bytes.len() >= 8u64
@@ -184,23 +190,72 @@ priv fn x11_script() -> str {
     r#"command -v xclip >/dev/null 2>&1 || exit 127; xclip -selection clipboard -t image/png -o 2>/dev/null | base64 -w0 | head -c 5592413"#
 }
 
-priv fn run_capture(program: str, args: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+priv fn run_capture(program: str, args: Vec<str>) -> Result<str, str> needs { std.sys.Process, std.sys.Clock, ClipboardCancel } {
+    if ClipboardCancel.cancelled() {
+        return .Err("capture annulée")
+    }
     let cmd: std.sys.Command = std.sys.command(program.clone())
     for i in 0..args.len() {
         std.sys.arg(mut cmd, args[i].clone())
     }
-    std.sys.timeout(mut cmd, CLIPBOARD_TIMEOUT_NS)
-    let res: Result<std.sys.Output, str> = try {
-        Result<std.sys.Output, str>.Ok(std.sys.Process.run(cmd)?)
-    } catch {
-        std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => Result<std.sys.Output, str>.Err("délai dépassé (${program})"),
-        std.sys.Nonzero { .. } => Result<std.sys.Output, str>.Err("échec de ${program}"),
-        std.sys.IoError { .. } => Result<std.sys.Output, str>.Err("${program} indisponible"),
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
     }
-    match move res {
-        .Ok(output) => Result<str, str>.Ok(output.stdout),
-        .Err(detail) => Result<str, str>.Err(detail),
+    let child: std.sys.IoChild = try { std.sys.spawn_io(cmd, options)? } catch {
+        e => return .Err("${program} indisponible"),
     }
+    let start: u64 = std.sys.Clock.now()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let done: bool = false
+    while !done {
+        if ClipboardCancel.cancelled() {
+            child.abort()
+            return .Err("capture annulée")
+        }
+        if std.sys.Clock.now() - start >= CLIPBOARD_TIMEOUT_NS {
+            child.abort()
+            return .Err("délai dépassé (${program})")
+        }
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n: u64 = try { child.read_stdout_within(mut tmp, 25_000_000u64)? } catch {
+            std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => 0u64,
+            std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => 0u64,
+            std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, .. } => 0u64,
+            e => {
+                child.abort()
+                return .Err("échec de ${program}")
+            },
+        }
+        if n > 0u64 {
+            out.push_bytes(tmp.view_of())
+        } else {
+            let exited: Option<std.sys.Exit> = try { child.try_wait()? } catch {
+                e => {
+                    child.abort()
+                    return .Err("échec de ${program}")
+                },
+            }
+            if exited is .Some(_) {
+                done = true
+            }
+        }
+    }
+    let output: std.sys.Output = try { child.close()? } catch {
+        e => return .Err("échec de ${program}"),
+    }
+    let zero_exit: std.sys.Exit = std.sys.Exit.Code { code: 0u8 }
+    if output.status != zero_exit {
+        return .Err("échec de ${program}")
+    }
+    out.push_str(output.stdout)
+    let text: str = try { out.to_str()? } catch {
+        std.Malformed { .. } => return .Err("échec de ${program}"),
+    }
+    Result<str, str>.Ok(text)
 }
 
 /// Décode la sortie texte d'un backend presse-papiers (Base64 strict ou
@@ -227,7 +282,7 @@ pub fn attachment_from_clipboard_output(raw: str) -> Result<ImageAttachment, str
 
 /// Lit l'image du presse-papiers OS (WSL -> PowerShell Windows STA, Linux
 /// Wayland -> wl-paste, X11 -> xclip), avec délai maximal et sortie bornée.
-pub fn read_clipboard() -> Result<ImageAttachment, str> needs { std.sys.Env, std.sys.Process } {
+pub fn read_clipboard() -> Result<ImageAttachment, str> needs { std.sys.Env, std.sys.Process, std.sys.Clock, ClipboardCancel } {
     let wsl_name: str = std.sys.Env.var("WSL_DISTRO_NAME") ?? ""
     let wayland: str = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
     let display: str = std.sys.Env.var("DISPLAY") ?? ""

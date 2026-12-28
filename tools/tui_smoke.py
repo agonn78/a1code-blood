@@ -436,13 +436,17 @@ def make_fake_powershell(root):
     path = os.path.join(bindir, "powershell.exe")
     script = """#!/usr/bin/env python3
 import base64, os, sys, time
-delay = float(os.environ.get("A1CODE_TEST_CLIP_DELAY", "0"))
-if delay > 0:
-    time.sleep(delay)
+log = os.environ.get("A1CODE_TEST_CLIP_LOG", "")
+if log:
+    with open(log, "a") as f:
+        f.write("x")
 started = os.environ.get("A1CODE_TEST_CLIP_STARTED", "")
 if started:
     with open(started, "w") as marker:
         marker.write("started")
+delay = float(os.environ.get("A1CODE_TEST_CLIP_DELAY", "0"))
+if delay > 0:
+    time.sleep(delay)
 release = os.environ.get("A1CODE_TEST_CLIP_RELEASE", "")
 if release:
     deadline = time.monotonic() + 10.0
@@ -467,7 +471,7 @@ else:
     return bindir
 
 
-def image_env(work_dir, bindir, clip_file, clip_delay="0", clip_started=None, clip_release=None):
+def image_env(work_dir, bindir, clip_file, clip_delay="0", clip_started=None, clip_release=None, clip_log=None):
     path = bindir + os.pathsep + os.environ.get("PATH", "")
     env = {
         "PATH": path,
@@ -480,6 +484,8 @@ def image_env(work_dir, bindir, clip_file, clip_delay="0", clip_started=None, cl
         env["A1CODE_TEST_CLIP_STARTED"] = clip_started
     if clip_release:
         env["A1CODE_TEST_CLIP_RELEASE"] = clip_release
+    if clip_log:
+        env["A1CODE_TEST_CLIP_LOG"] = clip_log
     return env
 
 
@@ -1213,6 +1219,248 @@ def queue_scoped_to_session_scenario(root, bindir, clip_file):
         t.close()
 
 
+def queue_pop_recovers_head_scenario(root, bindir, clip_file):
+    """File bloquée : `/queue pop` restaure la tête (texte + image) dans le
+    brouillon, retire seulement cette entrée et laisse la suivante en file."""
+    os.makedirs(root)
+    with open(clip_file, "wb") as f:
+        f.write(PNG_BYTES)
+    pic = os.path.join(root, "capture.png")
+    with open(pic, "wb") as f:
+        f.write(PNG_BYTES)
+    turn_started = threading.Event()
+    turn_gate = threading.Event()
+    reset_backend(mode="gated", gated_hits=(1,), turn_gate=turn_gate, turn_started=turn_started)
+    t = Tui(root, image_env(root, bindir, clip_file))
+    try:
+        select_models_refresh(t)
+        t.buf = b""
+        t.send("premier\r")
+        if not wait_until(turn_started.is_set, 3.0, t):
+            raise AssertionError("queue pop: POST initial non reçu")
+        t.buf = b""
+        t.send("/image capture.png\r")
+        if not t.wait_for(lambda b: "[Image 1 · PNG ·".encode() in b and "image jointe".encode() in b, 2.0):
+            raise AssertionError("queue pop: /image n'ajoute pas la pièce")
+        t.buf = b""
+        t.send("tete-en-file\r")
+        if not t.wait_for(lambda b: b"en file (1)" in b, 2.0):
+            raise AssertionError("queue pop: tête non mise en file")
+        t.send("suite-en-file\r")
+        # Le rendu différentiel ne réémet que le chiffre du compteur : la
+        # présence du second message est vérifiée plus loin par /queue.
+        # Modèle texte via la palette pendant le tour : la tête image bloque la file.
+        t.buf = b""
+        t.send(b"\x10")
+        if not t.wait_for(lambda b: "commandes".encode() in b, 1.5):
+            raise AssertionError("queue pop: palette non ouverte")
+        t.send("models")
+        if not t.wait_for(lambda b: b"/models" in b, 1.5):
+            raise AssertionError("queue pop: entrée /models absente")
+        t.send("\r")
+        if not t.wait_for(lambda b: "modèles chat".encode() in b, 1.5):
+            raise AssertionError("queue pop: menu modèles non ouvert")
+        t.buf = b""
+        t.send("texte-seul")
+        if not t.wait_for(lambda b: b"meta/texte-seul" in b, 1.5):
+            raise AssertionError("queue pop: modèle texte absent du menu")
+        t.send("\r")
+        if not t.wait_for(lambda b: "modèle : meta/texte-seul".encode() in b, 2.0):
+            raise AssertionError("queue pop: modèle texte non sélectionné")
+        t.buf = b""
+        turn_gate.set()
+        if not t.wait_for(lambda b: "n'accepte pas les images".encode() in b, 4.0):
+            raise AssertionError("queue pop: tête image non refusée sous modèle texte")
+        if not wait_turns(root, 1, 3.0, t):
+            raise AssertionError("queue pop: premier tour non terminé")
+        # Récupération de la tête : texte et image reviennent au brouillon ;
+        # le second message (autorisé sous le modèle texte) part normalement.
+        t.buf = b""
+        t.send("/queue pop\r")
+        if not t.wait_for(lambda b: b"tete-en-file" in b and "[Image 1".encode() in b, 2.0):
+            raise AssertionError("queue pop: tête texte+image non restaurée dans le brouillon (%r)" % (t.buf[-700:],))
+        if not wait_posts(2, 4.0, t):
+            raise AssertionError("queue pop: le second message de la file n'a pas été envoyé")
+        users_q = user_messages(STATE["bodies"][1])
+        if not users_q or users_q[-1].get("content") != "suite-en-file":
+            raise AssertionError("queue pop: second message incorrect (%r)" % (users_q[-1:],))
+        if "image_url" in json.dumps(STATE["bodies"][1], ensure_ascii=False):
+            raise AssertionError("queue pop: image de la tête partie avec le second message")
+        if not wait_turns(root, 2, 3.0, t):
+            raise AssertionError("queue pop: second tour non terminé")
+        # Le brouillon récupéré reste intact sous le modèle texte (refus sans POST).
+        t.buf = b""
+        t.send("\r")
+        if not t.wait_for(lambda b: "n'accepte pas les images".encode() in b, 2.0):
+            raise AssertionError("queue pop: tête récupérée non revalidée sous modèle texte")
+        if len(STATE["bodies"]) != 2:
+            raise AssertionError("queue pop: POST inattendu avec l'image récupérée")
+        t.send(b"\x15")
+        t.send("/exit\r")
+        if not t.wait_exit(2.0):
+            raise AssertionError("queue pop: /exit bloqué")
+    finally:
+        turn_gate.set()
+        t.close()
+
+
+def deferred_connect_preserves_draft_scenario(root):
+    """`/connect` mis en file puis brouillon saisi avant la fin du tour :
+    Échap n'efface pas le brouillon et Entrée enregistre la clé tapée dans
+    le mode clé, jamais le brouillon."""
+    os.makedirs(root)
+    started = threading.Event()
+    gate = threading.Event()
+    reset_backend(mode="gated", gated_hits=(1, 2), turn_gate=gate, turn_started=started)
+    t = Tui(root)
+    key_path = os.path.join(root, "openrouter.key")
+    try:
+        t.buf = b""
+        t.send("premier\r")
+        if not wait_until(started.is_set, 3.0, t):
+            raise AssertionError("connect différé: premier POST non reçu")
+        t.buf = b""
+        t.send("/connect \r")
+        if not t.wait_for(lambda b: b"en file (1)" in b, 2.0):
+            raise AssertionError("connect différé: /connect non mis en file (%r)" % (t.buf[-700:],))
+        t.buf = b""
+        t.send("mon brouillon")
+        if not t.wait_for(lambda b: b"mon brouillon" in b, 1.0):
+            raise AssertionError("connect différé: brouillon non affiché")
+        t.buf = b""
+        gate.set()
+        if not t.wait_for(lambda b: "entrée valider".encode() in b, 3.0):
+            raise AssertionError("connect différé: mode clé non ouvert après le tour")
+        # Échap quitte le mode clé sans consommer ni effacer le brouillon.
+        t.send("\x1b")
+        if not t.wait_for(lambda b: b"mon brouillon" in b, 2.0):
+            raise AssertionError("connect différé: Échap a effacé le brouillon")
+        if os.path.exists(key_path):
+            raise AssertionError("connect différé: une clé a été enregistrée après Échap")
+        # Deuxième tour : cette fois on valide une clé réellement tapée.
+        started.clear()
+        gate.clear()
+        t.buf = b""
+        t.send("mon brouillon\r")
+        if not wait_until(started.is_set, 3.0, t):
+            raise AssertionError("connect différé: second POST non reçu")
+        t.buf = b""
+        t.send("/connect \r")
+        if not t.wait_for(lambda b: b"en file (1)" in b, 2.0):
+            raise AssertionError("connect différé: second /connect non mis en file")
+        t.buf = b""
+        t.send("second brouillon")
+        if not t.wait_for(lambda b: b"second brouillon" in b, 1.0):
+            raise AssertionError("connect différé: second brouillon non affiché")
+        t.buf = b""
+        gate.set()
+        if not t.wait_for(lambda b: "entrée valider".encode() in b, 3.0):
+            raise AssertionError("connect différé: second mode clé non ouvert")
+        t.buf = b""
+        t.send("sk-smoke\r")
+        if not wait_until(lambda: os.path.exists(key_path), 2.0, t):
+            raise AssertionError("connect différé: clé tapée non enregistrée")
+        try:
+            with open(key_path, "r", encoding="utf-8") as f:
+                saved = f.read()
+        except OSError:
+            raise AssertionError("connect différé: clé non lisible")
+        if saved != "sk-smoke\n":
+            raise AssertionError("connect différé: mauvaise clé enregistrée (%r)" % (saved,))
+        if not t.wait_for(lambda b: b"second brouillon" in b, 2.0):
+            raise AssertionError("connect différé: le brouillon n'a pas survécu à la validation")
+        t.send(b"\x15")
+        t.send("/exit\r")
+        if not t.wait_exit(2.0):
+            raise AssertionError("connect différé: /exit bloqué")
+    finally:
+        gate.set()
+        t.close()
+
+
+def clip_log_count(path):
+    try:
+        with open(path, "rb") as f:
+            return len(f.read())
+    except OSError:
+        return 0
+
+
+def clipboard_cancelled_requests_skip_scenario(root, bindir, clip_file):
+    """Échap annule la capture et les requêtes remplacées en file ne sont plus
+    exécutées : un seul sous-processus démarre, puis /exit n'attend pas de
+    captures fantômes."""
+    os.makedirs(root)
+    with open(clip_file, "wb") as f:
+        f.write(PNG_BYTES)
+    started_file = os.path.join(root, "clip-started")
+    log_file = os.path.join(root, "clip-log")
+    reset_backend()
+    env = image_env(root, bindir, clip_file, clip_delay="0.3", clip_started=started_file, clip_log=log_file)
+    t = Tui(root, env)
+    try:
+        t.buf = b""
+        t.send(b"\x1bv")
+        if not wait_until(lambda: os.path.exists(started_file), 2.0, t):
+            raise AssertionError("presse-papiers/annulation: capture non démarrée")
+        # Annule puis remplace la capture plusieurs fois avant la fin du délai.
+        for _ in range(2):
+            t.buf = b""
+            t.send("\x1b")
+            if not t.wait_for(lambda b: "annulée".encode() in b, 1.0):
+                raise AssertionError("presse-papiers/annulation: Échap non traité")
+            t.buf = b""
+            t.send(b"\x1bv")
+            if not t.wait_for(lambda b: len(b) > 0, 1.0):
+                raise AssertionError("presse-papiers/annulation: Alt+V non traité")
+        t.buf = b""
+        t.send("\x1b")
+        if not t.wait_for(lambda b: "annulée".encode() in b, 1.0):
+            raise AssertionError("presse-papiers/annulation: dernier Échap non traité")
+        # Laisse la fenêtre de démarrage se refermer : aucune requête en file
+        # ne doit être lancée après l'annulation.
+        t.read(0.15)
+        with open(log_file, "rb") as f:
+            baseline = len(f.read())
+        if wait_until(lambda: clip_log_count(log_file) != baseline, 0.6, t):
+            raise AssertionError("presse-papiers/annulation: une requête annulée a été exécutée")
+        t.buf = b""
+        t.send("/exit\r")
+        if not t.wait_exit(1.5):
+            raise AssertionError("presse-papiers/annulation: /exit bloqué")
+    finally:
+        t.close()
+
+
+def clipboard_exit_cancels_inflight_scenario(root, bindir, clip_file):
+    """Sortie pendant une capture encore retenue : le sous-processus est
+    interrompu et ne retarde pas la fermeture."""
+    os.makedirs(root)
+    with open(clip_file, "wb") as f:
+        f.write(PNG_BYTES)
+    started_file = os.path.join(root, "clip-started")
+    release_file = os.path.join(root, "clip-release")
+    reset_backend()
+    env = image_env(root, bindir, clip_file, clip_started=started_file, clip_release=release_file)
+    t = Tui(root, env)
+    try:
+        t.buf = b""
+        t.send(b"\x1bv")
+        if not wait_until(lambda: os.path.exists(started_file), 2.0, t):
+            raise AssertionError("presse-papiers/sortie: capture non démarrée")
+        t.buf = b""
+        t.send(b"\x03")
+        if not t.wait_for(lambda b: b"appuyez encore" in b, 1.5):
+            raise AssertionError("presse-papiers/sortie: premier Ctrl+C non traité")
+        t.send(b"\x03")
+        if not t.wait_exit(1.5):
+            raise AssertionError("presse-papiers/sortie: capture en cours non interrompue à la sortie")
+    finally:
+        with open(release_file, "w") as f:
+            f.write("go")
+        t.close()
+
+
 def ctrl_p_paste_preserves_draft_scenario(root, bindir, clip_file):
     """Ctrl+P puis /paste-image dans la palette ne remplace pas le texte
     déjà saisi ; l'image s'ajoute et le brouillon part avec elle."""
@@ -1422,10 +1670,14 @@ def main():
             bang_keeps_images_scenario(os.path.join(tmp_root, "bang-images"), bindir, clip_file)
             queue_unblock_on_model_change_scenario(os.path.join(tmp_root, "queue-model"), bindir, clip_file)
             queue_scoped_to_session_scenario(os.path.join(tmp_root, "queue-session"), bindir, clip_file)
+            queue_pop_recovers_head_scenario(os.path.join(tmp_root, "queue-pop"), bindir, clip_file)
+            deferred_connect_preserves_draft_scenario(os.path.join(tmp_root, "connect-draft"))
+            clipboard_cancelled_requests_skip_scenario(os.path.join(tmp_root, "clip-cancel"), bindir, clip_file)
+            clipboard_exit_cancels_inflight_scenario(os.path.join(tmp_root, "clip-exit"), bindir, clip_file)
             ctrl_p_paste_preserves_draft_scenario(os.path.join(tmp_root, "palette-paste"), bindir, clip_file)
             clipboard_independent_credits_scenario(os.path.join(tmp_root, "clip-credits"), bindir, clip_file)
             bases_same_model_capabilities_scenario(os.path.join(tmp_root, "bases"), bindir, clip_file)
-        print("ok: TUI (/copy, !cmd, approbation, interruption, BLOOD_THREADS=1, /effort, crédits lents, images/presse-papiers, 2x4 Mio, file/capture, commandes locales, file/session, palette, bases)")
+        print("ok: TUI (/copy, !cmd, approbation, interruption, BLOOD_THREADS=1, /effort, crédits lents, images/presse-papiers, 2x4 Mio, file/capture, commandes locales, file/session, /queue pop, /connect, arrêt capture, palette, bases)")
         return 0
     finally:
         srv.shutdown()

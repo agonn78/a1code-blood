@@ -148,8 +148,9 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, `Stub
   `image_capability_known` + provenance `ModelInfo.catalog_base` (base API
   normalisée enregistrée avec le catalogue ; un ancien cache reste lisible mais sa
   capacité image est inconnue ; `/base` invalide la fiche active ; `/models refresh`
-  la met à jour depuis la réponse reçue même si le cache disque échoue ; modèle
-  texte ou capacité inconnue -> refus sans POST, brouillon et pièces conservés).
+  la met à jour depuis la réponse reçue même si le cache disque échoue, et un
+  catalogue reçu vide fait autorité sur l'ancienne fiche disque ; modèle texte ou
+  capacité inconnue -> refus sans POST, brouillon et pièces conservés).
   Requêtes Chat Completions : message `user` en `content` multipart, texte puis
   parties `image_url` (`data:<mime>;base64,…`) ; messages texte inchangés. Un corps
   JSON dépassant une ligne de config curl (deux images de 4 Mio) part en directives
@@ -160,16 +161,20 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, `Stub
   les libellés (`UserPrompt.image_note`), jamais le Base64. Une capture porte un
   identifiant (résultat obsolète ignoré après Échap/abandon), Entrée est bloquée
   tant que la capture du brouillon courant est en cours, le résultat est remis par
-  `Sink.send` fiable et l'inbox est fermée avant de joindre les workers. Le
-  drainage de la file ne dépend pas d'une capture en cours, envoie directement sans
-  écraser `app.input`/`app.images`, exécute les commandes locales (`/…`, `!cmd`,
+  `Sink.send` fiable et l'inbox est fermée avant de joindre les workers ; les
+  requêtes annulées/remplacées sont ignorées, le sous-processus en cours est
+  interrompu (Échap/sortie) et un canal fermé ne draine plus les entrées en attente.
+  Le mode clé (`/connect` sans argument) met le brouillon de côté puis le restaure.
+  Le drainage de la file ne dépend pas d'une capture en cours, envoie directement
+  sans écraser `app.input`/`app.images`, exécute les commandes locales (`/…`, `!cmd`,
   `exit`/`quit`) sans réinjecter leur texte ni consommer les images, ne retire le
   premier élément qu'après acceptation (retrait en place) et ne laisse pas un
   nouveau message dépasser une file bloquée (reprise après changement de modèle
   ou `/models refresh`). La file est rattachée à l'époque de sa session : une
   reprise, `/new`, `undo`/`rewind` ou `/cd` la vide avec une notice, et aucune
-  entrée obsolète n'est drainée dans une autre session. Le collage via `Ctrl+P`
-  préserve le brouillon.
+  entrée obsolète n'est drainée dans une autre session. `/queue [pop]` affiche la
+  file ou restaure sa tête dans le brouillon sans écraser une saisie non vide.
+  Le collage via `Ctrl+P` préserve le brouillon.
 - **TUI** : `pkg/tui` uniquement (widgets kit, spans, flex natif) — style
   minimaliste façon `typ0` (header 1 ligne, groupes d'outils compactés par défaut
   `● résumé ✓ · ctrl+o`, arbre `├ / └` et diffs pleine largeur via `Ctrl+O` /
