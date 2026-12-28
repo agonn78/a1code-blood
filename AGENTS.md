@@ -166,7 +166,10 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, `Stub
   `exit`/`quit`) sans réinjecter leur texte ni consommer les images, ne retire le
   premier élément qu'après acceptation (retrait en place) et ne laisse pas un
   nouveau message dépasser une file bloquée (reprise après changement de modèle
-  ou `/models refresh`). Le collage via `Ctrl+P` préserve le brouillon.
+  ou `/models refresh`). La file est rattachée à l'époque de sa session : une
+  reprise, `/new`, `undo`/`rewind` ou `/cd` la vide avec une notice, et aucune
+  entrée obsolète n'est drainée dans une autre session. Le collage via `Ctrl+P`
+  préserve le brouillon.
 - **TUI** : `pkg/tui` uniquement (widgets kit, spans, flex natif) — style
   minimaliste façon `typ0` (header 1 ligne, groupes d'outils compactés par défaut
   `● résumé ✓ · ctrl+o`, arbre `├ / └` et diffs pleine largeur via `Ctrl+O` /

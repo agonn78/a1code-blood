@@ -210,7 +210,7 @@ src/
 ## Développement
 
 ```sh
-blood test                 # 449 tests, aucun réseau externe requis (services doublés ; serveur local python3)
+blood test                 # 450 tests, aucun réseau externe requis (services doublés ; serveur local python3)
 blood check                # types, ownership, effets
 blood lint                 # gate bloquant (warnings) ; les advice restent affichés
 blood build a1code.main -o a1code --release --opt=z --lto=full

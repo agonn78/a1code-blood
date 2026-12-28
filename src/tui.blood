@@ -16,10 +16,12 @@ pub enum Msg {
 }
 
 /// Prompt mis en file pendant un tour : le texte et ses pièces jointes
-/// images restent liés jusqu'à l'envoi effectif.
+/// images restent liés jusqu'à l'envoi effectif, et l'époque de session
+/// empêche son drainage après un changement de session.
 priv struct QueuedPrompt {
     text: str
     images: Vec<a1code.image_input.ImageAttachment> = []
+    session_epoch: u64 = 0u64
 }
 
 /// Demande de tour envoyée au worker. `model`/`api_base`/`api_key`
@@ -127,6 +129,7 @@ pub struct App {
     last_now_ns: u64
     ctrl_c_armed: bool
     queue: Vec<QueuedPrompt>
+    session_epoch: u64
 
     // Approbation inline minimaliste
     pending: bool
@@ -230,6 +233,7 @@ pub fn new_app(move session: a1code.events.State, cfg: AppConfig) -> App {
         last_now_ns: 0u64,
         ctrl_c_armed: false,
         queue: [],
+        session_epoch: 0u64,
         pending: false,
         pending_call_id: "",
         pending_tool: "",
@@ -301,6 +305,41 @@ priv fn toggle_tools_expanded(mut app: App) -> tui.Action {
 priv fn set_session(mut app: App, move s: a1code.events.State) {
     app.session = s
     bump_cache(mut app)
+}
+
+/// Remplace la session après un changement de contexte (reprise, nouvelle,
+/// undo/rewind, changement de répertoire) : la file en attente appartenait à
+/// l'ancien contexte, elle est retirée et ne peut jamais partir dans la
+/// nouvelle session. Incrémente l'époque pour rejeter toute entrée obsolète.
+/// Rend le nombre d'éléments retirés.
+priv fn switch_session_context(mut app: App, move s: a1code.events.State) -> u64 {
+    let dropped: u64 = app.queue.len()
+    app.queue = []
+    app.session_epoch += 1u64
+    set_session(mut app, s)
+    dropped
+}
+
+/// Suffixe de notice signalant la file retirée lors d'un changement de session.
+priv fn queue_dropped_note(dropped: u64) -> str {
+    if dropped == 0u64 {
+        ""
+    } else {
+        " — file de l'ancienne session retirée (${dropped})"
+    }
+}
+
+/// Retire la tête de file si elle appartient à une autre époque de session :
+/// défense en profondeur pour qu'aucun prompt d'une session ne soit envoyé
+/// dans une autre. Rend vrai si une entrée obsolète a été retirée.
+priv fn discard_stale_queue_head(mut app: App) -> bool {
+    if app.queue.is_empty() || app.queue[0u64].session_epoch == app.session_epoch {
+        return false
+    }
+    let removed: Option<QueuedPrompt> = try { .Some(app.queue.remove(0u64)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    removed is .Some(_)
 }
 
 priv fn sync_journal(mut app: App) needs { std.sys.Fs } {
@@ -2334,6 +2373,7 @@ priv fn menu_activate(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, cre
                 app.notice = "erreur : suppression impossible"
                 return tui.Action.Redraw
             }
+            let dropped_del: u64 = 0u64
             let was_current = false
             for s in app.sessions_cache.clone() {
                 if s.path == item.value && s.current {
@@ -2347,7 +2387,7 @@ priv fn menu_activate(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, cre
                 }
                 match move reloaded {
                     .Ok(st) => {
-                        set_session(mut app, st)
+                        dropped_del = switch_session_context(mut app, st)
                         sync_journal(mut app)
                         refresh_display_context(mut app)
                         app.scroll_back = 0u64
@@ -2356,7 +2396,7 @@ priv fn menu_activate(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, cre
                 }
             }
             close_menu(mut app)
-            app.notice = "session supprimée"
+            app.notice = "session supprimée${queue_dropped_note(dropped_del)}"
             return tui.Action.Redraw
         }
         let resumed: Result<a1code.events.State, str> = try { Result<a1code.events.State, str>.Ok(a1code.resume_session(item.value)?) } catch {
@@ -2368,12 +2408,12 @@ priv fn menu_activate(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, cre
                 if !state.model.is_empty() {
                     update_model_selection(mut app, state.model.clone())
                 }
-                set_session(mut app, state)
+                let dropped_res = switch_session_context(mut app, state)
                 sync_journal(mut app)
                 refresh_display_context(mut app)
                 app.scroll_back = 0u64
                 close_menu(mut app)
-                app.notice = "session reprise"
+                app.notice = "session reprise${queue_dropped_note(dropped_res)}"
             }
             .Err(msg) => {
                 app.notice = msg
@@ -2711,7 +2751,7 @@ priv fn queue_prompt(mut app: App, clipboard_sink: std.sync.Sink<ClipboardReques
         return tui.Action.Redraw
     }
     let queued_images: Vec<a1code.image_input.ImageAttachment> = if local { [] } else { std.mem.take(mut app.images) }
-    app.queue.push(QueuedPrompt { text: text.clone(), images: queued_images })
+    app.queue.push(QueuedPrompt { text: text.clone(), images: queued_images, session_epoch: app.session_epoch })
     app.input = a1code.tui_input.clear(move app.input)
     app.notice = "en file (${app.queue.len()}) — envoyé après la réponse"
     tui.Action.Redraw
@@ -2722,6 +2762,9 @@ priv fn drain_queue_loop(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, 
     // Une capture du brouillon courant n'empêche jamais la file de repartir :
     // un message déjà en attente ne dépend pas de cette capture.
     while !app.queue.is_empty() && !app.busy {
+        if discard_stale_queue_head(mut app) {
+            continue
+        }
         let next = app.queue[0].clone()
         let trimmed_q: str = next.text.trim()
         if trimmed_q.starts_with("/") || a1code.repl_quit(trimmed_q) {
@@ -2904,11 +2947,11 @@ priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink
         match move u_out {
             .Ok(triple_u) => {
                 let (st_u, restored_u, failed_u) = triple_u
-                set_session(mut app, st_u)
+                let dropped_u = switch_session_context(mut app, st_u)
                 sync_journal(mut app)
                 refresh_display_context(mut app)
                 app.scroll_back = 0u64
-                app.notice = "dernier tour annulé (${restored_u.len()} fichier(s), ${failed_u.len()} échec(s))"
+                app.notice = "dernier tour annulé (${restored_u.len()} fichier(s), ${failed_u.len()} échec(s))${queue_dropped_note(dropped_u)}"
             }
             .Err(msg_u) => app.notice = msg_u,
         }
@@ -2929,11 +2972,11 @@ priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink
                     match move rw_out {
                         .Ok(triple_rw) => {
                             let (st_rw, restored_rw, failed_rw) = triple_rw
-                            set_session(mut app, st_rw)
+                            let dropped_rw = switch_session_context(mut app, st_rw)
                             sync_journal(mut app)
                             refresh_display_context(mut app)
                             app.scroll_back = 0u64
-                            app.notice = "revenu à ${seq_rw} (${restored_rw.len()} fichier(s) restauré(s), ${failed_rw.len()} échec(s))"
+                            app.notice = "revenu à ${seq_rw} (${restored_rw.len()} fichier(s) restauré(s), ${failed_rw.len()} échec(s))${queue_dropped_note(dropped_rw)}"
                         }
                         .Err(msg_rw) => app.notice = msg_rw,
                     }
@@ -3183,13 +3226,13 @@ priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink
             }
             match move loaded {
                 .Ok(pair) => {
-                    set_session(mut app, pair.0)
+                    let dropped_new = switch_session_context(mut app, pair.0)
                     sync_journal(mut app)
                     refresh_display_context(mut app)
                     app.scroll_back = 0u64
                     app.notice = match archived {
-                        .Some(p) => "nouvelle session (archive : ${p})",
-                        .None => "nouvelle session",
+                        .Some(p) => "nouvelle session (archive : ${p})${queue_dropped_note(dropped_new)}",
+                        .None => "nouvelle session${queue_dropped_note(dropped_new)}",
                     }
                 }
                 .Err(m) => {
@@ -3206,11 +3249,11 @@ priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink
             }
             match move rw {
                 .Ok(st) => {
-                    set_session(mut app, st)
+                    let dropped_ev = switch_session_context(mut app, st)
                     sync_journal(mut app)
                     refresh_display_context(mut app)
                     app.scroll_back = 0u64
-                    app.notice = "revenu à l'événement ${seq}"
+                    app.notice = "revenu à l'événement ${seq}${queue_dropped_note(dropped_ev)}"
                 }
                 .Err(m) => {
                     app.notice = m
@@ -3229,9 +3272,9 @@ priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink
                 match move rec {
                     .Ok(r) => {
                         let prev = app.session.clone()
-                        set_session(mut app, a1code.events.apply(move prev, r))
+                        let dropped_cd = switch_session_context(mut app, a1code.events.apply(move prev, r))
                         refresh_display_context(mut app)
-                        app.notice = "répertoire : ${target}"
+                        app.notice = "répertoire : ${target}${queue_dropped_note(dropped_cd)}"
                     }
                     .Err(m) => { app.notice = m }
                 }
@@ -5897,10 +5940,26 @@ test "tui: file — commandes locales sans images, prompt modèle avec pièces" 
         assert app.queue[1u64].text == "décris capture"
         assert app.queue[1u64].images.len() == 1u64
         assert app.images.is_empty()
+        assert app.queue[0u64].session_epoch == app.session_epoch
+        assert app.queue[1u64].session_epoch == app.session_epoch
     }
     std.sync.Sink.release(move clip_sink)
     ch.close()
     let _ = std.sync.Channel.into_vec(move ch)
+}
+
+test "tui: file rattachée à la session — changement de session vide la file et rejette les entrées obsolètes" {
+    let app = new_app(empty_session(), AppConfig { model: "vision/m", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+    let epoch: u64 = app.session_epoch
+    app.queue.push(QueuedPrompt { text: "ancienne session", session_epoch: epoch })
+    let dropped: u64 = switch_session_context(mut app, empty_session())
+    assert dropped == 1u64
+    assert app.queue.is_empty()
+    assert app.session_epoch == epoch + 1u64
+    // Défense en profondeur : une entrée d'une autre époque n'est jamais drainée.
+    app.queue.push(QueuedPrompt { text: "obsolète", session_epoch: epoch })
+    assert discard_stale_queue_head(mut app)
+    assert app.queue.is_empty()
 }
 
 test "tui: /base invalide la fiche active, refresh lit la réponse en mémoire sans cache disque" {

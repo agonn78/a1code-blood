@@ -18,8 +18,9 @@ Couvre les régressions de la review qui n'étaient testées qu'à la main :
     pendant une capture, commandes locales (`/title`, `!cmd`) qui ne prennent
     pas les images du brouillon, collage via Ctrl+P qui préserve le texte,
     presse-papiers indépendant d'un GET `/credits` bloqué avec
-    `BLOOD_THREADS=1`, deux bases exposant le même modèle avec des capacités
-    image différentes.
+    `BLOOD_THREADS=1`, file rattachée à sa session (reprise d'une autre session
+    avec un modèle vision sans envoi du message bloqué), deux bases exposant le
+    même modèle avec des capacités image différentes.
 
 Les attentes sont pilotées par des événements (réponse du serveur, marqueur
 du faux presse-papiers, journal, écran) avec des échéances en garde-fou ;
@@ -1111,6 +1112,107 @@ def queue_unblock_on_model_change_scenario(root, bindir, clip_file):
         t.close()
 
 
+def queue_scoped_to_session_scenario(root, bindir, clip_file):
+    """File bloquée par un modèle texte dans la session A, puis reprise d'une
+    session B en modèle vision : le message image de A ne doit jamais partir
+    dans B ni au retour ; B fonctionne normalement."""
+    os.makedirs(root)
+    with open(clip_file, "wb") as f:
+        f.write(PNG_BYTES)
+    pic = os.path.join(root, "capture.png")
+    with open(pic, "wb") as f:
+        f.write(PNG_BYTES)
+    turn_started = threading.Event()
+    turn_gate = threading.Event()
+    reset_backend(mode="gated", gated_hits=(2,), turn_gate=turn_gate, turn_started=turn_started)
+    t = Tui(root, image_env(root, bindir, clip_file))
+    try:
+        select_models_refresh(t)
+        # Session B (vision) : un tour puis /new l'archive en session-0.jsonl.
+        t.buf = b""
+        t.send("session-b\r")
+        if not wait_posts(1, 4.0, t):
+            raise AssertionError("file/session: premier POST de B non reçu")
+        if not wait_turns(root, 1, 3.0, t):
+            raise AssertionError("file/session: tour de B non terminé")
+        t.buf = b""
+        t.send("/new\r")
+        if not t.wait_for(lambda b: "nouvelle session".encode() in b, 2.0):
+            raise AssertionError("file/session: /new non appliqué")
+        if not wait_until(lambda: os.path.exists(os.path.join(root, ".a1code", "session-0.jsonl")), 2.0, t):
+            raise AssertionError("file/session: session B non archivée")
+        # Session A (vision puis texte) : tour retenu, image mise en file.
+        t.buf = b""
+        t.send("tour-a\r")
+        if not wait_until(turn_started.is_set, 3.0, t):
+            raise AssertionError("file/session: POST de A non reçu")
+        t.buf = b""
+        t.send("/image capture.png\r")
+        if not t.wait_for(lambda b: "[Image 1 · PNG ·".encode() in b and "image jointe".encode() in b, 2.0):
+            raise AssertionError("file/session: /image n'ajoute pas la pièce")
+        t.buf = b""
+        t.send("image-session-a\r")
+        if not t.wait_for(lambda b: b"en file (1)" in b, 2.0):
+            raise AssertionError("file/session: message image de A non mis en file")
+        # Changement de modèle pendant le tour via la palette (comme le scénario
+        # file/modèle) pour basculer sur un modèle texte avant la fin du tour.
+        t.buf = b""
+        t.send(b"\x10")
+        if not t.wait_for(lambda b: "commandes".encode() in b, 1.5):
+            raise AssertionError("file/session: palette non ouverte")
+        t.send("models")
+        if not t.wait_for(lambda b: b"/models" in b, 1.5):
+            raise AssertionError("file/session: entrée /models absente")
+        t.send("\r")
+        if not t.wait_for(lambda b: "modèles chat".encode() in b, 1.5):
+            raise AssertionError("file/session: menu modèles non ouvert")
+        t.buf = b""
+        t.send("texte-seul")
+        if not t.wait_for(lambda b: b"meta/texte-seul" in b, 1.5):
+            raise AssertionError("file/session: modèle texte absent du menu")
+        t.send("\r")
+        if not t.wait_for(lambda b: "modèle : meta/texte-seul".encode() in b, 2.0):
+            raise AssertionError("file/session: modèle texte non sélectionné")
+        t.buf = b""
+        turn_gate.set()
+        if not t.wait_for(lambda b: "n'accepte pas les images".encode() in b, 4.0):
+            raise AssertionError("file/session: tête image de A non refusée sous modèle texte")
+        if not wait_turns(root, 1, 3.0, t):
+            raise AssertionError("file/session: tour de A non terminé")
+        if len(STATE["bodies"]) != 2:
+            raise AssertionError("file/session: POST inattendu avant reprise (%d)" % len(STATE["bodies"]))
+        # Reprise de B (session archivée, modèle vision) : la file de A est retirée.
+        t.buf = b""
+        t.send("/sessions\r")
+        if not t.wait_for(lambda b: b"session-b" in b, 2.0):
+            raise AssertionError("file/session: session B absente du menu /sessions")
+        t.send(b"\x1b[A")
+        t.send("\r")
+        if not t.wait_for(lambda b: "session reprise".encode() in b, 2.0):
+            raise AssertionError("file/session: reprise de B non appliquée")
+        if wait_until(lambda: len(STATE["bodies"]) >= 3, 0.6, t):
+            raise AssertionError("file/session: image de A envoyée automatiquement dans B")
+        if "image-session-a" in json.dumps(STATE["bodies"], ensure_ascii=False):
+            raise AssertionError("file/session: message de A parti dans une autre session")
+        t.buf = b""
+        t.send("dans-b\r")
+        if not wait_posts(3, 4.0, t):
+            raise AssertionError("file/session: message de B non envoyé après reprise")
+        users_b2 = user_messages(STATE["bodies"][2])
+        if not users_b2 or users_b2[-1].get("content") != "dans-b":
+            raise AssertionError("file/session: POST de B incorrect (%r)" % (users_b2[-1:],))
+        if "image_url" in json.dumps(STATE["bodies"][2], ensure_ascii=False):
+            raise AssertionError("file/session: image de A partie avec le message de B")
+        if not wait_turns(root, 2, 3.0, t):
+            raise AssertionError("file/session: tour de B après reprise non terminé")
+        t.send("/exit\r")
+        if not t.wait_exit(2.0):
+            raise AssertionError("file/session: /exit bloqué")
+    finally:
+        turn_gate.set()
+        t.close()
+
+
 def ctrl_p_paste_preserves_draft_scenario(root, bindir, clip_file):
     """Ctrl+P puis /paste-image dans la palette ne remplace pas le texte
     déjà saisi ; l'image s'ajoute et le brouillon part avec elle."""
@@ -1319,10 +1421,11 @@ def main():
             local_commands_keep_images_scenario(os.path.join(tmp_root, "local-images"), bindir, clip_file)
             bang_keeps_images_scenario(os.path.join(tmp_root, "bang-images"), bindir, clip_file)
             queue_unblock_on_model_change_scenario(os.path.join(tmp_root, "queue-model"), bindir, clip_file)
+            queue_scoped_to_session_scenario(os.path.join(tmp_root, "queue-session"), bindir, clip_file)
             ctrl_p_paste_preserves_draft_scenario(os.path.join(tmp_root, "palette-paste"), bindir, clip_file)
             clipboard_independent_credits_scenario(os.path.join(tmp_root, "clip-credits"), bindir, clip_file)
             bases_same_model_capabilities_scenario(os.path.join(tmp_root, "bases"), bindir, clip_file)
-        print("ok: TUI (/copy, !cmd, approbation, interruption, BLOOD_THREADS=1, /effort, crédits lents, images/presse-papiers, 2x4 Mio, file/capture, commandes locales, palette, bases)")
+        print("ok: TUI (/copy, !cmd, approbation, interruption, BLOOD_THREADS=1, /effort, crédits lents, images/presse-papiers, 2x4 Mio, file/capture, commandes locales, file/session, palette, bases)")
         return 0
     finally:
         srv.shutdown()
