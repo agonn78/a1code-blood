@@ -47,7 +47,8 @@ blood build a1code.main -o a1code
   puis suite complète avant commit. `blood check` + `blood lint` avant push.
 - CI GitHub Actions (`.github/workflows/ci.yml`) : mêmes étapes, lint bloquant, plus
   `tools/proxy_smoke.py` (proxy/TLS curl) et `tools/tui_smoke.py` (pty : /copy, !cmd,
-  interruption, Échap avec `BLOOD_THREADS=1`, images 2×4 Mio). Un seul build Blood
+  interruption, Échap avec `BLOOD_THREADS=1`, images 2×4 Mio, grille d'écran pour le
+  rendu différentiel, `/connect` en échec qui reprend la file). Un seul build Blood
   via `tools/build-slim.sh --pack --raw-out` fournit le brut aux smokes et le packé
   au plafond de taille / `--version` (même principe en release).
   Release (`.github/workflows/release.yml`) : uniquement sur tag `v*` — ne pas taguer
@@ -163,17 +164,25 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, `Stub
   tant que la capture du brouillon courant est en cours, le résultat est remis par
   `Sink.send` fiable et l'inbox est fermée avant de joindre les workers ; les
   requêtes annulées/remplacées sont ignorées, le sous-processus en cours est
-  interrompu (Échap/sortie), la sortie `stdout` est plafonnée avant accumulation
-  et un canal fermé ne draine plus les entrées en attente.
+  interrompu (Échap/sortie), la sortie `stdout` est plafonnée avant accumulation,
+  un canal fermé ne draine plus les entrées en attente, et après EOF de `stdout`
+  la boucle attend directement le processus (`wait_within`) sans rappeler
+  `read_stdout_within` à chaque cycle.
   Le mode clé (`/connect` sans argument) met le brouillon de côté puis le restaure,
-  et met la file en pause (`queue_can_drain`) jusqu'à la sortie du mode clé.
+  et met la file en pause (`queue_can_drain`) jusqu'à la sortie du mode clé. La
+  file reprend à toute sortie du mode clé (Entrée avec clé valide, Échap, ou échec
+  « erreur : clé API requise » d'un `/connect` vide) : choix explicite de ne pas
+  bloquer les messages en attente après un échec de connexion. `/connect <clé>`
+  consomme le composer (`consume = true`), une commande différée le laisse intact.
   Web : `/web [on|off]` (opt-in) ajoute via `chat_tools_json_for` les server tools
   OpenRouter `openrouter:web_search` et `openrouter:web_fetch` (moteur `exa`,
   plafonds `max_results: 5`, `max_total_results: 15`, `max_uses: 5`,
   `max_content_tokens: 20000`) au tableau `tools` de Chat Completions ; ils sont
   envoyés uniquement si la base est l'OpenRouter global
   (`https://openrouter.ai/api/v1`), refusés sur les bases régionales/locales, et
-  `/base` les désactive. Outils Beta facturés par OpenRouter.
+  `/base` les désactive. Outils Beta facturés par OpenRouter en plus des tokens,
+  non persistés entre lancements (rappelé par la notice d'activation et `/help`) ;
+  la comparaison de base est exacte et sensible à la casse (fail-closed).
   Le drainage de la file ne dépend pas d'une capture en cours, envoie directement
   sans écraser `app.input`/`app.images`, exécute les commandes locales (`/…`, `!cmd`,
   `exit`/`quit`) sans réinjecter leur texte ni consommer les images, ne retire le
