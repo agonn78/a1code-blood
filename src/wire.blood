@@ -335,6 +335,44 @@ pub fn curl_quote(s: str) -> str {
 /// config ; on le signale avant de lancer le sous-processus.
 pub const CURL_CONFIG_LINE_MAX: u64 = 10_485_760u64
 
+/// Taille brute maximale d'un fragment JSON : même si chaque octet devait être
+/// échappé (`\"`/`\\`), la ligne `json = "…"` reste très en dessous des 10 Mio.
+pub const CURL_JSON_FRAGMENT_BYTES: u64 = 1_048_576u64
+
+/// Découpe un gros corps JSON en fragments UTF-8 sûrs, sans jamais laisser un
+/// fragment commencer par `@` (curl lirait alors un fichier avec `--json`).
+priv fn curl_json_fragment_end(body: str, start: u64) -> u64 {
+    let limit: u64 = start + CURL_JSON_FRAGMENT_BYTES
+    let end: u64 = if limit < body.len() { limit } else { body.len() }
+    while end > start && !body.is_char_boundary(end) {
+        end -= 1u64
+    }
+    // Si le fragment suivant commencerait par `@`, absorber les `@` courants
+    // dans ce fragment (ASCII, donc bornes UTF-8 préservées).
+    while end < body.len() && body.byte(end) == 64u8 {
+        end += 1u64
+    }
+    end
+}
+
+priv fn curl_quote_slice(source: str, start: u64, end: u64) -> str {
+    curl_quote(source[start..end].clone())
+}
+
+/// Construit les directives `json = "…"` d'un corps JSON trop long pour tenir
+/// sur une seule ligne de configuration curl. `--json` concatène ses fragments
+/// en un seul corps POST tout en conservant les en-têtes explicites.
+pub fn curl_json_directives(body: str) -> str {
+    let cfg: str = ""
+    let start: u64 = 0u64
+    while start < body.len() {
+        let end: u64 = curl_json_fragment_end(body, start)
+        cfg.push("json = \"${curl_quote_slice(body, start, end)}\"\n")
+        start = end
+    }
+    cfg
+}
+
 pub fn curl_timeout_secs(ms: u64) -> u64 {
     if ms == 0u64 {
         0u64
@@ -358,17 +396,14 @@ pub fn curl_config(req: ClientRequest) -> Result<str, ClientError> {
     if req.method != "GET" && req.method != "POST" {
         return .Err(ClientError.Request { url: req.url.clone(), kind: RequestError.InvalidUrl { detail: "méthode HTTP non supportée : ${req.method}" } })
     }
-    if req.body.len() + 64u64 > CURL_CONFIG_LINE_MAX {
+    let is_json: bool = req.body.starts_with("{") || req.body.starts_with("[")
+    if req.body.len() + 64u64 > CURL_CONFIG_LINE_MAX && !is_json {
         return .Err(ClientError.Request { url: req.url.clone(), kind: RequestError.TooLarge { detail: "corps de requête trop volumineux pour curl (limite de 10 Mio par ligne de configuration)" } })
     }
     for c in req.body.chars() {
         if c == 10u32 || c == 13u32 {
             return .Err(ClientError.Request { url: req.url.clone(), kind: RequestError.InvalidUrl { detail: "corps de requête multiligne interdit" } })
         }
-    }
-    let body_escaped: str = curl_quote(req.body.clone())
-    if body_escaped.len() + 64u64 > CURL_CONFIG_LINE_MAX {
-        return .Err(ClientError.Request { url: req.url.clone(), kind: RequestError.TooLarge { detail: "corps de requête trop volumineux pour curl (limite de 10 Mio par ligne de configuration)" } })
     }
     let cfg: str = ""
     cfg.push("url = \"${curl_quote(req.url.clone())}\"\n")
@@ -385,7 +420,19 @@ pub fn curl_config(req: ClientRequest) -> Result<str, ClientError> {
     }
     cfg.push("header = \"Expect:\"\n")
     if !is_get {
-        cfg.push("data-binary = \"${body_escaped}\"\n")
+        let direct_len: u64 = req.body.len() + 64u64
+        if direct_len <= CURL_CONFIG_LINE_MAX {
+            let body_escaped: str = curl_quote(req.body.clone())
+            if body_escaped.len() + 64u64 <= CURL_CONFIG_LINE_MAX {
+                cfg.push("data-binary = \"${body_escaped}\"\n")
+            } else if is_json {
+                cfg.push(curl_json_directives(req.body.clone()))
+            } else {
+                return .Err(ClientError.Request { url: req.url.clone(), kind: RequestError.TooLarge { detail: "corps de requête trop volumineux pour curl (limite de 10 Mio par ligne de configuration)" } })
+            }
+        } else {
+            cfg.push(curl_json_directives(req.body.clone()))
+        }
     }
     .Ok(cfg)
 }

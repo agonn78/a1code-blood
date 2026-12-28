@@ -65,6 +65,31 @@ test "request_body : reasoning.effort transmis uniquement quand Config.effort es
     assert body_none.contains("\"reasoning\":{\"effort\":\"none\"}")
 }
 
+test "request_body : images en parties content (texte puis image_url data URL), messages texte inchangés" {
+    let cfg = a1code.config.Config { model: "vision-model", api_base: "https://openrouter.ai/api/v1", effort: "high" }
+    let img1 = a1code.image_input.ImageAttachment { mime: "image/png", data_base64: "aGk=", size_bytes: 2u64 }
+    let img2 = a1code.image_input.ImageAttachment { mime: "image/jpeg", data_base64: "/9j/", size_bytes: 2u64 }
+    let messages: Vec<a1code.chat.ApiMessage> = [
+        a1code.chat.ApiMessage { role: "user", content: "décris", images: [img1.clone(), img2] },
+        a1code.chat.ApiMessage { role: "assistant", content: "ok" },
+        a1code.chat.ApiMessage { role: "user", content: "sans image" },
+    ]
+    let body = request_body(cfg, messages, true)
+    assert body.contains("\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"décris\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,aGk=\"}},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,/9j/\"}}]")
+    assert body.contains("\"role\":\"assistant\",\"content\":\"ok\"")
+    assert body.contains("\"role\":\"user\",\"content\":\"sans image\"")
+    assert !body.contains("\"images\"")
+    assert body.contains("\"reasoning\":{\"effort\":\"high\"}")
+    let parsed = parse_fixture(body)
+    assert parsed.get_view("messages") is .Some(_)
+    let only_image: Vec<a1code.chat.ApiMessage> = [
+        a1code.chat.ApiMessage { role: "user", content: "", images: [img1] },
+    ]
+    let body_only = request_body(a1code.config.Config { model: "vision-model", api_base: "https://openrouter.ai/api/v1" }, only_image, false)
+    assert body_only.contains("\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,aGk=\"}}]")
+    assert !body_only.contains("\"type\":\"text\"")
+}
+
 test "le corps de requête porte tool_calls et tool_call_id, et un message user simple reste sans clé superflue" {
     let cfg = a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }
     let messages: Vec<a1code.chat.ApiMessage> = [
@@ -634,7 +659,7 @@ test "HttpModel pull : chunk final usage (stream_options) devient un chunk Usage
 }
 
 test "HttpModel pull : 429 persistant à l'ouverture du flux, retenté aussi (Retry-After/backoff)" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, std.sys.Clock.Live, a1code.agent.NeverCancelled, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
+    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, std.sys.Clock.Test, a1code.agent.NeverCancelled, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
         a1code.wire.StubCtrl.on_post("/v1/chat/completions", 429, "{\"error\":{\"message\":\"rate limit\"}}")
         let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
         let res: Result<u64, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.open(messages)?) } catch { e => .Err(e) }
@@ -647,11 +672,13 @@ test "HttpModel pull : 429 persistant à l'ouverture du flux, retenté aussi (Re
         }
         assert a1code.wire.StubCtrl.request_count() >= 2u64
         assert a1code.wire.StubCtrl.open_body_count() == 0u64
+        // Trois backoffs 1 + 2 + 4 s simulés par l'horloge de test (aucune attente réelle).
+        assert std.sys.Clock.Test.reading() == 7_000_000_000u64
     }
 }
 
 test "HttpModel : 429 persistant échoue après tentatives, détail HTTP 429 sans la clé" {
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, std.sys.Clock.Live, a1code.agent.NeverCancelled, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
+    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, std.sys.Clock.Test, a1code.agent.NeverCancelled, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
         a1code.wire.StubCtrl.on_post("/v1/chat/completions", 429, "{\"error\":{\"message\":\"rate limit\"}}")
         let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
         let res: Result<a1code.model.Reply, a1code.model.ModelError> = try { .Ok(a1code.model.Model.reply(messages)?) } catch { e => .Err(e) }
@@ -671,6 +698,7 @@ test "HttpModel : 429 persistant échoue après tentatives, détail HTTP 429 san
             },
             .None => assert false,
         }
+        assert std.sys.Clock.Test.reading() == 7_000_000_000u64
     }
 }
 
@@ -691,7 +719,7 @@ test "HttpModel pull : jeton levé avant lecture — Cancelled immédiat même s
 test "HttpModel pull : annulation pendant le backoff d'ouverture 429 — échec au détail annulé" {
     let flag: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(true)
     defer std.sync.Shared.release_mutex<bool>(move flag)
-    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, std.sys.Clock.Live, a1code.agent.SharedFlagCancelToken(flag), a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
+    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, std.sys.Clock.Test, a1code.agent.SharedFlagCancelToken(flag), a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
         a1code.wire.StubCtrl.on_post("/v1/chat/completions", 429, "{\"error\":{\"message\":\"rate limit\"}}")
         let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
         let res: Result<u64, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.open(messages)?) } catch { e => .Err(e) }
@@ -700,6 +728,7 @@ test "HttpModel pull : annulation pendant le backoff d'ouverture 429 — échec 
             _ => assert false,
         }
         assert a1code.wire.StubCtrl.request_count() == 1u64
+        assert std.sys.Clock.Test.reading() == 0u64
     }
 }
 
@@ -763,6 +792,7 @@ test "parse_models_response : modèle chat, image, tools, tarifs et entrées san
     assert m.context_tokens == 128000u64
     assert m.max_output_tokens == 16384u64
     assert m.supports_image
+    assert m.image_capability_known
     assert m.tools_supported
     assert m.input_usd_micros_per_mtok == 150_000u64
     assert m.output_usd_micros_per_mtok == 600_000u64
@@ -771,6 +801,7 @@ test "parse_models_response : modèle chat, image, tools, tarifs et entrées san
     assert m2.id == "meta/texte-seul"
     assert m2.name == "meta/texte-seul"
     assert !m2.supports_image
+    assert m2.image_capability_known
     assert !m2.tools_supported
     assert m2.input_usd_micros_per_mtok == 1_000_000u64
     assert m2.output_usd_micros_per_mtok == 2_000_000u64
@@ -779,6 +810,12 @@ test "parse_models_response : modèle chat, image, tools, tarifs et entrées san
         .Err(a1code.model.ModelError.BadResponse { .. }) => assert true,
         _ => assert false,
     }
+    // Capacité image connue seulement si `architecture.input_modalities` est exposé.
+    let caps = parse_models_response("{\"data\":[{\"id\":\"sans/architecture\"},{\"id\":\"modalites/absentes\",\"architecture\":{\"output_modalities\":[\"text\"]}}]}")?
+    assert !caps[0u64].image_capability_known
+    assert !caps[0u64].supports_image
+    assert !caps[1u64].image_capability_known
+    assert !caps[1u64].supports_image
 }
 
 test "parse_models_response : reasoning par modèle, null = tous les niveaux, absent = non réglable" {
@@ -830,6 +867,7 @@ test "cache modèles : ancien cache lisible sans champs reasoning (reasoning_kno
         assert old[0u64].id == "google/gemini-3.5-flash"
         assert !old[0u64].reasoning_known
         assert !old[0u64].reasoning_selectable
+        assert !old[0u64].image_capability_known
         let fresh = parse_models_response("{\"data\":[{\"id\":\"google/gemini-3.5-flash\",\"reasoning\":{\"supported_efforts\":[\"high\",\"low\"],\"default_effort\":\"high\",\"mandatory\":true}}]}")?
         assert save_models_cache(fresh)
         let reloaded = load_models_cache()

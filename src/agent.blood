@@ -2173,17 +2173,47 @@ priv fn batch_read_eligible(calls: Vec<a1code.model.ToolCallReq>, hook_denies: V
 priv fn run_subagent(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let procs = new_session_procs()
     defer close_session_procs(move procs)
-    run_turn_core(move state, prompt, limits, mut procs)?
+    run_turn_core(move state, prompt, limits, [], mut procs)?
+}
+
+/// Retire les images de la mémoire inter-tours : elles ne vivent que pendant
+/// le tour courant (les prochains tours exigent un nouveau collage), le
+/// journal n'ayant conservé que leurs libellés. Un tour sans image évite
+/// toute recopie de l'historique.
+@inline(never)
+priv fn strip_history_images(move state: a1code.events.State) -> a1code.events.State {
+    let has_images: bool = false
+    for i in 0..state.history.len() {
+        if !state.history[i].images.is_empty() {
+            has_images = true
+        }
+    }
+    if !has_images {
+        return state
+    }
+    for i in 0..state.history.len() {
+        state.history[i].images = []
+    }
+    state
+}
+
+/// Variante de [[run_turn_parallel_with_procs]] avec pièces jointes images
+/// pour le message utilisateur courant. Les images restent attachées au
+/// message pendant tout le tour (outils, compaction), puis sont retirées de
+/// `state.history` avant de rendre la main.
+pub fn run_turn_parallel_with_procs_images(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
+    let (next, emitted) = run_turn_core(move state, prompt, limits, move images, mut procs)?
+    (strip_history_images(move next), emitted)
 }
 
 pub fn run_turn_parallel_with_procs(move state: a1code.events.State, prompt: str, limits: Limits, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
-    run_turn_core(move state, prompt, limits, mut procs)?
+    run_turn_core(move state, prompt, limits, [], mut procs)?
 }
 
 pub fn run_turn_parallel(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let procs = new_session_procs()
     defer close_session_procs(move procs)
-    run_turn_core(move state, prompt, limits, mut procs)?
+    run_turn_core(move state, prompt, limits, [], mut procs)?
 }
 
 /// Entrée historique : fournit `std.tasks.Tasks.Deterministic` (largeur 1,
@@ -2199,10 +2229,28 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
 priv fn run_turn_inner(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let procs = new_session_procs()
     defer close_session_procs(move procs)
-    run_turn_core(move state, prompt, limits, mut procs)?
+    run_turn_core(move state, prompt, limits, [], mut procs)?
 }
 
-priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limits, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
+@inline(never)
+priv fn compacted_with_turn_images(head_msg: a1code.chat.ApiMessage, summary: str, safe_tail: Vec<a1code.chat.ApiMessage>, turn_images: Vec<a1code.image_input.ImageAttachment>, turn_prompt: str) -> Vec<a1code.chat.ApiMessage> {
+    let compacted: Vec<a1code.chat.ApiMessage> = [head_msg.clone(), a1code.chat.ApiMessage { role: "assistant", content: summary.clone() }]
+    let tail_has_images: bool = false
+    for sm in safe_tail.clone() {
+        if !sm.images.is_empty() {
+            tail_has_images = true
+        }
+    }
+    if !turn_images.is_empty() && !tail_has_images {
+        compacted.push(a1code.chat.ApiMessage { role: "user", content: turn_prompt.clone(), images: turn_images.clone() })
+    }
+    for sm in safe_tail {
+        compacted.push(sm.clone())
+    }
+    compacted
+}
+
+priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let emitted: Vec<a1code.events.Event> = []
     // Répertoire de travail de la session (`/cd`, projeté dans l'état) :
     // policy, résolution des chemins d'outils, cwd bash par défaut et
@@ -2213,7 +2261,21 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
     let policy_cfg = a1code.config_file.load_policy_config(workspace.clone())
     // Mentions `@fichier` : le texte développé est journalisé et envoyé.
     let expanded_prompt: str = expand_mentions(prompt, workspace)
-    state = emit(move state, .UserPrompt { text: expanded_prompt.clone() }, mut emitted)
+    let image_note: str = if images.is_empty() { "" } else { " ${a1code.image_input.format_line(images)}" }
+    state = emit(move state, .UserPrompt { text: expanded_prompt.clone(), image_note: image_note.clone() }, mut emitted)
+    // Le message utilisateur courant porte les images en mémoire pour tout le
+    // tour ; `state.history` est nettoyé par le wrapper avant retour à l'UI.
+    if !images.is_empty() {
+        match state.history.try_pop() {
+            .Some(last) => {
+                if last.role == "user" {
+                    last.images = images.clone()
+                }
+                state.history.push(move last)
+            }
+            .None => {}
+        }
+    }
     let messages: Vec<a1code.chat.ApiMessage> = state.history.clone()
     let skills_text: str = if !state.cached_system_prompt.is_empty() {
         state.cached_system_prompt.clone()
@@ -2273,25 +2335,19 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
                     let full_summary: str = "${summary}${seg_note}"
                     state = emit(move state, .ContextCompacted { summary: full_summary.clone(), covered_up_to: emitted.len() }, mut emitted)
                     last_prompt_tokens = 0u64
-                    let compacted: Vec<a1code.chat.ApiMessage> = [head_msg, a1code.chat.ApiMessage { role: "assistant", content: full_summary }]
-                    for sm in safe_tail { compacted.push(sm.clone()) }
-                    messages = compacted
+                    messages = compacted_with_turn_images(head_msg, full_summary.clone(), safe_tail, images, expanded_prompt)
                 }
                 .Fallback => {
                     let fallback_summary: str = "contexte tronqué (v1)${seg_note}"
                     state = emit(move state, .ContextCompacted { summary: fallback_summary.clone(), covered_up_to: emitted.len() }, mut emitted)
                     last_prompt_tokens = 0u64
-                    let compacted: Vec<a1code.chat.ApiMessage> = [head_msg, a1code.chat.ApiMessage { role: "assistant", content: fallback_summary }]
-                    for sm in safe_tail { compacted.push(sm.clone()) }
-                    messages = compacted
+                    messages = compacted_with_turn_images(head_msg, fallback_summary.clone(), safe_tail, images, expanded_prompt)
                 }
                 .UsesReply { reply } => {
                     let fallback_summary: str = "contexte tronqué (v1)${seg_note}"
                     state = emit(move state, .ContextCompacted { summary: fallback_summary.clone(), covered_up_to: emitted.len() }, mut emitted)
                     last_prompt_tokens = 0u64
-                    let compacted: Vec<a1code.chat.ApiMessage> = [head_msg, a1code.chat.ApiMessage { role: "assistant", content: fallback_summary }]
-                    for sm in safe_tail { compacted.push(sm.clone()) }
-                    messages = compacted
+                    messages = compacted_with_turn_images(head_msg, fallback_summary.clone(), safe_tail, images, expanded_prompt)
                     // Ne réutilise que les réponses texte (jamais des tool-calls générés contre le prompt de résumé).
                     if reply is .Text { .. } {
                         pending_reply = .Some(reply)
@@ -4313,4 +4369,32 @@ test "agent: search_tool puis deux use_tool sur le même serveur dans un tour" {
         assert transcript_has(s, "second")
         assert transcript_has(s, "assistant: fini")
     }
+}
+
+test "agent: images retirées de l'historique après le tour et réinjectées après compaction" {
+    let img = a1code.image_input.ImageAttachment { mime: "image/png", data_base64: "aGk=", size_bytes: 2u64 }
+    let s = a1code.events.initial()
+    s.history = [
+        a1code.chat.ApiMessage { role: "user", content: "q", images: [img.clone()] },
+        a1code.chat.ApiMessage { role: "assistant", content: "r" },
+    ]
+    let cleaned = strip_history_images(move s)
+    assert cleaned.history[0u64].images.is_empty()
+    assert cleaned.history[0u64].content == "q"
+    let head = a1code.chat.ApiMessage { role: "system", content: "sys" }
+    let tail: Vec<a1code.chat.ApiMessage> = [
+        a1code.chat.ApiMessage { role: "assistant", content: "a" },
+        a1code.chat.ApiMessage { role: "user", content: "q2" },
+    ]
+    let compacted = compacted_with_turn_images(head.clone(), "résumé", tail, [img.clone()], "q")
+    assert compacted.len() == 5u64
+    assert compacted[2u64].role == "user"
+    assert compacted[2u64].content == "q"
+    assert compacted[2u64].images.len() == 1u64
+    let tail_img: Vec<a1code.chat.ApiMessage> = [
+        a1code.chat.ApiMessage { role: "user", content: "q", images: [img.clone()] },
+    ]
+    let already = compacted_with_turn_images(head, "résumé", tail_img, [img.clone()], "q")
+    assert already.len() == 3u64
+    assert already[2u64].images.len() == 1u64
 }

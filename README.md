@@ -31,6 +31,7 @@ un seul binaire natif autonome, sans bibliothèque à embarquer — seul `curl` 
 - **Outils** — `read_file`, `write_file`, `edit` (`replace_all`, tolérance CRLF/espaces), `list_dir`, `grep` (récursif, `include`, casse, contexte), `glob`, `bash` (argv ou `shell:true` toujours approuvé), `todo_write`, `task`, `ask_user_question`, `search_tool`/`use_tool` (MCP), `lsp` (serveur persistant), `job_poll`/`job_list`/`job_kill` (voir le tableau ci-dessous).
 - **Permissions** — politique centrale (`Allow`/`Ask`/`Deny`) + profils `/mode default|plan|auto-edit` + règles déclaratives `[[permissions]]` (globales et `.a1code/permissions.toml`, les `allow` d'un dépôt n'étant actifs qu'après `/trust`). Les chemins sensibles ne s'écrivent jamais, toute règle `deny` prime, et une écriture hors workspace n'est jamais auto-autorisée.
 - **OpenRouter** — fournisseur unique en Chat Completions (`https://openrouter.ai/api/v1`), catalogue chat dynamique `/models` (`GET /api/v1/models?output_modalities=text`, badges `[img]`/contexte/tarif, filtre `/models img`, cache disque) et solde de crédits en direct (`GET /api/v1/credits`, repli `GET /api/v1/key`, affiché dans le footer). Clé dans `openrouter.key` (0600 atomique) ou `A1CODE_API_KEY`. Les métadonnées `reasoning` du catalogue alimentent `/effort` (menu des `supported_efforts` du modèle, `reasoning.effort` envoyé dans les requêtes ; `mandatory` interdit `none`).
+- **Images (TUI)** — coller une capture du presse-papiers avec **`Alt+V`** (ou `/paste-image`) ou joindre un fichier local avec **`/image <chemin>`** ; retrait par `/image remove <n>`. Les pièces s'affichent sous le brouillon (`[Image 1 · PNG · 420 Kio]`) et suivent le message, y compris en file d'attente pendant une réponse. Formats PNG, JPEG, WebP et GIF (signature binaire), plafonds **4 images**, **4 Mio par image**, **8 Mio au total**. La capacité image du modèle courant vient de `architecture.input_modalities` du catalogue (`/models refresh` si elle est inconnue) ; un modèle texte refuse l'envoi sans POST et conserve le brouillon. Envoi Chat Completions en `content` multi-parties : texte puis parties `image_url` avec data URL Base64. L'image reste en mémoire pendant tout le tour (outils et compaction), puis est retirée de l'historique ; le journal ne conserve que ses libellés, jamais le Base64.
 - **`bash` sans shell** — les commandes sont exécutées en `argv` (aucune interprétation shell,
   donc pas d'injection), avec capture des sorties tronquée à 32 Ko et timeout configurable.
 - **Journal de session** — chaque événement (prompts, demandes d'outils, approbations,
@@ -41,7 +42,7 @@ un seul binaire natif autonome, sans bibliothèque à embarquer — seul `curl` 
   le transcript complet est conservé.
 - **Mémoire inter-tours** — l'historique (questions, réponses et résultats d'outils)
   est reprojeté dans le contexte envoyé au modèle d'un prompt à l'autre.
-- **Commandes de session (TUI)** — `/new`, `/model`, `/rewind <seq> [--files]`, `/undo` (restaure les fichiers du dernier tour), `/mode`, `/diff`, `/compact [focus]`, `/init`, `/effort [niveau]` (sans argument : menu des efforts supportés par le modèle, `défaut` pour le réglage OpenRouter), `/trust`, `/usage`, `/tools`, `/details` (déplier/replier les groupes d'outils, comme `Ctrl+O`), `/copy` (dernière réponse via OSC 52), `/help` ; `!<commande>` exécute une commande shell directe (approbation sauf lecture seule).
+- **Commandes de session (TUI)** — `/new`, `/model`, `/rewind <seq> [--files]`, `/undo` (restaure les fichiers du dernier tour), `/mode`, `/diff`, `/compact [focus]`, `/init`, `/effort [niveau]` (sans argument : menu des efforts supportés par le modèle, `défaut` pour le réglage OpenRouter), `/image <chemin>` / `/image remove <n>`, `/paste-image` (`Alt+V`), `/trust`, `/usage`, `/tools`, `/details` (déplier/replier les groupes d'outils, comme `Ctrl+O`), `/copy` (dernière réponse via OSC 52), `/help` ; `!<commande>` exécute une commande shell directe (approbation sauf lecture seule).
 - **Skills** — les `SKILL.md` de `.a1code/skills/` (projet) et
   `~/.config/a1code/skills/` (utilisateur) sont indexés dans le prompt système ;
   le modèle lit le détail à la demande via `read_file`.
@@ -51,7 +52,8 @@ un seul binaire natif autonome, sans bibliothèque à embarquer — seul `curl` 
   groupes d'outils compactés par défaut (`Ctrl+O` ou `/details` pour l'arbre détaillé
   et les diffs), rendu markdown propre (titres, gras/italique/barré, code en ligne,
   blocs de code encadrés `╭─ lang` / `│ ` / `╰─`, tables GFM, règles pleine largeur),
-  footer avec `cache` et crédits toujours visibles, molette de défilement, et
+  footer avec `cache` et crédits toujours visibles, molette de défilement,
+  pièces jointes images sous le composer (`Alt+V` ou `/image <chemin>`), et
   coloration des diffs et du code dans le transcript.
 
 ## Démarrage rapide
@@ -60,6 +62,9 @@ Prérequis : **WSL2 Ubuntu 24.04** (Blood n'a pas de binaire Windows publié), `
 `curl` (transport HTTP à l'exécution) et `xz-utils` (binaire compressé auto-extractible).
 Pour la suite de tests et les smokes : `python3` (serveur local éphémère du test
 d'intégration `CurlClient` et des smokes TUI/proxy) et `openssl` (smoke proxy/TLS).
+Presse-papiers images : sous WSL2, `powershell.exe` (Windows, intégré) convertit la
+capture en PNG ; sur Linux natif, installez `wl-clipboard` (`wl-paste`, Wayland) ou
+`xclip` (X11), avec `base64`/`head` (coreutils).
 
 ```sh
 # Dépendances système (clients Blood + linkeur + outils de test/smoke)
@@ -188,6 +193,7 @@ src/
   events.blood         journal événementiel + projection d'état (transcript, historique)
   model.blood          ports Model / StreamingModel / StreamingPull (+ Scripted)
   model_http.blood     HttpModel OpenRouter (Chat Completions SSE, /models, /credits, cache)
+  image_input.blood    validation images (signatures, plafonds, Base64), /image et presse-papiers
   wire.blood           transport HTTP minimal : client curl GET/POST (config/corps par stdin)
   wire_tests.blood     double de test en mémoire + tests du client curl local (hors build)
   tools.blood          outils + ToolSpec + checkpoints + sandbox bwrap + MCP/LSP stdio
@@ -203,7 +209,7 @@ src/
 ## Développement
 
 ```sh
-blood test                 # 433 tests, aucun réseau externe requis (services doublés ; serveur local python3)
+blood test                 # 447 tests, aucun réseau externe requis (services doublés ; serveur local python3)
 blood check                # types, ownership, effets
 blood lint                 # gate bloquant (warnings) ; les advice restent affichés
 blood build a1code.main -o a1code --release --opt=z --lto=full
@@ -211,7 +217,9 @@ blood build a1code.main -o a1code --release --opt=z --lto=full
 
 La CI (GitHub Actions, Ubuntu + Clang/lld + Blood 0.0.22 épinglé) exécute
 `pkg lock`, les tests, le check, le lint (bloquant sur les warnings) et un
-build+smoke à chaque push et pull request.
+build+smoke à chaque push et pull request. Un seul build Blood produit le binaire
+brut (smokes) et le packé (plafond de taille et `--version`) via
+`tools/build-slim.sh --pack --raw-out`.
 
 Performances mesurées en local (build `--release`) : tour agent scripté ≈ 6 µs et
 ~17 allocations ; `store.append` incrémental ≈ 200× plus rapide sur FS réel que la

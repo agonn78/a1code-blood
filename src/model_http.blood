@@ -95,6 +95,9 @@ pub struct ModelInfo {
     context_tokens: u64 = 0u64
     max_output_tokens: u64 = 0u64
     supports_image: bool = false
+    /// Vrai quand le catalogue a réellement exposé `architecture.input_modalities`
+    /// (un ancien cache sans ce marqueur a une capacité image inconnue).
+    image_capability_known: bool = false
     tools_supported: bool = true
     input_usd_micros_per_mtok: u64 = 0u64
     cached_usd_micros_per_mtok: u64 = 0u64
@@ -229,6 +232,58 @@ priv fn request_body(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiMes
     request_body_with_tools(cfg, messages, stream, chat_tools_json())
 }
 
+/// Message `user` portant des images : `content` devient un tableau de
+/// parties Chat Completions, texte d'abord (s'il existe) puis une partie
+/// `image_url` par image avec data URL Base64. Les autres champs éventuels
+/// (`name`, etc.) ne sont pas utilisés par a1code.
+priv fn encode_user_with_images(m: a1code.chat.ApiMessage) -> str {
+    let out: str = "{\"role\":"
+    out.push(std.json.encode(m.role))
+    out.push(",\"content\":[")
+    let first: bool = true
+    if !m.content.is_empty() {
+        out.push("{\"type\":\"text\",\"text\":")
+        out.push(std.json.encode(m.content))
+        out.push("}")
+        first = false
+    }
+    let imgs = m.images.clone()
+    for i in 0..imgs.len() {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        // MIME et Base64 validés (ASCII sans guillemet/antislash) : data URL
+        // insérée directement, sans recopier plusieurs Mio pour l'échappement.
+        out.push("{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:")
+        out.push(imgs[i].mime.clone())
+        out.push(";base64,")
+        out.push(imgs[i].data_base64.clone())
+        out.push("\"}}")
+    }
+    out.push("]}")
+    out
+}
+
+/// Sérialise les messages : les messages texte gardent exactement la forme
+/// historique (`std.json.encode`, champ `images` omis), seuls les messages
+/// porteurs d'images passent par le tableau `content` multi-parties.
+priv fn encode_messages_json(messages: Vec<a1code.chat.ApiMessage>) -> str {
+    let out: str = "["
+    for i in 0..messages.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        if messages[i].images.is_empty() {
+            out.push(std.json.encode(messages[i].clone()))
+        } else {
+            out.push(encode_user_with_images(messages[i].clone()))
+        }
+    }
+    out.push("]")
+    out
+}
+
 pub fn request_body_with_tools(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiMessage>, stream: bool, tools_json: str) -> str {
     let stream_flag: str = if stream { "true" } else { "false" }
     let body: str = "{\"model\":"
@@ -239,7 +294,7 @@ pub fn request_body_with_tools(cfg: a1code.config.Config, messages: Vec<a1code.c
         body.push(",\"${max_key}\":${max_out_chat}")
     }
     body.push(",\"stream\":${stream_flag},\"messages\":")
-    body.push(std.json.encode(messages))
+    body.push(encode_messages_json(messages))
     append_prompt_cache_key(mut body, cfg)
     if !cfg.effort.is_empty() {
         body.push(",\"reasoning\":{\"effort\":")
@@ -1734,9 +1789,17 @@ pub fn parse_models_response(text: str) -> Result<Vec<ModelInfo>, a1code.model.M
             },
             .None => 0u64,
         }
-        let supports_image: bool = match item.get_view("architecture") {
-            .Some(arch) => json_array_has_str(arch.clone(), "input_modalities", "image"),
-            .None => false,
+        let supports_image: bool = false
+        let image_capability_known: bool = false
+        match item.get_view("architecture") {
+            .Some(arch) => match arch.get_view("input_modalities") {
+                .Some(modalities) if modalities.is_array() => {
+                    image_capability_known = true
+                    supports_image = json_array_has_str(arch.clone(), "input_modalities", "image")
+                }
+                _ => {}
+            },
+            .None => {}
         }
         let tools_supported: bool = json_array_has_str(item.clone(), "supported_parameters", "tools")
         let input_micros: u64 = match item.get_view("pricing") {
@@ -1783,6 +1846,7 @@ pub fn parse_models_response(text: str) -> Result<Vec<ModelInfo>, a1code.model.M
             context_tokens,
             max_output_tokens,
             supports_image,
+            image_capability_known,
             tools_supported,
             input_usd_micros_per_mtok: input_micros,
             cached_usd_micros_per_mtok: cached_micros,

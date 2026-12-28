@@ -1,0 +1,247 @@
+namespace a1code.image_input
+
+/// Une image jointe à un message utilisateur, prête pour Chat Completions :
+/// `mime` (image/png, image/jpeg, image/webp, image/gif), Base64 standard
+/// sans préfixe data URL et taille binaire d'origine. Les octets bruts ne
+/// sont conservés que le temps de la validation ; le libellé est calculé
+/// d'après la position dans le message ([[format_label]]).
+@derive(std.Json)
+pub struct ImageAttachment {
+    mime: str
+    data_base64: str
+    size_bytes: u64
+}
+
+pub const MAX_IMAGES: u64 = 4u64
+pub const MAX_IMAGE_BYTES: u64 = 4_194_304u64
+pub const MAX_TOTAL_BYTES: u64 = 8_388_608u64
+// 4 * ceil(4 Mio / 3) : au-delà, le Base64 dépasse forcément 4 Mio décodés.
+pub const MAX_BASE64_CHARS: u64 = 5_592_408u64
+pub const CLIPBOARD_TIMEOUT_NS: u64 = 4_000_000_000u64
+
+/// Signature binaire -> MIME des formats acceptés par OpenRouter.
+pub fn detect_mime(bytes: [u8]) -> Option<str> {
+    if bytes.len() >= 8u64
+        && bytes[0] == 137u8 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8
+        && bytes[4] == 13u8 && bytes[5] == 10u8 && bytes[6] == 26u8 && bytes[7] == 10u8 {
+        return .Some("image/png")
+    }
+    if bytes.len() >= 3u64 && bytes[0] == 255u8 && bytes[1] == 216u8 && bytes[2] == 255u8 {
+        return .Some("image/jpeg")
+    }
+    if bytes.len() >= 6u64
+        && bytes[0] == 71u8 && bytes[1] == 73u8 && bytes[2] == 70u8 && bytes[3] == 56u8
+        && (bytes[4] == 55u8 || bytes[4] == 57u8) && bytes[5] == 97u8 {
+        return .Some("image/gif")
+    }
+    if bytes.len() >= 12u64
+        && bytes[0] == 82u8 && bytes[1] == 73u8 && bytes[2] == 70u8 && bytes[3] == 70u8
+        && bytes[8] == 87u8 && bytes[9] == 69u8 && bytes[10] == 66u8 && bytes[11] == 80u8 {
+        return .Some("image/webp")
+    }
+    .None
+}
+
+/// Taille lisible et bornée (`512 o`, `4 Kio`, `420 Kio`).
+pub fn format_size(size_bytes: u64) -> str {
+    if size_bytes >= 1024u64 {
+        "${(size_bytes + 1023u64) / 1024u64} Kio"
+    } else {
+        "${size_bytes} o"
+    }
+}
+
+/// Libellé affiché sous le brouillon et journalisé avec le prompt.
+pub fn format_label(index: u64, mime: str, size_bytes: u64) -> str {
+    let kind: str = if mime == "image/png" { "PNG" }
+        else if mime == "image/jpeg" { "JPEG" }
+        else if mime == "image/webp" { "WebP" }
+        else if mime == "image/gif" { "GIF" }
+        else { "IMG" }
+    "Image ${index} · ${kind} · ${format_size(size_bytes)}"
+}
+
+/// Ligne compacte des pièces jointes : `[Image 1 · PNG · 420 Kio] …`.
+@inline(never)
+pub fn format_line(images: Vec<ImageAttachment>) -> str {
+    let out: str = ""
+    for i in 0..images.len() {
+        if i > 0u64 {
+            out.push(" ")
+        }
+        out.push("[${format_label(i + 1u64, images[i].mime.clone(), images[i].size_bytes)}]")
+    }
+    out
+}
+
+/// Somme des tailles binaires des pièces jointes.
+pub fn total_bytes(images: Vec<ImageAttachment>) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..images.len() {
+        total += images[i].size_bytes
+    }
+    total
+}
+
+/// Valide les octets (non vide, max 4 Mio, format reconnu) et encode en
+/// Base64 standard.
+pub fn attachment_from_bytes(bytes: Vec<u8>) -> Result<ImageAttachment, str> {
+    let size: u64 = bytes.len()
+    if size == 0u64 {
+        return .Err("image vide")
+    }
+    if size > MAX_IMAGE_BYTES {
+        return .Err("image trop volumineuse (max 4 Mio)")
+    }
+    let view = bytes.view_of()
+    let .Some(mime) = detect_mime(view) else {
+        return .Err("format image non reconnu (PNG/JPEG/WebP/GIF)")
+    }
+    Result<ImageAttachment, str>.Ok(ImageAttachment {
+        mime,
+        data_base64: std.enc.base64_str(view, .Standard),
+        size_bytes: size,
+    })
+}
+
+/// Ajoute une image au brouillon en respectant les plafonds globaux (4 pièces,
+/// 8 Mio cumulés). Pur.
+pub fn add_image(existing: Vec<ImageAttachment>, move candidate: ImageAttachment) -> Result<Vec<ImageAttachment>, str> {
+    if existing.len() >= MAX_IMAGES {
+        return .Err("max 4 images par message")
+    }
+    if total_bytes(existing) + candidate.size_bytes > MAX_TOTAL_BYTES {
+        return .Err("total images > 8 Mio")
+    }
+    let all: Vec<ImageAttachment> = existing.clone()
+    all.push(candidate)
+    Result<Vec<ImageAttachment>, str>.Ok(all)
+}
+
+/// Retire l'image `index_1based` (1..N). Pure.
+pub fn remove_image(images: Vec<ImageAttachment>, index_1based: u64) -> Result<Vec<ImageAttachment>, str> {
+    if index_1based == 0u64 || index_1based > images.len() {
+        return .Err("image inexistante")
+    }
+    let kept: Vec<ImageAttachment> = []
+    for i in 0..images.len() {
+        if i + 1u64 != index_1based {
+            kept.push(images[i].clone())
+        }
+    }
+    Result<Vec<ImageAttachment>, str>.Ok(kept)
+}
+
+/// Nettoie un argument de chemin : espaces extérieurs et paire de guillemets
+/// simple ou double englobante retirée (les espaces internes restent valides).
+pub fn clean_path_arg(raw: str) -> str {
+    let s: str = raw.trim().clone()
+    if s.len() >= 2u64 {
+        let first: u8 = s.byte(0u64)
+        let last: u8 = s.byte(s.len() - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return s[1u64..s.len() - 1u64].clone()
+        }
+    }
+    s
+}
+
+/// Charge un fichier image local (relatif au workspace ou absolu) via une
+/// lecture bornée à 4 Mio, puis valide son format. Aucune écriture.
+pub fn load_file(workspace: str, raw_path: str) -> Result<ImageAttachment, str> needs { std.sys.Env, std.sys.Fs } {
+    let p: str = clean_path_arg(raw_path)
+    if p.is_empty() {
+        return .Err("chemin vide")
+    }
+    let resolved: str = if p.starts_with("/") {
+        std.path.normalize(p.clone())
+    } else {
+        let base: str = if workspace.is_empty() { "." } else { workspace.clone() }
+        std.path.normalize(std.path.join(base, p.clone()))
+    }
+    let read_res: Result<std.bytes.Bytes, std.sys.IoError> = try {
+        Result<std.bytes.Bytes, std.sys.IoError>.Ok(std.sys.Fs.read_regular_bounded(resolved, MAX_IMAGE_BYTES)?)
+    } catch {
+        e => Result<std.bytes.Bytes, std.sys.IoError>.Err(e)
+    }
+    match move read_res {
+        .Ok(bounded) => attachment_from_bytes(std.bytes.Bytes.into_vec(move bounded)),
+        .Err(_) => .Err("image introuvable ou illisible (max 4 Mio) : ${p}"),
+    }
+}
+
+priv fn powershell_script() -> str {
+    // STA : capture l'image du presse-papiers Windows, la convertit en PNG en
+    // mémoire et rend son Base64 sur stdout (marqueurs ASCII NO_IMAGE/TOO_LARGE).
+    r#"$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';Add-Type -AssemblyName System.Windows.Forms;Add-Type -AssemblyName System.Drawing;$img=[System.Windows.Forms.Clipboard]::GetImage();if($null -eq $img){[Console]::Out.Write('NO_IMAGE');exit 0};if($img.Width -le 0 -or $img.Height -le 0 -or $img.Width -gt 16000 -or $img.Height -gt 16000 -or ($img.Width*$img.Height) -gt 25000000){[Console]::Out.Write('TOO_LARGE');exit 0};$ms=New-Object System.IO.MemoryStream;$img.Save($ms,[System.Drawing.Imaging.ImageFormat]::Png);if($ms.Length -gt 4194304){[Console]::Out.Write('TOO_LARGE');exit 0};[Console]::Out.Write([Convert]::ToBase64String($ms.ToArray()))"#
+}
+
+priv fn wayland_script() -> str {
+    r#"command -v wl-paste >/dev/null 2>&1 || exit 127; wl-paste --no-newline --type image/png 2>/dev/null | base64 -w0 | head -c 5592413"#
+}
+
+priv fn x11_script() -> str {
+    r#"command -v xclip >/dev/null 2>&1 || exit 127; xclip -selection clipboard -t image/png -o 2>/dev/null | base64 -w0 | head -c 5592413"#
+}
+
+priv fn run_capture(program: str, args: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(program.clone())
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+    }
+    std.sys.timeout(mut cmd, CLIPBOARD_TIMEOUT_NS)
+    let res: Result<std.sys.Output, str> = try {
+        Result<std.sys.Output, str>.Ok(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => Result<std.sys.Output, str>.Err("délai dépassé (${program})"),
+        std.sys.Nonzero { .. } => Result<std.sys.Output, str>.Err("échec de ${program}"),
+        std.sys.IoError { .. } => Result<std.sys.Output, str>.Err("${program} indisponible"),
+    }
+    match move res {
+        .Ok(output) => Result<str, str>.Ok(output.stdout),
+        .Err(detail) => Result<str, str>.Err(detail),
+    }
+}
+
+/// Décode la sortie texte d'un backend presse-papiers (Base64 strict ou
+/// marqueur `NO_IMAGE`/`TOO_LARGE`) en pièce jointe validée. Pure.
+pub fn attachment_from_clipboard_output(raw: str) -> Result<ImageAttachment, str> {
+    let clean: str = raw.trim().clone()
+    if clean.is_empty() || clean == "NO_IMAGE" {
+        return .Err("aucune image dans le presse-papiers")
+    }
+    if clean == "TOO_LARGE" || clean.len() > MAX_BASE64_CHARS {
+        return .Err("image du presse-papiers trop volumineuse")
+    }
+    let raw_bytes: [u8] = clean
+    let decoded: Result<Vec<u8>, std.Malformed> = try {
+        Result<Vec<u8>, std.Malformed>.Ok(std.enc.base64_decode_vec(raw_bytes, .Standard)?)
+    } catch {
+        e => Result<Vec<u8>, std.Malformed>.Err(e)
+    }
+    match move decoded {
+        .Ok(bytes) => attachment_from_bytes(bytes),
+        .Err(_) => .Err("réponse du presse-papiers invalide"),
+    }
+}
+
+/// Lit l'image du presse-papiers OS (WSL -> PowerShell Windows STA, Linux
+/// Wayland -> wl-paste, X11 -> xclip), avec délai maximal et sortie bornée.
+pub fn read_clipboard() -> Result<ImageAttachment, str> needs { std.sys.Env, std.sys.Process } {
+    let wsl_name: str = std.sys.Env.var("WSL_DISTRO_NAME") ?? ""
+    let wayland: str = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
+    let display: str = std.sys.Env.var("DISPLAY") ?? ""
+    let captured: Result<str, str> = if !wsl_name.is_empty() {
+        run_capture("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command", powershell_script()])
+    } else if !wayland.is_empty() {
+        run_capture("sh", ["-c", wayland_script()])
+    } else if !display.is_empty() {
+        run_capture("sh", ["-c", x11_script()])
+    } else {
+        return .Err("presse-papiers indisponible (ni WSL, ni Wayland/X11)")
+    }
+    match move captured {
+        .Ok(out) => attachment_from_clipboard_output(out),
+        .Err(detail) => .Err(detail),
+    }
+}

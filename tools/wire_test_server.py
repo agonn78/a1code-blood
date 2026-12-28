@@ -56,6 +56,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             ct = self.headers.get("Content-Type", "")
             self._send(200, "auth=%s|ct=%s|body=%s" % (auth, ct, text), {"X-Test": "oui"})
             return
+        if path == "/v1/summary":
+            self._send(
+                200,
+                "len=%d|start=%s|end=%s|accept=%s|ct=%s"
+                % (
+                    len(body),
+                    body[:8].decode("ascii", "replace"),
+                    body[-8:].decode("ascii", "replace"),
+                    self.headers.get("Accept", ""),
+                    self.headers.get("Content-Type", ""),
+                ),
+            )
+            return
         if path == "/v1/stream":
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")

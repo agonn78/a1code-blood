@@ -9,7 +9,7 @@ invariants et le workflow de développement.
 ## État du dépôt
 
 - GitHub : `agonn78/a1code-blood` (le dossier local peut porter un autre nom).
-- Version courante : **0.1.2-effort** (OpenRouter unique, TUI markdown/footer, `/effort` selon le modèle).
+- Version courante : **0.1.2-effort** (OpenRouter unique, TUI markdown/footer, `/effort` selon le modèle) ; images/presse-papiers ajoutés sur `main` (section `[Unreleased]` du changelog, non publiés).
 - Compilateur épinglé : **Blood 0.0.22** (voir § Installation).
 - Docs locaux NON versionnés (présents seulement sur la machine d'origine, dans
   `.gitignore`) : `DESIGN.md` (conception du harness), `PLAN.md`, `FEATURES.md`
@@ -47,7 +47,9 @@ blood build a1code.main -o a1code
   puis suite complète avant commit. `blood check` + `blood lint` avant push.
 - CI GitHub Actions (`.github/workflows/ci.yml`) : mêmes étapes, lint bloquant, plus
   `tools/proxy_smoke.py` (proxy/TLS curl) et `tools/tui_smoke.py` (pty : /copy, !cmd,
-  interruption, Échap avec `BLOOD_THREADS=1`).
+  interruption, Échap avec `BLOOD_THREADS=1`, images 2×4 Mio). Un seul build Blood
+  via `tools/build-slim.sh --pack --raw-out` fournit le brut aux smokes et le packé
+  au plafond de taille / `--version` (même principe en release).
   Release (`.github/workflows/release.yml`) : uniquement sur tag `v*` — ne pas taguer
   sans consigne explicite.
 --pattern subagents : copies WSL isolées (`~/ewan-work-<lane>`) par chantier parallèle,
@@ -68,6 +70,7 @@ events.blood      Événements du journal + projection d'état (transcript, hist
 store.blood       Journal JSONL : load / append incrémental / load_prefix
 model.blood       Ports Model + StreamingModel + StreamingPull(PullChunk) + Scripted (tests)
 model_http.blood  HttpModel OpenRouter (Chat Completions SSE, /models + cache, /credits, helpers)
+image_input.blood Validation images (signatures/plafonds/Base64), /image et lecture presse-papiers (WSL PowerShell, wl-paste/xclip)
 wire.blood        Transport HTTP minimal : client curl GET/POST (config/corps par stdin), service Cancel partagé
 wire_tests.blood  StubClient/StubCtrl + tests wire, dont CurlClient contre un serveur local (hors build)
 tools.blood       16 outils + ToolSpec (source de vérité) + checkpoints + sandbox bwrap + MCP/LSP stdio
@@ -125,9 +128,10 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, `Stub
   explicite est sélectionné (`Config.effort`).
   Le solde est lu via `GET /api/v1/credits` (repli `GET /api/v1/key` sur 403) au
   démarrage, après `/connect`/`/key`/`/base`, en fin de tour et périodiquement pendant
-  un tour ; affiché dans le footer. Ces lectures sont asynchrones (worker de crédits
-  dédié, sonde périodique avec `CurlClient`/`CancelCell` dédiés annulée en fin de tour
-  et à la sortie, jamais bloquante pour la boucle UI ni pour le worker de tour).
+  un tour ; affiché dans le footer. Ces lectures sont asynchrones (worker d'arrière-plan
+  partagé crédits/presse-papiers, sonde périodique avec `CurlClient`/`CancelCell` dédiés
+  annulée en fin de tour et à la sortie, jamais bloquante pour la boucle UI ni pour le
+  worker de tour).
   Migration 0.1.1 : `provider`/`api_kind` legacy sont ignorés et leur `api_base`
   héritée abandonnée au chargement (seule une `api_base` explicite sans marqueur
   legacy ou `A1CODE_API_BASE` est conservée) ; reconnecter OpenRouter via `/connect`
@@ -136,6 +140,26 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, `Stub
   transport `curl` (`wire.blood`, GET et POST). L'extracteur de tool-calls textuels
   (fence JSON, `<tool_call>`, `<tools>`, `<function/>`, JSON nu intégral) est un repli
   gardé par les noms de `tool_specs()` — ne pas l'élargir sans garde-fou équivalent.
+  Images : `/image <chemin>` ou collage `Alt+V` / `/paste-image` (presse-papiers lu
+  hors boucle UI par le worker d'arrière-plan partagé avec les crédits ; WSL
+  `powershell.exe -STA` -> PNG, Linux `wl-paste`/`xclip`, timeout 4 s). Validation
+  par signature PNG/JPEG/WebP/GIF (`image_input`) et plafonds 4 images / 4 Mio par
+  image / 8 Mio cumulés ; capacité du modèle via `ModelInfo.supports_image` +
+  `image_capability_known` (ancien cache ou modèle absent -> `/models refresh` ;
+  modèle texte -> refus sans POST, brouillon et pièces conservés). Requêtes Chat
+  Completions : message `user` en `content` multipart, texte puis parties
+  `image_url` (`data:<mime>;base64,…`) ; messages texte inchangés. Un corps JSON
+  dépassant une ligne de config curl (deux images de 4 Mio) part en directives
+  `json` fragmentées sur stdin (frontières UTF-8, aucun fragment ne commence par
+  `@`), concaténées par curl en un seul POST. Les images ne vivent que pendant le
+  tour (réinjectées dans la compaction, retirées de `state.history` par le wrapper
+  sans recopie si le tour n'a pas d'image) ; le journal ne garde que les libellés
+  (`UserPrompt.image_note`), jamais le Base64. Une capture porte un identifiant
+  (résultat obsolète ignoré après Échap/abandon), Entrée est bloquée tant que la
+  capture du brouillon courant est en cours, le résultat est remis par `Sink.send`
+  fiable et l'inbox est fermée avant de joindre les workers. Le drainage de la file
+  envoie directement sans écraser `app.input`/`app.images` et ne retire un élément
+  qu'après acceptation.
 - **TUI** : `pkg/tui` uniquement (widgets kit, spans, flex natif) — style
   minimaliste façon `typ0` (header 1 ligne, groupes d'outils compactés par défaut
   `● résumé ✓ · ctrl+o`, arbre `├ / └` et diffs pleine largeur via `Ctrl+O` /
@@ -151,6 +175,9 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, `Stub
   TOUJOURS présents à droite, jamais remplacés par notice/file ; la notice est
   à gauche après `dossier (branche) · plan`, tronquée d'abord, puis `ctx`/coût
   optionnels ; seuls `cache` + crédits survivent à un terminal étroit.
+  Images en attente affichées sous la saisie (`[Image 1 · PNG · …]`) et retirables
+  par `/image remove <n>` ; `Alt+V` fonctionne aussi pendant un tour. Les pièces
+  suivent leur prompt dans la file d'attente (`QueuedPrompt`).
   `Env` n'est pas shareable à travers un `fork` : le worker reçoit un `Env.Snapshot`.
 - **Pré-alpha** : Blood 0.0.22 n'a pas de compat descendante ; épingler la version dans
   la CI et `package.lock`. Zéro code mort : un helper public sans appelant production
@@ -166,8 +193,7 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, `Stub
 
 ## Reste à faire (ordre indicatif)
 
-1. Pièces jointes images/GIF dans le composer (base64 `image_url`, presse-papiers OS).
-2. Sandbox `bwrap` : masquer les secrets utilisateur dans `$HOME` (`.ssh`,
+1. Sandbox `bwrap` : masquer les secrets utilisateur dans `$HOME` (`.ssh`,
    `.aws`, etc.) en plus du réseau coupé et du workspace en écriture.
-3. Évaluations reproductibles (`evals/`) : succès, tours moyens, cache hit,
+2. Évaluations reproductibles (`evals/`) : succès, tours moyens, cache hit,
    tokens et latence sur des tâches de code réelles.

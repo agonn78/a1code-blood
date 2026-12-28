@@ -141,6 +141,35 @@ pub layer StubClient: Client, StubCtrl {
     }
 }
 
+/// Recolle les valeurs des directives `json = "…"` d'une config curl (déséchappement
+/// `\"`/`\\`) et vérifie qu'aucune ligne ne dépasse la limite de curl.
+priv fn reassemble_json_directives(cfg: str) -> (str, u64) {
+    let rebuilt: str = ""
+    let directives: u64 = 0u64
+    for line in cfg.lines() {
+        if line.starts_with("json = \"") && line.ends_with("\"") {
+            directives += 1u64
+            assert line.len() < CURL_CONFIG_LINE_MAX
+            let escaped: str = line[8u64..line.len() - 1u64].clone()
+            assert !escaped.starts_with("@")
+            let piece: str = ""
+            let is_esc: bool = false
+            for c in escaped.chars() {
+                if is_esc {
+                    piece.push(std.text.from_scalar(c))
+                    is_esc = false
+                } else if c == 92u32 {
+                    is_esc = true
+                } else {
+                    piece.push(std.text.from_scalar(c))
+                }
+            }
+            rebuilt.push(piece)
+        }
+    }
+    (rebuilt, directives)
+}
+
 test "wire : curl_config rejette les URL non http(s) et les corps multilignes" {
     let bad_url: bool = match a1code.wire.curl_config(a1code.wire.ClientRequest.post("ftp://exemple.test/v1")) {
         .Err(a1code.wire.ClientError.Request { kind: a1code.wire.RequestError.InvalidUrl { .. }, .. }) => true,
@@ -228,7 +257,7 @@ test "wire : erreurs retentables limitées aux échecs avant envoi et aux statut
     assert !a1code.wire.is_retryable_error(a1code.wire.ClientError.Response { status: 504u16, body: [] })
 }
 
-test "wire : curl_config refuse un corps au-delà de la limite de ligne curl" {
+test "wire : curl_config refuse un corps non JSON trop gros et fragmente un gros JSON" {
     let big: str = std.text.repeat("a", 12_000_000u64)
     let req: a1code.wire.ClientRequest = a1code.wire.ClientRequest.post("https://exemple.test/v1").with_json_body(big)
     let res = a1code.wire.curl_config(req)
@@ -237,6 +266,30 @@ test "wire : curl_config refuse un corps au-delà de la limite de ligne curl" {
         _ => false,
     }
     assert too_big
+    // Gros JSON : plusieurs directives `json` concaténées par curl, aucune ligne trop longue.
+    let big_json: str = "{\"p\":\"${std.text.repeat("a", 11_000_000u64)}\"}"
+    let req_big: a1code.wire.ClientRequest = a1code.wire.ClientRequest.post("https://exemple.test/v1/chat/completions").with_header("Accept", "text/event-stream")?.with_json_body(big_json.clone())
+    let cfg: str = match a1code.wire.curl_config(req_big) {
+        .Ok(c) => c,
+        .Err(e) => fail e,
+    }
+    assert !cfg.contains("data-binary")
+    assert cfg.contains("header = \"Accept: text/event-stream\"")
+    let (rebuilt, directives) = reassemble_json_directives(cfg)
+    assert directives >= 11u64
+    assert rebuilt == big_json
+    // Frontière UTF-8 : un « é » à cheval sur la limite de fragment ne doit pas être coupé.
+    let unicode_json: str = "{\"u\":\"${std.text.repeat("a", CURL_JSON_FRAGMENT_BYTES - 7u64)}é\"}"
+    let cfg_u: str = a1code.wire.curl_json_directives(unicode_json.clone())
+    let (rebuilt_u, directives_u) = reassemble_json_directives(cfg_u)
+    assert directives_u == 2u64
+    assert rebuilt_u == unicode_json
+    // Un fragment ne doit jamais commencer par `@` (curl lirait un fichier).
+    let at_json: str = "{\"a\":\"${std.text.repeat("a", CURL_JSON_FRAGMENT_BYTES - 6u64)}@fichier\"}"
+    let cfg_a: str = a1code.wire.curl_json_directives(at_json.clone())
+    let (rebuilt_a, directives_a) = reassemble_json_directives(cfg_a)
+    assert directives_a == 2u64
+    assert rebuilt_a == at_json
 }
 
 test "wire : retry_after, statuts retryables, url_path et describe_exit" {
@@ -301,6 +354,16 @@ test "wire : CurlClient réel contre un serveur local (POST, SSE, 429, retry fla
         assert resp.status == 200u16
         assert resp.headers.get("x-test") == .Some("oui")
         assert a1code.wire.ClientResponse.text(resp)? == "auth=Bearer sk-test-cle|ct=application/json|body={\"a\":1}"
+        // Corps JSON > 10 Mio : plusieurs directives curl, un seul POST intact.
+        let large_json: str = "{\"p\":\"${std.text.repeat("a", 11_000_000u64)}\"}"
+        let large_req: a1code.wire.ClientRequest = a1code.wire.ClientRequest.post("${base}/summary").with_header("Accept", "text/event-stream")?.with_json_body(large_json)
+        let large_resp = a1code.model_http.execute_cancellable(large_req)?
+        let summary: str = a1code.wire.ClientResponse.text(large_resp)?
+        assert summary.contains("len=11000008")
+        assert summary.contains("start={\"p\":\"aa")
+        assert summary.contains("end=aaaaaa\"}")
+        assert summary.contains("accept=text/event-stream")
+        assert summary.contains("ct=application/json")
         let sreq = a1code.wire.ClientRequest.post("${base}/stream").with_json_body("{}")
         let opened = a1code.wire.Client.open(sreq)?
         let (status_s, headers_s, handle_s) = a1code.wire.OpenedResponse.into_parts(move opened)
