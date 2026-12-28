@@ -1326,8 +1326,11 @@ def queued_connect_pauses_queue_scenario(root):
             raise AssertionError("connect/file: /connect non mis en file")
         t.buf = b""
         t.send("prompt-derriere\r")
-        # Laisse l'UI mettre le prompt en file avant de libérer le tour.
-        t.read(0.2)
+        # Le compteur passe à « en file (2) » : attendre son rendu (souvent
+        # seul le chiffre est réémis par le rendu différentiel) avant de
+        # libérer le tour, sans délai fixe.
+        if not t.wait_for(lambda b: b"2" in b, 2.0):
+            raise AssertionError("connect/file: prompt non mis en file (2) (%r)" % (t.buf[-300:],))
         t.buf = b""
         gate.set()
         if not t.wait_for(lambda b: "entrée valider".encode() in b, 3.0):
