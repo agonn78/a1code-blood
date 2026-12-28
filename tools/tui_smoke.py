@@ -615,11 +615,11 @@ def effort_scenario(work_dir):
         # Le menu sélectionne « défaut » (dernier) : flèche haut -> minimal.
         t.send(b"\x1b[A")
         t.send("\r")
-        if not t.wait_for(lambda b: "effort : minimal".encode() in b, 2.0):
+        if not wait_until(lambda: "effort : minimal" in t.screen_text(), 2.0, t):
             raise AssertionError("/effort: choix minimal non appliqué")
         t.buf = b""
         t.send("/effort none\r")
-        if not t.wait_for(lambda b: "non supporté".encode() in b, 2.0):
+        if not wait_until(lambda: "non supporté" in t.screen_text(), 2.0, t):
             raise AssertionError("/effort: none accepté pour un modèle mandatory")
         STATE["last_body"] = None
         t.send("salut\r")
@@ -629,7 +629,7 @@ def effort_scenario(work_dir):
             raise AssertionError("/effort: premier tour non terminé")
         t.buf = b""
         t.send("/effort off\r")
-        if not t.wait_for(lambda b: "effort : défaut".encode() in b, 2.0):
+        if not wait_until(lambda: "effort : défaut" in t.screen_text(), 2.0, t):
             raise AssertionError("/effort: retour au défaut absent")
         STATE["last_body"] = None
         t.send("encore\r")

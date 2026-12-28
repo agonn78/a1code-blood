@@ -104,15 +104,23 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, `Stub
   « toujours » sont en mémoire de **session UI uniquement**, jamais persistés ; le
   journal garde chaque `ApprovalDecided`. Clés : `edit`/`write_file`/`read_file` par
   chemin exact ; `grep`/`glob` par dossier ; `bash` sans shell par préfixe stable
-  `cwd + programme [+ sous-commande]` (`git status*`, `blood test*`, `ls*`) ; clé
-  exacte pour `shell=true`/`background`, binaires qualifiés par un chemin (`/bin/sh`,
-  `/usr/bin/git`) ou variantes versionnées exigeant l'exact (`python3.12`, `pip3`…),
-  interpréteurs et enveloppes (`sh`, `bash`, `env`, `sudo`, `python3`, `timeout`,
-  `awk`, `sed`, `find`…), outils destructifs/distants (`rm`, `curl`, `ssh`, `mv`,
-  `cp`, `tar`…) et tout chemin sensible ; un caractère de contrôle dans `cwd`, le
-  binaire ou la sous-commande retombe aussi sur la clé exacte (pas de collision ni
-  de libellé falsifié). `grep`/`glob` gardent la clé exacte si leur JSON est illisible.
-  L'invite affiche la portée exacte (`2  Toujours (session : …)`).
+  `cwd + programme [+ sous-commande]` (`git status*`, `blood test*`, `ls*`), avec
+  `cwd` normalisé (`.`, `./`, `src/` → `""`, `""`, `src`) et affiché dans le libellé
+  d'approbation `bash <cmd>* (<cwd>)` quand il est non vide ; clé exacte pour
+  `shell=true`/`background`, binaires qualifiés par un chemin (`/bin/sh`,
+  `/usr/bin/git`), `pip`/`pip3`, les familles versionnées `python`/`python-3`/`pypy`/
+  `node`/`perl`/`ruby`/`php`/`lua`/`bun`/`deno`/`pwsh`, les alias `nodejs`/`luajit`/
+  `pythonw`, interpréteurs et enveloppes (`sh`, `bash`, `env`, `sudo`, `timeout`,
+  `awk`, `sed`, `find`…), outils destructifs, distants ou d'archivage (`rm`, `curl`,
+  `ssh`, `mv`, `cp`, `tar`, `gzip`, `gunzip`, `xz`, `zip`, `7z`, `patch`, `openssl`,
+  `ftp`, `sftp`, `crontab`, `systemctl`…) et tout chemin sensible ; un caractère de
+  contrôle C0/DEL, C1 UTF-8 ou BiDi dans `cwd`, le binaire, la sous-commande ou `path`
+  retombe aussi sur la clé exacte (pas de collision ni de libellé falsifié).
+  `grep`/`glob` gardent la clé exacte si leur JSON est illisible.
+  L'invite affiche la portée exacte (`2  Toujours (session : …)`) et `draw_approval`
+  assainit via `terminal.push_sanitized`/`text_untrusted` le nom d'outil (tronqué),
+  le résumé, le diff et les options ; `pending_tool`/`pending_path`/`pending_args`
+  sont vidés à la clôture de l'approbation.
   La clé API ne va **jamais** dans `config.toml` : uniquement `openrouter.key` (créé via
   `/connect`, effaçable via `/disconnect`) ou l'environnement `A1CODE_API_KEY`. L'env des sous-processus
   `bash` est filtré (`*_API_KEY` retirées).
