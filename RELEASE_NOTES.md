@@ -1,6 +1,6 @@
-## a1code v0.1.2 (pre-alpha)
+## a1code v0.1.2
 
-> **Pré-alpha** : Blood est en pré-alpha (`0.0.22`, sans compatibilité descendante avant `1.0`). Ne pas utiliser en production ; gardez vos endpoints distants en `https://`.
+> **Important** : Blood 0.0.22 évolue vite (`0.x`, sans compatibilité descendante avant `1.0`). Ne pas utiliser en production ; gardez vos endpoints distants en `https://`.
 
 ### Nouveautés principales
 

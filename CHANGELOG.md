@@ -3,7 +3,7 @@
 Toutes les modifications notables de **a1code** sont documentées dans ce fichier.
 Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
-## [0.1.2] - 2026-12-28 (pre-alpha)
+## [0.1.2] - 2026-12-28
 
 OpenRouter devient l'unique fournisseur ; refonte de la TUI (outils compactés, markdown rendu, footer cache/crédits permanent) et migration complète du transport vers `curl`.
 
