@@ -3226,10 +3226,10 @@ priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink
             return tui.Action.Redraw
         }
         .Some(.Connect { arg }) => {
-            consume_composer(mut app, consume)
             match arg {
                 .Some(a) => {
                     let key_t: str = a.trim().clone()
+                    consume_composer(mut app, consume)
                     if key_t.is_empty() {
                         app.notice = "usage : /connect <clé>"
                         return tui.Action.Redraw
@@ -4067,6 +4067,9 @@ priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: st
         }
         if app.key_mode {
             let ka: tui.Action = key_mode_key(mut app, code, mods)
+            // Choix explicite : toute sortie du mode clé (Échap, clé enregistrée
+            // ou échec « clé API requise ») libère la file ; un échec de
+            // connexion ne doit pas laisser les messages en attente bloqués.
             if !app.key_mode && queue_can_drain(app) {
                 let drained: tui.Action = drain_queue_loop(mut app, prompt_sink, clipboard_sink, clipboard_cancel_cell)
                 if drained == tui.Action.Quit {
@@ -6235,5 +6238,129 @@ test "tui: catalogue reçu vide fait autorité même si le cache disque garde un
         assert app.model_spec is .None
         assert image_model_status(app) == .Unknown
         assert a1code.model_http.load_models_cache_for("https://openrouter.ai/api/v1").len() == 1u64
+    }
+}
+
+test "tui: /connect <clé> consomme le composer, /connect sans argument garde le brouillon" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    let prompt_ch: std.sync.Channel<TurnRequest> = std.sync.Channel.new<TurnRequest>(4u64)
+    let prompt_sink = prompt_ch.sink()
+    let clip_ch: std.sync.Channel<ClipboardRequest> = std.sync.Channel.new<ClipboardRequest>(4u64)
+    let clip_sink = clip_ch.sink()
+    let clip_cancel: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Null, a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]), a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        let app = new_app(empty_session(), AppConfig { model: "m", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+        app.input = a1code.tui_input.set_text(move app.input, "/connect sk-test")
+        let act = dispatch_submit(mut app, "/connect sk-test", prompt_sink, clip_sink, clip_cancel, true)
+        assert act == tui.Action.Redraw
+        assert app.api_key == "sk-test"
+        assert app.configured
+        assert a1code.tui_input.text(app.input).is_empty()
+        assert app.notice.contains("connecté")
+        // /connect direct sans argument : la commande est consommée, le mode
+        // clé s'ouvre avec un tampon masqué vide.
+        app.input = a1code.tui_input.set_text(move app.input, "/connect")
+        let act2 = dispatch_submit(mut app, "/connect", prompt_sink, clip_sink, clip_cancel, true)
+        assert act2 == tui.Action.Redraw
+        assert app.key_mode
+        assert a1code.tui_input.text(app.input).is_empty()
+        leave_key_mode(mut app)
+        assert !app.key_mode
+        // Commande différée (consume=false) : le brouillon est mis de côté
+        // sans être perdu puis restauré en quittant le mode clé.
+        app.input = a1code.tui_input.set_text(move app.input, "brouillon secret")
+        let act3 = dispatch_submit(mut app, "/connect", prompt_sink, clip_sink, clip_cancel, false)
+        assert act3 == tui.Action.Redraw
+        assert app.key_mode
+        assert a1code.tui_input.text(app.input).is_empty()
+        assert a1code.tui_input.text(app.key_saved_input) == "brouillon secret"
+        leave_key_mode(mut app)
+        assert a1code.tui_input.text(app.input) == "brouillon secret"
+        // /connect <clé> différé (consume=false) ne consomme pas le brouillon.
+        app.input = a1code.tui_input.set_text(move app.input, "brouillon conservé")
+        let act4 = dispatch_submit(mut app, "/connect sk-deferred", prompt_sink, clip_sink, clip_cancel, false)
+        assert act4 == tui.Action.Redraw
+        assert app.api_key == "sk-deferred"
+        assert a1code.tui_input.text(app.input) == "brouillon conservé"
+    }
+    std.sync.Sink.release(move prompt_sink)
+    prompt_ch.close()
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    std.sync.Sink.release(move clip_sink)
+    clip_ch.close()
+    let _ = std.sync.Channel.into_vec(move clip_ch)
+    std.sync.Shared.release_mutex<u64>(move clip_cancel)
+}
+
+test "tui: /queue pop hors tour — la suite repart, une suite bloquée garde son erreur" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    let prompt_ch: std.sync.Channel<TurnRequest> = std.sync.Channel.new<TurnRequest>(4u64)
+    let prompt_sink = prompt_ch.sink()
+    let credits_ch: std.sync.Channel<CreditsRequest> = std.sync.Channel.new<CreditsRequest>(4u64)
+    let credits_sink = credits_ch.sink()
+    let clip_ch: std.sync.Channel<ClipboardRequest> = std.sync.Channel.new<ClipboardRequest>(4u64)
+    let clip_sink = clip_ch.sink()
+    let clip_cancel: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Null, a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]), a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        // /queue pop hors tour avec un second prompt normal : il part aussitôt.
+        let app = new_app(empty_session(), AppConfig { model: "vision/m", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+        app.queue.push(QueuedPrompt { text: "tete", session_epoch: app.session_epoch })
+        app.queue.push(QueuedPrompt { text: "suite", session_epoch: app.session_epoch })
+        app.input = a1code.tui_input.set_text(move app.input, "/queue pop")
+        let act = submit(mut app, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert act == tui.Action.Redraw
+        assert a1code.tui_input.text(app.input) == "tete"
+        assert app.queue.is_empty()
+        assert app.busy
+        match prompt_ch.try_recv() {
+            .Ok(req) => {
+                assert req.prompt == "suite"
+                assert req.images.is_empty()
+            }
+            .Err(_) => assert false,
+        }
+        // Second élément bloqué (image sous modèle texte) : l'erreur de
+        // blocage reste visible et aucun POST n'est émis.
+        let spec = a1code.model_http.ModelInfo { id: "texte/seul", name: "Texte", supports_image: false, image_capability_known: true, catalog_base: "https://openrouter.ai/api/v1" }
+        let app2 = new_app(empty_session(), AppConfig { model: "texte/seul", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true, model_spec: .Some(spec) })
+        let img = a1code.image_input.ImageAttachment { mime: "image/png", data_base64: "aGk=", size_bytes: 2u64 }
+        app2.queue.push(QueuedPrompt { text: "tete2", session_epoch: app2.session_epoch })
+        app2.queue.push(QueuedPrompt { text: "image-bloquee", images: [img], session_epoch: app2.session_epoch })
+        app2.input = a1code.tui_input.set_text(move app2.input, "/queue pop")
+        let act2 = submit(mut app2, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert act2 == tui.Action.Redraw
+        assert a1code.tui_input.text(app2.input) == "tete2"
+        assert !app2.busy
+        assert app2.queue.len() == 1u64
+        assert app2.queue[0u64].text == "image-bloquee"
+        assert app2.notice.contains("n'accepte pas les images")
+        match prompt_ch.try_recv() {
+            .Ok(_) => assert false,
+            .Err(_) => {}
+        }
+    }
+    std.sync.Sink.release(move prompt_sink)
+    prompt_ch.close()
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    std.sync.Sink.release(move credits_sink)
+    credits_ch.close()
+    let _ = std.sync.Channel.into_vec(move credits_ch)
+    std.sync.Sink.release(move clip_sink)
+    clip_ch.close()
+    let _ = std.sync.Channel.into_vec(move clip_ch)
+    std.sync.Shared.release_mutex<u64>(move clip_cancel)
+}
+
+test "tui: /connect vide sans clé rend la main et la file peut reprendre (option A)" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.os.Libc, a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]), a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        let app = new_app(empty_session(), AppConfig { model: "m", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+        app.key_mode = true
+        app.queue.push(QueuedPrompt { text: "apres-echec", session_epoch: app.session_epoch })
+        let act = key_mode_key(mut app, terminal.KEY_ENTER, 0u8)
+        assert act == tui.Action.Redraw
+        assert !app.key_mode
+        assert app.notice.contains("clé API requise")
+        assert queue_can_drain(app)
     }
 }
