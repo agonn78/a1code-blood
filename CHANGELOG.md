@@ -3,6 +3,12 @@
 Toutes les modifications notables de **a1code** sont documentées dans ce fichier.
 Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
+## [Unreleased]
+
+### TUI & OpenRouter
+- `/effort` sans argument ouvre un menu des efforts de raisonnement supportés par le modèle courant (`reasoning.supported_efforts` du catalogue `/models`, dans l'ordre exposé ; `null` = tous les niveaux passerelle ; `none` masqué si `mandatory`), avec une entrée `défaut` pour le réglage OpenRouter. `/effort <niveau>` valide le niveau contre le modèle ; un ancien cache invite à `/models refresh`, et le choix revient au défaut au changement de modèle.
+- Les requêtes Chat Completions envoient `reasoning: {effort: ...}` quand un effort explicite est choisi, et omettent le champ pour le défaut. Les métadonnées `reasoning` sont mises en cache dans `models_cache.json` (ancien cache toujours lisible).
+
 ## [0.1.2] - 2026-12-28
 
 OpenRouter devient l'unique fournisseur ; refonte de la TUI (outils compactés, markdown rendu, footer cache/crédits permanent) et migration complète du transport vers `curl`.

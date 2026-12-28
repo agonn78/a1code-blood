@@ -83,6 +83,11 @@ pub fn require_model(cfg: a1code.config.Config) -> () fails { a1code.model.Model
 /// nom lisible, fenêtre/plafond de sortie, `supports_image` = accepte les
 /// entrées image (badge `[img]`), `tools_supported` = `supported_parameters`
 /// contient `tools`, tarifs en micros-USD par million de tokens.
+/// Métadonnées `reasoning` : `reasoning_known` marque une fiche issue du
+/// nouveau catalogue (un ancien cache a `reasoning_known = false`) ;
+/// `reasoning_selectable` indique que `supported_efforts` est exposé ;
+/// `reasoning_all_efforts` distingue `null` (tous les niveaux OpenRouter) ;
+/// `reasoning_efforts` conserve l'ordre de `supported_efforts`.
 @derive(std.Json, Eq, Show)
 pub struct ModelInfo {
     id: str
@@ -94,6 +99,13 @@ pub struct ModelInfo {
     input_usd_micros_per_mtok: u64 = 0u64
     cached_usd_micros_per_mtok: u64 = 0u64
     output_usd_micros_per_mtok: u64 = 0u64
+    reasoning_known: bool = false
+    reasoning_selectable: bool = false
+    reasoning_all_efforts: bool = false
+    reasoning_efforts: Vec<str> = []
+    reasoning_default_effort: str = ""
+    reasoning_default_enabled: bool = true
+    reasoning_mandatory: bool = false
 }
 
 /// Retire les `/` finaux de `s` (un slash terminal seul ou en série ne doit
@@ -229,6 +241,11 @@ pub fn request_body_with_tools(cfg: a1code.config.Config, messages: Vec<a1code.c
     body.push(",\"stream\":${stream_flag},\"messages\":")
     body.push(std.json.encode(messages))
     append_prompt_cache_key(mut body, cfg)
+    if !cfg.effort.is_empty() {
+        body.push(",\"reasoning\":{\"effort\":")
+        body.push(std.json.encode(cfg.effort))
+        body.push("}")
+    }
     if cfg_tools_enabled(cfg.clone()) {
         body.push(",\"tools\":")
         body.push(tools_json)
@@ -1658,11 +1675,36 @@ priv fn json_array_has_str(v: std.json.Value, key: str, needle: str) -> bool {
     }
 }
 
+priv fn json_bool_or(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match v.get_view(key) {
+        .Some(raw) => raw.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn json_str_array(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match v.get_view(key) {
+        .Some(arr) if arr.is_array() => {
+            for i in 0..arr.len() {
+                let .Some(item) = arr.at_view(i) else { continue }
+                match item.as_str_view() {
+                    .Some(s) => out.push(s.to_owned()),
+                    .None => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 /// Parse la réponse `GET /api/v1/models?output_modalities=text` en liste de
 /// modèles chat : `id`, `name`, `context_length`, `top_provider.max_completion_tokens`,
 /// `architecture.input_modalities` (image => `supports_image`),
-/// `supported_parameters` (tools => `tools_supported`), tarifs `pricing.*`.
-/// Les entrées sans `id` sont ignorées. Pur.
+/// `supported_parameters` (tools => `tools_supported`), tarifs `pricing.*`,
+/// métadonnées `reasoning` (`supported_efforts`, `default_effort`,
+/// `default_enabled`, `mandatory`). Les entrées sans `id` sont ignorées. Pur.
 pub fn parse_models_response(text: str) -> Result<Vec<ModelInfo>, a1code.model.ModelError> {
     let root: std.json.Value = try { std.json.Value.parse(text)? } catch {
         std.json.Bad { .. } => return .Err(a1code.model.ModelError.BadResponse { detail: "catalogue /models : JSON invalide" }),
@@ -1709,9 +1751,98 @@ pub fn parse_models_response(text: str) -> Result<Vec<ModelInfo>, a1code.model.M
             .Some(pr) => json_price_micros_per_mtok(pr.clone(), "completion"),
             .None => 0u64,
         }
-        out.push(ModelInfo { id, name, context_tokens, max_output_tokens, supports_image, tools_supported, input_usd_micros_per_mtok: input_micros, cached_usd_micros_per_mtok: cached_micros, output_usd_micros_per_mtok: output_micros })
+        let reasoning_known: bool = true
+        let reasoning_selectable: bool = false
+        let reasoning_all_efforts: bool = false
+        let reasoning_efforts: Vec<str> = []
+        let reasoning_default_effort: str = ""
+        let reasoning_default_enabled: bool = true
+        let reasoning_mandatory: bool = false
+        match item.get_view("reasoning") {
+            .Some(reason) if reason.is_object() => {
+                reasoning_mandatory = json_bool_or(reason.clone(), "mandatory", false)
+                reasoning_default_enabled = json_bool_or(reason.clone(), "default_enabled", true)
+                reasoning_default_effort = opt_str(reason.clone(), "default_effort") ?? ""
+                match reason.get_view("supported_efforts") {
+                    .Some(se) if se.is_null() => {
+                        reasoning_selectable = true
+                        reasoning_all_efforts = true
+                    }
+                    .Some(se) if se.is_array() => {
+                        reasoning_selectable = true
+                        reasoning_efforts = json_str_array(reason.clone(), "supported_efforts")
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        out.push(ModelInfo {
+            id,
+            name,
+            context_tokens,
+            max_output_tokens,
+            supports_image,
+            tools_supported,
+            input_usd_micros_per_mtok: input_micros,
+            cached_usd_micros_per_mtok: cached_micros,
+            output_usd_micros_per_mtok: output_micros,
+            reasoning_known,
+            reasoning_selectable,
+            reasoning_all_efforts,
+            reasoning_efforts,
+            reasoning_default_effort,
+            reasoning_default_enabled,
+            reasoning_mandatory,
+        })
     }
     .Ok(out)
+}
+
+/// Niveaux d'effort sélectionnables pour un modèle, dans l'ordre exposé par
+/// OpenRouter (`supported_efforts`), ou tous les niveaux de la passerelle si
+/// `supported_efforts` vaut `null`. `none` est omis quand le raisonnement est
+/// `mandatory`. Vide si le modèle n'expose pas de sélecteur d'effort. Pur.
+pub fn reasoning_efforts(spec: ModelInfo) -> Vec<str> {
+    let out: Vec<str> = []
+    if !spec.reasoning_selectable {
+        return out
+    }
+    if spec.reasoning_all_efforts {
+        for e in ["max", "xhigh", "high", "medium", "low", "minimal", "none"] {
+            if spec.reasoning_mandatory && e == "none" {
+                continue
+            }
+            out.push(e.clone())
+        }
+        return out
+    }
+    for e in spec.reasoning_efforts.clone() {
+        if e.is_empty() {
+            continue
+        }
+        if spec.reasoning_mandatory && e == "none" {
+            continue
+        }
+        if !out.contains(e.clone()) {
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+/// Vrai si `effort` (non vide, en minuscules) fait partie des niveaux
+/// sélectionnables du modèle. Pur.
+pub fn reasoning_accepts_effort(spec: ModelInfo, effort: str) -> bool {
+    if effort.is_empty() {
+        return false
+    }
+    for e in reasoning_efforts(spec) {
+        if e == effort {
+            return true
+        }
+    }
+    false
 }
 
 /// Parse `GET /api/v1/credits` : `remaining = total_credits - total_usage` en

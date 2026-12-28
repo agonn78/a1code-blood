@@ -45,6 +45,7 @@ priv enum MenuKind {
     None
     Slash
     Models
+    Effort
     Sessions
 }
 
@@ -582,6 +583,16 @@ priv fn refresh_model_spec(mut app: App) needs { std.sys.Env, std.sys.Fs } {
     app.model_spec = a1code.model_http.spec_for_runtime(app.model.clone())
 }
 
+/// Change le modèle courant et recharge sa fiche catalogue ; un vrai
+/// changement de modèle remet l'effort au réglage par défaut.
+priv fn update_model_selection(mut app: App, model_name: str) needs { std.sys.Env, std.sys.Fs } {
+    if app.model != model_name {
+        app.effort = ""
+    }
+    app.model = model_name.clone()
+    refresh_model_spec(mut app)
+}
+
 pub fn is_error_notice(line: str) -> bool {
     line.starts_with("erreur") || line.starts_with("attention")
 }
@@ -818,7 +829,7 @@ commandes :
   /diff              résumé git des changements du workspace
   /compact [focus]   compacter l'historique via le modèle
   /init              créer AGENTS.md dans le workspace
-  /effort [niveau]   effort de raisonnement (low/medium/high/off)
+  /effort [niveau]   effort de raisonnement (sans argument : choix selon le modèle)
   /rewind <seq> [--files]  revenir à un événement (+ restaurer les fichiers)
   /undo              annuler le dernier tour et restaurer ses fichiers
   /plan              basculer le mode plan (lecture seule)
@@ -1586,7 +1597,7 @@ priv fn slash_menu_items() -> Vec<MenuItem> {
         MenuItem { name: "/diff", about: "résumé git des changements", tail: "", value: "/diff" },
         MenuItem { name: "/compact", about: "compacter l'historique", tail: "[focus]", value: "/compact " },
         MenuItem { name: "/init", about: "créer un AGENTS.md de départ", tail: "", value: "/init" },
-        MenuItem { name: "/effort", about: "effort de raisonnement", tail: "[low|medium|high|off]", value: "/effort " },
+        MenuItem { name: "/effort", about: "effort de raisonnement (selon le modèle)", tail: "[niveau]", value: "/effort" },
         MenuItem { name: "/rewind", about: "revenir à un événement", tail: "<seq> [--files]", value: "/rewind " },
         MenuItem { name: "/undo", about: "annuler le dernier tour + fichiers", tail: "", value: "/undo" },
         MenuItem { name: "/plan", about: "basculer le mode plan", tail: "", value: "/plan" },
@@ -1706,8 +1717,7 @@ priv fn journal_session_model(mut app: App, model_name: str) -> bool needs { std
         .Ok(rec) => {
             let prev = app.session.clone()
             set_session(mut app, a1code.events.apply(move prev, rec))
-            app.model = model_name.clone()
-            refresh_model_spec(mut app)
+            update_model_selection(mut app, model_name.clone())
             true
         }
         .Err(_) => false,
@@ -1827,6 +1837,128 @@ priv fn apply_credits_label(mut app: App, label: str, generation: u64) -> bool {
     true
 }
 
+/// Description du choix « défaut » : réglage OpenRouter du modèle
+/// (`default_enabled` / `default_effort`). Pur.
+priv fn effort_default_about(spec: a1code.model_http.ModelInfo) -> str {
+    if !spec.reasoning_default_enabled || spec.reasoning_default_effort == "none" {
+        "réglage OpenRouter (désactivé)"
+    } else if !spec.reasoning_default_effort.is_empty() {
+        "réglage OpenRouter (${spec.reasoning_default_effort})"
+    } else {
+        "réglage OpenRouter"
+    }
+}
+
+/// Entrées du menu `/effort` : niveaux `supported_efforts` du modèle dans
+/// l'ordre du catalogue, puis « défaut » (réglage OpenRouter). Pur.
+priv fn effort_menu_items(spec: a1code.model_http.ModelInfo, current_effort: str) -> Vec<MenuItem> {
+    let items: Vec<MenuItem> = []
+    let default_enabled: bool = spec.reasoning_default_enabled
+    let default_effort: str = spec.reasoning_default_effort.clone()
+    for e in a1code.model_http.reasoning_efforts(spec.clone()) {
+        let mark: str = if !current_effort.is_empty() && current_effort == e { "●" } else { "" }
+        let about: str = if e == "none" {
+            "désactiver le raisonnement"
+        } else if default_enabled && !default_effort.is_empty() && default_effort != "none" && e == default_effort {
+            "défaut du modèle"
+        } else {
+            ""
+        }
+        items.push(MenuItem { name: e.clone(), about, tail: mark, value: e.clone() })
+    }
+    let default_mark: str = if current_effort.is_empty() { "●" } else { "" }
+    items.push(MenuItem { name: "défaut", about: effort_default_about(spec.clone()), tail: default_mark, value: "off" })
+    items
+}
+
+priv fn effort_menu_selected(items: Vec<MenuItem>, current_effort: str) -> u64 {
+    for i in 0..items.len() {
+        if items[i].value == current_effort {
+            return i
+        }
+    }
+    if items.is_empty() { 0u64 } else { items.len() - 1u64 }
+}
+
+/// Ouvre le sélecteur `/effort` avec les niveaux réellement supportés par le
+/// modèle courant (catalogue `/models`). Sans métadonnées (ancien cache),
+/// invite à rafraîchir le catalogue. Pur (aucune I/O).
+priv fn open_effort_menu(mut app: App) -> tui.Action {
+    if app.model.is_empty() {
+        app.notice = "erreur : aucun modèle configuré"
+        return tui.Action.Redraw
+    }
+    let .Some(spec) = app.model_spec.clone() else {
+        app.notice = "catalogue de modèles indisponible : /models refresh"
+        return tui.Action.Redraw
+    }
+    if !spec.reasoning_known {
+        app.notice = "catalogue de modèles à rafraîchir : /models refresh"
+        return tui.Action.Redraw
+    }
+    if !spec.reasoning_selectable {
+        app.notice = "effort non exposé par ce modèle"
+        return tui.Action.Redraw
+    }
+    if a1code.model_http.reasoning_efforts(spec.clone()).is_empty() {
+        app.notice = "aucun effort proposé par ce modèle"
+        return tui.Action.Redraw
+    }
+    let items = effort_menu_items(spec.clone(), app.effort.clone())
+    let sel = effort_menu_selected(items.clone(), app.effort.clone())
+    app.menu = Menu {
+        kind: .Effort,
+        title: "effort de raisonnement — ${app.model}",
+        items,
+        filter: "",
+        sel,
+        hint: "↑↓ naviguer · taper filtrer · entrée choisir · échap fermer",
+        max_rows: 8u64,
+    }
+    app.menu_auto = false
+    app.key_mode = false
+    app.delete_armed = false
+    app.notice = ""
+    tui.Action.Redraw
+}
+
+/// Applique un niveau d'effort (`low`/`medium`/`high`/`minimal`/`xhigh`/
+/// `max`/`none` selon le modèle, ou `off` = défaut). Valide contre les
+/// `supported_efforts` du modèle courant ; `none` est refusé si le
+/// raisonnement est `mandatory`. Met à jour `notice` en cas d'erreur.
+priv fn apply_effort_choice(mut app: App, raw: str) -> bool {
+    let lv: str = std.text.lower(raw.trim())
+    if lv == "off" || lv.is_empty() {
+        app.effort = ""
+        app.notice = "effort : défaut"
+        return true
+    }
+    let .Some(spec) = app.model_spec.clone() else {
+        app.notice = "erreur : catalogue de modèles indisponible (/models refresh)"
+        return false
+    }
+    if !spec.reasoning_known {
+        app.notice = "erreur : catalogue de modèles à rafraîchir (/models refresh)"
+        return false
+    }
+    if !spec.reasoning_selectable {
+        app.notice = "erreur : effort non exposé par ce modèle"
+        return false
+    }
+    if !a1code.model_http.reasoning_accepts_effort(spec.clone(), lv.clone()) {
+        let choices = a1code.model_http.reasoning_efforts(spec.clone())
+        if choices.is_empty() {
+            app.notice = "erreur : aucun effort proposé par ce modèle"
+        } else {
+            app.notice = "erreur : effort non supporté — choix : ${std.text.join(choices, ", ")}"
+        }
+        return false
+    }
+    app.effort = lv.clone()
+    app.notice = "effort : ${lv}"
+    true
+}
+
 /// Catalogue chat OpenRouter (`GET /models?output_modalities=text`) avec
 /// cache disque : `query` vide = tous, `"img"` = seulement les modèles qui
 /// acceptent les images, `"refresh"` = force un nouveau GET, autre = filtre
@@ -1849,6 +1981,17 @@ priv fn open_models_menu(mut app: App, query: str) -> tui.Action needs { std.sys
             .Ok(list) => {
                 app.models_cache = list.clone()
                 let _ = a1code.model_http.save_models_cache(list)
+                refresh_model_spec(mut app)
+                if !app.effort.is_empty() {
+                    let still_supported: bool = match app.model_spec.clone() {
+                        .Some(sp) => sp.reasoning_known && sp.reasoning_selectable && a1code.model_http.reasoning_accepts_effort(sp, app.effort.clone()),
+                        .None => false,
+                    }
+                    if !still_supported {
+                        app.effort = ""
+                        warning = "effort réinitialisé (non supporté par le modèle)"
+                    }
+                }
             }
             .Err(err) => {
                 let detail: str = match err {
@@ -1956,6 +2099,11 @@ priv fn menu_activate(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> 
         app.input = a1code.tui_input.set_text(move app.input, item.value)
         return submit(mut app, prompt_sink)
     }
+    if kind == .Effort {
+        close_menu(mut app)
+        let _ = apply_effort_choice(mut app, item.value)
+        return tui.Action.Redraw
+    }
     if kind == .Models {
         for m in app.models_cache.clone() {
             if m.id == item.value {
@@ -2015,12 +2163,11 @@ priv fn menu_activate(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> 
         match move resumed {
             .Ok(state) => {
                 if !state.model.is_empty() {
-                    app.model = state.model.clone()
+                    update_model_selection(mut app, state.model.clone())
                 }
                 set_session(mut app, state)
                 sync_journal(mut app)
                 refresh_display_context(mut app)
-                refresh_model_spec(mut app)
                 app.scroll_back = 0u64
                 close_menu(mut app)
                 app.notice = "session reprise"
@@ -2361,17 +2508,9 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>) -> tui.Act
     if cmd_name == "/effort" {
         app.input = a1code.tui_input.clear(move app.input)
         match slash_arg(trimmed, "/effort") {
-            .None => {
-                app.notice = if app.effort.is_empty() { "effort : défaut" } else { "effort : ${app.effort}" }
-            }
+            .None => return open_effort_menu(mut app),
             .Some(arg_e) => {
-                let lv: str = std.text.lower(arg_e.trim())
-                if lv == "off" || lv == "low" || lv == "medium" || lv == "high" {
-                    app.effort = if lv == "off" { "" } else { lv.clone() }
-                    app.notice = if app.effort.is_empty() { "effort : défaut" } else { "effort : ${app.effort}" }
-                } else {
-                    app.notice = "erreur : /effort low|medium|high|off"
-                }
+                let _ = apply_effort_choice(mut app, arg_e)
             }
         }
         return tui.Action.Redraw
@@ -3248,7 +3387,7 @@ priv fn menu_key(mut app: App, code: u32, mods: u8, prompt_sink: std.sync.Sink<T
             _ => return tui.Action.None,
         }
     }
-    if app.menu.kind == .Models || app.menu.kind == .Slash {
+    if app.menu.kind == .Models || app.menu.kind == .Slash || app.menu.kind == .Effort {
         if code == terminal.KEY_BACKSPACE {
             if !app.menu.filter.is_empty() {
                 let cut = app.menu.filter.floor_char_boundary(app.menu.filter.len() - 1u64)
@@ -4245,6 +4384,19 @@ priv fn sample_session() -> a1code.events.State {
     }
 }
 
+priv fn gemini_reasoning_spec() -> a1code.model_http.ModelInfo {
+    a1code.model_http.ModelInfo {
+        id: "google/gemini-3.5-flash",
+        name: "Gemini 3.5 Flash",
+        reasoning_known: true,
+        reasoning_selectable: true,
+        reasoning_efforts: ["high", "medium", "low", "minimal"],
+        reasoning_default_effort: "medium",
+        reasoning_default_enabled: true,
+        reasoning_mandatory: true,
+    }
+}
+
 test "tui: header hero et transcript rendu façon typ0" {
     let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
     let t = tui.TestApp.new<Msg>(80, 24)
@@ -5106,4 +5258,117 @@ test "tui: crédits asynchrones — demande différée, génération et réponse
     std.sync.Sink.release(move sink)
     ch.close()
     let _ = std.sync.Channel.into_vec(move ch)
+}
+
+// ---------------------------------------------------------------------------
+// /effort : menu selon les supported_efforts du modèle + reasoning.effort
+// ---------------------------------------------------------------------------
+
+test "tui: /effort ouvre le menu des supported_efforts avec défaut OpenRouter" {
+    let app = new_app(empty_session(), AppConfig { model: "google/gemini-3.5-flash", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true, model_spec: .Some(gemini_reasoning_spec()) })
+    let act = open_effort_menu(mut app)
+    assert act == tui.Action.Redraw
+    assert app.menu.kind == .Effort
+    assert app.menu.items.len() == 5u64
+    assert app.menu.items[0u64].value == "high"
+    assert app.menu.items[1u64].value == "medium"
+    assert app.menu.items[2u64].value == "low"
+    assert app.menu.items[3u64].value == "minimal"
+    assert app.menu.items[4u64].value == "off"
+    assert app.menu.items[1u64].about == "défaut du modèle"
+    assert app.menu.items[4u64].about == "réglage OpenRouter (medium)"
+    assert app.menu.sel == 4u64
+    let t = tui.TestApp.new<Msg>(80, 24)
+    t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+    assert t.contains("effort de raisonnement — google/gemini-3.5-flash")
+    assert t.contains("high")
+    assert t.contains("medium")
+    assert t.contains("low")
+    assert t.contains("minimal")
+    assert t.contains("défaut")
+    assert t.contains("réglage OpenRouter (medium)")
+    assert apply_effort_choice(mut app, "minimal")
+    assert app.effort == "minimal"
+    assert app.notice == "effort : minimal"
+    let act2 = open_effort_menu(mut app)
+    assert act2 == tui.Action.Redraw
+    assert app.menu.sel == 3u64
+    assert app.menu.items[3u64].tail == "●"
+    assert apply_effort_choice(mut app, "off")
+    assert app.effort == ""
+    assert app.notice == "effort : défaut"
+}
+
+test "tui: /effort direct validé par le modèle (none mandatory, non exposé, ancien cache, null)" {
+    let app = new_app(empty_session(), AppConfig { model: "google/gemini-3.5-flash", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true, model_spec: .Some(gemini_reasoning_spec()) })
+    assert !apply_effort_choice(mut app, "none")
+    assert app.effort == ""
+    assert app.notice.contains("non supporté")
+    assert app.notice.contains("minimal")
+    assert apply_effort_choice(mut app, " LOW ")
+    assert app.effort == "low"
+    assert app.notice == "effort : low"
+    // Ancien cache : aucune métadonnée reasoning connue => /models refresh.
+    let app_old = new_app(empty_session(), AppConfig { model: "google/gemini-3.5-flash", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true, model_spec: .Some(a1code.model_http.ModelInfo { id: "google/gemini-3.5-flash", name: "Gemini 3.5 Flash" }) })
+    let act_old = open_effort_menu(mut app_old)
+    assert act_old == tui.Action.Redraw
+    assert app_old.menu.kind == .None
+    assert app_old.notice.contains("/models refresh")
+    assert !apply_effort_choice(mut app_old, "low")
+    assert app_old.notice.contains("/models refresh")
+    // Modèle sans sélecteur d'effort exposé.
+    let app_ns = new_app(empty_session(), AppConfig { model: "plain/model", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true, model_spec: .Some(a1code.model_http.ModelInfo { id: "plain/model", name: "Plain", reasoning_known: true, reasoning_selectable: false }) })
+    let act_ns = open_effort_menu(mut app_ns)
+    assert act_ns == tui.Action.Redraw
+    assert app_ns.menu.kind == .None
+    assert app_ns.notice == "effort non exposé par ce modèle"
+    assert !apply_effort_choice(mut app_ns, "high")
+    // supported_efforts = null : tous les niveaux passerelle (none inclus si non mandatory).
+    let app_all = new_app(empty_session(), AppConfig { model: "all/model", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true, model_spec: .Some(a1code.model_http.ModelInfo { id: "all/model", name: "All", reasoning_known: true, reasoning_selectable: true, reasoning_all_efforts: true, reasoning_mandatory: false }) })
+    let act_all = open_effort_menu(mut app_all)
+    assert act_all == tui.Action.Redraw
+    assert app_all.menu.kind == .Effort
+    assert app_all.menu.items.len() == 8u64
+    assert app_all.menu.items[0u64].value == "max"
+    assert app_all.menu.items[6u64].value == "none"
+    assert apply_effort_choice(mut app_all, "xhigh")
+    assert app_all.effort == "xhigh"
+    assert apply_effort_choice(mut app_all, "none")
+    assert app_all.effort == "none"
+    // Sans modèle / sans fiche catalogue.
+    let app_empty = new_app(empty_session(), AppConfig { model: "", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: false })
+    assert !apply_effort_choice(mut app_empty, "low")
+    assert app_empty.notice.contains("indisponible")
+}
+
+test "tui: changement de modèle réinitialise l'effort au défaut" {
+    let env_map = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/xdg")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        let app = new_app(empty_session(), AppConfig { model: "google/gemini-3.5-flash", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true, model_spec: .Some(gemini_reasoning_spec()) })
+        app.effort = "minimal"
+        update_model_selection(mut app, "google/gemini-3.5-flash")
+        assert app.model == "google/gemini-3.5-flash"
+        assert app.effort == "minimal"
+        update_model_selection(mut app, "autre/modele")
+        assert app.model == "autre/modele"
+        assert app.effort == ""
+        assert app.model_spec is .None
+    }
+}
+
+test "tui: refresh_model_spec recharge la fiche reasoning depuis le cache" {
+    let env_map = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/xdg")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        let parsed = a1code.model_http.parse_models_response("{\"data\":[{\"id\":\"google/gemini-3.5-flash\",\"reasoning\":{\"supported_efforts\":[\"high\",\"medium\",\"low\",\"minimal\"],\"default_effort\":\"medium\",\"default_enabled\":true,\"mandatory\":true}}]}")?
+        assert a1code.model_http.save_models_cache(parsed)
+        let app = new_app(empty_session(), AppConfig { model: "google/gemini-3.5-flash", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+        assert app.model_spec is .None
+        refresh_model_spec(mut app)
+        assert app.model_spec is .Some(_)
+        let act_eff = open_effort_menu(mut app)
+        assert act_eff == tui.Action.Redraw
+        assert app.menu.kind == .Effort
+        assert app.menu.items.len() == 5u64
+        assert app.menu.items[3u64].value == "minimal"
+    }
 }

@@ -115,6 +115,14 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, `Stub
   `GET /api/v1/models?output_modalities=text` (modèles chat uniquement, badges
   `[img]`/contexte/tarif, filtre `img`, `refresh`) mis en cache dans
   `models_cache.json` (fenêtre/plafond/tarifs pilotent compaction, jauge et coût).
+  Les métadonnées `reasoning` du catalogue sont conservées (`supported_efforts`
+  dans l'ordre, `null` = tous les niveaux passerelle, champ absent = non réglable,
+  `mandatory` interdit `none`) ; un ancien cache sans métadonnées invite à
+  `/models refresh`. `/effort` sans argument ouvre le menu des niveaux du modèle
+  (+ `défaut` qui omet `reasoning`), `/effort <niveau>` valide contre le modèle,
+  le choix est remis au défaut au changement de modèle, et les requêtes
+  Chat Completions envoient `reasoning: {effort: ...}` seulement si un effort
+  explicite est sélectionné (`Config.effort`).
   Le solde est lu via `GET /api/v1/credits` (repli `GET /api/v1/key` sur 403) au
   démarrage, après `/connect`/`/key`/`/base`, en fin de tour et périodiquement pendant
   un tour ; affiché dans le footer. Ces lectures sont asynchrones (worker de crédits
