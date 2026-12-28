@@ -34,6 +34,7 @@ import http.server
 import json
 import os
 import pty
+import re
 import select
 import signal
 import socketserver
@@ -44,6 +45,7 @@ import tempfile
 import termios
 import threading
 import time
+import unicodedata
 import fcntl
 
 BIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./a1code")
@@ -68,6 +70,226 @@ PNG_BYTES = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0
 PNG_B64 = base64.b64encode(PNG_BYTES).decode("ascii")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MAX_IMAGE_BYTES = 4_194_304
+# Séquences CSI (couleurs, déplacements du curseur, modes) et OSC (dont la
+# copie OSC 52) : retirées avant toute recherche de texte rendu, car leurs
+# paramètres contiennent des chiffres (ex. `\x1b[38;2;...m`) qui fausseraient
+# une attente sur `b"2"`.
+ANSI_RE = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+
+def strip_ansi(data):
+    return ANSI_RE.sub(b"", data)
+
+
+def check_strip_ansi():
+    """Auto-test du helper : les attributs truecolor ne doivent pas laisser
+    échapper leurs chiffres ni masquer le texte rendu."""
+    sample = b"\x1b[38;2;255;95;95m2\x1b[0m \x1b]52;c;QQ==\x07\x1b[2C"
+    assert strip_ansi(sample) == b"2 ", repr(strip_ansi(sample))
+
+
+def _char_width(ch):
+    if unicodedata.combining(ch):
+        return 0
+    if unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    return 1
+
+
+class Screen:
+    """Émulateur minimal du terminal de la TUI (grille de cellules).
+
+    Le rendu de la TUI est différentiel : après un changement, seuls les
+    caractères modifiés sont réémis entre des mouvements de curseur ANSI
+    (par exemple un simple `2` quand `en file (1)` devient `en file (2)`).
+    `strip_ansi` ne suffit donc pas à vérifier une notice complète ; cette
+    grille reconstruit le texte réellement affiché.
+    """
+
+    def __init__(self, rows=45, cols=140):
+        self.rows = rows
+        self.cols = cols
+        self.grid = [[" "] * cols for _ in range(rows)]
+        self.row = 0
+        self.col = 0
+        self.saved = (0, 0)
+        self.state = "text"
+        self.csi = bytearray()
+        self.osc_esc = False
+        self.pending = bytearray()
+
+    def feed(self, data):
+        for b in data:
+            self._byte(b)
+
+    def text(self):
+        return "\n".join("".join(row).rstrip() for row in self.grid)
+
+    def _byte(self, b):
+        st = self.state
+        if st == "text":
+            if b == 0x1B:
+                self.state = "esc"
+            elif b == 0x0D:
+                self.col = 0
+            elif b == 0x0A:
+                self.row = min(self.row + 1, self.rows - 1)
+            elif b == 0x08:
+                self.col = max(0, self.col - 1)
+            elif b == 0x09:
+                self.col = min(self.cols - 1, (self.col // 8 + 1) * 8)
+            elif b >= 0x20:
+                self.pending.append(b)
+                self._flush_utf8()
+        elif st == "esc":
+            if b == ord("["):
+                self.csi.clear()
+                self.state = "csi"
+            elif b in (ord("]"), ord("P"), ord("_"), ord("^")):
+                self.osc_esc = False
+                self.state = "osc"
+            elif b == ord("7"):
+                self.saved = (self.row, self.col)
+                self.state = "text"
+            elif b == ord("8"):
+                self.row, self.col = self.saved
+                self.state = "text"
+            elif b in (ord("("), ord(")")):
+                self.state = "charset"
+            else:
+                self.state = "text"
+        elif st == "charset":
+            self.state = "text"
+        elif st == "csi":
+            if 0x40 <= b <= 0x7E:
+                self._csi(self.csi.decode("ascii", "ignore"), chr(b))
+                self.csi.clear()
+                self.state = "text"
+            else:
+                self.csi.append(b)
+                if len(self.csi) > 64:
+                    self.csi.clear()
+                    self.state = "text"
+        elif st == "osc":
+            if b == 0x07:
+                self.state = "text"
+            elif self.osc_esc and b == ord("\\"):
+                self.state = "text"
+            else:
+                self.osc_esc = b == 0x1B
+
+    def _flush_utf8(self):
+        while self.pending:
+            b0 = self.pending[0]
+            if b0 < 0x80:
+                n = 1
+            elif 0xC2 <= b0 <= 0xDF:
+                n = 2
+            elif 0xE0 <= b0 <= 0xEF:
+                n = 3
+            elif 0xF0 <= b0 <= 0xF4:
+                n = 4
+            else:
+                del self.pending[0]
+                self._put("\ufffd")
+                continue
+            if len(self.pending) < n:
+                return
+            raw = bytes(self.pending[:n])
+            del self.pending[:n]
+            try:
+                ch = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                ch = "\ufffd"
+            self._put(ch)
+
+    def _put(self, ch):
+        width = _char_width(ch)
+        if width == 0:
+            if self.col > 0:
+                self.grid[self.row][self.col - 1] += ch
+            return
+        if self.col >= self.cols:
+            return
+        self.grid[self.row][self.col] = ch
+        if width == 2 and self.col + 1 < self.cols:
+            self.grid[self.row][self.col + 1] = ""
+        self.col = min(self.cols, self.col + width)
+
+    def _erase(self, row, start, end):
+        for c in range(max(0, start), min(self.cols, end)):
+            self.grid[row][c] = " "
+
+    def _csi(self, raw, final):
+        private = raw.startswith(("?", ">", "=", "<"))
+        body = raw.lstrip("?>=" + "<")
+        nums = []
+        for part in body.split(";"):
+            try:
+                nums.append(int(part) if part else 0)
+            except ValueError:
+                nums.append(0)
+        def arg(i=0, default=1):
+            v = nums[i] if i < len(nums) else 0
+            return v if v > 0 else default
+        if final in ("h", "l") and private:
+            return
+        if final == "A":
+            self.row = max(0, self.row - arg())
+        elif final == "B":
+            self.row = min(self.rows - 1, self.row + arg())
+        elif final == "C":
+            self.col = min(self.cols - 1, self.col + arg())
+        elif final == "D":
+            self.col = max(0, self.col - arg())
+        elif final == "E":
+            self.row = min(self.rows - 1, self.row + arg())
+            self.col = 0
+        elif final == "F":
+            self.row = max(0, self.row - arg())
+            self.col = 0
+        elif final == "G":
+            self.col = max(0, min(self.cols - 1, arg() - 1))
+        elif final == "d":
+            self.row = max(0, min(self.rows - 1, arg() - 1))
+        elif final in ("H", "f"):
+            self.row = max(0, min(self.rows - 1, arg(0) - 1))
+            self.col = max(0, min(self.cols - 1, arg(1) - 1))
+        elif final == "K":
+            mode = nums[0] if nums else 0
+            if mode == 0:
+                self._erase(self.row, self.col, self.cols)
+            elif mode == 1:
+                self._erase(self.row, 0, self.col + 1)
+            elif mode == 2:
+                self._erase(self.row, 0, self.cols)
+        elif final == "J":
+            mode = nums[0] if nums else 0
+            if mode in (2, 3):
+                for r in range(self.rows):
+                    self._erase(r, 0, self.cols)
+            elif mode == 0:
+                self._erase(self.row, self.col, self.cols)
+                for r in range(self.row + 1, self.rows):
+                    self._erase(r, 0, self.cols)
+        elif final == "X":
+            self._erase(self.row, self.col, self.col + arg())
+        elif final == "P":
+            n = arg()
+            for c in range(self.col, self.cols - n):
+                self.grid[self.row][c] = self.grid[self.row][c + n]
+            self._erase(self.row, self.cols - n, self.cols)
+        elif final == "@":
+            n = arg()
+            for c in range(self.cols - 1, self.col + n - 1, -1):
+                self.grid[self.row][c] = self.grid[self.row][c - n]
+            self._erase(self.row, self.col, self.col + n)
+        elif final == "s":
+            self.saved = (self.row, self.col)
+        elif final == "u":
+            self.row, self.col = self.saved
 
 
 def reset_backend(mode="ok", gated_hits=(), turn_gate=None, turn_started=None, credits_gate=None):
@@ -195,7 +417,9 @@ class Tui:
     def __init__(self, work_dir, extra=None):
         self.work = work_dir
         self.master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 45, 140, 0, 0))
+        rows, cols = 45, 140
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        self.screen = Screen(rows, cols)
         self.proc = subprocess.Popen(
             [BIN, "tui"],
             cwd=work_dir,
@@ -222,8 +446,12 @@ class Tui:
                 chunk = os.read(self.master, 65536)
                 if chunk:
                     self.buf += chunk
+                    self.screen.feed(chunk)
         except OSError:
             pass
+
+    def screen_text(self):
+        return self.screen.text()
 
     def send(self, data):
         if isinstance(data, str):
@@ -440,6 +668,10 @@ log = os.environ.get("A1CODE_TEST_CLIP_LOG", "")
 if log:
     with open(log, "a") as f:
         f.write("x")
+pid_file = os.environ.get("A1CODE_TEST_CLIP_PID", "")
+if pid_file:
+    with open(pid_file, "w") as marker:
+        marker.write(str(os.getpid()))
 started = os.environ.get("A1CODE_TEST_CLIP_STARTED", "")
 if started:
     with open(started, "w") as marker:
@@ -473,7 +705,7 @@ else:
     return bindir
 
 
-def image_env(work_dir, bindir, clip_file, clip_delay="0", clip_started=None, clip_release=None, clip_log=None):
+def image_env(work_dir, bindir, clip_file, clip_delay="0", clip_started=None, clip_release=None, clip_log=None, clip_pid=None):
     path = bindir + os.pathsep + os.environ.get("PATH", "")
     env = {
         "PATH": path,
@@ -488,6 +720,8 @@ def image_env(work_dir, bindir, clip_file, clip_delay="0", clip_started=None, cl
         env["A1CODE_TEST_CLIP_RELEASE"] = clip_release
     if clip_log:
         env["A1CODE_TEST_CLIP_LOG"] = clip_log
+    if clip_pid:
+        env["A1CODE_TEST_CLIP_PID"] = clip_pid
     return env
 
 
@@ -1326,10 +1560,12 @@ def queued_connect_pauses_queue_scenario(root):
             raise AssertionError("connect/file: /connect non mis en file")
         t.buf = b""
         t.send("prompt-derriere\r")
-        # Le compteur passe à « en file (2) » : attendre son rendu (souvent
-        # seul le chiffre est réémis par le rendu différentiel) avant de
-        # libérer le tour, sans délai fixe.
-        if not t.wait_for(lambda b: b"2" in b, 2.0):
+        # Le compteur passe à « en file (2) » : attendre son rendu réel dans
+        # la grille du terminal (le rendu différentiel ne réémet que le
+        # chiffre modifié, entouré de séquences ANSI qui contiennent aussi
+        # des « 2 » : ni `b"2" in b` ni `strip_ansi` seuls ne prouvent la
+        # notice complète). Sans délai fixe.
+        if not t.wait_for(lambda _b: "en file (2)" in t.screen_text(), 2.0):
             raise AssertionError("connect/file: prompt non mis en file (2) (%r)" % (t.buf[-300:],))
         t.buf = b""
         gate.set()
@@ -1350,6 +1586,55 @@ def queued_connect_pauses_queue_scenario(root):
         t.send("/exit\r")
         if not t.wait_exit(2.0):
             raise AssertionError("connect/file: /exit bloqué")
+    finally:
+        gate.set()
+        t.close()
+
+
+def connect_failure_resumes_queue_scenario(root):
+    """File [/connect , prompt] sans clé disponible : Entrée vide quitte le
+    mode clé avec « erreur : clé API requise » et la file reprend quand même
+    (option A, documentée dans AGENTS.md)."""
+    os.makedirs(root)
+    started = threading.Event()
+    gate = threading.Event()
+    reset_backend(mode="gated", gated_hits=(1,), turn_gate=gate, turn_started=started)
+    t = Tui(root, {"A1CODE_API_KEY": ""})
+    try:
+        t.buf = b""
+        t.send("premier\r")
+        if not wait_until(started.is_set, 3.0, t):
+            raise AssertionError("connect/echec: premier POST non reçu")
+        t.buf = b""
+        t.send("/connect \r")
+        if not t.wait_for(lambda _b: "en file (1)" in t.screen_text(), 2.0):
+            raise AssertionError("connect/echec: /connect non mis en file (%r)" % (t.buf[-400:],))
+        t.buf = b""
+        t.send("apres-echec\r")
+        if not t.wait_for(lambda _b: "en file (2)" in t.screen_text(), 2.0):
+            raise AssertionError("connect/echec: second prompt non mis en file (%r)" % (t.buf[-400:],))
+        t.buf = b""
+        gate.set()
+        if not t.wait_for(lambda _b: "entrée valider" in t.screen_text(), 3.0):
+            raise AssertionError("connect/echec: mode clé non ouvert après le tour (%r)" % (t.buf[-400:],))
+        if wait_until(lambda: len(STATE["bodies"]) >= 2, 0.5, t):
+            raise AssertionError("connect/echec: le prompt est parti pendant la saisie de clé")
+        t.buf = b""
+        t.send("\r")
+        if not wait_posts(2, 4.0, t):
+            raise AssertionError("connect/echec: la file n'a pas repris après échec de connexion")
+        users_q = user_messages(STATE["bodies"][1])
+        if not users_q or users_q[-1].get("content") != "apres-echec":
+            raise AssertionError("connect/echec: mauvais prompt repris (%r)" % (users_q[-1:],))
+        key_path = os.path.join(root, "xdg", "a1code", "openrouter.key")
+        if os.path.exists(key_path):
+            raise AssertionError("connect/echec: openrouter.key créé sans clé")
+        if not wait_turns(root, 2, 3.0, t):
+            raise AssertionError("connect/echec: second tour non terminé")
+        t.buf = b""
+        t.send("/exit\r")
+        if not t.wait_exit(2.0):
+            raise AssertionError("connect/echec: /exit bloqué")
     finally:
         gate.set()
         t.close()
@@ -1535,30 +1820,64 @@ def clipboard_cancelled_requests_skip_scenario(root, bindir, clip_file):
         t.close()
 
 
+def pid_gone(pid):
+    """Vrai si le processus n'existe plus (ou n'est plus qu'un zombie)."""
+    try:
+        with open("/proc/%d/stat" % pid, "r", encoding="ascii", errors="replace") as f:
+            stat = f.read()
+    except OSError:
+        return True
+    # Le 3e champ est l'état : Z = zombie (déjà terminé, en attente de reprise).
+    after = stat.rsplit(")", 1)[-1].strip().split()
+    return not after or after[0] == "Z"
+
+
 def clipboard_exit_cancels_inflight_scenario(root, bindir, clip_file):
-    """Sortie pendant une capture encore retenue : le sous-processus est
-    interrompu et ne retarde pas la fermeture."""
+    """Sortie pendant une capture encore retenue : le premier Ctrl+C arme la
+    confirmation (couvert ici, seul test du message `appuyez encore`), le
+    second interrompt le sous-processus et ne retarde pas la fermeture.
+
+    Le seuil de 2,0 s distingue une annulation active d'un timeout de capture
+    (`CLIPBOARD_TIMEOUT_NS = 4 s` dans `src/image_input.blood`) : sans
+    interruption, le processus encore retenu par `clip_release` ferait
+    dépasser ce délai."""
     os.makedirs(root)
     with open(clip_file, "wb") as f:
         f.write(PNG_BYTES)
     started_file = os.path.join(root, "clip-started")
     release_file = os.path.join(root, "clip-release")
+    pid_file = os.path.join(root, "clip-pid")
     reset_backend()
-    env = image_env(root, bindir, clip_file, clip_started=started_file, clip_release=release_file)
+    env = image_env(root, bindir, clip_file, clip_started=started_file, clip_release=release_file, clip_pid=pid_file)
     t = Tui(root, env)
+    pid = None
     try:
         t.buf = b""
         t.send(b"\x1bv")
         if not wait_until(lambda: os.path.exists(started_file), 2.0, t):
             raise AssertionError("presse-papiers/sortie: capture non démarrée")
+        if not t.wait_for(lambda _b: "lecture du presse-papiers" in t.screen_text(), 2.0):
+            raise AssertionError("presse-papiers/sortie: notice de capture absente (%r)" % (t.buf[-300:],))
         t.buf = b""
         t.send(b"\x03")
-        t.read(0.05)
+        # Premier Ctrl+C pendant une capture (hors tour) : la sortie est armée
+        # et le message de confirmation est rendu avant le second Ctrl+C.
+        if not t.wait_for(lambda _b: "appuyez encore sur ctrl+c pour quitter" in t.screen_text(), 2.0):
+            raise AssertionError("presse-papiers/sortie: premier Ctrl+C non armé (%r)" % (t.buf[-400:],))
+        if t.proc.poll() is not None:
+            raise AssertionError("presse-papiers/sortie: sortie au premier Ctrl+C (%r)" % (t.buf[-300:],))
         t.send(b"\x03")
         if not t.wait_exit(2.0):
-            raise AssertionError("presse-papiers/sortie: capture en cours non interrompue à la sortie")
+            raise AssertionError("presse-papiers/sortie: capture en cours non interrompue à la sortie (%r)" % (t.buf[-300:],))
         if t.proc.returncode != 0:
-            raise AssertionError("presse-papiers/sortie: code de sortie inattendu (%r)" % (t.proc.returncode,))
+            raise AssertionError("presse-papiers/sortie: code de sortie inattendu (%r) (%r)" % (t.proc.returncode, t.buf[-300:]))
+        with open(pid_file, "r", encoding="ascii") as f:
+            pid = int(f.read().strip())
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not pid_gone(pid):
+            time.sleep(0.02)
+        if not pid_gone(pid):
+            raise AssertionError("presse-papiers/sortie: faux powershell (pid %d) encore vivant" % pid)
     finally:
         with open(release_file, "w") as f:
             f.write("go")
@@ -1747,6 +2066,7 @@ def bases_same_model_capabilities_scenario(root, bindir, clip_file):
 
 
 def main():
+    check_strip_ansi()
     if not os.path.exists(BIN):
         sys.stderr.write("binaire introuvable : %s\n" % BIN)
         return 2
@@ -1776,6 +2096,7 @@ def main():
             queue_scoped_to_session_scenario(os.path.join(tmp_root, "queue-session"), bindir, clip_file)
             queue_pop_recovers_head_scenario(os.path.join(tmp_root, "queue-pop"), bindir, clip_file)
             queued_connect_pauses_queue_scenario(os.path.join(tmp_root, "connect-queue"))
+            connect_failure_resumes_queue_scenario(os.path.join(tmp_root, "connect-failure"))
             deferred_connect_preserves_draft_scenario(os.path.join(tmp_root, "connect-draft"))
             web_command_scenario(os.path.join(tmp_root, "web-cmd"))
             clipboard_stdout_cap_scenario(os.path.join(tmp_root, "clip-cap"), bindir, clip_file)
@@ -1784,7 +2105,7 @@ def main():
             ctrl_p_paste_preserves_draft_scenario(os.path.join(tmp_root, "palette-paste"), bindir, clip_file)
             clipboard_independent_credits_scenario(os.path.join(tmp_root, "clip-credits"), bindir, clip_file)
             bases_same_model_capabilities_scenario(os.path.join(tmp_root, "bases"), bindir, clip_file)
-        print("ok: TUI (/copy, !cmd, approbation, interruption, BLOOD_THREADS=1, /effort, crédits lents, images/presse-papiers, 2x4 Mio, file/capture, commandes locales, file/session, /queue pop, /connect+file, /web, plafond capture, arrêt capture, palette, bases)")
+        print("ok: TUI (/copy, !cmd, approbation, interruption, BLOOD_THREADS=1, /effort, crédits lents, images/presse-papiers, 2x4 Mio, file/capture, commandes locales, file/session, /queue pop, /connect+file, /connect échec/file, /web, plafond capture, arrêt capture, palette, bases)")
         return 0
     finally:
         srv.shutdown()
