@@ -26,33 +26,94 @@ pub layer FixedQuestions(answer: str): Questions {
     fn ask(_call_id: str, _question: str) -> str { answer.clone() }
 }
 
+/// Vrai si `bin` est la famille `fam` ou une variante versionnée simple
+/// (`python3`, `python3.12`, `pip3`, `node20`…), sans accepter un autre nom
+/// qui commencerait par le même préfixe (`pythonista`).
+priv fn is_bin_family(bin: str, fam: str) -> bool {
+    if bin == fam {
+        return true
+    }
+    if !bin.starts_with(fam.clone()) || bin.len() <= fam.len() {
+        return false
+    }
+    let b: u8 = bin.byte(fam.len())
+    b >= '0' && b <= '9'
+}
+
+/// Vrai si `s` contient un caractère de contrôle (séparateur `\n`/`\r` ou
+/// autre octet < 0x20/0x7f) : refuse alors tout préfixe pour empêcher une
+/// collision de clé ou un libellé d'approbation falsifié.
+priv fn has_control_char(s: str) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
 /// Binaires à sous-commande : un grant « toujours » couvre `bin <sous-commande>`
 /// dans le même cwd (ex. `git status*`), jamais une autre sous-commande
 /// (`git push`). Une sous-commande manquante ou précédée d'une option globale
-/// (`git -C …`) retombe sur la clé exacte.
+/// (`git -C …`) retombe sur la clé exacte. Un binaire qualifié par un chemin
+/// (`/usr/bin/git`, `./git`) retombe aussi sur la clé exacte.
 priv fn is_subcommand_bin(bin: str) -> bool {
     bin == "git" || bin == "cargo" || bin == "blood" || bin == "npm"
-        || bin == "pnpm" || bin == "yarn" || bin == "pip" || bin == "uv"
+        || bin == "pnpm" || bin == "yarn" || is_bin_family(bin.clone(), "pip") || bin == "uv"
         || bin == "go" || bin == "docker" || bin == "make"
 }
 
 /// Interpréteurs, enveloppes, outils destructifs ou distants : leur grant
 /// « toujours » reste épinglé à l'`args_json` exact, jamais élargi à un préfixe.
+/// Les familles versionnées (`python3.12`, `perl5`, `ruby3`, `php8.2`, `lua5.4`,
+/// `node20`, `pip3`…) sont couvertes.
 priv fn is_exact_only_bin(bin: str) -> bool {
     bin == "sh" || bin == "bash" || bin == "dash" || bin == "zsh" || bin == "fish"
         || bin == "env" || bin == "sudo" || bin == "doas" || bin == "xargs"
         || bin == "eval" || bin == "exec" || bin == "source" || bin == "."
-        || bin == "python" || bin == "python3" || bin == "node" || bin == "perl"
-        || bin == "ruby" || bin == "php" || bin == "lua"
+        || is_bin_family(bin.clone(), "python") || is_bin_family(bin.clone(), "node")
+        || is_bin_family(bin.clone(), "perl") || is_bin_family(bin.clone(), "ruby")
+        || is_bin_family(bin.clone(), "php") || is_bin_family(bin.clone(), "lua")
+        || is_bin_family(bin.clone(), "bun") || is_bin_family(bin.clone(), "deno")
+        || is_bin_family(bin.clone(), "pwsh") || bin == "busybox"
+        || bin == "timeout" || bin == "nohup" || bin == "nice" || bin == "stdbuf"
+        || bin == "setsid" || bin == "strace"
+        || bin == "awk" || bin == "gawk" || bin == "mawk" || bin == "nawk"
+        || bin == "sed" || bin == "find"
+        || bin == "mv" || bin == "cp" || bin == "ln" || bin == "tee"
+        || bin == "truncate" || bin == "install" || bin == "tar" || bin == "unzip"
         || bin == "rm" || bin == "rmdir" || bin == "dd" || bin == "mkfs"
         || bin == "chmod" || bin == "chown" || bin == "kill" || bin == "pkill" || bin == "killall"
         || bin == "curl" || bin == "wget" || bin == "ssh" || bin == "scp" || bin == "rsync"
+        || bin == "nc" || bin == "ncat" || bin == "socat"
+}
+
+/// Vrai si `args_json` se décode comme les arguments attendus de `grep`/`glob` :
+/// un JSON illisible ne doit jamais obtenir une portée élargie au dossier.
+priv fn grep_glob_args_valid(tool: str, args_json: str) -> bool {
+    if tool == "grep" {
+        try {
+            let _args_g = std.json.decode<GrepArgs>(args_json)?
+            true
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+    } else {
+        try {
+            let _args_gl = std.json.decode<GlobArgs>(args_json)?
+            true
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+    }
 }
 
 /// Portée textuelle d'un grant `bash` sans shell : `cwd=<explicite>\n<cmd>`
 /// quand l'appel peut être couvert par un préfixe stable ; `.None` (clé exacte)
-/// pour shell/background, interpréteur/enveloppe, outil destructif ou JSON
-/// illisible. Pure.
+/// pour shell/background, binaire qualifié par un chemin ou variante exigeant
+/// l'exact, segment avec caractère de contrôle, outil destructif ou JSON
+/// illisible. `cwd: "."` est normalisé en cwd omis (même dossier). Pure.
 priv fn bash_grant_scope(args_json: str) -> Option<str> {
     try {
         let args = std.json.decode<BashArgs>(args_json)?
@@ -62,19 +123,23 @@ priv fn bash_grant_scope(args_json: str) -> Option<str> {
             return .None
         }
         let bin: str = args.argv[0u64].clone()
-        if bin.is_empty() || is_exact_only_bin(bin.clone()) {
+        if bin.is_empty() || bin.contains("/") || bin.contains("\\")
+            || has_control_char(bin.clone()) || is_exact_only_bin(bin.clone()) {
             return .None
         }
         let cwd_s: str = match args.cwd.clone() {
-            .Some(c) => c,
+            .Some(c) => if c == "." { "" } else { c },
             .None => "",
+        }
+        if has_control_char(cwd_s.clone()) {
+            return .None
         }
         if is_subcommand_bin(bin.clone()) {
             if args.argv.len() < 2u64 {
                 return .None
             }
             let sub: str = args.argv[1u64].clone()
-            if sub.is_empty() || sub.starts_with("-") {
+            if sub.is_empty() || sub.starts_with("-") || has_control_char(sub.clone()) {
                 return .None
             }
             return .Some("cwd=${cwd_s}\n${bin} ${sub}")
@@ -86,11 +151,13 @@ priv fn bash_grant_scope(args_json: str) -> Option<str> {
 }
 
 /// Clé d'un grant de session (« toujours »).
-/// - chemin sensible, `bash` avec shell/background, interpréteur/enveloppe,
-///   outil destructif ou JSON illisible => clé exacte (jamais élargie) ;
+/// - chemin sensible, `bash` avec shell/background, binaire qualifié/versionné
+///   exigeant l'exact, interpréteur/enveloppe, outil destructif ou JSON
+///   illisible => clé exacte (jamais élargie) ;
 /// - `bash` sans shell => préfixe stable `cwd + bin [+ sous-commande]`
 ///   (`git status*`, `blood test*`, `ls*`), limité au même cwd ;
-/// - `grep`/`glob` => portée outil + dossier (ignore `needle`/`pattern`) ;
+/// - `grep`/`glob` => portée outil + dossier (ignore `needle`/`pattern`),
+///   uniquement si `args_json` est décodable ;
 /// - autres outils avec `path` => `tool` + `path` exact.
 /// Pure : partagée par les layers interactifs (console et TUI).
 pub fn grant_key(tool: str, path: str, args_json: str) -> str {
@@ -100,11 +167,14 @@ pub fn grant_key(tool: str, path: str, args_json: str) -> str {
     if tool == "bash" {
         return match bash_grant_scope(args_json.clone()) {
             .Some(scope) => "bash\nprefix\n${scope}",
-            .None => "bash\n${args_json}",
+            .None => "bash\nexact\n${args_json}",
         }
     }
     if tool == "grep" || tool == "glob" {
-        return "${tool}\nscope\n${path}"
+        if grep_glob_args_valid(tool.clone(), args_json.clone()) {
+            return "${tool}\nscope\n${path}"
+        }
+        return "${tool}\nexact\n${args_json}"
     }
     if path.is_empty() {
         "${tool}\n${args_json}"
@@ -132,6 +202,9 @@ pub fn grant_scope_label(tool: str, path: str, args_json: str) -> str {
         }
     }
     if tool == "grep" || tool == "glob" {
+        if !grep_glob_args_valid(tool.clone(), args_json.clone()) {
+            return "${tool} (exact)"
+        }
         if path.is_empty() {
             return "${tool} (workspace)"
         }
@@ -2581,7 +2654,7 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
                         let c_i = exec_calls[i].clone()
                         state = emit(move state, .ToolRequested { call_id: c_i.id.clone(), tool: c_i.name.clone(), args_json: c_i.args_json.clone() }, mut emitted)
                         let tpath_i: str = resolve_tool_path(workspace, tool_path(c_i.args_json.clone()))
-                        let grant_path_i: str = if tpath_i == "." { "" } else { tpath_i.clone() }
+                        let grant_path_i: str = if c_i.name == "bash" || tpath_i == "." { "" } else { tpath_i.clone() }
                         let explicit_i: bool = a1code.policy.explicit_allow(.Read, c_i.name.clone(), tpath_i.clone(), tpath_i, workspace, policy_cfg)
                         let appr_i: bool = if hook_forces[i] {
                             a1code.agent.Approvals.approve(c_i.id.clone(), c_i.name.clone(), grant_path_i, c_i.args_json.clone(), "")
@@ -2892,7 +2965,10 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
                             // Path du grant : celui de la policy, "" si aucun
                             // ("." = illisible ou racine : le grant retombe
                             // alors sur l'`args_json` exact, jamais plus large).
-                            let grant_path: str = if tpath == "." { "" } else { tpath }
+                            // `bash` n'a pas de path cible : un champ `path`
+                            // parasite dans ses arguments est ignoré ici (la
+                            // commande elle-même passe par `bash_grant_scope`).
+                            let grant_path: str = if call.name == "bash" || tpath == "." { "" } else { tpath }
                             let approved: bool = if hook_force { a1code.agent.Approvals.approve(call.id, call.name, grant_path, call.args_json, diff_preview) } else if bash_readonly(call.name, call.args_json, workspace) || policy_explicit { true } else { a1code.agent.Approvals.approve(call.id, call.name, grant_path, call.args_json, diff_preview) }
                             state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved }, mut emitted)
                             let (ok, result_raw): (bool, str) = if approved { execute_tool(call.name, call.args_json, call.id, before_hint, workspace, mut procs, state.transcript.clone()) } else { (false, "approbation refusée") }
@@ -4484,16 +4560,39 @@ test "agent: grant_key — bash par préfixe stable, cas risqués exacts, grep/g
     // git : même clé pour la sous-commande, clé distincte pour une autre sous-commande.
     assert grant_key("bash", "", gs.clone()) == grant_key("bash", "", gss)
     assert grant_key("bash", "", gs.clone()) != grant_key("bash", "", gp)
-    // cwd explicite : portée distincte.
+    // cwd explicite : portée distincte ; cwd "." équivaut au cwd omis.
     assert grant_key("bash", "", gs.clone()) != grant_key("bash", "", "{\"argv\":[\"git\",\"status\"],\"cwd\":\"src\"}")
-    // shell=true, interpréteur et outil destructif restent exacts.
+    assert grant_key("bash", "", "{\"argv\":[\"ls\"]}") == grant_key("bash", "", "{\"argv\":[\"ls\"],\"cwd\":\".\"}")
+    // shell=true, background, interpréteur et outil destructif restent exacts.
     assert grant_key("bash", "", "{\"argv\":[\"sh\",\"-c\",\"ls\"]}") != grant_key("bash", "", "{\"argv\":[\"sh\",\"-c\",\"pwd\"]}")
     assert grant_key("bash", "", "{\"argv\":[\"python3\",\"a.py\"]}") != grant_key("bash", "", "{\"argv\":[\"python3\",\"b.py\"]}")
     assert grant_key("bash", "", "{\"argv\":[],\"shell\":true,\"command\":\"ls\"}") != grant_key("bash", "", "{\"argv\":[],\"shell\":true,\"command\":\"pwd\"}")
     assert grant_key("bash", "", "{\"argv\":[\"rm\",\"a.txt\"]}") != grant_key("bash", "", "{\"argv\":[\"rm\",\"b.txt\"]}")
-    // grep/glob : le dossier suffit, needle/pattern sont ignorés.
+    assert grant_key("bash", "", "{\"argv\":[\"ls\",\"a\"],\"background\":true}") != grant_key("bash", "", "{\"argv\":[\"ls\",\"b\"],\"background\":true}")
+    // Chemins qualifiés, variantes versionnées et enveloppes ajoutées : exacts.
+    assert grant_key("bash", "", "{\"argv\":[\"/bin/sh\",\"-c\",\"ls\"]}") != grant_key("bash", "", "{\"argv\":[\"/bin/sh\",\"-c\",\"pwd\"]}")
+    assert grant_key("bash", "", "{\"argv\":[\"/bin/rm\",\"a.txt\"]}") != grant_key("bash", "", "{\"argv\":[\"/bin/rm\",\"b.txt\"]}")
+    assert grant_key("bash", "", "{\"argv\":[\"/usr/bin/git\",\"status\"]}") != grant_key("bash", "", "{\"argv\":[\"/usr/bin/git\",\"push\"]}")
+    assert grant_key("bash", "", "{\"argv\":[\"python3.12\",\"a.py\"]}") != grant_key("bash", "", "{\"argv\":[\"python3.12\",\"b.py\"]}")
+    assert grant_key("bash", "", "{\"argv\":[\"timeout\",\"ls\"]}") != grant_key("bash", "", "{\"argv\":[\"timeout\",\"pwd\"]}")
+    // Caractères de contrôle dans cwd/bin/sub : clé exacte, libellé non falsifié.
+    let nl_cwd: str = "{\"argv\":[\"git\",\"status\"],\"cwd\":\"a\\nb\"}"
+    let nl_bin: str = "{\"argv\":[\"ls\\nb\"]}"
+    let nl_sub: str = "{\"argv\":[\"git\",\"status\\npush\"]}"
+    assert grant_key("bash", "", nl_cwd.clone()) != "bash\nprefix\ncwd=a\nb\ngit status"
+    assert grant_key("bash", "", nl_bin.clone()) == "bash\nexact\n${nl_bin}"
+    assert grant_key("bash", "", nl_sub.clone()) == "bash\nexact\n${nl_sub}"
+    assert grant_scope_label("bash", "", nl_cwd.clone()) == "bash (exact)"
+    assert grant_scope_label("bash", "", nl_sub.clone()) == "bash (exact)"
+    // Outils à sous-commande : option globale ou sous-commande absente = exact.
+    assert grant_key("bash", "", "{\"argv\":[\"git\",\"-C\",\"x\",\"status\"]}") != grant_key("bash", "", "{\"argv\":[\"git\",\"-C\",\"x\",\"push\"]}")
+    assert grant_key("bash", "", "{\"argv\":[\"cargo\"]}") != grant_key("bash", "", "{\"argv\":[\"cargo\",\"build\"]}")
+    // grep/glob : le dossier suffit pour un JSON valide ; illisible = exact.
     assert grant_key("grep", "src", "{\"path\":\"src\",\"needle\":\"a\"}") == grant_key("grep", "src", "{\"path\":\"src\",\"needle\":\"b\"}")
     assert grant_key("glob", "", "{\"pattern\":\"*.md\"}") != grant_key("glob", "src", "{\"pattern\":\"*.md\"}")
+    assert grant_key("grep", "src", "{bad a") != grant_key("grep", "src", "{bad b")
+    assert grant_key("glob", "src", "{bad a") != grant_key("glob", "src", "{bad b")
+    assert grant_key("grep", "src", "{bad") != grant_key("grep", "src", "{\"path\":\"src\",\"needle\":\"a\"}")
     // Fichier : clé par chemin exact ; chemin sensible : exact + args.
     assert grant_key("edit", "src/a.blood", "{\"path\":\"src/a.blood\",\"old\":\"a\",\"new\":\"b\"}") == grant_key("edit", "src/a.blood", "{\"path\":\"src/a.blood\",\"old\":\"c\",\"new\":\"d\"}")
     assert grant_key("read_file", ".env", "{\"path\":\".env\"}") != grant_key("read_file", ".env", "{\"path\":\".env\",\"limit\":10}")
@@ -4501,7 +4600,9 @@ test "agent: grant_key — bash par préfixe stable, cas risqués exacts, grep/g
     assert grant_scope_label("bash", "", gs.clone()) == "bash git status*"
     assert grant_scope_label("edit", "src/a.blood", "{}") == "edit src/a.blood"
     assert grant_scope_label("read_file", ".env", "{}") == "read_file .env (exact)"
-    assert grant_scope_label("grep", "", "{}") == "grep (workspace)"
+    assert grant_scope_label("grep", "", "{\"needle\":\"x\"}") == "grep (workspace)"
+    assert grant_scope_label("grep", "src", "{bad") == "grep (exact)"
+    assert grant_scope_label("glob", "", "{}") == "glob (exact)"
     assert grant_scope_label("bash", "", "{\"argv\":[\"sh\",\"-c\",\"ls\"]}") == "bash (exact)"
 }
 

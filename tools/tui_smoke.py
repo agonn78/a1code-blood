@@ -392,6 +392,7 @@ def base_env(work_dir, extra=None):
         A1CODE_CONFIG=os.path.join(work_dir, "cfg.toml"),
         XDG_CONFIG_HOME=os.path.join(work_dir, "xdg"),
         XDG_CACHE_HOME=os.path.join(work_dir, "cache"),
+        PWD=work_dir,
         TERM="xterm-256color",
     )
     if extra:
@@ -607,7 +608,9 @@ def effort_scenario(work_dir):
         select_models_refresh(t)
         t.buf = b""
         t.send("/effort\r")
-        if not t.wait_for(lambda b: "effort de raisonnement".encode() in b and b"minimal" in b and "défaut".encode() in b, 2.0):
+        # Le rendu différentiel peut ne réémettre que le suffixe d'une ligne
+        # inchangée : vérifier la grille d'écran, pas seulement les octets bruts.
+        if not wait_until(lambda: "effort de raisonnement" in t.screen_text() and "minimal" in t.screen_text() and "défaut" in t.screen_text(), 2.0, t):
             raise AssertionError("/effort: menu des supported_efforts absent")
         # Le menu sélectionne « défaut » (dernier) : flèche haut -> minimal.
         t.send(b"\x1b[A")
