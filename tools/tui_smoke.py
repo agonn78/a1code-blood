@@ -13,7 +13,13 @@ Couvre les régressions de la review qui n'étaient testées qu'à la main :
     `Alt+V` et `/paste-image`, POST multipart Base64 exact, journal sans
     Base64, image jamais rejouée, collage asynchrone hors boucle UI, Entrée
     pendant la capture bloquée, file d'attente qui conserve le brouillon en
-    cours, refus sans POST sur modèle texte et brouillon conservé.
+    cours, refus sans POST sur modèle texte et brouillon conservé ;
+  - file/capture : drainage d'un message déjà en file quand le tour se termine
+    pendant une capture, commandes locales (`/title`, `!cmd`) qui ne prennent
+    pas les images du brouillon, collage via Ctrl+P qui préserve le texte,
+    presse-papiers indépendant d'un GET `/credits` bloqué avec
+    `BLOOD_THREADS=1`, deux bases exposant le même modèle avec des capacités
+    image différentes.
 
 Les attentes sont pilotées par des événements (réponse du serveur, marqueur
 du faux presse-papiers, journal, écran) avec des échéances en garde-fou ;
@@ -47,6 +53,7 @@ STATE = {
     "credits_hits": 0,
     "credits_gate": None,
     "last_body": None,
+    "last_path": "",
     "models_hits": 0,
     "bodies": [],
     "gated_hits": (),
@@ -54,6 +61,8 @@ STATE = {
     "turn_gate": None,
 }
 MODELS_BODY = b'{"data":[{"id":"google/gemini-3.5-flash","name":"Gemini 3.5 Flash","context_length":1000000,"architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},"supported_parameters":["tools"],"reasoning":{"supported_efforts":["high","medium","low","minimal"],"default_effort":"medium","default_enabled":true,"mandatory":true}},{"id":"meta/texte-seul","name":"Texte seul","context_length":128000,"architecture":{"input_modalities":["text"],"output_modalities":["text"]},"supported_parameters":["tools"]}]}'
+MEME_VISION_BODY = b'{"data":[{"id":"meta/meme","name":"Meme","context_length":128000,"architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},"supported_parameters":["tools"]}]}'
+MEME_TEXTE_BODY = b'{"data":[{"id":"meta/meme","name":"Meme","context_length":128000,"architecture":{"input_modalities":["text"],"output_modalities":["text"]},"supported_parameters":["tools"]}]}'
 PNG_BYTES = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
 PNG_B64 = base64.b64encode(PNG_BYTES).decode("ascii")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -68,6 +77,7 @@ def reset_backend(mode="ok", gated_hits=(), turn_gate=None, turn_started=None, c
         credits_hits=0,
         credits_gate=credits_gate,
         last_body=None,
+        last_path="",
         models_hits=0,
         bodies=[],
         gated_hits=tuple(gated_hits),
@@ -83,13 +93,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path.startswith("/v1/models"):
+        body = None
+        if self.path.startswith("/meme-vision/v1/models"):
+            body = MEME_VISION_BODY
+        elif self.path.startswith("/meme-texte/v1/models"):
+            body = MEME_TEXTE_BODY
+        elif self.path.startswith("/v1/models"):
+            body = MODELS_BODY
+        if body is not None:
             STATE["models_hits"] += 1
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(MODELS_BODY)))
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(MODELS_BODY)
+            self.wfile.write(body)
             self.wfile.flush()
             return
         if self.path.endswith("/credits"):
@@ -120,6 +137,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception:
             req = {}
         STATE["last_body"] = req
+        STATE["last_path"] = self.path
         STATE["bodies"].append(req)
         if STATE["mode"] == "hang":
             stop = STATE.get("stop")
@@ -153,6 +171,7 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 BASE = ""
+ROOT = ""
 
 
 def base_env(work_dir, extra=None):
@@ -297,6 +316,18 @@ def wait_home(t, timeout=2.0):
 
 def state_has_model_cache(work):
     return os.path.exists(os.path.join(work, "models_cache.json"))
+
+
+def model_cache_has_base(work, base):
+    path = os.path.join(work, "models_cache.json")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            rows = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(rows, list) or not rows:
+        return False
+    return all(isinstance(row, dict) and row.get("catalog_base") == base for row in rows)
 
 
 def select_models_refresh(t):
@@ -844,29 +875,454 @@ def image_model_block_scenario(root, bindir, clip_file):
         t.close()
 
 
+def drain_during_clipboard_scenario(root, bindir, clip_file):
+    """A se termine alors que B est déjà en file et que la capture du
+    brouillon C est toujours retenue : B doit partir sans attendre la capture,
+    et C garder son brouillon intact jusqu'à la remise de l'image."""
+    os.makedirs(root)
+    with open(clip_file, "wb") as f:
+        f.write(PNG_BYTES)
+    started_file = os.path.join(root, "clip-started")
+    release_file = os.path.join(root, "clip-release")
+    turn_started = threading.Event()
+    turn_gate = threading.Event()
+    reset_backend(mode="gated", gated_hits=(1,), turn_gate=turn_gate, turn_started=turn_started)
+    t = Tui(root, image_env(root, bindir, clip_file, clip_started=started_file, clip_release=release_file))
+    try:
+        select_models_refresh(t)
+        t.buf = b""
+        t.send("premier\r")
+        if not wait_until(turn_started.is_set, 3.0, t):
+            raise AssertionError("file/capture: premier POST non reçu")
+        t.buf = b""
+        t.send("deuxieme-en-file\r")
+        if not t.wait_for(lambda b: b"en file (1)" in b, 2.0):
+            raise AssertionError("file/capture: message B non mis en file")
+        t.buf = b""
+        t.send(b"\x1bv")
+        if not wait_until(lambda: os.path.exists(started_file), 2.0, t):
+            raise AssertionError("file/capture: capture jamais démarrée")
+        if not t.wait_for(lambda b: "lecture du presse-papiers".encode() in b, 1.0):
+            raise AssertionError("file/capture: lecture non annoncée")
+        t.buf = b""
+        t.send("brouillon-c")
+        if not t.wait_for(lambda b: b"brouillon-c" in b, 1.0):
+            raise AssertionError("file/capture: brouillon C non affiché pendant la capture")
+        # Fin de A pendant que la capture de C n'est pas relâchée.
+        turn_gate.set()
+        if not wait_posts(2, 4.0, t):
+            raise AssertionError("file/capture: B reste bloqué par la capture en cours")
+        users_b = user_messages(STATE["bodies"][1])
+        if not users_b or users_b[-1].get("content") != "deuxieme-en-file":
+            raise AssertionError("file/capture: second POST incorrect (%r)" % (users_b[-1:],))
+        if "image_url" in json.dumps(STATE["bodies"][1], ensure_ascii=False):
+            raise AssertionError("file/capture: image de C envoyée avec B")
+        if not wait_turns(root, 2, 3.0, t):
+            raise AssertionError("file/capture: second tour non terminé")
+        if not os.path.exists(started_file) or os.path.exists(release_file):
+            raise AssertionError("file/capture: capture terminée trop tôt pour le test")
+        # C reçoit enfin son image, puis part avec le brouillon conservé.
+        with open(release_file, "w") as f:
+            f.write("go")
+        if not t.wait_for(lambda b: "[Image 1 · PNG ·".encode() in b and "image jointe".encode() in b, 3.0):
+            raise AssertionError("file/capture: image de C jamais jointe")
+        t.buf = b""
+        t.send("\r")
+        if not wait_posts(3, 4.0, t):
+            raise AssertionError("file/capture: C non envoyé après la capture")
+        assert_image_parts(STATE["bodies"][2], "brouillon-c", PNG_B64)
+        if not wait_turns(root, 3, 3.0, t):
+            raise AssertionError("file/capture: troisième tour non terminé")
+        t.send("/exit\r")
+        if not t.wait_exit(2.0):
+            raise AssertionError("file/capture: /exit bloqué")
+    finally:
+        turn_gate.set()
+        with open(release_file, "w") as f:
+            f.write("go")
+        t.close()
+
+
+def local_commands_keep_images_scenario(root, bindir, clip_file):
+    """Pendant un tour, /image ajoute une pièce puis /title est mis en file :
+    cette commande locale ne prend pas l'image ; elle reste au brouillon et
+    part avec le message suivant."""
+    os.makedirs(root)
+    with open(clip_file, "wb") as f:
+        f.write(PNG_BYTES)
+    pic = os.path.join(root, "capture.png")
+    with open(pic, "wb") as f:
+        f.write(PNG_BYTES)
+    turn_started = threading.Event()
+    turn_gate = threading.Event()
+    reset_backend(mode="gated", gated_hits=(1,), turn_gate=turn_gate, turn_started=turn_started)
+    t = Tui(root, image_env(root, bindir, clip_file))
+    try:
+        select_models_refresh(t)
+        t.buf = b""
+        t.send("premier\r")
+        if not wait_until(turn_started.is_set, 3.0, t):
+            raise AssertionError("commande locale: premier POST non reçu")
+        t.buf = b""
+        t.send("/image capture.png\r")
+        if not t.wait_for(lambda b: "[Image 1 · PNG ·".encode() in b and "image jointe".encode() in b, 2.0):
+            raise AssertionError("commande locale: /image n'ajoute pas la pièce")
+        t.buf = b""
+        t.send("/title Titre-file\r")
+        if not t.wait_for(lambda b: b"en file (1)" in b, 2.0):
+            raise AssertionError("commande locale: /title non mis en file")
+        t.buf = b""
+        turn_gate.set()
+        if not t.wait_for(lambda b: "Titre-file".encode() in b, 4.0):
+            raise AssertionError("commande locale: /title différé non exécuté")
+        # L'image doit toujours être là : elle part avec le message suivant
+        # (le rendu différentiel peut ne pas réémettre la ligne du badge).
+        t.buf = b""
+        t.send("avec-piece\r")
+        if not wait_posts(2, 4.0, t):
+            raise AssertionError("commande locale: message suivant avec image non envoyé")
+        assert_image_parts(STATE["bodies"][1], "avec-piece", PNG_B64)
+        if not wait_turns(root, 2, 3.0, t):
+            raise AssertionError("commande locale: second tour non terminé")
+        t.send("/exit\r")
+        if not t.wait_exit(2.0):
+            raise AssertionError("commande locale: /exit bloqué")
+    finally:
+        turn_gate.set()
+        t.close()
+
+
+def bang_keeps_images_scenario(root, bindir, clip_file):
+    """Pendant un tour, une image est jointe puis `!echo` est mis en file :
+    la commande shell locale ne consomme pas l'image du brouillon."""
+    os.makedirs(root)
+    with open(clip_file, "wb") as f:
+        f.write(PNG_BYTES)
+    pic = os.path.join(root, "capture.png")
+    with open(pic, "wb") as f:
+        f.write(PNG_BYTES)
+    turn_started = threading.Event()
+    turn_gate = threading.Event()
+    reset_backend(mode="gated", gated_hits=(1,), turn_gate=turn_gate, turn_started=turn_started)
+    t = Tui(root, image_env(root, bindir, clip_file))
+    try:
+        select_models_refresh(t)
+        t.buf = b""
+        t.send("premier\r")
+        if not wait_until(turn_started.is_set, 3.0, t):
+            raise AssertionError("!cmd différé: premier POST non reçu")
+        t.buf = b""
+        t.send("/image capture.png\r")
+        if not t.wait_for(lambda b: "[Image 1 · PNG ·".encode() in b and "image jointe".encode() in b, 2.0):
+            raise AssertionError("!cmd différé: /image n'ajoute pas la pièce")
+        t.buf = b""
+        t.send("!echo bang-file\r")
+        if not t.wait_for(lambda b: b"en file (1)" in b, 2.0):
+            raise AssertionError("!cmd différé: !echo non mis en file")
+        t.buf = b""
+        turn_gate.set()
+        if not t.wait_for(lambda b: b"bang-file" in b, 4.0):
+            raise AssertionError("!cmd différé: sortie echo absente")
+        t.buf = b""
+        t.send("avec-piece-bang\r")
+        if not wait_posts(2, 4.0, t):
+            raise AssertionError("!cmd différé: message suivant avec image non envoyé")
+        assert_image_parts(STATE["bodies"][1], "avec-piece-bang", PNG_B64)
+        if not wait_turns(root, 2, 3.0, t):
+            raise AssertionError("!cmd différé: second tour non terminé")
+        t.send("/exit\r")
+        if not t.wait_exit(2.0):
+            raise AssertionError("!cmd différé: /exit bloqué")
+    finally:
+        turn_gate.set()
+        t.close()
+
+
+def queue_unblock_on_model_change_scenario(root, bindir, clip_file):
+    """File bloquée par un modèle texte : un nouveau message se place derrière
+    sans dépasser, puis /model vision relance le drainage dans l'ordre."""
+    os.makedirs(root)
+    with open(clip_file, "wb") as f:
+        f.write(PNG_BYTES)
+    pic = os.path.join(root, "capture.png")
+    with open(pic, "wb") as f:
+        f.write(PNG_BYTES)
+    turn_started = threading.Event()
+    turn_gate = threading.Event()
+    reset_backend(mode="gated", gated_hits=(1,), turn_gate=turn_gate, turn_started=turn_started)
+    t = Tui(root, image_env(root, bindir, clip_file))
+    try:
+        select_models_refresh(t)
+        t.buf = b""
+        t.send("premier\r")
+        if not wait_until(turn_started.is_set, 3.0, t):
+            raise AssertionError("file/modèle: premier POST non reçu")
+        t.buf = b""
+        t.send("/image capture.png\r")
+        if not t.wait_for(lambda b: "[Image 1 · PNG ·".encode() in b and "image jointe".encode() in b, 2.0):
+            raise AssertionError("file/modèle: /image n'ajoute pas la pièce")
+        t.buf = b""
+        t.send("image-en-attente\r")
+        if not t.wait_for(lambda b: b"en file (1)" in b, 2.0):
+            raise AssertionError("file/modèle: message image non mis en file")
+        # Changement de modèle pendant le tour via Ctrl+P -> /models -> filtre.
+        t.buf = b""
+        t.send(b"\x10")
+        if not t.wait_for(lambda b: "commandes".encode() in b, 1.5):
+            raise AssertionError("file/modèle: palette non ouverte")
+        t.send("models")
+        if not t.wait_for(lambda b: b"/models" in b, 1.5):
+            raise AssertionError("file/modèle: entrée /models absente")
+        t.send("\r")
+        if not t.wait_for(lambda b: "modèles chat".encode() in b, 1.5):
+            raise AssertionError("file/modèle: menu modèles non ouvert")
+        t.buf = b""
+        t.send("texte-seul")
+        if not t.wait_for(lambda b: b"meta/texte-seul" in b, 1.5):
+            raise AssertionError("file/modèle: modèle texte absent du menu")
+        t.send("\r")
+        if not t.wait_for(lambda b: "modèle : meta/texte-seul".encode() in b, 2.0):
+            raise AssertionError("file/modèle: modèle texte non sélectionné")
+        t.buf = b""
+        turn_gate.set()
+        if not t.wait_for(lambda b: "n'accepte pas les images".encode() in b, 4.0):
+            raise AssertionError("file/modèle: tête image non refusée sous modèle texte")
+        if len(STATE["bodies"]) != 1:
+            raise AssertionError("file/modèle: la tête image a été envoyée malgré le modèle texte")
+        # Un nouveau message pendant que la file est bloquée se place derrière,
+        # puis /model vision exécute la tête et le suivant dans l'ordre.
+        t.buf = b""
+        t.send("ne double pas\r/model google/gemini-3.5-flash\r")
+        if not wait_posts(3, 6.0, t):
+            raise AssertionError("file/modèle: la file ne repart pas après /model vision")
+        if not wait_turns(root, 3, 4.0, t):
+            raise AssertionError("file/modèle: trois tours terminés attendus")
+        assert_image_parts(STATE["bodies"][1], "image-en-attente", PNG_B64)
+        second_users = user_messages(STATE["bodies"][2])
+        if not second_users or second_users[-1].get("content") != "ne double pas":
+            raise AssertionError("file/modèle: nouveau message passé devant la file (%r)" % (second_users[-1:],))
+        if STATE["bodies"][2].get("model") != "google/gemini-3.5-flash":
+            raise AssertionError("file/modèle: modèle vision non utilisé (%r)" % (STATE["bodies"][2].get("model"),))
+        t.send("/exit\r")
+        if not t.wait_exit(2.0):
+            raise AssertionError("file/modèle: /exit bloqué")
+    finally:
+        turn_gate.set()
+        t.close()
+
+
+def ctrl_p_paste_preserves_draft_scenario(root, bindir, clip_file):
+    """Ctrl+P puis /paste-image dans la palette ne remplace pas le texte
+    déjà saisi ; l'image s'ajoute et le brouillon part avec elle."""
+    os.makedirs(root)
+    with open(clip_file, "wb") as f:
+        f.write(PNG_BYTES)
+    reset_backend()
+    t = Tui(root, image_env(root, bindir, clip_file))
+    try:
+        select_models_refresh(t)
+        t.buf = b""
+        t.send("brouillon palette")
+        if not t.wait_for(lambda b: b"brouillon palette" in b, 1.0):
+            raise AssertionError("palette collage: brouillon non affiché")
+        t.buf = b""
+        t.send(b"\x10")  # Ctrl+P
+        if not t.wait_for(lambda b: "commandes".encode() in b, 1.5):
+            raise AssertionError("palette collage: menu non ouvert")
+        t.send("paste-image")
+        if not t.wait_for(lambda b: b"/paste-image" in b, 1.5):
+            raise AssertionError("palette collage: entrée /paste-image absente du filtre")
+        t.send("\r")
+        if not t.wait_for(lambda b: "[Image 1 · PNG ·".encode() in b and "image jointe".encode() in b, 3.0):
+            raise AssertionError("palette collage: image non jointe")
+        if STATE["hits"] != 0:
+            raise AssertionError("palette collage: collage a envoyé un POST")
+        # Le POST final doit porter le texte conservé ET l'image ; un texte
+        # effacé par la palette ferait échouer assert_image_parts.
+        t.buf = b""
+        t.send("\r")
+        if not wait_posts(1, 4.0, t):
+            raise AssertionError("palette collage: brouillon+image non envoyé")
+        assert_image_parts(STATE["last_body"], "brouillon palette", PNG_B64)
+        if not wait_turns(root, 1, 3.0, t):
+            raise AssertionError("palette collage: tour non terminé")
+        t.send("/exit\r")
+        if not t.wait_exit(2.0):
+            raise AssertionError("palette collage: /exit bloqué")
+    finally:
+        t.close()
+
+
+def clipboard_independent_credits_scenario(root, bindir, clip_file):
+    """GET /credits retenu dès le démarrage avec BLOOD_THREADS=1 : le catalogue
+    et un collage Alt+V restent réactifs, et l'image part."""
+    os.makedirs(root)
+    with open(clip_file, "wb") as f:
+        f.write(PNG_BYTES)
+    credits_gate = threading.Event()
+    reset_backend(credits_gate=credits_gate)
+    env = image_env(root, bindir, clip_file)
+    env["BLOOD_THREADS"] = "1"
+    t = Tui(root, env)
+    try:
+        if not wait_until(lambda: STATE["credits_hits"] >= 1, 2.0, t):
+            raise AssertionError("crédits/presse-papiers: GET /credits initial non reçu")
+        t.buf = b""
+        t.send("/models refresh\r")
+        if not wait_until(lambda: STATE["models_hits"] >= 1, 2.0, t):
+            raise AssertionError("crédits/presse-papiers: GET /models bloqué par /credits")
+        if not wait_until(lambda: state_has_model_cache(root), 2.0, t):
+            raise AssertionError("crédits/presse-papiers: cache modèles non écrit")
+        t.buf = b""
+        t.send("\x1b")
+        if not wait_home(t, 2.0):
+            raise AssertionError("crédits/presse-papiers: retour accueil absent")
+        t.buf = b""
+        t.send(b"\x1bv")
+        if not t.wait_for(lambda b: "[Image 1 · PNG ·".encode() in b and "image jointe".encode() in b, 3.0):
+            raise AssertionError("crédits/presse-papiers: collage bloqué par un GET /credits lent")
+        t.buf = b""
+        t.send("image pendant credits\r")
+        if not wait_posts(1, 4.0, t):
+            raise AssertionError("crédits/presse-papiers: POST image non reçu")
+        assert_image_parts(STATE["last_body"], "image pendant credits", PNG_B64)
+        if not wait_turns(root, 1, 3.0, t):
+            raise AssertionError("crédits/presse-papiers: tour non terminé")
+        t.send("/exit\r")
+        if not t.wait_exit(2.0):
+            raise AssertionError("crédits/presse-papiers: /exit bloqué")
+    finally:
+        credits_gate.set()
+        t.close()
+
+
+def bases_same_model_capabilities_scenario(root, bindir, clip_file):
+    """Deux bases exposent le même id `meta/meme` : vision sur l'une, texte
+    sur l'autre. /base invalide la fiche, /models refresh recharge la
+    capacité de la nouvelle base, et l'image ne part jamais vers la base
+    texte."""
+    os.makedirs(root)
+    with open(clip_file, "wb") as f:
+        f.write(PNG_BYTES)
+    pic = os.path.join(root, "capture.png")
+    with open(pic, "wb") as f:
+        f.write(PNG_BYTES)
+    vision_base = ROOT + "/meme-vision/v1"
+    text_base = ROOT + "/meme-texte/v1"
+    reset_backend()
+    env = image_env(root, bindir, clip_file)
+    env["A1CODE_MODEL"] = "meta/meme"
+    env["A1CODE_API_BASE"] = vision_base
+    t = Tui(root, env)
+    try:
+        t.buf = b""
+        t.send("/models refresh\r")
+        if not wait_until(lambda: STATE["models_hits"] >= 1, 2.0, t):
+            raise AssertionError("bases: GET /models vision non reçu")
+        if not wait_until(lambda: model_cache_has_base(root, vision_base), 2.0, t):
+            raise AssertionError("bases: cache sans provenance de la base vision")
+        t.buf = b""
+        t.send("\x1b")
+        if not wait_home(t, 2.0):
+            raise AssertionError("bases: retour accueil absent")
+        t.buf = b""
+        t.send("/image capture.png\r")
+        if not t.wait_for(lambda b: "[Image 1 · PNG ·".encode() in b, 2.0):
+            raise AssertionError("bases: /image n'ajoute pas la pièce")
+        t.buf = b""
+        t.send("/base %s\r" % text_base)
+        if not t.wait_for(lambda b: b"base API :" in b, 2.0):
+            raise AssertionError("bases: /base texte non appliqué")
+        # L'image doit survivre : le refus final enverra le brouillon avec elle.
+        t.buf = b""
+        t.send("ne doit pas partir\r")
+        if not t.wait_for(lambda b: "capacité image inconnue".encode() in b, 2.0):
+            raise AssertionError("bases: fiche de l'ancienne base encore utilisée après /base")
+        if STATE["hits"] != 0:
+            raise AssertionError("bases: POST émis après /base malgré capacité inconnue")
+        if b"ne doit pas partir" not in t.buf:
+            raise AssertionError("bases: brouillon perdu après refus de capacité inconnue")
+        t.buf = b""
+        t.send(b"\x15")
+        t.send("/models refresh\r")
+        if not wait_until(lambda: STATE["models_hits"] >= 2, 2.0, t):
+            raise AssertionError("bases: GET /models texte non reçu")
+        if not wait_until(lambda: model_cache_has_base(root, text_base), 2.0, t):
+            raise AssertionError("bases: cache sans provenance de la base texte")
+        t.buf = b""
+        t.send("\x1b")
+        if not wait_home(t, 2.0):
+            raise AssertionError("bases: retour accueil absent après refresh texte")
+        t.buf = b""
+        t.send("ne doit pas partir\r")
+        if not t.wait_for(lambda b: b"n'accepte pas les images" in b, 2.0):
+            raise AssertionError("bases: modèle texte de la nouvelle base non refusé")
+        if STATE["hits"] != 0:
+            raise AssertionError("bases: POST émis vers la base texte malgré le refus")
+        if b"ne doit pas partir" not in t.buf:
+            raise AssertionError("bases: brouillon perdu après refus du modèle texte")
+        t.buf = b""
+        t.send(b"\x15")
+        t.send("/base %s\r" % vision_base)
+        if not t.wait_for(lambda b: b"base API :" in b, 2.0):
+            raise AssertionError("bases: retour à la base vision non appliqué")
+        t.buf = b""
+        t.send("/models refresh\r")
+        if not wait_until(lambda: STATE["models_hits"] >= 3, 2.0, t):
+            raise AssertionError("bases: second GET /models vision non reçu")
+        if not wait_until(lambda: model_cache_has_base(root, vision_base), 2.0, t):
+            raise AssertionError("bases: cache sans provenance vision au retour")
+        t.buf = b""
+        t.send("\x1b")
+        if not wait_home(t, 2.0):
+            raise AssertionError("bases: retour accueil absent après refresh vision")
+        t.buf = b""
+        t.send("avec image meme\r")
+        if not wait_posts(1, 4.0, t):
+            raise AssertionError("bases: image non envoyée après retour sur la base vision")
+        assert_image_parts(STATE["last_body"], "avec image meme", PNG_B64)
+        if "/meme-vision/v1/chat/completions" not in STATE["last_path"]:
+            raise AssertionError("bases: POST envoyé sur une mauvaise base (%s)" % STATE["last_path"])
+        if not wait_turns(root, 1, 3.0, t):
+            raise AssertionError("bases: tour non terminé")
+        t.send("/exit\r")
+        if not t.wait_exit(2.0):
+            raise AssertionError("bases: /exit bloqué")
+    finally:
+        t.close()
+
+
 def main():
     if not os.path.exists(BIN):
         sys.stderr.write("binaire introuvable : %s\n" % BIN)
         return 2
-    global BASE
+    global BASE, ROOT
     reset_backend()
     srv = Server(("127.0.0.1", 0), Handler)
     port = srv.server_address[1]
-    BASE = "http://127.0.0.1:%d/v1" % port
+    ROOT = "http://127.0.0.1:%d" % port
+    BASE = ROOT + "/v1"
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    tmp_root = tempfile.mkdtemp(prefix="a1code-tui-smoke-")
     try:
-        copy_scenario(os.path.join(tmp_root, "copy"))
-        bang_scenario(os.path.join(tmp_root, "bang"))
-        cancel_scenario(os.path.join(tmp_root, "cancel"))
-        effort_scenario(os.path.join(tmp_root, "effort"))
-        slow_credits_scenario(os.path.join(tmp_root, "credits-one-thread"), {"BLOOD_THREADS": "1"})
-        bindir = make_fake_powershell(tmp_root)
-        clip_file = os.path.join(tmp_root, "clipboard.png")
-        image_file_and_journal_scenario(os.path.join(tmp_root, "images-file"), bindir, clip_file)
-        clipboard_async_queue_scenario(os.path.join(tmp_root, "images-async"), bindir, clip_file)
-        image_model_block_scenario(os.path.join(tmp_root, "images-block"), bindir, clip_file)
-        print("ok: TUI (/copy, !cmd, approbation, interruption, Échap BLOOD_THREADS=1, /effort, crédits lents, images/presse-papiers, 2x4 Mio, file/brouillon)")
+        with tempfile.TemporaryDirectory(prefix="a1code-tui-smoke-") as tmp_root:
+            copy_scenario(os.path.join(tmp_root, "copy"))
+            bang_scenario(os.path.join(tmp_root, "bang"))
+            cancel_scenario(os.path.join(tmp_root, "cancel"))
+            effort_scenario(os.path.join(tmp_root, "effort"))
+            slow_credits_scenario(os.path.join(tmp_root, "credits-one-thread"), {"BLOOD_THREADS": "1"})
+            bindir = make_fake_powershell(tmp_root)
+            clip_file = os.path.join(tmp_root, "clipboard.png")
+            image_file_and_journal_scenario(os.path.join(tmp_root, "images-file"), bindir, clip_file)
+            clipboard_async_queue_scenario(os.path.join(tmp_root, "images-async"), bindir, clip_file)
+            image_model_block_scenario(os.path.join(tmp_root, "images-block"), bindir, clip_file)
+            drain_during_clipboard_scenario(os.path.join(tmp_root, "drain-capture"), bindir, clip_file)
+            local_commands_keep_images_scenario(os.path.join(tmp_root, "local-images"), bindir, clip_file)
+            bang_keeps_images_scenario(os.path.join(tmp_root, "bang-images"), bindir, clip_file)
+            queue_unblock_on_model_change_scenario(os.path.join(tmp_root, "queue-model"), bindir, clip_file)
+            ctrl_p_paste_preserves_draft_scenario(os.path.join(tmp_root, "palette-paste"), bindir, clip_file)
+            clipboard_independent_credits_scenario(os.path.join(tmp_root, "clip-credits"), bindir, clip_file)
+            bases_same_model_capabilities_scenario(os.path.join(tmp_root, "bases"), bindir, clip_file)
+        print("ok: TUI (/copy, !cmd, approbation, interruption, BLOOD_THREADS=1, /effort, crédits lents, images/presse-papiers, 2x4 Mio, file/capture, commandes locales, palette, bases)")
         return 0
     finally:
         srv.shutdown()

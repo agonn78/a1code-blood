@@ -25,7 +25,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 ```
 
 - Dev sous **WSL2 Ubuntu 24.04** uniquement (Blood n'a pas de binaire Windows publié).
-- Prérequis runtime : `curl` (et `xz-utils` pour le binaire compressé). Tests/smokes :
+- Prérequis runtime : `curl` ≥ 7.82.0 (`--json` pour les gros corps JSON ; et `xz-utils` pour le binaire compressé). Tests/smokes :
   `python3` (serveur local éphémère du test d'intégration `CurlClient` et smokes TUI/proxy)
   et `openssl` (smoke proxy/TLS).
 - **Le store Blood refuse les montages `/mnt/c`** (métadonnées 9p) : travailler dans le
@@ -141,25 +141,32 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, `Stub
   (fence JSON, `<tool_call>`, `<tools>`, `<function/>`, JSON nu intégral) est un repli
   gardé par les noms de `tool_specs()` — ne pas l'élargir sans garde-fou équivalent.
   Images : `/image <chemin>` ou collage `Alt+V` / `/paste-image` (presse-papiers lu
-  hors boucle UI par le worker d'arrière-plan partagé avec les crédits ; WSL
+  hors boucle UI par un worker dédié, canal borné séparé des crédits ; WSL
   `powershell.exe -STA` -> PNG, Linux `wl-paste`/`xclip`, timeout 4 s). Validation
   par signature PNG/JPEG/WebP/GIF (`image_input`) et plafonds 4 images / 4 Mio par
   image / 8 Mio cumulés ; capacité du modèle via `ModelInfo.supports_image` +
-  `image_capability_known` (ancien cache ou modèle absent -> `/models refresh` ;
-  modèle texte -> refus sans POST, brouillon et pièces conservés). Requêtes Chat
-  Completions : message `user` en `content` multipart, texte puis parties
-  `image_url` (`data:<mime>;base64,…`) ; messages texte inchangés. Un corps JSON
-  dépassant une ligne de config curl (deux images de 4 Mio) part en directives
+  `image_capability_known` + provenance `ModelInfo.catalog_base` (base API
+  normalisée enregistrée avec le catalogue ; un ancien cache reste lisible mais sa
+  capacité image est inconnue ; `/base` invalide la fiche active ; `/models refresh`
+  la met à jour depuis la réponse reçue même si le cache disque échoue ; modèle
+  texte ou capacité inconnue -> refus sans POST, brouillon et pièces conservés).
+  Requêtes Chat Completions : message `user` en `content` multipart, texte puis
+  parties `image_url` (`data:<mime>;base64,…`) ; messages texte inchangés. Un corps
+  JSON dépassant une ligne de config curl (deux images de 4 Mio) part en directives
   `json` fragmentées sur stdin (frontières UTF-8, aucun fragment ne commence par
-  `@`), concaténées par curl en un seul POST. Les images ne vivent que pendant le
-  tour (réinjectées dans la compaction, retirées de `state.history` par le wrapper
-  sans recopie si le tour n'a pas d'image) ; le journal ne garde que les libellés
-  (`UserPrompt.image_note`), jamais le Base64. Une capture porte un identifiant
-  (résultat obsolète ignoré après Échap/abandon), Entrée est bloquée tant que la
-  capture du brouillon courant est en cours, le résultat est remis par `Sink.send`
-  fiable et l'inbox est fermée avant de joindre les workers. Le drainage de la file
-  envoie directement sans écraser `app.input`/`app.images` et ne retire un élément
-  qu'après acceptation.
+  `@`), concaténées par curl en un seul POST (curl >= 7.82.0). Les images ne vivent
+  que pendant le tour (réinjectées dans la compaction, retirées de `state.history`
+  par le wrapper sans recopie si le tour n'a pas d'image) ; le journal ne garde que
+  les libellés (`UserPrompt.image_note`), jamais le Base64. Une capture porte un
+  identifiant (résultat obsolète ignoré après Échap/abandon), Entrée est bloquée
+  tant que la capture du brouillon courant est en cours, le résultat est remis par
+  `Sink.send` fiable et l'inbox est fermée avant de joindre les workers. Le
+  drainage de la file ne dépend pas d'une capture en cours, envoie directement sans
+  écraser `app.input`/`app.images`, exécute les commandes locales (`/…`, `!cmd`,
+  `exit`/`quit`) sans réinjecter leur texte ni consommer les images, ne retire le
+  premier élément qu'après acceptation (retrait en place) et ne laisse pas un
+  nouveau message dépasser une file bloquée (reprise après changement de modèle
+  ou `/models refresh`). Le collage via `Ctrl+P` préserve le brouillon.
 - **TUI** : `pkg/tui` uniquement (widgets kit, spans, flex natif) — style
   minimaliste façon `typ0` (header 1 ligne, groupes d'outils compactés par défaut
   `● résumé ✓ · ctrl+o`, arbre `├ / └` et diffs pleine largeur via `Ctrl+O` /

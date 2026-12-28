@@ -44,8 +44,12 @@ priv struct CreditsRequest {
     base: str
     key: str
     generation: u64
-    clipboard: bool = false
-    clipboard_id: u64 = 0u64
+}
+
+/// Demande de capture du presse-papiers traitée par son propre worker, séparé
+/// des crédits pour qu'un GET `/credits` lent ne retarde jamais un collage.
+priv struct ClipboardRequest {
+    id: u64
 }
 
 pub const QUEUE_CAP: u64 = 20
@@ -148,6 +152,7 @@ pub struct App {
     // Aide temporaire (/help)
     help_open: bool
     help_saved_input: str
+    help_restore_input: bool
 
     // Configuration modèle courante
     model: str
@@ -242,6 +247,7 @@ pub fn new_app(move session: a1code.events.State, cfg: AppConfig) -> App {
         delete_armed: false,
         help_open: false,
         help_saved_input: "",
+        help_restore_input: false,
         model: cfg.model.clone(),
         api_base: cfg.api_base.clone(),
         api_key: cfg.api_key.clone(),
@@ -597,7 +603,21 @@ priv fn context_pct(session: a1code.events.State, spec: Option<a1code.model_http
 }
 
 priv fn refresh_model_spec(mut app: App) needs { std.sys.Env, std.sys.Fs } {
-    app.model_spec = a1code.model_http.spec_for_runtime(app.model.clone())
+    if !app.models_cache.is_empty() {
+        app.model_spec = a1code.model_http.spec_in_catalog(app.models_cache.clone(), app.model.clone(), app.api_base.clone())
+    } else {
+        app.model_spec = a1code.model_http.spec_for_runtime_from(app.model.clone(), app.api_base.clone())
+    }
+}
+
+/// Change la base API active : la fiche du modèle et le catalogue en mémoire
+/// appartiennent à l'ancienne base et sont invalidés (la capacité image
+/// redevient inconnue jusqu'à `/models refresh` sur la nouvelle base).
+priv fn apply_api_base(mut app: App, url: str) {
+    app.api_base = url.clone()
+    app.model_spec = Option.None
+    app.models_cache = []
+    app.credits_label = ""
 }
 
 /// Change le modèle courant et recharge sa fiche catalogue ; un vrai
@@ -628,7 +648,7 @@ priv fn image_model_status(app: App) -> ImageModelStatus {
     match app.model_spec.clone() {
         .None => .Unknown,
         .Some(spec) => {
-            if !spec.image_capability_known {
+            if !spec.image_capability_known || !a1code.model_http.catalog_matches_base(spec.clone(), app.api_base.clone()) {
                 .Unknown
             } else if spec.supports_image {
                 .Ready
@@ -706,14 +726,14 @@ priv fn apply_clipboard_result(mut app: App, id: u64, move result: Result<a1code
 /// Demande une capture du presse-papiers au worker d'arrière-plan (jamais sur
 /// la boucle UI) : la notice « lecture » s'affiche immédiatement et le résultat
 /// arrive ensuite via `Msg.ClipboardResult` avec son identifiant.
-priv fn request_clipboard(mut app: App, bg_sink: std.sync.Sink<CreditsRequest>) -> tui.Action {
+priv fn request_clipboard(mut app: App, clipboard_sink: std.sync.Sink<ClipboardRequest>) -> tui.Action {
     if clipboard_busy_notice(mut app) {
         return tui.Action.Redraw
     }
     app.clipboard_seq += 1u64
     let id: u64 = app.clipboard_seq
-    let req = CreditsRequest { base: "", key: "", generation: 0u64, clipboard: true, clipboard_id: id }
-    match bg_sink.try_send(req) {
+    let req = ClipboardRequest { id }
+    match clipboard_sink.try_send(req) {
         .Ok(_) => {
             app.clipboard_pending = true
             app.notice = "lecture du presse-papiers…"
@@ -723,6 +743,14 @@ priv fn request_clipboard(mut app: App, bg_sink: std.sync.Sink<CreditsRequest>) 
         }
     }
     tui.Action.Redraw
+}
+
+/// Vrai si la saisie est une commande locale (jamais un message destiné au
+/// modèle) : slash, `!cmd` ou sortie REPL. Elle ne prend jamais les images
+/// du brouillon et n'exige pas de capacité image.
+priv fn is_local_command(line: str) -> bool {
+    let t = line.trim()
+    t.starts_with("/") || a1code.is_bang_command(t) || a1code.repl_quit(t)
 }
 
 /// `/image <chemin>` (relatif au workspace, guillemets acceptés), `/image
@@ -2137,7 +2165,7 @@ priv fn open_models_menu(mut app: App, query: str) -> tui.Action needs { std.sys
     let q_low: str = std.text.lower(q.clone())
     let want_refresh: bool = q_low == "refresh"
     if app.models_cache.is_empty() && !want_refresh {
-        app.models_cache = a1code.model_http.load_models_cache()
+        app.models_cache = a1code.model_http.load_models_cache_for(app.api_base.clone())
     }
     let warning: str = ""
     if app.models_cache.is_empty() || want_refresh {
@@ -2251,7 +2279,7 @@ priv fn open_sessions_menu(mut app: App) -> tui.Action needs { std.sys.Fs } {
     tui.Action.Redraw
 }
 
-priv fn menu_activate(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: std.sync.Sink<CreditsRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn menu_activate(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let idxs = menu_filtered_indices(app.menu)
     if idxs.is_empty() || app.menu.sel >= idxs.len() {
         close_menu(mut app)
@@ -2260,13 +2288,19 @@ priv fn menu_activate(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, bg_
     let item = app.menu.items[idxs[app.menu.sel]].clone()
     let kind = app.menu.kind
     if kind == .Slash {
+        // Collage choisi dans la palette (Ctrl+P) : ne remplace jamais le
+        // brouillon par la commande, comme Alt+V.
+        if item.value == "/paste-image" && !app.menu_auto {
+            close_menu(mut app)
+            return request_clipboard(mut app, clipboard_sink)
+        }
         close_menu(mut app)
         if item.value.ends_with(" ") {
             app.input = a1code.tui_input.set_text(move app.input, item.value)
             return tui.Action.Redraw
         }
         app.input = a1code.tui_input.set_text(move app.input, item.value)
-        return submit(mut app, prompt_sink, bg_sink)
+        return submit(mut app, prompt_sink, credits_sink, clipboard_sink)
     }
     if kind == .Effort {
         close_menu(mut app)
@@ -2408,10 +2442,10 @@ priv fn worker_turn(move session: a1code.events.State, prompt: str, move images:
     }
 }
 
-/// Worker d'arrière-plan permanent : crédits (`GET /credits`, repli `/key`)
-/// et captures du presse-papiers (PowerShell WSL, wl-paste/xclip), hors boucle
-/// UI ; renvoie `Msg.Credits` ou `Msg.ClipboardResult` à l'inbox.
-priv fn credits_fetch_loop(req_ch: std.sync.Channel<CreditsRequest>, sink: std.sync.Sink<Msg>, waker: terminal.Waker, move cancel_cell: std.sync.Shared<std.sync.Mutex<u64>>) -> () needs { a1code.wire.Client, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys } {
+/// Worker permanent des crédits : `GET /credits` (repli `/key`) hors boucle
+/// UI, renvoie `Msg.Credits` à l'inbox avec sa génération. Les erreurs sont
+/// silencieuses (la dernière valeur connue reste affichée).
+priv fn credits_fetch_loop(req_ch: std.sync.Channel<CreditsRequest>, sink: std.sync.Sink<Msg>, waker: terminal.Waker, move cancel_cell: std.sync.Shared<std.sync.Mutex<u64>>) -> () needs { a1code.wire.Client, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
     defer { std.sync.Shared.release_mutex<u64>(move cancel_cell) }
     while true {
         let got: Result<CreditsRequest, str> = try { Result<CreditsRequest, str>.Ok(req_ch.recv()?) } catch {
@@ -2419,14 +2453,6 @@ priv fn credits_fetch_loop(req_ch: std.sync.Channel<CreditsRequest>, sink: std.s
         }
         match move got {
             .Ok(req) => {
-                if req.clipboard {
-                    let result: Result<a1code.image_input.ImageAttachment, str> = a1code.image_input.read_clipboard()
-                    // Livraison fiable : un envoi bloquant attend une place dans
-                    // l'inbox ; la fermeture de l'inbox à la sortie le débloque.
-                    let _ = sink.send(.ClipboardResult { id: req.clipboard_id, result })
-                    let _ = waker.wake()
-                    continue
-                }
                 // Jeton annulable à la fermeture de l'UI : un GET /credits en
                 // vol est interrompu au lieu de retarder la sortie du binaire.
                 let cancel_handle: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.share(cancel_cell)
@@ -2442,6 +2468,26 @@ priv fn credits_fetch_loop(req_ch: std.sync.Channel<CreditsRequest>, sink: std.s
                     }
                     .Unavailable => {}
                 }
+            }
+            .Err(_) => return,
+        }
+    }
+}
+
+/// Worker dédié au presse-papiers : un GET `/credits` lent sur le worker de
+/// crédits ne bloque jamais une capture, et une capture ne bloque jamais les
+/// crédits. Livraison fiable : `Sink.send` attend une place dans l'inbox ;
+/// sa fermeture à la sortie le débloque avant de joindre le worker.
+priv fn clipboard_loop(req_ch: std.sync.Channel<ClipboardRequest>, sink: std.sync.Sink<Msg>, waker: terminal.Waker) -> () needs { std.sys.Env, std.sys.Process, terminal.TermWakeSys } {
+    while true {
+        let got: Result<ClipboardRequest, str> = try { Result<ClipboardRequest, str>.Ok(req_ch.recv()?) } catch {
+            std.sync.ChannelClosed { .. } => Result<ClipboardRequest, str>.Err("closed"),
+        }
+        match move got {
+            .Ok(req) => {
+                let result: Result<a1code.image_input.ImageAttachment, str> = a1code.image_input.read_clipboard()
+                let _ = sink.send(.ClipboardResult { id: req.id, result })
+                let _ = waker.wake()
             }
             .Err(_) => return,
         }
@@ -2629,12 +2675,13 @@ priv fn submit_text(mut app: App, move text: str, prompt_sink: std.sync.Sink<Tur
     tui.Action.Redraw
 }
 
-priv fn queue_prompt(mut app: App, bg_sink: std.sync.Sink<CreditsRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env } {
+priv fn queue_prompt(mut app: App, clipboard_sink: std.sync.Sink<ClipboardRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env } {
     if clipboard_busy_notice(mut app) {
         return tui.Action.Redraw
     }
     let text = a1code.tui_input.text(app.input)
     let trimmed = text.trim()
+    let local: bool = is_local_command(text)
     let has_images: bool = !app.images.is_empty()
     let cmd_name = slash_name(trimmed)
     if cmd_name == "/new" || cmd_name == "/rewind" || cmd_name == "/undo" || cmd_name == "/sessions" {
@@ -2644,7 +2691,7 @@ priv fn queue_prompt(mut app: App, bg_sink: std.sync.Sink<CreditsRequest>) -> tu
     }
     if cmd_name == "/paste-image" {
         app.input = a1code.tui_input.clear(move app.input)
-        return request_clipboard(mut app, bg_sink)
+        return request_clipboard(mut app, clipboard_sink)
     }
     if cmd_name == "/image" {
         app.input = a1code.tui_input.clear(move app.input)
@@ -2657,56 +2704,66 @@ priv fn queue_prompt(mut app: App, bg_sink: std.sync.Sink<CreditsRequest>) -> tu
         app.notice = "erreur : file pleine (${QUEUE_CAP})"
         return tui.Action.Redraw
     }
-    if has_images && !ensure_image_model(mut app) {
+    // Seuls les prompts destinés au modèle prennent les pièces et exigent un
+    // modèle image ; une commande locale laisse le brouillon et ses images
+    // intacts (elle ne les consomme jamais pendant le drainage).
+    if !local && has_images && !ensure_image_model(mut app) {
         return tui.Action.Redraw
     }
-    app.queue.push(QueuedPrompt { text: text.clone(), images: std.mem.take(mut app.images) })
+    let queued_images: Vec<a1code.image_input.ImageAttachment> = if local { [] } else { std.mem.take(mut app.images) }
+    app.queue.push(QueuedPrompt { text: text.clone(), images: queued_images })
     app.input = a1code.tui_input.clear(move app.input)
     app.notice = "en file (${app.queue.len()}) — envoyé après la réponse"
     tui.Action.Redraw
 }
 
-priv fn drain_queue_loop(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: std.sync.Sink<CreditsRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn drain_queue_loop(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let act: tui.Action = tui.Action.Redraw
-    while !app.queue.is_empty() && !app.busy && !app.clipboard_pending {
+    // Une capture du brouillon courant n'empêche jamais la file de repartir :
+    // un message déjà en attente ne dépend pas de cette capture.
+    while !app.queue.is_empty() && !app.busy {
         let next = app.queue[0].clone()
         let trimmed_q: str = next.text.trim()
-        if trimmed_q.starts_with("/") {
-            // Commande mise en file : l'exécuter sur un brouillon temporaire
-            // puis restaurer intégralement la saisie et les pièces courantes.
-            let saved_text: str = a1code.tui_input.text(app.input)
-            let saved_images = std.mem.take(mut app.images)
-            app.input = a1code.tui_input.set_text(move app.input, next.text.clone())
-            app.images = next.images.clone()
-            let cmd_act: tui.Action = submit(mut app, prompt_sink, bg_sink)
-            let failed: bool = app.notice == "erreur : worker indisponible"
-            let busy_after: bool = app.busy
-            app.input = a1code.tui_input.set_text(move app.input, saved_text)
-            app.images = saved_images
+        if trimmed_q.starts_with("/") || a1code.repl_quit(trimmed_q) {
+            // Commande locale exécutée hors brouillon : ne réinjecte pas le
+            // texte dans `app.input`, donc curseur, pièces et undo restent
+            // intacts. Le premier élément n'est retiré qu'après succès.
+            let cmd_act: tui.Action = dispatch_submit(mut app, next.text.clone(), prompt_sink, clipboard_sink, false)
             if cmd_act == tui.Action.Quit {
                 return cmd_act
             }
-            if failed {
+            if app.notice == "erreur : worker indisponible" {
                 break
             }
-            app.queue = app.queue.slice(1u64, app.queue.len())
-            if busy_after {
+            let removed: Option<QueuedPrompt> = try { .Some(app.queue.remove(0u64)?) } catch {
+                std.NotFound { .. } => .None,
+            }
+            if removed is .None {
+                break
+            }
+            if app.busy {
                 break
             }
             continue
         }
-        if !next.images.is_empty() && !ensure_image_model(mut app) {
+        let is_bang: bool = a1code.is_bang_command(trimmed_q)
+        if !is_bang && !next.images.is_empty() && !ensure_image_model(mut app) {
             break
         }
-        let is_bang: bool = a1code.is_bang_command(trimmed_q)
         let started: bool = launch_prompt(mut app, next.text.clone(), prompt_sink, is_bang, next.images.clone())
         if !started {
             break
         }
         app.input = a1code.tui_input.push_history(move app.input, next.text.clone())
         save_composer_history(a1code.tui_input.history(app.input))
-        // Accepté : retirer l'élément de la file seulement maintenant.
-        app.queue = app.queue.slice(1u64, app.queue.len())
+        // Accepté : retirer l'élément de la file seulement maintenant, en place
+        // (pas de recopie des images des éléments suivants sur le thread UI).
+        let removed: Option<QueuedPrompt> = try { .Some(app.queue.remove(0u64)?) } catch {
+            std.NotFound { .. } => .None,
+        }
+        if removed is .None {
+            break
+        }
         if app.busy {
             break
         }
@@ -2714,7 +2771,15 @@ priv fn drain_queue_loop(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, 
     act
 }
 
-priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: std.sync.Sink<CreditsRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+/// Efface le composer uniquement pour une soumission depuis celui-ci (jamais
+/// pour une commande différée, qui ne doit pas toucher au brouillon).
+priv fn consume_composer(mut app: App, consume: bool) {
+    if consume {
+        app.input = a1code.tui_input.clear(move app.input)
+    }
+}
+
+priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     if clipboard_busy_notice(mut app) {
         return tui.Action.Redraw
     }
@@ -2727,9 +2792,40 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: s
     if trimmed.is_empty() && !has_images {
         return tui.Action.Redraw
     }
+    // File déjà en attente : un prompt non-commande se place derrière elle au
+    // lieu de la dépasser ; une commande slash reste immédiate pour pouvoir
+    // débloquer la tête (ex. /models refresh, /model).
+    if !app.queue.is_empty() && !trimmed.starts_with("/") && !a1code.repl_quit(text) {
+        let queued: tui.Action = queue_prompt(mut app, clipboard_sink)
+        if queued == tui.Action.Quit {
+            return queued
+        }
+        if !app.busy {
+            let drained: tui.Action = drain_queue_loop(mut app, prompt_sink, clipboard_sink)
+            if drained == tui.Action.Quit {
+                return drained
+            }
+        }
+        return queued
+    }
+    let act: tui.Action = dispatch_submit(mut app, text, prompt_sink, clipboard_sink, true)
+    if act == tui.Action.Quit {
+        return act
+    }
+    if !app.queue.is_empty() && !app.busy {
+        let drained: tui.Action = drain_queue_loop(mut app, prompt_sink, clipboard_sink)
+        if drained == tui.Action.Quit {
+            return drained
+        }
+    }
+    act
+}
+
+priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink<TurnRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, consume: bool) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let trimmed = text.trim()
     let cmd_name = slash_name(trimmed)
     if app.busy && (cmd_name == "/new" || cmd_name == "/rewind" || cmd_name == "/undo" || cmd_name == "/sessions") {
-        app.input = a1code.tui_input.clear(move app.input)
+        consume_composer(mut app, consume)
         app.notice = "tour en cours : ${cmd_name} refusé"
         return tui.Action.Redraw
     }
@@ -2737,26 +2833,26 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: s
         return tui.Action.Quit
     }
     if trimmed == "/diff" {
-        app.input = a1code.tui_input.clear(move app.input)
+        consume_composer(mut app, consume)
         app.notice = a1code.git_diff_summary(a1code.session_workspace(app.session))
         return tui.Action.Redraw
     }
     if trimmed == "/init" {
-        app.input = a1code.tui_input.clear(move app.input)
+        consume_composer(mut app, consume)
         let (_created_i, msg_i) = a1code.init_agents_md(a1code.session_workspace(app.session))
         app.notice = msg_i
         return tui.Action.Redraw
     }
     if cmd_name == "/image" {
-        app.input = a1code.tui_input.clear(move app.input)
+        consume_composer(mut app, consume)
         return process_image_command(mut app, trimmed)
     }
     if cmd_name == "/paste-image" {
-        app.input = a1code.tui_input.clear(move app.input)
-        return request_clipboard(mut app, bg_sink)
+        consume_composer(mut app, consume)
+        return request_clipboard(mut app, clipboard_sink)
     }
     if cmd_name == "/effort" {
-        app.input = a1code.tui_input.clear(move app.input)
+        consume_composer(mut app, consume)
         match slash_arg(trimmed, "/effort") {
             .None => return open_effort_menu(mut app),
             .Some(arg_e) => {
@@ -2766,7 +2862,7 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: s
         return tui.Action.Redraw
     }
     if cmd_name == "/compact" {
-        app.input = a1code.tui_input.clear(move app.input)
+        consume_composer(mut app, consume)
         if app.busy {
             app.notice = "tour en cours : /compact refusé"
             return tui.Action.Redraw
@@ -2800,7 +2896,7 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: s
         return tui.Action.Redraw
     }
     if cmd_name == "/undo" {
-        app.input = a1code.tui_input.clear(move app.input)
+        consume_composer(mut app, consume)
         let u_out: Result<(a1code.events.State, Vec<str>, Vec<str>), str> = try { Result<(a1code.events.State, Vec<str>, Vec<str>), str>.Ok(a1code.undo_last_turn(a1code.SESSION_PATH)?) } catch {
             std.sys.IoError { .. } => Result<(a1code.events.State, Vec<str>, Vec<str>), str>.Err("erreur : undo impossible"),
             std.Malformed { .. } => Result<(a1code.events.State, Vec<str>, Vec<str>), str>.Err("erreur : journal illisible"),
@@ -2821,7 +2917,7 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: s
     if cmd_name == "/rewind" {
         let arg_rw: str = slash_arg(trimmed, "/rewind") ?? ""
         if arg_rw.trim().ends_with("--files") {
-            app.input = a1code.tui_input.clear(move app.input)
+            consume_composer(mut app, consume)
             let core_rw: str = arg_rw.trim().clone()
             let seq_part: str = core_rw[0..core_rw.len() - 7u64].trim().clone()
             match parse_seq_arg(seq_part) {
@@ -2848,7 +2944,7 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: s
         }
     }
     if cmd_name == "/mode" {
-        app.input = a1code.tui_input.clear(move app.input)
+        consume_composer(mut app, consume)
         let cur_prof = a1code.config_file.load_policy_profile()
         let cur_mode: str = if app.session.plan_mode { "plan" } else { a1code.policy.profile_name(cur_prof) }
         match slash_arg(trimmed, "/mode") {
@@ -2909,7 +3005,7 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: s
         return tui.Action.Redraw
     }
     if trimmed == "/trust" {
-        app.input = a1code.tui_input.clear(move app.input)
+        consume_composer(mut app, consume)
         let ws_t: str = a1code.session_workspace(app.session)
         if a1code.config_file.trust_workspace(ws_t.clone()) {
             app.notice = "workspace approuvé (règles allow actives) : ${ws_t}"
@@ -2920,7 +3016,7 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: s
     }
     match parse_config_cmd(trimmed) {
         .Some(.Model { name }) => {
-            app.input = a1code.tui_input.clear(move app.input)
+            consume_composer(mut app, consume)
             if journal_session_model(mut app, name.clone()) {
                 app.notice = "modèle : ${name}"
                 let _ = a1code.config_file.save(a1code.config_file.FileConfig { model: name.clone(), api_base: app.api_base.clone() })
@@ -2932,23 +3028,21 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: s
         .Some(.Key { value }) => {
             app.api_key = value.clone()
             app.configured = true
-            app.input = a1code.tui_input.clear(move app.input)
+            consume_composer(mut app, consume)
             refresh_credits(mut app)
             app.notice = "clé API mise à jour"
             return tui.Action.Redraw
         }
         .Some(.Base { url }) => {
-            app.api_base = url.clone()
-            app.models_cache = []
-            app.credits_label = ""
-            app.input = a1code.tui_input.clear(move app.input)
+            apply_api_base(mut app, url.clone())
+            consume_composer(mut app, consume)
             let _ = a1code.config_file.save(a1code.config_file.FileConfig { model: app.model.clone(), api_base: url.clone() })
             refresh_credits(mut app)
             app.notice = "base API : ${url}"
             return tui.Action.Redraw
         }
         .Some(.Connect { arg }) => {
-            app.input = a1code.tui_input.clear(move app.input)
+            consume_composer(mut app, consume)
             match arg {
                 .Some(a) => {
                     let key_t: str = a.trim().clone()
@@ -2966,14 +3060,14 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: s
                 .None => {
                     close_menu(mut app)
                     app.key_mode = true
-                    app.input = a1code.tui_input.clear(move app.input)
+                    consume_composer(mut app, consume)
                     app.notice = "clé API OpenRouter"
                     return tui.Action.Redraw
                 }
             }
         }
         .Some(.Disconnect) => {
-            app.input = a1code.tui_input.clear(move app.input)
+            consume_composer(mut app, consume)
             let cleared: bool = a1code.auth.clear_key_secure()
             let env_key: str = std.sys.Env.var(a1code.config.API_KEY_ENV) ?? ""
             app.api_key = env_key.clone()
@@ -2990,13 +3084,13 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: s
             return tui.Action.Redraw
         }
         .Some(.Restore { arg }) => {
-            app.input = a1code.tui_input.clear(move app.input)
+            consume_composer(mut app, consume)
             let (ok_r, msg_r) = a1code.restore_outcome(arg)
             app.notice = if ok_r { msg_r } else { "erreur : ${msg_r}" }
             return tui.Action.Redraw
         }
         .Some(.Plan) => {
-            app.input = a1code.tui_input.clear(move app.input)
+            consume_composer(mut app, consume)
             let outcome_p: Result<bool, str> = try {
                 let rec_p = a1code.store.append_log(mut app.journal, .PlanModeChanged { active: !app.session.plan_mode })?
                 let prev_p = app.session.clone()
@@ -3014,12 +3108,12 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: s
             return tui.Action.Redraw
         }
         .Some(.Todos) => {
-            app.input = a1code.tui_input.clear(move app.input)
+            consume_composer(mut app, consume)
             app.notice = a1code.agent.format_todos(app.session.todos.clone())
             return tui.Action.Redraw
         }
         .Some(.Export { path: path_x }) => {
-            app.input = a1code.tui_input.clear(move app.input)
+            consume_composer(mut app, consume)
             let target_x: str = if path_x.is_empty() { "a1code-export.md" } else { path_x }
             let ok_x: bool = try { std.sys.write_text(target_x.clone(), a1code.transcript_export(app.session.clone()))?; true } catch {
                 std.sys.IoError { .. } => false,
@@ -3028,7 +3122,7 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: s
             return tui.Action.Redraw
         }
         .Some(.Copy) => {
-            app.input = a1code.tui_input.clear(move app.input)
+            consume_composer(mut app, consume)
             let last_text: str = last_assistant_text(app.session.clone())
             if last_text.is_empty() {
                 app.notice = "aucune réponse assistant à copier"
@@ -3045,7 +3139,7 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: s
             return tui.Action.Redraw
         }
         .Some(.Fork) => {
-            app.input = a1code.tui_input.clear(move app.input)
+            consume_composer(mut app, consume)
             let outcome_f: Result<Option<str>, str> = try { Result<Option<str>, str>.Ok(a1code.fork_session(a1code.SESSION_PATH)?) } catch {
                 std.sys.IoError { .. } => Result<Option<str>, str>.Err("erreur : duplication impossible"),
                 std.Malformed { .. } => Result<Option<str>, str>.Err("erreur : duplication impossible"),
@@ -3058,15 +3152,15 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: s
             return tui.Action.Redraw
         }
         .Some(.Models { query }) => {
-            app.input = a1code.tui_input.clear(move app.input)
+            consume_composer(mut app, consume)
             return open_models_menu(mut app, query)
         }
         .Some(.Sessions) => {
-            app.input = a1code.tui_input.clear(move app.input)
+            consume_composer(mut app, consume)
             return open_sessions_menu(mut app)
         }
         .Some(.New) => {
-            app.input = a1code.tui_input.clear(move app.input)
+            consume_composer(mut app, consume)
             app.images = []
             if app.clipboard_pending {
                 app.clipboard_pending = false
@@ -3105,7 +3199,7 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: s
             return tui.Action.Redraw
         }
         .Some(.Rewind { seq }) => {
-            app.input = a1code.tui_input.clear(move app.input)
+            consume_composer(mut app, consume)
             let rw: Result<a1code.events.State, str> = try { Result<a1code.events.State, str>.Ok(a1code.rewind_session(a1code.SESSION_PATH, seq)?) } catch {
                 std.sys.IoError { .. } => Result<a1code.events.State, str>.Err("erreur : rewind impossible"),
                 std.Malformed { .. } => Result<a1code.events.State, str>.Err("erreur : journal illisible"),
@@ -3125,7 +3219,7 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: s
             return tui.Action.Redraw
         }
         .Some(.Cd { dir }) => {
-            app.input = a1code.tui_input.clear(move app.input)
+            consume_composer(mut app, consume)
             let target = a1code.resolve_workspace(a1code.session_workspace(app.session), dir)
             if a1code.is_existing_dir(target) {
                 let rec: Result<a1code.events.Record, str> = try { Result<a1code.events.Record, str>.Ok(a1code.store.append_log(mut app.journal, .WorkspaceChanged { workspace: target.clone() })?) } catch {
@@ -3147,7 +3241,7 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: s
             return tui.Action.Redraw
         }
         .Some(.Title { text: title_arg }) => {
-            app.input = a1code.tui_input.clear(move app.input)
+            consume_composer(mut app, consume)
             let nt = a1code.events.derive_title(title_arg)
             if nt.is_empty() {
                 app.notice = if app.session.title.is_empty() { "aucun titre défini" } else { "titre : ${app.session.title}" }
@@ -3168,7 +3262,7 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: s
             return tui.Action.Redraw
         }
         .Some(.Simulate) => {
-            app.input = a1code.tui_input.clear(move app.input)
+            consume_composer(mut app, consume)
             let ws = a1code.session_workspace(app.session)
             match a1code.simulate_precheck(ws.clone()) {
                 .Some(existing) => {
@@ -3194,34 +3288,42 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: s
             return tui.Action.Redraw
         }
         .Some(.Usage) => {
-            app.input = a1code.tui_input.clear(move app.input)
+            consume_composer(mut app, consume)
             app.notice = a1code.usage_line(app.session.clone())
             return tui.Action.Redraw
         }
         .Some(.Tools) => {
-            app.input = a1code.tui_input.clear(move app.input)
+            consume_composer(mut app, consume)
             app.notice = std.text.join(a1code.tools.tool_names(), ", ")
             return tui.Action.Redraw
         }
         .Some(.Details) => {
-            app.input = a1code.tui_input.clear(move app.input)
+            consume_composer(mut app, consume)
             return toggle_tools_expanded(mut app)
         }
         .Some(.Help) => {
-            app.help_saved_input = a1code.tui_input.text(app.input)
-            app.input = a1code.tui_input.clear(move app.input)
+            if consume {
+                app.help_saved_input = a1code.tui_input.text(app.input)
+                app.help_restore_input = true
+                consume_composer(mut app, consume)
+            } else {
+                // Aide différée : le brouillon n'est jamais remplacé ni restauré
+                // par-dessus au retour.
+                app.help_saved_input = ""
+                app.help_restore_input = false
+            }
             app.help_open = true
             app.notice = ""
             return tui.Action.Redraw
         }
         .Some(.Invalid { usage }) => {
-            app.input = a1code.tui_input.clear(move app.input)
+            consume_composer(mut app, consume)
             app.notice = usage
             return tui.Action.Redraw
         }
         .None => {
             if trimmed.starts_with("/") {
-                app.input = a1code.tui_input.clear(move app.input)
+                consume_composer(mut app, consume)
                 app.notice = "commande inconnue : ${slash_name(trimmed)} — tapez /help"
                 return tui.Action.Redraw
             }
@@ -3239,7 +3341,7 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: s
     submit_text(mut app, move text, prompt_sink, false, move outgoing)
 }
 
-pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<u8>, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: std.sync.Sink<CreditsRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<u8>, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     match move msg {
         .ApprovalAsked { call_id, tool, args_json, diff_preview } => {
             app.pending = true
@@ -3302,7 +3404,7 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<u8>, promp
             } else if !modified.is_empty() {
                 app.notice = "✎ ${std.text.join(modified, ", ")}"
             }
-            drain_queue_loop(mut app, prompt_sink, bg_sink)
+            drain_queue_loop(mut app, prompt_sink, clipboard_sink)
         }
         .TurnFailed { session, detail } => {
             app.session = session
@@ -3316,7 +3418,7 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<u8>, promp
             app.pending_echo = ""
             app.notice = "erreur : ${detail}"
             refresh_credits(mut app)
-            drain_queue_loop(mut app, prompt_sink, bg_sink)
+            drain_queue_loop(mut app, prompt_sink, clipboard_sink)
         }
         .BangDone { text } => {
             app.busy = false
@@ -3330,7 +3432,7 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<u8>, promp
             app.session.transcript.push("shell: ${text}")
             bump_cache(mut app)
             app.notice = ""
-            drain_queue_loop(mut app, prompt_sink, bg_sink)
+            drain_queue_loop(mut app, prompt_sink, clipboard_sink)
         }
         .Credits { label, generation } => {
             let _ = apply_credits_label(mut app, label, generation)
@@ -3585,7 +3687,7 @@ priv fn key_mode_key(mut app: App, code: u32, mods: u8) -> tui.Action needs { st
     }
 }
 
-priv fn menu_key(mut app: App, code: u32, mods: u8, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: std.sync.Sink<CreditsRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn menu_key(mut app: App, code: u32, mods: u8, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let idxs = menu_filtered_indices(app.menu)
     if code == terminal.KEY_ESCAPE {
         close_menu(mut app)
@@ -3606,11 +3708,31 @@ priv fn menu_key(mut app: App, code: u32, mods: u8, prompt_sink: std.sync.Sink<T
         return tui.Action.Redraw
     }
     if code == terminal.KEY_ENTER {
-        return menu_activate(mut app, prompt_sink, bg_sink)
+        let act: tui.Action = menu_activate(mut app, prompt_sink, credits_sink, clipboard_sink)
+        if act == tui.Action.Quit {
+            return act
+        }
+        if !app.queue.is_empty() && !app.busy {
+            let drained: tui.Action = drain_queue_loop(mut app, prompt_sink, clipboard_sink)
+            if drained == tui.Action.Quit {
+                return drained
+            }
+        }
+        return act
     }
     if app.menu.kind == .Sessions && (code == terminal.KEY_DELETE || ((mods & terminal.MOD_CTRL) == 0u8 && (code == 'd' || code == 'D'))) {
         if app.delete_armed {
-            return menu_activate(mut app, prompt_sink, bg_sink)
+            let act: tui.Action = menu_activate(mut app, prompt_sink, credits_sink, clipboard_sink)
+            if act == tui.Action.Quit {
+                return act
+            }
+            if !app.queue.is_empty() && !app.busy {
+                let drained: tui.Action = drain_queue_loop(mut app, prompt_sink, clipboard_sink)
+                if drained == tui.Action.Quit {
+                    return drained
+                }
+            }
+            return act
         }
         app.delete_armed = true
         app.notice = "appuyez encore sur entrée ou d pour supprimer"
@@ -3702,7 +3824,7 @@ priv fn handle_paste(mut app: App, text: str) -> tui.Action {
     tui.Action.Redraw
 }
 
-priv fn handle_event(mut app: App, ev: terminal.Event, buf: [u8], prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: std.sync.Sink<CreditsRequest>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn handle_event(mut app: App, ev: terminal.Event, buf: [u8], prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     if ev is terminal.Event.Paste { span } {
         let start = span.off.to_u64()
         let end = start + span.len.to_u64()
@@ -3714,10 +3836,10 @@ priv fn handle_event(mut app: App, ev: terminal.Event, buf: [u8], prompt_sink: s
         }
         return handle_paste(mut app, text)
     }
-    handle_key_cancellable(mut app, ev, prompt_sink, bg_sink, answer_sink, cancel_cell, question_cell)
+    handle_key_cancellable(mut app, ev, prompt_sink, credits_sink, clipboard_sink, answer_sink, cancel_cell, question_cell)
 }
 
-priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: std.sync.Sink<TurnRequest>, bg_sink: std.sync.Sink<CreditsRequest>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     if ev is terminal.Event.Key { code, mods, kind, key: _, us_key: _ } {
         if kind == terminal.KEY_RELEASE {
             return tui.Action.None
@@ -3735,7 +3857,10 @@ priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: st
         if app.help_open {
             if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER || code == 'q' || code == 'Q' {
                 app.help_open = false
-                app.input = a1code.tui_input.set_text(move app.input, app.help_saved_input)
+                if app.help_restore_input {
+                    app.input = a1code.tui_input.set_text(move app.input, app.help_saved_input)
+                    app.help_restore_input = false
+                }
                 app.help_saved_input = ""
                 return tui.Action.Redraw
             }
@@ -3750,10 +3875,10 @@ priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: st
             if app.menu.kind != .None {
                 close_menu(mut app)
             }
-            return request_clipboard(mut app, bg_sink)
+            return request_clipboard(mut app, clipboard_sink)
         }
         if app.menu.kind != .None {
-            return menu_key(mut app, code, mods, prompt_sink, bg_sink)
+            return menu_key(mut app, code, mods, prompt_sink, credits_sink, clipboard_sink)
         }
         if code == terminal.KEY_PAGE_UP {
             app.scroll_back += 10u64
@@ -3809,9 +3934,9 @@ priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: st
                 return tui.Action.Redraw
             }
             if app.busy {
-                return queue_prompt(mut app, bg_sink)
+                return queue_prompt(mut app, clipboard_sink)
             }
-            return submit(mut app, prompt_sink, bg_sink)
+            return submit(mut app, prompt_sink, credits_sink, clipboard_sink)
         }
         if code == terminal.KEY_TAB {
             app.input = complete_at_mention(move app.input)
@@ -4561,6 +4686,7 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
         let approval_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
         let question_ch: std.sync.Channel<str> = std.sync.Channel.new<str>(4u64)
         let credits_ch: std.sync.Channel<CreditsRequest> = std.sync.Channel.new<CreditsRequest>(8u64)
+        let clipboard_ch: std.sync.Channel<ClipboardRequest> = std.sync.Channel.new<ClipboardRequest>(4u64)
         let grants: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
         let cancel_cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
         let credits_cancel_cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
@@ -4571,16 +4697,19 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
         let delta_sink: std.sync.Sink<Msg> = inbox.sink()
         let question_req_sink: std.sync.Sink<Msg> = inbox.sink()
         let credits_out_sink: std.sync.Sink<Msg> = inbox.sink()
+        let clipboard_out_sink: std.sync.Sink<Msg> = inbox.sink()
         let question_sink: std.sync.Sink<str> = question_ch.sink()
         let prompt_sink: std.sync.Sink<TurnRequest> = prompt_ch.sink()
         let msg_prompt_sink: std.sync.Sink<TurnRequest> = prompt_ch.sink()
         let credits_initial_sink: std.sync.Sink<CreditsRequest> = credits_ch.sink()
         let credits_msg_sink: std.sync.Sink<CreditsRequest> = credits_ch.sink()
         let credits_event_sink: std.sync.Sink<CreditsRequest> = credits_ch.sink()
+        let clipboard_msg_sink: std.sync.Sink<ClipboardRequest> = clipboard_ch.sink()
+        let clipboard_event_sink: std.sync.Sink<ClipboardRequest> = clipboard_ch.sink()
         let answer_sink: std.sync.Sink<u8> = approval_ch.sink()
         let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
         let launch_configured: bool = a1code.auth.is_configured()
-        let launch_spec = a1code.model_http.spec_for_runtime(launch_model.clone())
+        let launch_spec = a1code.model_http.spec_for_runtime_from(launch_model.clone(), launch_base.clone())
         let app = new_app(move session, AppConfig { model: launch_model, api_base: launch_base, api_key: launch_key, configured: launch_configured, model_spec: launch_spec })
         sync_journal(mut app)
         refresh_display_context(mut app)
@@ -4605,16 +4734,21 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
                     credits_fetch_loop(credits_ch, credits_out_sink, waker, std.sync.Shared.share(credits_cancel_cell))
                 }
             }
+            let clipboard_worker = fork {
+                provide { std.sys.Env.Snapshot } {
+                    clipboard_loop(clipboard_ch, clipboard_out_sink, waker)
+                }
+            }
             rc = tui.run(
                 mut rt, mut app, config, wch, inbox,
                 { mut s, mut v => draw_app(mut s, mut v, theme_palette()) },
                 { mut s, move msg => {
-                    let act = on_msg(mut s, move msg, answer_sink, msg_prompt_sink, credits_msg_sink)
+                    let act = on_msg(mut s, move msg, answer_sink, msg_prompt_sink, credits_msg_sink, clipboard_msg_sink)
                     flush_credits_refresh(mut s, credits_msg_sink)
                     act
                 } },
                 { mut s, ev, buf => {
-                    let act = handle_event(mut s, ev, buf, prompt_sink, credits_event_sink, answer_sink, cancel_cell, question_cell)
+                    let act = handle_event(mut s, ev, buf, prompt_sink, credits_event_sink, clipboard_event_sink, answer_sink, cancel_cell, question_cell)
                     flush_credits_refresh(mut s, credits_event_sink)
                     act
                 } },
@@ -4625,23 +4759,28 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
             a1code.wire.Cancel.cancel()
             prompt_ch.close()
             credits_ch.close()
+            clipboard_ch.close()
             // Fermer l'inbox débloque les `Sink.send` bloquants des workers
             // (résultat presse-papiers) avant de les joindre.
             inbox.close()
             std.sync.Shared.with_mutex<u64, ()>(credits_cancel_cell, |mut v: u64| -> () { v = 1u64 })
             let _ = std.tasks.Task.join(move worker)
             let _ = std.tasks.Task.join(move credits_worker)
+            let _ = std.tasks.Task.join(move clipboard_worker)
             a1code.wire.Cancel.reset()
         }
         std.sync.Sink.release(move worker_sink)
         std.sync.Sink.release(move loop_sink)
         std.sync.Sink.release(move delta_sink)
         std.sync.Sink.release(move credits_out_sink)
+        std.sync.Sink.release(move clipboard_out_sink)
         std.sync.Sink.release(move prompt_sink)
         std.sync.Sink.release(move msg_prompt_sink)
         std.sync.Sink.release(move credits_initial_sink)
         std.sync.Sink.release(move credits_msg_sink)
         std.sync.Sink.release(move credits_event_sink)
+        std.sync.Sink.release(move clipboard_msg_sink)
+        std.sync.Sink.release(move clipboard_event_sink)
         std.sync.Sink.release(move answer_sink)
         std.sync.Sink.release(move question_req_sink)
         inbox.close()
@@ -4649,6 +4788,7 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
         let _ = std.sync.Channel.into_vec(move prompt_ch)
         let _ = std.sync.Channel.into_vec(move approval_ch)
         let _ = std.sync.Channel.into_vec(move credits_ch)
+        let _ = std.sync.Channel.into_vec(move clipboard_ch)
         release_question_cell(move question_cell)
         let _ = std.sync.Channel.into_vec(move question_ch)
         terminal.WakeChannel.close(move wch)
@@ -5667,17 +5807,19 @@ test "tui: refresh_model_spec recharge la fiche reasoning depuis le cache" {
 test "tui: capacité image, brouillon, retrait et captures obsolètes" {
     let app_unknown = new_app(empty_session(), AppConfig { model: "m", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true, model_spec: .Some(a1code.model_http.ModelInfo { id: "m", name: "M" }) })
     assert image_model_status(app_unknown) == .Unknown
-    let app_text_status = new_app(empty_session(), AppConfig { model: "m", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true, model_spec: .Some(a1code.model_http.ModelInfo { id: "m", name: "M", image_capability_known: true, supports_image: false }) })
+    let app_text_status = new_app(empty_session(), AppConfig { model: "m", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true, model_spec: .Some(a1code.model_http.ModelInfo { id: "m", name: "M", image_capability_known: true, catalog_base: "https://openrouter.ai/api/v1", supports_image: false }) })
     assert image_model_status(app_text_status) == .Unsupported
-    let app_vision_status = new_app(empty_session(), AppConfig { model: "m", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true, model_spec: .Some(a1code.model_http.ModelInfo { id: "m", name: "M", image_capability_known: true, supports_image: true }) })
+    let app_vision_status = new_app(empty_session(), AppConfig { model: "m", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true, model_spec: .Some(a1code.model_http.ModelInfo { id: "m", name: "M", image_capability_known: true, catalog_base: "https://openrouter.ai/api/v1", supports_image: true }) })
     assert image_model_status(app_vision_status) == .Ready
+    let app_other_base = new_app(empty_session(), AppConfig { model: "m", api_base: "https://autre.test/v1", api_key: "", configured: true, model_spec: .Some(a1code.model_http.ModelInfo { id: "m", name: "M", image_capability_known: true, catalog_base: "https://openrouter.ai/api/v1", supports_image: true }) })
+    assert image_model_status(app_other_base) == .Unknown
     assert image_model_error_text(.Unknown, "m").contains("/models refresh")
     assert image_model_error_text(.Unsupported, "") == "erreur : aucun modèle"
     assert image_model_error_text(.Unsupported, "texte/seul") == "erreur : texte/seul n'accepte pas les images"
     assert help_text().contains("/image")
     assert help_text().contains("/paste-image")
     assert help_text().contains("alt+v")
-    let spec = a1code.model_http.ModelInfo { id: "vision/m", name: "Vision", supports_image: true, image_capability_known: true }
+    let spec = a1code.model_http.ModelInfo { id: "vision/m", name: "Vision", supports_image: true, image_capability_known: true, catalog_base: "https://openrouter.ai/api/v1" }
     let app = new_app(empty_session(), AppConfig { model: "vision/m", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true, model_spec: .Some(spec) })
     let candidate = a1code.image_input.ImageAttachment { mime: "image/png", data_base64: "aGk=", size_bytes: 2u64 }
     assert add_candidate_image(mut app, move candidate)
@@ -5714,12 +5856,69 @@ test "tui: capacité image, brouillon, retrait et captures obsolètes" {
         assert listing == tui.Action.Redraw
         assert app.notice.contains("usage")
         // Capacité texte : l'envoi est refusé sans toucher au brouillon.
-        let app_text = new_app(empty_session(), AppConfig { model: "texte/seul", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true, model_spec: .Some(a1code.model_http.ModelInfo { id: "texte/seul", name: "Texte", image_capability_known: true, supports_image: false }) })
+        let app_text = new_app(empty_session(), AppConfig { model: "texte/seul", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true, model_spec: .Some(a1code.model_http.ModelInfo { id: "texte/seul", name: "Texte", image_capability_known: true, catalog_base: "https://openrouter.ai/api/v1", supports_image: false }) })
         app_text.input = a1code.tui_input.set_text(move app_text.input, "ne doit pas partir")
         app_text.images = [a1code.image_input.ImageAttachment { mime: "image/png", data_base64: "aGk=", size_bytes: 2u64 }]
         assert !ensure_image_model(mut app_text)
         assert app_text.notice.contains("n'accepte pas les images")
         assert a1code.tui_input.text(app_text.input) == "ne doit pas partir"
         assert app_text.images.len() == 1u64
+    }
+}
+
+test "tui: file — commandes locales sans images, prompt modèle avec pièces" {
+    assert is_local_command("/title Nouveau")
+    assert is_local_command("  !echo ok")
+    assert is_local_command("exit")
+    assert is_local_command("quit")
+    assert !is_local_command("décris")
+    assert !is_local_command("!!echo reste un prompt")
+    let spec = a1code.model_http.ModelInfo { id: "vision/m", name: "Vision", supports_image: true, image_capability_known: true, catalog_base: "https://openrouter.ai/api/v1" }
+    let app = new_app(empty_session(), AppConfig { model: "vision/m", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true, model_spec: .Some(spec) })
+    app.busy = true
+    let ch: std.sync.Channel<ClipboardRequest> = std.sync.Channel.new<ClipboardRequest>(4u64)
+    let clip_sink = ch.sink()
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let img = a1code.image_input.ImageAttachment { mime: "image/png", data_base64: "aGk=", size_bytes: 2u64 }
+        app.images = [img]
+        app.input = a1code.tui_input.set_text(move app.input, "/title Nouveau")
+        let act_cmd = queue_prompt(mut app, clip_sink)
+        assert act_cmd == tui.Action.Redraw
+        assert app.queue.len() == 1u64
+        assert app.queue[0u64].text == "/title Nouveau"
+        assert app.queue[0u64].images.is_empty()
+        assert app.images.len() == 1u64
+        assert a1code.tui_input.text(app.input).is_empty()
+        // Prompt destiné au modèle : les pièces suivent le message.
+        app.input = a1code.tui_input.set_text(move app.input, "décris capture")
+        let act_msg = queue_prompt(mut app, clip_sink)
+        assert act_msg == tui.Action.Redraw
+        assert app.queue.len() == 2u64
+        assert app.queue[1u64].text == "décris capture"
+        assert app.queue[1u64].images.len() == 1u64
+        assert app.images.is_empty()
+    }
+    std.sync.Sink.release(move clip_sink)
+    ch.close()
+    let _ = std.sync.Channel.into_vec(move ch)
+}
+
+test "tui: /base invalide la fiche active, refresh lit la réponse en mémoire sans cache disque" {
+    let env_map = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/xdg")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        let spec = a1code.model_http.ModelInfo { id: "vision/m", name: "Vision", supports_image: true, image_capability_known: true, catalog_base: "https://openrouter.ai/api/v1" }
+        let app = new_app(empty_session(), AppConfig { model: "vision/m", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true, model_spec: .Some(spec) })
+        assert image_model_status(app) == .Ready
+        apply_api_base(mut app, "https://autre.test/v1")
+        assert app.api_base == "https://autre.test/v1"
+        assert app.model_spec is .None
+        assert app.models_cache.is_empty()
+        assert image_model_status(app) == .Unknown
+        // Réponse /models reçue mais écriture disque jamais faite : la fiche
+        // active vient bien de la liste en mémoire.
+        app.models_cache = [a1code.model_http.ModelInfo { id: "vision/m", name: "Vision", supports_image: true, image_capability_known: true, catalog_base: "https://autre.test/v1" }]
+        refresh_model_spec(mut app)
+        assert app.model_spec is .Some(_)
+        assert image_model_status(app) == .Ready
     }
 }

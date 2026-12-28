@@ -31,7 +31,7 @@ un seul binaire natif autonome, sans bibliothèque à embarquer — seul `curl` 
 - **Outils** — `read_file`, `write_file`, `edit` (`replace_all`, tolérance CRLF/espaces), `list_dir`, `grep` (récursif, `include`, casse, contexte), `glob`, `bash` (argv ou `shell:true` toujours approuvé), `todo_write`, `task`, `ask_user_question`, `search_tool`/`use_tool` (MCP), `lsp` (serveur persistant), `job_poll`/`job_list`/`job_kill` (voir le tableau ci-dessous).
 - **Permissions** — politique centrale (`Allow`/`Ask`/`Deny`) + profils `/mode default|plan|auto-edit` + règles déclaratives `[[permissions]]` (globales et `.a1code/permissions.toml`, les `allow` d'un dépôt n'étant actifs qu'après `/trust`). Les chemins sensibles ne s'écrivent jamais, toute règle `deny` prime, et une écriture hors workspace n'est jamais auto-autorisée.
 - **OpenRouter** — fournisseur unique en Chat Completions (`https://openrouter.ai/api/v1`), catalogue chat dynamique `/models` (`GET /api/v1/models?output_modalities=text`, badges `[img]`/contexte/tarif, filtre `/models img`, cache disque) et solde de crédits en direct (`GET /api/v1/credits`, repli `GET /api/v1/key`, affiché dans le footer). Clé dans `openrouter.key` (0600 atomique) ou `A1CODE_API_KEY`. Les métadonnées `reasoning` du catalogue alimentent `/effort` (menu des `supported_efforts` du modèle, `reasoning.effort` envoyé dans les requêtes ; `mandatory` interdit `none`).
-- **Images (TUI)** — coller une capture du presse-papiers avec **`Alt+V`** (ou `/paste-image`) ou joindre un fichier local avec **`/image <chemin>`** ; retrait par `/image remove <n>`. Les pièces s'affichent sous le brouillon (`[Image 1 · PNG · 420 Kio]`) et suivent le message, y compris en file d'attente pendant une réponse. Formats PNG, JPEG, WebP et GIF (signature binaire), plafonds **4 images**, **4 Mio par image**, **8 Mio au total**. La capacité image du modèle courant vient de `architecture.input_modalities` du catalogue (`/models refresh` si elle est inconnue) ; un modèle texte refuse l'envoi sans POST et conserve le brouillon. Envoi Chat Completions en `content` multi-parties : texte puis parties `image_url` avec data URL Base64. L'image reste en mémoire pendant tout le tour (outils et compaction), puis est retirée de l'historique ; le journal ne conserve que ses libellés, jamais le Base64.
+- **Images (TUI)** — coller une capture du presse-papiers avec **`Alt+V`** (ou `/paste-image`) ou joindre un fichier local avec **`/image <chemin>`** ; retrait par `/image remove <n>`. Les pièces s'affichent sous le brouillon (`[Image 1 · PNG · 420 Kio]`) et suivent le message, y compris en file d'attente pendant une réponse. Formats PNG, JPEG, WebP et GIF (signature binaire), plafonds **4 images**, **4 Mio par image**, **8 Mio au total**. La capacité image du modèle courant vient de `architecture.input_modalities` du catalogue, liée à l'identifiant du modèle **et** à la base API active (`/models refresh` si elle est inconnue ou après `/base`) ; un modèle texte refuse l'envoi sans POST et conserve le brouillon. Envoi Chat Completions en `content` multi-parties : texte puis parties `image_url` avec data URL Base64. L'image reste en mémoire pendant tout le tour (outils et compaction), puis est retirée de l'historique ; le journal ne conserve que ses libellés, jamais le Base64.
 - **`bash` sans shell** — les commandes sont exécutées en `argv` (aucune interprétation shell,
   donc pas d'injection), avec capture des sorties tronquée à 32 Ko et timeout configurable.
 - **Journal de session** — chaque événement (prompts, demandes d'outils, approbations,
@@ -59,7 +59,8 @@ un seul binaire natif autonome, sans bibliothèque à embarquer — seul `curl` 
 ## Démarrage rapide
 
 Prérequis : **WSL2 Ubuntu 24.04** (Blood n'a pas de binaire Windows publié), `clang` 16+, `lld`,
-`curl` (transport HTTP à l'exécution) et `xz-utils` (binaire compressé auto-extractible).
+`curl` **≥ 7.82.0** (transport HTTP à l'exécution ; `--json` est requis pour fragmenter les
+gros corps JSON des images) et `xz-utils` (binaire compressé auto-extractible).
 Pour la suite de tests et les smokes : `python3` (serveur local éphémère du test
 d'intégration `CurlClient` et des smokes TUI/proxy) et `openssl` (smoke proxy/TLS).
 Presse-papiers images : sous WSL2, `powershell.exe` (Windows, intégré) convertit la
@@ -209,7 +210,7 @@ src/
 ## Développement
 
 ```sh
-blood test                 # 447 tests, aucun réseau externe requis (services doublés ; serveur local python3)
+blood test                 # 449 tests, aucun réseau externe requis (services doublés ; serveur local python3)
 blood check                # types, ownership, effets
 blood lint                 # gate bloquant (warnings) ; les advice restent affichés
 blood build a1code.main -o a1code --release --opt=z --lto=full

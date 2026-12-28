@@ -98,6 +98,10 @@ pub struct ModelInfo {
     /// Vrai quand le catalogue a réellement exposé `architecture.input_modalities`
     /// (un ancien cache sans ce marqueur a une capacité image inconnue).
     image_capability_known: bool = false
+    /// Base API normalisée d'où provient cette fiche (`""` pour un ancien
+    /// cache sans provenance : capacité image inconnue tant que la base et
+    /// l'identifiant ne correspondent pas).
+    @std.Json(omit_empty: true) catalog_base: str = ""
     tools_supported: bool = true
     input_usd_micros_per_mtok: u64 = 0u64
     cached_usd_micros_per_mtok: u64 = 0u64
@@ -123,6 +127,27 @@ pub fn trim_trailing_slashes(s: str) -> str {
     } else {
         s[0..end].clone()
     }
+}
+
+/// Base API normalisée pour la provenance du catalogue : espaces extérieurs
+/// et `/` finaux retirés (`https://openrouter.ai/api/v1/` == `.../api/v1`).
+pub fn normalize_api_base(api_base: str) -> str {
+    let trimmed: str = api_base.trim().clone()
+    trim_trailing_slashes(trimmed)
+}
+
+/// Étiquette une liste de fiches avec la base API normalisée qui l'a fournie.
+pub fn tag_catalog_base(move models: Vec<ModelInfo>, api_base: str) -> Vec<ModelInfo> {
+    let base: str = normalize_api_base(api_base)
+    for i in 0..models.len() {
+        models[i].catalog_base = base.clone()
+    }
+    models
+}
+
+/// Vrai si la fiche provient bien de cette base API normalisée.
+pub fn catalog_matches_base(spec: ModelInfo, api_base: str) -> bool {
+    !spec.catalog_base.is_empty() && spec.catalog_base == normalize_api_base(api_base)
 }
 
 /// Champ textuel optionnel d'un objet JSON : `None` si absent ou non textuel.
@@ -2025,7 +2050,10 @@ pub fn fetch_models(api_base: str, api_key: str) -> Result<Vec<ModelInfo>, a1cod
     let text: str = try { std.text.from_utf8(body)? } catch {
         std.Malformed { .. } => return .Err(a1code.model.ModelError.BadResponse { detail: "catalogue /models non UTF-8" }),
     }
-    parse_models_response(text)
+    match parse_models_response(text) {
+        .Ok(list) => .Ok(tag_catalog_base(list, api_base)),
+        .Err(e) => .Err(e),
+    }
 }
 
 /// Résultat de la lecture du solde OpenRouter.
@@ -2135,7 +2163,52 @@ pub fn save_models_cache(models: Vec<ModelInfo>) -> bool needs { std.sys.Env, st
     ok
 }
 
-/// Fiche du modèle `id` depuis le cache du catalogue (capacités + tarifs).
+/// Catalogue en cache utilisable pour `api_base` : fiches de cette base
+/// (provenance normalisée) et anciens cache sans provenance, dont la capacité
+/// image est neutralisée ; les fiches d'une autre base sont écartées.
+pub fn load_models_cache_for(api_base: str) -> Vec<ModelInfo> needs { std.sys.Env, std.sys.Fs } {
+    let base: str = normalize_api_base(api_base)
+    let out: Vec<ModelInfo> = []
+    if base.is_empty() {
+        return out
+    }
+    for m in load_models_cache() {
+        if m.catalog_base == base {
+            out.push(m.clone())
+        } else if m.catalog_base.is_empty() {
+            let old = m.clone()
+            old.image_capability_known = false
+            old.supports_image = false
+            out.push(old)
+        }
+    }
+    out
+}
+
+/// Fiche de `id` dans une liste catalogue pour `api_base` : une fiche de cette
+/// base est autoritaire ; un ancien cache sans provenance reste lisible mais
+/// sa capacité image est inconnue ; une fiche d'une autre base est ignorée.
+pub fn spec_in_catalog(models: Vec<ModelInfo>, id: str, api_base: str) -> Option<ModelInfo> {
+    let base: str = normalize_api_base(api_base)
+    let legacy: Option<ModelInfo> = .None
+    for m in models {
+        if m.id == id {
+            if !m.catalog_base.is_empty() && m.catalog_base == base {
+                return .Some(m.clone())
+            }
+            if m.catalog_base.is_empty() && legacy.is_none() {
+                let old = m.clone()
+                old.image_capability_known = false
+                old.supports_image = false
+                legacy = .Some(old)
+            }
+        }
+    }
+    legacy
+}
+
+/// Fiche du modèle `id` depuis le cache du catalogue (sans contrainte de base,
+/// utilisée pour les métadonnées générales).
 pub fn spec_for_runtime(id: str) -> Option<ModelInfo> needs { std.sys.Env, std.sys.Fs } {
     for m in load_models_cache() {
         if m.id == id {
@@ -2145,10 +2218,16 @@ pub fn spec_for_runtime(id: str) -> Option<ModelInfo> needs { std.sys.Env, std.s
     .None
 }
 
+/// Fiche du modèle `id` pour la base API active : la provenance doit
+/// correspondre pour que la capacité image soit connue.
+pub fn spec_for_runtime_from(id: str, api_base: str) -> Option<ModelInfo> needs { std.sys.Env, std.sys.Fs } {
+    spec_in_catalog(load_models_cache(), id, api_base)
+}
+
 /// Renseigne les capacités/tarifs effectifs du modèle dans `cfg` depuis le
 /// cache du catalogue (`/models`) : fenêtre, plafond de sortie, tools, tarifs.
 pub fn config_with_spec(move cfg: a1code.config.Config) -> a1code.config.Config needs { std.sys.Env, std.sys.Fs } {
-    match spec_for_runtime(cfg.model.clone()) {
+    match spec_for_runtime_from(cfg.model.clone(), cfg.api_base.clone()) {
         .Some(spec) => {
             cfg.has_spec = true
             cfg.tools_supported = spec.tools_supported
