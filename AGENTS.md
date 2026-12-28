@@ -172,7 +172,9 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, `Stub
   et met la file en pause (`queue_can_drain`) jusqu'à la sortie du mode clé. La
   file reprend à toute sortie du mode clé (Entrée avec clé valide, Échap, ou échec
   « erreur : clé API requise » d'un `/connect` vide) : choix explicite de ne pas
-  bloquer les messages en attente après un échec de connexion. `/connect <clé>`
+  bloquer les messages en attente après un échec de connexion ; une notice
+  d'erreur/avertissement posée par `/connect` est conservée après la reprise si
+  le lancement suivant n'en pose pas d'autre. `/connect <clé>`
   consomme le composer (`consume = true`), une commande différée le laisse intact.
   Web : `/web [on|off]` (opt-in) ajoute via `chat_tools_json_for` les server tools
   OpenRouter `openrouter:web_search` et `openrouter:web_fetch` (moteur `exa`,

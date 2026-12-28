@@ -34,7 +34,6 @@ import http.server
 import json
 import os
 import pty
-import re
 import select
 import signal
 import socketserver
@@ -70,24 +69,6 @@ PNG_BYTES = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0
 PNG_B64 = base64.b64encode(PNG_BYTES).decode("ascii")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MAX_IMAGE_BYTES = 4_194_304
-# Séquences CSI (couleurs, déplacements du curseur, modes) et OSC (dont la
-# copie OSC 52) : retirées avant toute recherche de texte rendu, car leurs
-# paramètres contiennent des chiffres (ex. `\x1b[38;2;...m`) qui fausseraient
-# une attente sur `b"2"`.
-ANSI_RE = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
-
-
-def strip_ansi(data):
-    return ANSI_RE.sub(b"", data)
-
-
-def check_strip_ansi():
-    """Auto-test du helper : les attributs truecolor ne doivent pas laisser
-    échapper leurs chiffres ni masquer le texte rendu."""
-    sample = b"\x1b[38;2;255;95;95m2\x1b[0m \x1b]52;c;QQ==\x07\x1b[2C"
-    assert strip_ansi(sample) == b"2 ", repr(strip_ansi(sample))
-
-
 def _char_width(ch):
     if unicodedata.combining(ch):
         return 0
@@ -131,16 +112,21 @@ class Screen:
         st = self.state
         if st == "text":
             if b == 0x1B:
+                self.pending.clear()
                 self.state = "esc"
             elif b == 0x0D:
+                self.pending.clear()
                 self.col = 0
             elif b == 0x0A:
+                self.pending.clear()
                 self.row = min(self.row + 1, self.rows - 1)
             elif b == 0x08:
+                self.pending.clear()
                 self.col = max(0, self.col - 1)
             elif b == 0x09:
+                self.pending.clear()
                 self.col = min(self.cols - 1, (self.col // 8 + 1) * 8)
-            elif b >= 0x20:
+            elif b >= 0x20 and b != 0x7F:
                 self.pending.append(b)
                 self._flush_utf8()
         elif st == "esc":
@@ -1556,21 +1542,21 @@ def queued_connect_pauses_queue_scenario(root):
             raise AssertionError("connect/file: premier POST non reçu")
         t.buf = b""
         t.send("/connect \r")
-        if not t.wait_for(lambda b: b"en file (1)" in b, 2.0):
-            raise AssertionError("connect/file: /connect non mis en file")
+        if not t.wait_for(lambda _b: "en file (1)" in t.screen_text(), 2.0):
+            raise AssertionError("connect/file: /connect non mis en file (%r)" % (t.buf[-300:],))
         t.buf = b""
         t.send("prompt-derriere\r")
         # Le compteur passe à « en file (2) » : attendre son rendu réel dans
         # la grille du terminal (le rendu différentiel ne réémet que le
         # chiffre modifié, entouré de séquences ANSI qui contiennent aussi
-        # des « 2 » : ni `b"2" in b` ni `strip_ansi` seuls ne prouvent la
+        # des « 2 » : une recherche sur le flux brut ne prouverait pas la
         # notice complète). Sans délai fixe.
         if not t.wait_for(lambda _b: "en file (2)" in t.screen_text(), 2.0):
             raise AssertionError("connect/file: prompt non mis en file (2) (%r)" % (t.buf[-300:],))
         t.buf = b""
         gate.set()
-        if not t.wait_for(lambda b: "entrée valider".encode() in b, 3.0):
-            raise AssertionError("connect/file: mode clé non ouvert après le tour")
+        if not t.wait_for(lambda _b: "entrée valider" in t.screen_text(), 3.0):
+            raise AssertionError("connect/file: mode clé non ouvert après le tour (%r)" % (t.buf[-300:],))
         if wait_until(lambda: len(STATE["bodies"]) >= 2, 0.5, t):
             raise AssertionError("connect/file: le prompt de la file est parti pendant la saisie de clé")
         t.buf = b""
@@ -1621,6 +1607,8 @@ def connect_failure_resumes_queue_scenario(root):
             raise AssertionError("connect/echec: le prompt est parti pendant la saisie de clé")
         t.buf = b""
         t.send("\r")
+        if not t.wait_for(lambda _b: "clé API requise" in t.screen_text(), 2.0):
+            raise AssertionError("connect/echec: notice « clé API requise » absente (%r)" % (t.buf[-300:],))
         if not wait_posts(2, 4.0, t):
             raise AssertionError("connect/echec: la file n'a pas repris après échec de connexion")
         users_q = user_messages(STATE["bodies"][1])
@@ -1850,7 +1838,6 @@ def clipboard_exit_cancels_inflight_scenario(root, bindir, clip_file):
     reset_backend()
     env = image_env(root, bindir, clip_file, clip_started=started_file, clip_release=release_file, clip_pid=pid_file)
     t = Tui(root, env)
-    pid = None
     try:
         t.buf = b""
         t.send(b"\x1bv")
@@ -2066,7 +2053,6 @@ def bases_same_model_capabilities_scenario(root, bindir, clip_file):
 
 
 def main():
-    check_strip_ansi()
     if not os.path.exists(BIN):
         sys.stderr.write("binaire introuvable : %s\n" % BIN)
         return 2
