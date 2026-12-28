@@ -3,11 +3,19 @@
 Toutes les modifications notables de **a1code** sont documentées dans ce fichier.
 Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
-## [Unreleased]
+## [0.1.2-effort] - 2026-12-28
+
+Version dédiée au raisonnement OpenRouter : `/effort` s'adapte aux capacités du modèle et transmet `reasoning.effort`.
 
 ### TUI & OpenRouter
 - `/effort` sans argument ouvre un menu des efforts de raisonnement supportés par le modèle courant (`reasoning.supported_efforts` du catalogue `/models`, dans l'ordre exposé ; `null` = tous les niveaux passerelle ; `none` masqué si `mandatory`), avec une entrée `défaut` pour le réglage OpenRouter. `/effort <niveau>` valide le niveau contre le modèle ; un ancien cache invite à `/models refresh`, et le choix revient au défaut au changement de modèle.
 - Les requêtes Chat Completions envoient `reasoning: {effort: ...}` quand un effort explicite est choisi, et omettent le champ pour le défaut. Les métadonnées `reasoning` sont mises en cache dans `models_cache.json` (ancien cache toujours lisible).
+- `/models refresh` recharge la fiche `reasoning` du modèle courant et réinitialise un effort devenu non supporté ; `mandatory` masque et refuse `none`.
+
+### Tests & CI
+- Suite complète : **440 tests** ; `blood check` et `blood lint` (0 warning) verts.
+- `tools/tui_smoke.py` couvre le menu `/effort`, l'envoi de `reasoning.effort`, le refus de `none` et l'omission en mode défaut.
+- Build packé 0.1.2-effort : **875 859 octets** (payload xz 875 508, brut 2 620 064), sous le plafond CI de **893 871** octets.
 
 ## [0.1.2] - 2026-12-28
 
