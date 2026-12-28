@@ -30,7 +30,7 @@ un seul binaire natif autonome, sans bibliothèque à embarquer — seul `curl` 
   sans jamais en montrer le contenu. Le port `Model` est interchangeable (local ou distant).
 - **Outils** — `read_file`, `write_file`, `edit` (`replace_all`, tolérance CRLF/espaces), `list_dir`, `grep` (récursif, `include`, casse, contexte), `glob`, `bash` (argv ou `shell:true` toujours approuvé), `todo_write`, `task`, `ask_user_question`, `search_tool`/`use_tool` (MCP), `lsp` (serveur persistant), `job_poll`/`job_list`/`job_kill` (voir le tableau ci-dessous).
 - **Permissions** — politique centrale (`Allow`/`Ask`/`Deny`) + profils `/mode default|plan|auto-edit` + règles déclaratives `[[permissions]]` (globales et `.a1code/permissions.toml`, les `allow` d'un dépôt n'étant actifs qu'après `/trust`). Les chemins sensibles ne s'écrivent jamais, toute règle `deny` prime, et une écriture hors workspace n'est jamais auto-autorisée.
-- **Trois protocoles** — Chat Completions, Responses et **Anthropic Messages** natif (`cache_control`, `tool_use`/`tool_result`, usage cache), avec `prompt_cache_key`, `models.toml` extensible et six fournisseurs préréglés (OpenCode, Ollama, Anthropic, OpenAI, OpenRouter, llama-server).
+- **OpenRouter** — fournisseur unique en Chat Completions (`https://openrouter.ai/api/v1`), catalogue chat dynamique `/models` (`GET /api/v1/models?output_modalities=text`, badges `[img]`/contexte/tarif, filtre `/models img`, cache disque) et solde de crédits en direct (`GET /api/v1/credits`, repli `GET /api/v1/key`, affiché dans le footer). Clé dans `openrouter.key` (0600 atomique) ou `A1CODE_API_KEY`.
 - **`bash` sans shell** — les commandes sont exécutées en `argv` (aucune interprétation shell,
   donc pas d'injection), avec capture des sorties tronquée à 32 Ko et timeout configurable.
 - **Journal de session** — chaque événement (prompts, demandes d'outils, approbations,
@@ -41,14 +41,18 @@ un seul binaire natif autonome, sans bibliothèque à embarquer — seul `curl` 
   le transcript complet est conservé.
 - **Mémoire inter-tours** — l'historique (questions, réponses et résultats d'outils)
   est reprojeté dans le contexte envoyé au modèle d'un prompt à l'autre.
-- **Commandes de session (TUI)** — `/new`, `/model`, `/rewind <seq> [--files]`, `/undo` (restaure les fichiers du dernier tour), `/mode`, `/diff`, `/compact [focus]`, `/init`, `/effort`, `/trust`, `/usage`, `/tools`, `/copy` (dernière réponse via OSC 52), `/help` ; `!<commande>` exécute une commande shell directe (approbation sauf lecture seule).
+- **Commandes de session (TUI)** — `/new`, `/model`, `/rewind <seq> [--files]`, `/undo` (restaure les fichiers du dernier tour), `/mode`, `/diff`, `/compact [focus]`, `/init`, `/effort`, `/trust`, `/usage`, `/tools`, `/details` (déplier/replier les groupes d'outils, comme `Ctrl+O`), `/copy` (dernière réponse via OSC 52), `/help` ; `!<commande>` exécute une commande shell directe (approbation sauf lecture seule).
 - **Skills** — les `SKILL.md` de `.a1code/skills/` (projet) et
   `~/.config/a1code/skills/` (utilisateur) sont indexés dans le prompt système ;
   le modèle lit le détail à la demande via `read_file`.
 - **Interface TUI plein écran** (`tui`, via `pkg/tui`) et modes non interactifs (`ask`, `chat`) :
   conversation, approbations en modale, ligne de statut, même journal de session.
   La TUI ajoute : saisie multiligne avec historique, palette de commandes (`Ctrl+P`),
-  molette de défilement, et coloration des diffs et du code dans le transcript.
+  groupes d'outils compactés par défaut (`Ctrl+O` ou `/details` pour l'arbre détaillé
+  et les diffs), rendu markdown propre (titres, gras/italique/barré, code en ligne,
+  blocs de code encadrés `╭─ lang` / `│ ` / `╰─`, tables GFM, règles pleine largeur),
+  footer avec `cache` et crédits toujours visibles, molette de défilement, et
+  coloration des diffs et du code dans le transcript.
 
 ## Démarrage rapide
 
@@ -78,7 +82,7 @@ Ou, sans compiler, le binaire de la [dernière release](https://github.com/agonn
 dans `~/.cache/a1code`) :
 
 ```sh
-curl -fsSLO https://github.com/agonn78/a1code-blood/releases/download/v0.1.1/a1code
+curl -fsSLO https://github.com/agonn78/a1code-blood/releases/download/v0.1.2/a1code
 chmod +x a1code
 ./a1code --version
 ```
@@ -93,7 +97,7 @@ Pour un usage par variables d'environnement (tout endpoint compatible
 ```sh
 export A1CODE_MODEL="<identifiant-du-modèle>"
 export A1CODE_API_KEY="<votre-clé>"        # peut rester vide pour un serveur local sans clé
-export A1CODE_API_BASE="https://…/v1"      # défaut : http://localhost:11434/v1
+export A1CODE_API_BASE="https://…/v1"      # défaut : https://openrouter.ai/api/v1
 
 ./a1code ask "résume ce projet en trois phrases"   # tour one-shot, session reprise automatiquement
 ./a1code tui                                        # interface plein écran (tty requis)
@@ -117,24 +121,29 @@ Variables d'environnement :
 
 | Variable | Défaut | Rôle |
 |---|---|---|
-| `A1CODE_MODEL` | vide (choix via `/model` dans l'interface) | modèle à utiliser ; aucun défaut lié à un fournisseur |
-| `A1CODE_API_KEY` | vide (choix via `/key` ou `/connect` dans l'interface) | clé du fournisseur (jamais journalisée) |
-| `A1CODE_API_BASE` | `http://localhost:11434/v1` | base de l'API (serveur local par défaut) |
+| `A1CODE_MODEL` | vide (choix via `/model` dans l'interface) | modèle OpenRouter à utiliser (ex. `openai/gpt-4o-mini`) |
+| `A1CODE_API_KEY` | vide (choix via `/key` ou `/connect` dans l'interface) | clé API OpenRouter (jamais journalisée) |
+| `A1CODE_API_BASE` | `https://openrouter.ai/api/v1` | base de l'API (override pour tests/miroir) |
 
 Le modèle et la base peuvent aussi être persistés dans un fichier TOML
 (`$A1CODE_CONFIG`, sinon `$XDG_CONFIG_HOME/a1code/config.toml`, sinon
 `~/.config/a1code/config.toml`) : les commandes `/model` et `/base` y écrivent,
-les variables d'environnement restent prioritaires. La clé API, elle, ne va
-dans `config.toml` que via `/connect` : elle est alors stockée dans un fichier
-**séparé** `auth.toml` (même dossier, en clair — protégez-le), effaçable par
-`/disconnect`. Le mode one-shot `chat` ne persiste rien.
+les variables d'environnement restent prioritaires. La clé API ne va jamais
+dans `config.toml` : elle est stockée via `/connect` dans un fichier **séparé**
+`openrouter.key` (même dossier, en clair, permissions `0600` — protégez-le),
+effaçable par `/disconnect`. Le mode one-shot `chat` ne persiste rien.
+
+Migration depuis la `0.1.1` : OpenRouter est désormais l'unique fournisseur. Les
+anciennes clés `provider`/`api_kind` de `config.toml` sont ignorées et l'`api_base`
+héritée de l'ancien fournisseur est abandonnée au chargement (une `api_base`
+explicite sans marqueur legacy ou `A1CODE_API_BASE` reste respectée). `auth.toml`
+n'est plus lu : reconnectez OpenRouter avec `/connect` (clé dans `openrouter.key`)
+ou via `A1CODE_API_KEY`, puis choisissez le modèle avec `/models` ou `/model`.
 
 Le transport HTTP est délégué à `curl` : il honore les variables d'environnement
 habituelles (`http_proxy`, `https_proxy`, `all_proxy`, `no_proxy`, en minuscules ;
-`CURL_CA_BUNDLE`/`SSL_CERT_FILE`/`SSL_CERT_DIR`). Pour un serveur local (Ollama sur
-`localhost`/`127.0.0.1`) derrière un proxy d'entreprise, ajoutez
-`no_proxy=localhost,127.0.0.1`. Un endpoint distant doit rester en `https://` — une
-clé envoyée en clair y serait exposée.
+`CURL_CA_BUNDLE`/`SSL_CERT_FILE`/`SSL_CERT_DIR`). Un endpoint distant doit rester en
+`https://` — une clé envoyée en clair y serait exposée.
 
 ## Les outils du modèle
 
@@ -159,7 +168,7 @@ Agent — machine à états pure : événements → contexte → appels d'outils
   port Model   │                        ▼
       │        └──── Policy (Allow/Ask/Deny) + Approvals (TUI/ask)
       ▼
-Adapters : ProviderModel → wire.Client (curl) · outils (Fs/Process) · store (journal JSONL)
+Adapters : HttpModel (OpenRouter) → wire.Client (curl) · outils (Fs/Process) · store (journal JSONL)
 ```
 
 Le cœur (`events`, `agent`, `policy`) est sans I/O : il transforme des événements en
@@ -178,25 +187,23 @@ src/
   agent.blood          machine à états, outils, hooks, compaction, processus persistants MCP/LSP
   events.blood         journal événementiel + projection d'état (transcript, historique)
   model.blood          ports Model / StreamingModel / StreamingPull (+ Scripted)
-  model_provider.blood couche modèle unique (aiguillage Chat/Responses/Anthropic par api_kind)
-  model_http.blood     Chat Completions + Responses (SSE, cache, lecture annulable)
-  model_anthropic.blood Anthropic Messages (SSE, cache_control, tool_use)
-  wire.blood           transport HTTP minimal : client curl (config/corps par stdin)
+  model_http.blood     HttpModel OpenRouter (Chat Completions SSE, /models, /credits, cache)
+  wire.blood           transport HTTP minimal : client curl GET/POST (config/corps par stdin)
   wire_tests.blood     double de test en mémoire + tests du client curl local (hors build)
   tools.blood          outils + ToolSpec + checkpoints + sandbox bwrap + MCP/LSP stdio
   policy.blood         Allow/Ask/Deny, motifs sensibles, profils, règles déclaratives
   store.blood          journal JSONL (append/append_batch/SessionLog O(K), rejeu)
-  config.blood         configuration par environnement, agnostique du fournisseur
-  config_file.blood    config.toml persistante (hooks, permissions, sandbox, MCP/LSP)
+  config.blood         configuration par environnement (défaut OpenRouter)
+  config_file.blood    config.toml persistante (model/api_base, hooks, permissions, sandbox, MCP/LSP)
   toml_mini.blood      parseur/sérialiseur TOML minimal pur
-  auth.blood           fournisseurs prédéfinis, auth.toml (0600 atomique), catalogue modèles
+  auth.blood           clé OpenRouter dans openrouter.key (0600 atomique)
   chat.blood           type de message du protocole
 ```
 
 ## Développement
 
 ```sh
-blood test                 # 425 tests, aucun réseau externe requis (services doublés ; serveur local python3)
+blood test                 # 433 tests, aucun réseau externe requis (services doublés ; serveur local python3)
 blood check                # types, ownership, effets
 blood lint                 # gate bloquant (warnings) ; les advice restent affichés
 blood build a1code.main -o a1code --release --opt=z --lto=full
@@ -215,9 +222,10 @@ réécriture complète initiale. Dans la TUI réelle, la latence reste dominée 
 **Fait** : boucle agent streaming avec annulation rapide (< 100 ms), 16 outils sous
 permissions (dont glob/grep récursif, MCP/LSP persistants, jobs détachés), journal
 persistant avec reprise et checkpoints, compaction structurée sur tokens réels,
-mémoire inter-tours complète, TUI façon `typ0` (cache incrémental, coût estimé,
-historique du composer), trois protocoles (Chat Completions, Responses, Anthropic),
-prompt caching actif, `models.toml`, règles de permissions `[[permissions]]` + profils,
+mémoire inter-tours complète, TUI façon `typ0` (outils compactés, markdown rendu,
+footer cache/crédits permanent, cache incrémental, coût estimé, historique du composer),
+OpenRouter unique en Chat Completions (`HttpModel`, catalogue `/models`, crédits en
+direct), prompt caching actif, règles de permissions `[[permissions]]` + profils,
 sandbox `bwrap` optionnelle, `/rewind --files` + `/undo`, CI verte et release binaire à
 chaque tag `v*`.
 

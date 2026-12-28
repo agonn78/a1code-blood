@@ -3,26 +3,49 @@
 Toutes les modifications notables de **a1code** sont documentées dans ce fichier.
 Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
-## [Unreleased]
+## [0.1.2] - 2026-12-28 (pre-alpha)
 
-### Réduction du binaire
-- Rapport de taille `tools/size-report.sh` et plafond bloquant dans la CI.
-- Couche modèle unique `ProviderModel` (`src/model_provider.blood`) qui aiguille à l'exécution entre Chat Completions, Responses et Anthropic : la boucle agent n'est plus monomorphisée par protocole (32 → 12 copies de `run_turn_core`).
+OpenRouter devient l'unique fournisseur ; refonte de la TUI (outils compactés, markdown rendu, footer cache/crédits permanent) et migration complète du transport vers `curl`.
+
+### OpenRouter & configuration
+- Fournisseur unique OpenRouter en Chat Completions (`https://openrouter.ai/api/v1`, override `A1CODE_API_BASE` pour tests/miroirs), couche `HttpModel` (`src/model_http.blood`) ; suppression de `model_anthropic.blood`, `model_anthropic_tests.blood` et `model_provider.blood`.
+- Clé API : `A1CODE_API_KEY` ou fichier dédié `openrouter.key` (frère de `config.toml`, écriture atomique `0600` via `/connect`, suppression réelle via `/disconnect`) ; `auth.toml` et les fournisseurs multiples ne sont plus lus.
+- `/models` : catalogue chat dynamique `GET {base}/models?output_modalities=text` (modèles texte uniquement, badges `[img]`/contexte/tarif, filtre `/models img`, `refresh`), mis en cache dans `models_cache.json`.
+- Crédits : `GET {base}/credits`, repli `GET {base}/key` sur 403, libellés `crédits $X` / `clé $X`, erreurs silencieuses. Lectures 100 % asynchrones (worker de crédits dédié, générations pour ignorer les réponses obsolètes, `try_send` seulement) : la boucle UI n'attend jamais le réseau.
+- Sonde périodique de crédits pendant un tour : `CurlClient`/`CancelCell` dédiés, annulée en fin de tour et à la sortie de l'UI (y compris `BLOOD_THREADS=1`) ; le jeton global du transport est levé à la sortie pour annuler les GET de crédits en vol.
+- **Migration depuis 0.1.1** : les clés legacy `provider`/`api_kind` de `config.toml` sont ignorées et leur `api_base` héritée est abandonnée au chargement (une `api_base` explicite sans marqueur legacy ou `A1CODE_API_BASE` reste conservée, et le modèle est gardé) ; première réécriture nettoie ces clés. Une clé OpenRouter ne peut plus être envoyée à l'ancien endpoint par `/connect` ou au démarrage. Reconnecter via `/connect` (`openrouter.key`) ou `A1CODE_API_KEY`.
+
+### TUI & rendu
+- Accueil hero compact avec mini-scorpion (5×12, masqué sur terminal trop petit), titre/modèle/chemin, composer nu `> ` avec curseur bloc et barre de statut git-branch.
+- Groupes d'outils compactés par défaut : ligne `● résumé (+N/−M) ✓ · ctrl+o` ; erreurs toujours visibles ; déplié en arbre `├ / └`, max 20 branches (19 + « N de plus »), diffs max 12 lignes + `… (+N lignes)`.
+- Couleurs : fond noir `#000000`, rouge sang `#D70000` ; messages utilisateur préfixés `> ` en `#D70000` gras + texte `#FF5F5F` ; réponses assistant en blanc `#FFFFFF`.
+- Diffs nettoyés : pas d'en-têtes `---`/`+++`/`@@`, pas d'effet « escalier », fond vert `#102814` / rouge `#301014` pleine largeur.
+- Markdown rendu sans délimiteurs : H1 rouge sang gras, H2 blanc gras, H3 accent doux gras, gras/italique/barré (imbrication bornée à 4), `CodeSpan` sur pastille `#1E1E1E`, liens `[texte](url)` → `texte (url)`, échappements `\*`, `\_`, `` \` ``, `\~`, `\\`, `\]`, `\)`, `\|` sans antislash résiduel.
+- Blocs de code en cadre `╭─ lang` / `│ ` / `╰─` fond `#121212` pleine largeur ; fences `` ``` `` et `~~~` reconnues avec mémorisation du caractère et de la longueur d'ouverture (une fence interne plus courte ou d'un autre caractère reste du code) ; coloration syntaxique conservée.
+- Tables GFM rendues sur le texte affiché (largeurs sans décalage), `\|` reste dans la cellule (le pipe ne coupe pas la colonne) et devient `|` y compris dans un code span inline ; règles `---`/`***`/`___` en `───` pleine largeur, listes à retrait suspendu, citations avec rail `│ ` sur les lignes wrappées.
+- Footer Option 1 : à gauche `dossier (branche) · plan · notice`, à droite `cache XX% · ctx YY% · coût · crédits $Z` ; `cache` et crédits TOUJOURS présents (placeholders `cache —` / `crédits —`). Mesure en cellules terminal (`WidthMethod.Unicode`, CJK=2), troncature de la notice puis omission de `ctx`/coût, puis raccourcissement du dossier ; en terminal pathologique `cache` et crédits sont tronqués séparément (jamais l'un sacrifié pour l'autre).
+
+### Réduction du binaire & transport
+- Rapport de taille `tools/size-report.sh` et plafond bloquant dans la CI (893 871 octets compressés). Binaire packé 0.1.2 : **871 511 octets** (payload xz 871 160, brut 2 606 688), builds `build-slim.sh --pack` auto-extractible xz (filtre x86 + LZMA2 9e, cache `$XDG_CACHE_HOME/a1code`).
 - Retrait du REPL `run` (`repl_loop`, couches console et helpers d'affichage associés) ; `a1code run` affiche un message invitant à utiliser la TUI ou `ask`. Le smoke CI passe par `ask --approve`.
-- Transport HTTP délégué à `curl` (`src/wire.blood`) : config, en-têtes et corps passés par `stdin` (`curl -q --config -`), clé jamais dans les arguments ni sur disque, protocoles limités à `http,https`, variables d'environnement filtrées (proxy/CA/PATH). Suppression de la dépendance `pkg/http` et de TLS/crypto embarqués ; `curl` (et `xz-utils` pour le binaire compressé) devient un prérequis d'exécution. Binaire compressé : environ 805 Ko contre 1,22 Mo après la phase 2.
-- Revue du transport `curl` : `suppress-connect-headers` (un `401` derrière un proxy CONNECT n'est plus pris pour la réponse SSE) ; seuls les échecs avant envoi (DNS/connexion) et les statuts 408/425/429/5xx sont retentés — une coupure après envoi ou un timeout ne rejoue plus le POST (fin du risque de double facturation) et `curl` absent échoue immédiatement.
-- Annulation : ouverture des flux et lecture bufferisée (`execute_cancellable`/`open_cancellable`) dans un scope annulable ; Échap interrompt l'attente des en-têtes (jusqu'à 120 s) et `reply_streaming` lit le corps de façon annulable.
-- Requêtes de plus de 10 Mio : erreur explicite `RequestError.TooLarge` (limite de ligne de config curl) au lieu d'un échec générique.
-- `/copy` et `!<commande>` portés dans la TUI (OSC 52 pour la dernière réponse assistant ; commande shell directe avec approbation sauf lecture seule, sortie dans le transcript éphémère) ; aide, menu et `USAGE` mis à jour.
-- Code mort retiré : couches `HttpModel`/`ResponsesModel`/`AnthropicModel`, `kind_of`, `base64_encode` déplacé dans `tui.blood` ; tests migrés vers `ProviderModel`. `StubClient`/`StubCtrl` déplacés dans `src/wire_tests.blood` (batch de tests, exclus du binaire).
-- Test d'intégration `CurlClient` contre un serveur local (`tools/wire_test_server.py`) : POST/en-têtes/corps, SSE, 429, retry `flaky`, coupure sans retry, timeout d'en-têtes, connexion refusée.
-- `tools/size-report.sh` ne compte plus les thunks `par_map` (36 octets, préfixe mangled commun) comme des copies de `run_turn_core` : **3 copies réelles** (cible ≤ 4). Sous-agent `task` appelé directement via `run_turn_core` avec la pile de services parente (une copie de moins, ~57 Ko bruts). Plafond CI mesuré sur l'annotation du run (867 835 octets compressés, 2 591 456 bruts ; le local mesure 825 179 / 2 890 960, écarts de versions clang/xz) + 3 % = 893 871 octets.
+- Transport HTTP délégué à `curl` (`src/wire.blood`) : config, en-têtes et corps passés par `stdin` (`curl -q --config -`), clé jamais dans les arguments ni sur disque, protocoles limités à `http,https`, variables d'environnement filtrées (proxy/CA/PATH). Suppression de la dépendance `pkg/http` et de TLS/crypto embarqués ; `curl` (et `xz-utils` pour le binaire compressé) devient un prérequis d'exécution.
+- Revue du transport `curl` : `suppress-connect-headers` (un `401` derrière un proxy CONNECT n'est plus pris pour la réponse SSE) ; seuls les échecs avant envoi (DNS/connexion) et les statuts 408/425/429/503 sont retentés — une coupure après envoi ou un timeout ne rejoue plus le POST (fin du risque de double facturation) et `curl` absent échoue immédiatement.
+- Annulation : ouverture des flux et lecture bufferisée (`execute_cancellable`/`open_cancellable`) dans un scope annulable ; `Échap` interrompt l'attente des en-têtes (jusqu'à 120 s) et `reply_streaming` lit le corps de façon annulable.
 - Annulation du transport découplée des tâches parallèles : service partagé `wire.Cancel` (`CancelCell` fourni à la racine, `Échap` TUI le lève, `CurlClient` le consulte dans ses boucles de lecture). `Échap` pendant l'attente des en-têtes ou la lecture du corps fonctionne aussi avec `BLOOD_THREADS=1` (un seul thread).
+- Requêtes de plus de 10 Mio : erreur explicite `RequestError.TooLarge` (limite de ligne de config curl) au lieu d'un échec générique.
+- `tools/size-report.sh` ne compte plus les thunks `par_map` (36 octets, préfixe mangled commun) comme des copies de `run_turn_core` : **3 copies réelles** (cible ≤ 4). Sous-agent `task` appelé directement via `run_turn_core` avec la pile de services parente (une copie de moins, ~57 Ko bruts).
+- Code mort retiré : couches `ResponsesModel`/`AnthropicModel`/`ProviderModel`, `kind_of` ; `base64_encode` déplacé dans `tui.blood` ; `StubClient`/`StubCtrl` déplacés dans `src/wire_tests.blood` (batch de tests, exclus du binaire) ; `src/toml_mini.blood` remplace `pkg/toml`.
+
+### Commandes & ergonomie
+- `/copy` et `!<commande>` portés dans la TUI (OSC 52 pour la dernière réponse assistant ; commande shell directe avec approbation sauf lecture seule, sortie dans le transcript éphémère) ; aide, menu et `USAGE` mis à jour.
 - `!<commande>` interruptible dans la TUI : `tools.bash_interruptible` (processus dans son propre groupe, lecture par tranches des deux flots, sorties partielles conservées, groupe tué sur annulation/timeout) ; `Échap` interrompt, `/exit` et `Ctrl+C` ne bloquent plus. Message `commande annulée : !…`.
 - Erreurs curl enrichies du stderr (première ligne bornée) : un refus de proxy CONNECT affiche désormais `CONNECT tunnel failed, response 407` au lieu du seul code 56.
-- Statuts retryables restreints à 408/425/429/503 : 500, 502 et 504 ne sont plus rejoués (une passerelle peut les renvoyer après traitement → double facturation).
-- Tests automatisés ajoutés : `Cancel` avant envoi/lecture et statuts retryables dans `wire_tests.blood`; `tools/proxy_smoke.py` (200 via CONNECT, 401 derrière proxy, 407 détaillé) et `tools/tui_smoke.py` (pty : `/copy`, `!cmd` approbation/interruption, `Échap` avec `BLOOD_THREADS=1`) exécutés en CI ; dépendances de test `python3`/`openssl` documentées dans README et AGENTS.
 - Documentation des proxys : `curl` honore `http_proxy`/`https_proxy`/`all_proxy`/`no_proxy` (minuscules), y compris pour un endpoint local sans `no_proxy`.
+
+### Tests & CI
+- Test d'intégration `CurlClient` contre un serveur local (`tools/wire_test_server.py`) : POST/en-têtes/corps, SSE, 429, retry `flaky`, coupure sans retry, timeout d'en-têtes, connexion refusée.
+- `tools/proxy_smoke.py` (200 via CONNECT, 401 derrière proxy, 407 détaillé) et `tools/tui_smoke.py` (pty : `/copy`, `!cmd` approbation/interruption, `Échap` avec `BLOOD_THREADS=1`, crédits lents sans blocage du tour suivant ni de `/exit`) exécutés en CI ; dépendances de test `python3`/`openssl` documentées dans README et AGENTS.
+- Suite complète : **433 tests** ; `blood check` et `blood lint` (0 warning) verts.
 
 ## [0.1.1] - 2026-12-27 (pre-alpha)
 

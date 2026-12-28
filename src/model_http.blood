@@ -78,21 +78,22 @@ pub fn require_model(cfg: a1code.config.Config) -> () fails { a1code.model.Model
     }
 }
 
-/// Un modèle affichable par `/models` : projection du registre local
-/// ([[a1code.auth.ModelSpec]] via [[spec_to_info]]) — `id` requis (slug
-/// envoyé à l'API, inchangé), `name` relu à défaut, `api_kind` =
-/// protocole déclaré (`""` ou `chat-completions`, `responses` ; tout
-/// autre kind est affiché mais refusé à la sélection),
-/// `tools_supported` déclaré au registre, `provider_name` = nom
-/// d'affichage du fournisseur (`[OpenCode]` dans `/models`, `""` = aucun
-/// badge, fiches construites sans fournisseur).
-@derive(Eq, Show)
+/// Un modèle chat du catalogue OpenRouter (`GET /api/v1/models`), avec ses
+/// capacités et tarifs : `id` = slug API (`openai/gpt-4o-mini`…), `name` =
+/// nom lisible, fenêtre/plafond de sortie, `supports_image` = accepte les
+/// entrées image (badge `[img]`), `tools_supported` = `supported_parameters`
+/// contient `tools`, tarifs en micros-USD par million de tokens.
+@derive(std.Json, Eq, Show)
 pub struct ModelInfo {
     id: str
     name: str
-    api_kind: str
-    tools_supported: bool
-    provider_name: str = ""
+    context_tokens: u64 = 0u64
+    max_output_tokens: u64 = 0u64
+    supports_image: bool = false
+    tools_supported: bool = true
+    input_usd_micros_per_mtok: u64 = 0u64
+    cached_usd_micros_per_mtok: u64 = 0u64
+    output_usd_micros_per_mtok: u64 = 0u64
 }
 
 /// Retire les `/` finaux de `s` (un slash terminal seul ou en série ne doit
@@ -121,28 +122,26 @@ priv fn opt_str(v: std.json.Value, key: str) -> Option<str> {
 }
 
 /// POST Chat Completions prêt à partir : en-tête Bearer seulement si
-/// `api_key` est non vide. Un endpoint local sans clé (ex. Ollama sur
-/// `http://localhost:11434/v1`) reçoit la requête sans aucun en-tête
-/// d'authentification — présenter un jeton vide échouerait en
-/// `InvalidHeader` avant même le réseau. Une clé non vide mais invalide
-/// garde le mapping existant des appelants (`InvalidHeader` =>
-/// `Unavailable`, détail sans la clé).
-pub fn authed_post(url: str, api_key: str, anthropic: bool) -> a1code.wire.ClientRequest fails { a1code.wire.InvalidHeader } {
-    // User-Agent explicite : sans lui, des gateways (Zen gratuit en
-    // particulier) bucketent/throttlent les clients sans identité bien
-    // plus agressivement que l'CLI de référence du fournisseur.
+/// `api_key` est non vide (endpoint de test local sans clé). L'identité
+/// OpenRouter (`X-OpenRouter-Title: a1code`) est déclarée sur chaque requête.
+pub fn authed_post(url: str, api_key: str) -> a1code.wire.ClientRequest fails { a1code.wire.InvalidHeader } {
     let ua: str = "a1code/${a1code.VERSION}"
-    if anthropic {
-        let req0: a1code.wire.ClientRequest = a1code.wire.ClientRequest.post(url).with_header("User-Agent", ua)?.with_header("Accept", "*/*")?.with_header("anthropic-version", "2023-06-01")?
-        if api_key.is_empty() {
-            req0
-        } else {
-            req0.with_header("x-api-key", api_key)?
-        }
-    } else if api_key.is_empty() {
-        a1code.wire.ClientRequest.post(url).with_header("User-Agent", ua)?.with_header("Accept", "*/*")?
+    let req0: a1code.wire.ClientRequest = a1code.wire.ClientRequest.post(url).with_header("User-Agent", ua)?.with_header("Accept", "*/*")?.with_header("X-OpenRouter-Title", "a1code")?
+    if api_key.is_empty() {
+        req0
     } else {
-        a1code.wire.ClientRequest.post(url).with_bearer(api_key)?.with_header("User-Agent", ua)?.with_header("Accept", "*/*")?
+        req0.with_bearer(api_key)?
+    }
+}
+
+/// GET authentifié (même identité) pour `/models`, `/credits`, `/key`.
+pub fn authed_get(url: str, api_key: str) -> a1code.wire.ClientRequest fails { a1code.wire.InvalidHeader } {
+    let ua: str = "a1code/${a1code.VERSION}"
+    let req0: a1code.wire.ClientRequest = a1code.wire.ClientRequest.get(url).with_header("User-Agent", ua)?.with_header("Accept", "application/json")?.with_header("X-OpenRouter-Title", "a1code")?
+    if api_key.is_empty() {
+        req0
+    } else {
+        req0.with_bearer(api_key)?
     }
 }
 
@@ -159,54 +158,24 @@ priv fn tool_def(spec: a1code.tools.ToolSpec) -> str {
     def
 }
 
-/// Plafond `max_tokens`/`max_output_tokens` du modèle `model` depuis le
-/// registre local, 0 si inconnu (aucun plafond forcé dans la requête).
-priv fn spec_max_output(model: str) -> u64 {
-    match a1code.auth.spec_for(model) {
-        .Some(spec) => spec.max_output_tokens,
-        .None => 0u64,
-    }
-}
-
-priv fn model_supports_stream_options(model: str) -> bool {
-    match a1code.auth.spec_for(model) {
-        .Some(spec) => spec.supports_stream_options,
-        .None => true,
-    }
-}
-
-priv fn model_use_max_completion_tokens(model: str) -> bool {
-    match a1code.auth.spec_for(model) {
-        .Some(spec) => spec.use_max_completion_tokens,
-        .None => false,
-    }
-}
-
-priv fn model_supports_prompt_cache_key(model: str) -> bool {
-    match a1code.auth.spec_for(model) {
-        .Some(spec) => spec.supports_prompt_cache_key,
-        .None => false,
-    }
-}
-
 priv fn cfg_max_output(cfg: a1code.config.Config) -> u64 {
-    if cfg.has_spec { cfg.max_output_tokens } else { spec_max_output(cfg.model.clone()) }
+    if cfg.has_spec { cfg.max_output_tokens } else { 0u64 }
 }
 
 priv fn cfg_supports_stream_options(cfg: a1code.config.Config) -> bool {
-    if cfg.has_spec { cfg.supports_stream_options } else { model_supports_stream_options(cfg.model.clone()) }
+    if cfg.has_spec { cfg.supports_stream_options } else { true }
 }
 
 priv fn cfg_use_max_completion_tokens(cfg: a1code.config.Config) -> bool {
-    if cfg.has_spec { cfg.use_max_completion_tokens } else { model_use_max_completion_tokens(cfg.model.clone()) }
+    if cfg.has_spec { cfg.use_max_completion_tokens } else { false }
 }
 
 priv fn cfg_supports_prompt_cache_key(cfg: a1code.config.Config) -> bool {
-    if cfg.has_spec { cfg.supports_prompt_cache_key } else { model_supports_prompt_cache_key(cfg.model.clone()) }
+    if cfg.has_spec { cfg.supports_prompt_cache_key } else { false }
 }
 
 priv fn cfg_tools_enabled(cfg: a1code.config.Config) -> bool {
-    if cfg.has_spec { cfg.tools_supported } else { should_send_tools(cfg.model.clone()) }
+    if cfg.has_spec { cfg.tools_supported } else { true }
 }
 
 /// Ajoute `"prompt_cache_key": "a1code-<session>"` si le modèle le supporte
@@ -228,13 +197,6 @@ pub fn chat_url(api_base: str) -> str {
         base.clone()
     } else {
         "${base}/chat/completions"
-    }
-}
-
-priv fn should_send_tools(model: str) -> bool {
-    match a1code.auth.spec_for(model) {
-        .Some(spec) => spec.tools_supported,
-        .None => true,
     }
 }
 
@@ -277,322 +239,6 @@ pub fn request_body_with_tools(cfg: a1code.config.Config, messages: Vec<a1code.c
     body.push("}")
     body
 }
-
-/// URL Responses pour une `api_base` donnée : `{base}/responses` (slash
-/// finaux retirés), inchangée si déjà suffixée `/responses`. Pur.
-pub fn responses_url(api_base: str) -> str {
-    let base: str = trim_trailing_slashes(api_base)
-    if base.ends_with("/responses") {
-        base.clone()
-    } else {
-        "${base}/responses"
-    }
-}
-
-/// Descripteur d'outil au format Responses : plat (`type:function` puis
-/// `name`/`description`/`parameters` injecté tel quel — contrairement au
-/// format Chat qui imbrique sous `function`).
-priv fn responses_tool_def(spec: a1code.tools.ToolSpec) -> str {
-    let def: str = "{\"type\":\"function\",\"name\":"
-    def.push(std.json.encode(spec.name))
-    def.push(",\"description\":")
-    def.push(std.json.encode(spec.description))
-    def.push(",\"parameters\":")
-    def.push(spec.parameters_json)
-    def.push("}")
-    def
-}
-
-pub fn responses_tools_json() -> str {
-    let out: str = "["
-    let specs = a1code.tools.tool_specs()
-    for i in 0..specs.len() {
-        if i > 0u64 {
-            out.push(",")
-        }
-        out.push(responses_tool_def(specs[i].clone()))
-    }
-    out.push("]")
-    out
-}
-
-/// Corps JSON d'une requête Responses : `{model, instructions?, input,
-/// tools, stream}`. Traduction depuis [[a1code.chat.ApiMessage]] : les
-/// rôles `system` sont concaténés en tête `instructions` ; les appels
-/// d'outils deviennent des items `function_call` (`arguments` chaîne JSON
-/// telle quelle) et les résultats des items `function_call_output`
-/// corrélés par `call_id` ; les textes restent des items de rôle à contenu
-/// chaîne. Les descriptifs d'outils sont ceux de [[tool_def]] (même forme
-/// dans les deux protocoles).
-priv fn responses_request_body(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiMessage>, stream: bool) -> str {
-    responses_request_body_with_tools(cfg, messages, stream, responses_tools_json())
-}
-
-pub fn responses_request_body_with_tools(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiMessage>, stream: bool, tools_json: str) -> str {
-    let system_parts: Vec<str> = []
-    let items: Vec<str> = []
-    for i in 0..messages.len() {
-        let m: a1code.chat.ApiMessage = messages[i].clone()
-        if m.role == "system" {
-            if !m.content.is_empty() {
-                system_parts.push(m.content.clone())
-            }
-        } else if m.role == "tool" {
-            let call_id: str = m.tool_call_id.clone() ?? ""
-            items.push("{\"type\":\"function_call_output\",\"call_id\":${std.json.encode(call_id)},\"output\":${std.json.encode(m.content)}}")
-        } else if m.role == "assistant" {
-            if !m.content.is_empty() {
-                items.push("{\"role\":\"assistant\",\"content\":${std.json.encode(m.content)}}")
-            }
-            match m.tool_calls.clone() {
-                .Some(calls) => {
-                    for call in calls {
-                        items.push("{\"type\":\"function_call\",\"call_id\":${std.json.encode(call.id)},\"name\":${std.json.encode(call.function.name)},\"arguments\":${std.json.encode(call.function.arguments)}}")
-                    }
-                }
-                .None => {}
-            }
-        } else {
-            items.push("{\"role\":\"user\",\"content\":${std.json.encode(m.content)}}")
-        }
-    }
-    let stream_flag: str = if stream { "true" } else { "false" }
-    let body: str = "{\"model\":"
-    body.push(std.json.encode(cfg.model))
-    let max_out_resp: u64 = cfg_max_output(cfg.clone())
-    if max_out_resp > 0u64 {
-        body.push(",\"max_output_tokens\":${max_out_resp}")
-    }
-    if !system_parts.is_empty() {
-        body.push(",\"instructions\":")
-        body.push(std.json.encode(std.text.join(system_parts, "\n\n")))
-    }
-    body.push(",\"input\":[${std.text.join(items, ",")}],\"stream\":${stream_flag},\"tools\":")
-    body.push(tools_json)
-    append_prompt_cache_key(mut body, cfg)
-    if !cfg.effort.is_empty() {
-        body.push(",\"reasoning\":{\"effort\":")
-        body.push(std.json.encode(cfg.effort))
-        body.push("}")
-    }
-    body.push("}")
-    body
-}
-
-/// Réponse Responses bufferisée (`output[]`) vers [[a1code.model.Reply]] :
-/// items `message` (blocs `output_text` concaténés) et/ou `function_call`
-/// (`arguments` chaîne conservée telle quelle ; objet réencodé) ; items
-/// reasoning ignorés. `error` rapporté, `output` absent/non-tableau ou
-/// function_call sans call_id/nom => `BadResponse`.
-pub fn responses_reply_from_text(text: str) -> a1code.model.Reply fails { a1code.model.ModelError } {
-    let root: std.json.Value = try { std.json.Value.parse(text)? } catch {
-        std.json.Bad { .. } => fail a1code.model.ModelError.BadResponse { detail: "corps de réponse JSON invalide" },
-    }
-    match root.get_view("error") {
-        .Some(err) => fail a1code.model.ModelError.BadResponse { detail: "erreur rapportée : ${truncate(err.encode(), 200)}" },
-        .None => {}
-    }
-    let .Some(output) = root.get_view("output") else {
-        fail a1code.model.ModelError.BadResponse { detail: "champ output absent de la réponse Responses" }
-    }
-    if !output.is_array() {
-        fail a1code.model.ModelError.BadResponse { detail: "champ output présent mais non tableau dans la réponse Responses" }
-    }
-    let acc_text: str = ""
-    let calls: Vec<a1code.model.ToolCallReq> = []
-    for i in 0..output.len() {
-        let .Some(item) = output.at_view(i) else {
-            continue
-        }
-        let item_type: str = opt_str(item.clone(), "type") ?? ""
-        if item_type == "message" {
-            match item.get_view("content") {
-                .Some(blocks) if blocks.is_array() => {
-                    for j in 0..blocks.len() {
-                        let .Some(block) = blocks.at_view(j) else {
-                            continue
-                        }
-                        acc_text.push(opt_str(block.clone(), "text") ?? "")
-                    }
-                }
-                _ => {}
-            }
-        } else if item_type == "function_call" {
-            let id: str = opt_str(item.clone(), "call_id") ?? (opt_str(item.clone(), "id") ?? "")
-            let name: str = opt_str(item.clone(), "name") ?? ""
-            if id.is_empty() || name.is_empty() {
-                fail a1code.model.ModelError.BadResponse { detail: "function_call incomplet dans la réponse Responses : call_id ou nom manquant" }
-            }
-            let args_json: str = match item.get_view("arguments") {
-                .Some(raw) => match raw.as_str_view() {
-                    .Some(s) => s.to_owned(),
-                    .None => raw.encode(),
-                },
-                .None => "{}",
-            }
-            calls.push(a1code.model.ToolCallReq { id, name, args_json })
-        }
-    }
-    if !calls.is_empty() {
-        return .ToolCalls { calls }
-    }
-    .Text { text: acc_text }
-}
-
-/// Applique un fragment JSON Chat Completions construit par le traducteur
-/// Responses ([[responses_apply_payload]]) à l'accumulateur.
-priv fn responses_apply_frag(mut acc: DeltaAcc, frag: str) -> () fails { a1code.model.ModelError } {
-    let value: std.json.Value = try { std.json.Value.parse(frag)? } catch {
-        std.json.Bad { .. } => fail a1code.model.ModelError.BadResponse { detail: "fragment traduit invalide" },
-    }
-    delta_acc_apply_value(mut acc, value)?
-}
-
-/// Index de tool_call de l'item Responses `key` (item_id ou call_id),
-/// assigné dans l'ordre de première vue et mémorisé dans l'accumulateur.
-priv fn responses_slot(mut acc: DeltaAcc, key: str) -> u64 {
-    match acc.resp_slots.get_cloned(key.clone()) {
-        .Some(n) => n,
-        .None => {
-            let n: u64 = acc.resp_next
-            acc.resp_slots.insert(key.clone(), n)
-            acc.resp_next = n + 1u64
-            n
-        }
-    }
-}
-
-/// Traduit un payload SSE Responses en fragments Chat Completions
-/// appliqués à [[DeltaAcc]] (ou en usage direct sur `response.completed`) :
-/// dispatch sur le champ `type`. Rend `false` sur `response.completed`
-/// (fin de flux, équivalent du `[DONE]` Chat) ; `[DONE]` toléré aussi.
-/// - `response.output_text.delta` : delta content.
-/// - `response.output_item.added` function_call : fragment tool_call à
-///   l'index assigné pour l'item ; reasoning : `pending_thinking` seul.
-/// - `response.function_call_arguments.delta` : fragment d'arguments à
-///   l'index de l'item (les `*.done` sont ignorés : les deltas assemblent
-///   déjà la même chaîne).
-/// - `response.reasoning_text.delta`/`reasoning_summary_text.delta` :
-///   signal Thinking (valeur vide fabriquée, contenu jamais lu).
-/// - `response.completed` : `usage` (input/output tokens) posé sur
-///   l'accumulateur ; `error`/`response.failed` : `BadResponse`.
-/// - tout autre événement de cycle de vie : simple marqueur « delta vu ».
-priv fn responses_apply_payload(mut acc: DeltaAcc, payload: str) -> bool fails { a1code.model.ModelError } {
-    let trimmed: str = payload.trim().clone()
-    if trimmed == "[DONE]" {
-        return false
-    }
-    let value: std.json.Value = try { std.json.Value.parse(trimmed)? } catch {
-        std.json.Bad { .. } => fail a1code.model.ModelError.BadResponse { detail: "chunk SSE JSON invalide : ${truncate(trimmed, 120)}" },
-    }
-    let type_: str = opt_str(value, "type") ?? ""
-    if type_ == "error" || type_ == "response.failed" {
-        fail a1code.model.ModelError.BadResponse { detail: "erreur rapportée dans le flux : ${truncate(value.encode(), 200)}" }
-    }
-    if type_ == "response.completed" {
-        acc.seen_delta = true
-        match value.get_view("response") {
-            .Some(resp) => match resp.get_view("usage") {
-                .Some(usage) if usage.is_object() => {
-                    match usage.get_view("input_tokens") {
-                        .Some(raw) => match raw.as_u64() {
-                            .Some(n) => {
-                                acc.prompt_tokens = n
-                                acc.usage_seen = true
-                            }
-                            .None => {}
-                        },
-                        .None => {}
-                    }
-                    match usage.get_view("output_tokens") {
-                        .Some(raw) => match raw.as_u64() {
-                            .Some(n) => {
-                                acc.completion_tokens = n
-                                acc.usage_seen = true
-                            }
-                            .None => {}
-                        },
-                        .None => {}
-                    }
-                    match usage.get_view("input_tokens_details") {
-                        .Some(det) if det.is_object() => match det.get_view("cached_tokens") {
-                            .Some(raw) => match raw.as_u64() {
-                                .Some(n) => acc.cached_tokens = n,
-                                .None => {},
-                            },
-                            .None => {},
-                        },
-                        _ => {}
-                    }
-                }
-                _ => {}
-            },
-            .None => {}
-        }
-        return false
-    }
-    if type_ == "response.output_text.delta" {
-        let text: str = match value.get_view("delta") {
-            .Some(raw) => match raw.as_str_view() {
-                .Some(s) => s.to_owned(),
-                .None => "",
-            },
-            .None => "",
-        }
-        let frag: str = "{\"choices\":[{\"delta\":{\"content\":@@}}]}".replace("@@", std.json.encode(text))
-        responses_apply_frag(mut acc, frag)?
-        return true
-    }
-    if type_ == "response.function_call_arguments.delta" {
-        let partial: str = match value.get_view("delta") {
-            .Some(raw) => match raw.as_str_view() {
-                .Some(s) => s.to_owned(),
-                .None => "",
-            },
-            .None => "",
-        }
-        let item_id: str = opt_str(value.clone(), "item_id") ?? (opt_str(value, "call_id") ?? "")
-        let slot: u64 = responses_slot(mut acc, item_id)
-        let frag: str = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":${slot},\"function\":{\"arguments\":${std.json.encode(partial)}}}]}}]}"
-        responses_apply_frag(mut acc, frag)?
-        return true
-    }
-    if type_ == "response.reasoning_text.delta" || type_ == "response.reasoning_summary_text.delta" {
-        responses_apply_frag(mut acc, "{\"choices\":[{\"delta\":{\"reasoning_content\":\"\"}}]}")?
-        return true
-    }
-    if type_ == "response.output_item.added" {
-        acc.seen_delta = true
-        match value.get_view("item") {
-            .Some(item) => {
-                let item_type: str = opt_str(item.clone(), "type") ?? ""
-                if item_type == "function_call" {
-                    let key: str = opt_str(item.clone(), "id") ?? (opt_str(item.clone(), "call_id") ?? "")
-                    let slot: u64 = responses_slot(mut acc, key)
-                    let id: str = opt_str(item.clone(), "call_id") ?? (opt_str(item.clone(), "id") ?? "")
-                    let name: str = opt_str(item.clone(), "name") ?? ""
-                    let init_args: str = opt_str(item.clone(), "arguments") ?? ""
-                    let frag: str = "{\"index\":${slot},\"id\":${std.json.encode(id)},\"function\":{\"name\":${std.json.encode(name)},\"arguments\":${std.json.encode(init_args)}}}"
-                    let parsed: std.json.Value = try { std.json.Value.parse(frag)? } catch {
-                        std.json.Bad { .. } => fail a1code.model.ModelError.BadResponse { detail: "fragment traduit invalide" },
-                    }
-                    delta_acc_apply_tool_frag(mut acc, parsed, slot)?
-                } else if item_type == "reasoning" {
-                    acc.pending_thinking = true
-                }
-            }
-            .None => {}
-        }
-        return true
-    }
-    acc.seen_delta = true
-    true
-}
-
-
-
-
-
 
 /// Champ textuel requis d'un objet JSON, sinon `BadResponse`.
 priv fn required_str(v: std.json.Value, key: str) -> str fails { a1code.model.ModelError } {
@@ -1019,19 +665,16 @@ priv struct DeltaAcc {
     priv calls: Vec<ToolCallAcc>
     priv seen_delta: bool
     priv pending_thinking: bool
-    /// Usage rapporté par le fournisseur (chunk final `usage` Chat ou
-    /// `response.completed` Responses) : tokens prompt/complétion.
+    /// Usage rapporté par le fournisseur (chunk final `usage` Chat) :
+    /// tokens prompt/complétion.
     priv prompt_tokens: u64
     priv completion_tokens: u64
     priv cached_tokens: u64
     priv usage_seen: bool
-    /// État du traducteur Responses : item_id -> index de tool_call.
-    priv resp_slots: Map<str, u64>
-    priv resp_next: u64
 }
 
 priv fn delta_acc_new() -> DeltaAcc {
-    DeltaAcc { chunks: [], text: "", calls: [], seen_delta: false, pending_thinking: false, prompt_tokens: 0u64, completion_tokens: 0u64, cached_tokens: 0u64, usage_seen: false, resp_slots: Map.new<str, u64>(), resp_next: 0u64 }
+    DeltaAcc { chunks: [], text: "", calls: [], seen_delta: false, pending_thinking: false, prompt_tokens: 0u64, completion_tokens: 0u64, cached_tokens: 0u64, usage_seen: false }
 }
 
 /// Emplacement (position dans `calls`) du fragment d'`index` donné, créé si absent.
@@ -1108,16 +751,7 @@ priv fn delta_acc_apply_value(mut acc: DeltaAcc, chunk: std.json.Value) fails { 
                     }
                     .None => {}
                 },
-                .None => match usage.get_view("input_tokens") {
-                    .Some(raw) => match raw.as_u64() {
-                        .Some(n) => {
-                            acc.prompt_tokens = n
-                            acc.usage_seen = true
-                        }
-                        .None => {}
-                    },
-                    .None => {}
-                },
+                .None => {}
             }
             match usage.get_view("completion_tokens") {
                 .Some(raw) => match raw.as_u64() {
@@ -1127,16 +761,7 @@ priv fn delta_acc_apply_value(mut acc: DeltaAcc, chunk: std.json.Value) fails { 
                     }
                     .None => {}
                 },
-                .None => match usage.get_view("output_tokens") {
-                    .Some(raw) => match raw.as_u64() {
-                        .Some(n) => {
-                            acc.completion_tokens = n
-                            acc.usage_seen = true
-                        }
-                        .None => {}
-                    },
-                    .None => {}
-                },
+                .None => {}
             }
             match usage.get_view("prompt_tokens_details") {
                 .Some(det) if det.is_object() => match det.get_view("cached_tokens") {
@@ -1146,13 +771,7 @@ priv fn delta_acc_apply_value(mut acc: DeltaAcc, chunk: std.json.Value) fails { 
                     },
                     .None => {},
                 },
-                _ => match usage.get_view("cache_read_input_tokens") {
-                    .Some(raw) => match raw.as_u64() {
-                        .Some(n) => acc.cached_tokens = n,
-                        .None => {},
-                    },
-                    .None => {},
-                },
+                _ => {}
             }
         }
         _ => {}
@@ -1377,11 +996,11 @@ pub fn sleep_cancellable(ms_total: u64) -> bool needs { std.sys.Clock, a1code.ag
 /// jeton échoue en `Unavailable` au détail [[a1code.model.CANCELLED_DETAIL]].
 /// La réponse finale (même non-2xx après épuisement) est rendue telle
 /// quelle : l'appelant applique son mapping d'erreur habituel.
-pub fn execute_with_retry(url: str, body: str, api_key: str, anthropic: bool) -> a1code.wire.ClientResponse needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
+pub fn execute_with_retry(url: str, body: str, api_key: str) -> a1code.wire.ClientResponse needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let attempt: u64 = 0u64
     while true {
         let req: a1code.wire.ClientRequest = try {
-            authed_post(url, api_key, anthropic)?.with_json_body(body)
+            authed_post(url, api_key)?.with_json_body(body)
         } catch {
             e => fail a1code.model.ModelError.Unavailable { detail: invalid_header_detail(e) },
         }
@@ -1422,11 +1041,11 @@ pub fn execute_with_retry(url: str, body: str, api_key: str, anthropic: bool) ->
 /// sinon échoue `Unavailable` (extrait borné du corps, jamais la clé), ou
 /// au détail [[a1code.model.CANCELLED_DETAIL]] si le jeton se lève pendant
 /// l'attente entre tentatives.
-pub fn open_stream_with_retry(url: str, body: str, api_key: str, anthropic: bool) -> (u16, a1code.wire.Headers, a1code.wire.BodyHandle) needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
+pub fn open_stream_with_retry(url: str, body: str, api_key: str) -> (u16, a1code.wire.Headers, a1code.wire.BodyHandle) needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let attempt: u64 = 0u64
     while true {
         let req: a1code.wire.ClientRequest = try {
-            authed_post(url, api_key, anthropic)?.with_json_body(body).with_timeout(streaming_timeout())
+            authed_post(url, api_key)?.with_json_body(body).with_timeout(streaming_timeout())
         } catch {
             e => fail a1code.model.ModelError.Unavailable { detail: invalid_header_detail(e) },
         }
@@ -1505,31 +1124,12 @@ priv fn delta_acc_apply_line(mut acc: DeltaAcc, line: str) -> bool fails { a1cod
     true
 }
 
-/// [[delta_acc_apply_line]] paramétré par protocole : `responses` route les
-/// payloads `data:` vers [[responses_apply_payload]].
-pub fn delta_acc_apply_line_kind(mut acc: DeltaAcc, line: str, responses: bool) -> bool fails { a1code.model.ModelError } {
-    if line.is_empty() {
-        return true
-    }
-    if line.starts_with(":") {
-        return true
-    }
-    if line.starts_with("data:") {
-        let payload: str = line[5..line.len()].clone()
-        if responses {
-            return responses_apply_payload(mut acc, payload)?
-        }
-        return delta_acc_apply_payload(mut acc, payload)?
-    }
-    true
-}
-
 /// Termine l'assemblage : `(chunks de texte delta, réponse finale)`.
 /// Les appels d'outils sont rendus triés par `index` croissant, `id`/`name` requis ;
 /// sans appel d'outil, la réponse est le texte concaténé des deltas. Un flux sans
 /// aucun delta exploitable est un `BadResponse`.
 priv fn delta_acc_finish(move acc: DeltaAcc) -> (Vec<str>, a1code.model.Reply) fails { a1code.model.ModelError } {
-    let DeltaAcc { chunks, text, calls, seen_delta, pending_thinking: _, prompt_tokens: _, completion_tokens: _, usage_seen: _, resp_slots: _, resp_next: _ } = move acc
+    let DeltaAcc { chunks, text, calls, seen_delta, pending_thinking: _, prompt_tokens: _, completion_tokens: _, cached_tokens: _, usage_seen: _ } = move acc
     if !calls.is_empty() {
         let sorted: Vec<ToolCallAcc> = calls
         let n: u64 = sorted.len()
@@ -1592,14 +1192,11 @@ pub struct PullHttpStream {
     priv pending: Vec<u8>
     priv done: bool
     priv handed: u64
-    /// Protocole du flux : `true` = Responses (payloads traduits par
-    /// [[responses_apply_payload]]), `false` = Chat Completions.
-    priv responses: bool
     /// Chunk `Usage` déjà rendu à l'appelant du pull.
     priv usage_handed: bool
 }
 
-/// État partagé des flux pull ouverts par un même `ProviderModel` : les streams
+/// État partagé des flux pull ouverts par un même `HttpModel` : les streams
 /// ouverts (chacun porte son id), sous `Mutex` dans le layer (jamais tenu
 /// pendant un `read_body` : le stream est retiré, lu hors verrou, puis remis).
 /// `Vec` linéaire (`new_linear`/`try_remove`) plutôt que `Map` : les valeurs
@@ -1614,7 +1211,7 @@ pub struct PullHttpState {
 /// si `[DONE]` a été vu ou si le corps est épuisé. Le reste est la ligne
 /// partielle en attente du prochain `read_body` (vide si terminé). Pur : aucun
 /// accès au transport, les erreurs sont rendues à l'appelant qui ferme le handle.
-priv fn pull_http_process_lines(move acc: DeltaAcc, move pending: Vec<u8>, body_done: bool, responses: bool) -> Result<(DeltaAcc, Vec<u8>, bool), a1code.model.ModelError> {
+priv fn pull_http_process_lines(move acc: DeltaAcc, move pending: Vec<u8>, body_done: bool) -> Result<(DeltaAcc, Vec<u8>, bool), a1code.model.ModelError> {
     loop (start: u64 = 0u64) {
         let nl: u64 = start
         while nl < pending.len() && pending[nl] != '\n' {
@@ -1627,7 +1224,7 @@ priv fn pull_http_process_lines(move acc: DeltaAcc, move pending: Vec<u8>, body_
                     .Ok(line) => line,
                     .Err(error) => return .Err(error),
                 }
-                let apply_res: Result<bool, a1code.model.ModelError> = try { .Ok(delta_acc_apply_line_kind(mut acc, last_line, responses)?) } catch { e => .Err(e) }
+                let apply_res: Result<bool, a1code.model.ModelError> = try { .Ok(delta_acc_apply_line(mut acc, last_line)?) } catch { e => .Err(e) }
                 match apply_res {
                     .Ok(_) => {}
                     .Err(error) => return .Err(error),
@@ -1646,7 +1243,7 @@ priv fn pull_http_process_lines(move acc: DeltaAcc, move pending: Vec<u8>, body_
             .Ok(text) => text,
             .Err(error) => return .Err(error),
         }
-        let apply_res: Result<bool, a1code.model.ModelError> = try { .Ok(delta_acc_apply_line_kind(mut acc, line, responses)?) } catch { e => .Err(e) }
+        let apply_res: Result<bool, a1code.model.ModelError> = try { .Ok(delta_acc_apply_line(mut acc, line)?) } catch { e => .Err(e) }
         let keep_going: bool = match apply_res {
             .Ok(keep) => keep,
             .Err(error) => return .Err(error),
@@ -1674,22 +1271,22 @@ priv fn pull_http_process_lines(move acc: DeltaAcc, move pending: Vec<u8>, body_
 /// (`Unavailable`/`BadResponse`, mêmes mappings que `reply_streaming`) et le
 /// flux est perdu (l'appelant l'a déjà retiré de l'état partagé).
 pub fn pull_http_next_one(move stream: PullHttpStream) -> (PullHttpStream, a1code.model.PullChunk) needs { a1code.wire.Client, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
-    let PullHttpStream { id, handle, acc, pending, done, handed, responses, usage_handed } = move stream
+    let PullHttpStream { id, handle, acc, pending, done, handed, usage_handed } = move stream
     loop {
         if acc.pending_thinking {
             acc.pending_thinking = false
-            return (PullHttpStream { id, handle, acc, pending, done, handed, responses, usage_handed }, .Thinking)
+            return (PullHttpStream { id, handle, acc, pending, done, handed, usage_handed }, .Thinking)
         }
         if handed < acc.chunks.len() {
             let text: str = acc.chunks[handed].clone()
-            return (PullHttpStream { id, handle, acc, pending, done, handed: handed + 1u64, responses, usage_handed }, .Text { text })
+            return (PullHttpStream { id, handle, acc, pending, done, handed: handed + 1u64, usage_handed }, .Text { text })
         }
         if acc.usage_seen && !usage_handed {
             let usage_chunk: a1code.model.PullChunk = .Usage { prompt_tokens: acc.prompt_tokens, completion_tokens: acc.completion_tokens, cached_tokens: acc.cached_tokens }
-            return (PullHttpStream { id, handle, acc, pending, done, handed, responses, usage_handed: true }, usage_chunk)
+            return (PullHttpStream { id, handle, acc, pending, done, handed, usage_handed: true }, usage_chunk)
         }
         if done {
-            return (PullHttpStream { id, handle, acc, pending, done, handed, responses, usage_handed }, .Done)
+            return (PullHttpStream { id, handle, acc, pending, done, handed, usage_handed }, .Done)
         }
         // Annulation consultée ICI, entre les lectures du transport : sans
         // cela, un flux qui ne produit que des commentaires/noise SSE (ou
@@ -1697,18 +1294,18 @@ pub fn pull_http_next_one(move stream: PullHttpStream) -> (PullHttpStream, a1cod
         // `next_chunk` indéfiniment malgré Échap. Le stream est rendu
         // intact (l'agent tranche via son propre jeton sur `.Cancelled`).
         if a1code.agent.CancelToken.cancelled() {
-            return (PullHttpStream { id, handle, acc, pending, done, handed, responses, usage_handed }, .Cancelled)
+            return (PullHttpStream { id, handle, acc, pending, done, handed, usage_handed }, .Cancelled)
         }
         let read_res: Result<a1code.wire.ClientBodyChunk, a1code.wire.ClientError> = read_body_cancellable(mut handle, 16384u64)
         let chunk: a1code.wire.ClientBodyChunk = match read_res {
             .Ok(value) => value,
             .Err(error) => {
                 if a1code.agent.CancelToken.cancelled() {
-                    return (PullHttpStream { id, handle, acc, pending, done, handed, responses, usage_handed }, .Cancelled)
+                    return (PullHttpStream { id, handle, acc, pending, done, handed, usage_handed }, .Cancelled)
                 }
                 match error {
                     a1code.wire.ClientError.Request { kind: a1code.wire.RequestError.Timeout { .. }, .. } | a1code.wire.ClientError.Request { kind: a1code.wire.RequestError.Cancelled, .. } => {
-                        return (PullHttpStream { id, handle, acc, pending, done, handed, responses, usage_handed }, .Cancelled)
+                        return (PullHttpStream { id, handle, acc, pending, done, handed, usage_handed }, .Cancelled)
                     }
                     _ => {
                         a1code.wire.Client.close_body_quiet(move handle)
@@ -1719,7 +1316,7 @@ pub fn pull_http_next_one(move stream: PullHttpStream) -> (PullHttpStream, a1cod
         }
         let body_done: bool = chunk.done
         pending.push_bytes(chunk.data.view_of())
-        let processed: Result<(DeltaAcc, Vec<u8>, bool), a1code.model.ModelError> = pull_http_process_lines(move acc, move pending, body_done, responses)
+        let processed: Result<(DeltaAcc, Vec<u8>, bool), a1code.model.ModelError> = pull_http_process_lines(move acc, move pending, body_done)
         let (next_acc, next_pending, finished): (DeltaAcc, Vec<u8>, bool) = match processed {
             .Ok(triple) => triple,
             .Err(error) => {
@@ -1754,7 +1351,7 @@ pub fn pull_http_finish_stream(move stream: PullHttpStream) -> a1code.model.Repl
             .Done => break,
         }
     }
-    let PullHttpStream { id: _, handle, acc, pending: _, done: _, handed: _, responses: _, usage_handed: _ } = move current
+    let PullHttpStream { id: _, handle, acc, pending: _, done: _, handed: _, usage_handed: _ } = move current
     a1code.wire.Client.close_body_quiet(move handle)
     let (_chunks, reply) = delta_acc_finish(move acc)?
     reply
@@ -1765,11 +1362,11 @@ pub fn pull_http_state_new() -> PullHttpState {
     PullHttpState { streams: Vec.new_linear<PullHttpStream>(), next_id: 0u64 }
 }
 
-/// Enregistre un nouveau flux `handle` (protocole `responses` ou Chat) et rend son id.
-pub fn pull_http_insert(mut st: PullHttpState, move handle: a1code.wire.BodyHandle, responses: bool) -> u64 {
+/// Enregistre un nouveau flux `handle` (Chat Completions) et rend son id.
+pub fn pull_http_insert(mut st: PullHttpState, move handle: a1code.wire.BodyHandle) -> u64 {
     let id: u64 = st.next_id + 1u64
     st.next_id = id
-    let stream: PullHttpStream = PullHttpStream { id, handle, acc: delta_acc_new(), pending: [], done: false, handed: 0u64, responses, usage_handed: false }
+    let stream: PullHttpStream = PullHttpStream { id, handle, acc: delta_acc_new(), pending: [], done: false, handed: 0u64, usage_handed: false }
     st.streams.push_linear(move stream)
     id
 }
@@ -1781,7 +1378,7 @@ pub fn pull_http_put(mut st: PullHttpState, move stream: PullHttpStream) {
 
 /// Ferme le handle d'un flux retiré de l'état (annulation/`close`).
 pub fn pull_http_close_stream(move stream: PullHttpStream) needs { a1code.wire.Client } {
-    let PullHttpStream { id: _, handle, acc: _, pending: _, done: _, handed: _, responses: _, usage_handed: _ } = move stream
+    let PullHttpStream { id: _, handle, acc: _, pending: _, done: _, handed: _, usage_handed: _ } = move stream
     a1code.wire.Client.close_body_quiet(move handle)
 }
 
@@ -1792,7 +1389,7 @@ pub fn pull_http_close_stream(move stream: PullHttpStream) needs { a1code.wire.C
 pub fn pull_http_state_drop(move st: std.sync.Mutex<PullHttpState>) needs { a1code.wire.Client } {
     let PullHttpState { streams, next_id: _ } = std.sync.Mutex.into_inner(move st)
     for stream in move streams {
-        let PullHttpStream { id: _, handle, acc: _, pending: _, done: _, handed: _, responses: _, usage_handed: _ } = move stream
+        let PullHttpStream { id: _, handle, acc: _, pending: _, done: _, handed: _, usage_handed: _ } = move stream
         a1code.wire.Client.close_body_quiet(move handle)
     }
 }
@@ -1841,36 +1438,21 @@ pub fn response_text(move resp: a1code.wire.ClientResponse) -> str fails { a1cod
     }
 }
 
-/// Réponse non streamée d'un protocole HTTP OpenAI (`responses` choisit
-/// Responses, sinon Chat Completions), transport et erreurs communs.
-pub fn reply_once(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiMessage>, api_key: str, responses: bool, tools_cached: str) -> a1code.model.Reply needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
+/// Réponse non streamée Chat Completions (transport et erreurs communs).
+pub fn chat_reply_once(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiMessage>, api_key: str, tools_cached: str) -> a1code.model.Reply needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
     require_model(cfg)?
-    let body: str = if responses {
-        responses_request_body_with_tools(cfg, messages, false, tools_cached)
-    } else {
-        request_body_with_tools(cfg, messages, false, tools_cached)
-    }
-    let url: str = if responses { responses_url(cfg.api_base) } else { chat_url(cfg.api_base) }
-    let resp: a1code.wire.ClientResponse = execute_with_retry(url, body, api_key, false)?
+    let body: str = request_body_with_tools(cfg, messages, false, tools_cached)
+    let resp: a1code.wire.ClientResponse = execute_with_retry(chat_url(cfg.api_base), body, api_key)?
     let text: str = response_text(move resp)?
-    if responses {
-        responses_reply_from_text(text)?
-    } else {
-        reply_from_text(text)?
-    }
+    reply_from_text(text)?
 }
 
-/// Réponse streamée SSE d'un protocole HTTP OpenAI (Chat Completions ou
-/// Responses) : mêmes mappings d'erreur que [[reply_once]].
-pub fn reply_streaming(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiMessage>, api_key: str, responses: bool, tools_cached: str) -> (Vec<str>, a1code.model.Reply) needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
+/// Réponse streamée SSE Chat Completions : mêmes mappings d'erreur que
+/// [[reply_once]].
+pub fn chat_reply_streaming(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiMessage>, api_key: str, tools_cached: str) -> (Vec<str>, a1code.model.Reply) needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
     require_model(cfg)?
-    let body: str = if responses {
-        responses_request_body_with_tools(cfg, messages, true, tools_cached)
-    } else {
-        request_body_with_tools(cfg, messages, true, tools_cached)
-    }
-    let url: str = if responses { responses_url(cfg.api_base) } else { chat_url(cfg.api_base) }
-    let (_, _, handle): (u16, a1code.wire.Headers, a1code.wire.BodyHandle) = open_stream_with_retry(url, body, api_key, false)?
+    let body: str = request_body_with_tools(cfg, messages, true, tools_cached)
+    let (_, _, handle): (u16, a1code.wire.Headers, a1code.wire.BodyHandle) = open_stream_with_retry(chat_url(cfg.api_base), body, api_key)?
     defer a1code.wire.Client.close_body_quiet(move handle)
     let acc: DeltaAcc = delta_acc_new()
     let pending: Vec<u8> = []
@@ -1899,7 +1481,7 @@ pub fn reply_streaming(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiM
             if nl >= pending.len() {
                 if body_done && start < pending.len() {
                     let last_line: str = sse_line_text(pending.slice(start, pending.len()))?
-                    if !delta_acc_apply_line_kind(mut acc, last_line, responses)? {
+                    if !delta_acc_apply_line(mut acc, last_line)? {
                         finished = true
                     }
                 }
@@ -1909,7 +1491,7 @@ pub fn reply_streaming(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiM
                 break
             }
             let line: str = sse_line_text(pending.slice(start, nl))?
-            if !delta_acc_apply_line_kind(mut acc, line, responses)? {
+            if !delta_acc_apply_line(mut acc, line)? {
                 finished = true
                 if nl + 1u64 < pending.len() {
                     pending = pending.slice(nl + 1u64, pending.len())
@@ -1925,4 +1507,522 @@ pub fn reply_streaming(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiM
         }
     }
     delta_acc_finish(move acc)?
+}
+
+
+// ---------------------------------------------------------------------------
+// Catalogue OpenRouter (`GET /api/v1/models`), crédits (`/credits`, `/key`)
+// ---------------------------------------------------------------------------
+
+/// URL du catalogue chat : `{base}/models?output_modalities=text` (modèles
+/// texte uniquement — exclut génération d'image, embeddings, audio, vidéo).
+pub fn models_url(api_base: str) -> str {
+    let base: str = trim_trailing_slashes(api_base)
+    if base.ends_with("/models") {
+        "${base}?output_modalities=text"
+    } else {
+        "${base}/models?output_modalities=text"
+    }
+}
+
+/// URL du solde de compte OpenRouter (`GET /credits`).
+pub fn credits_url(api_base: str) -> str {
+    let base: str = trim_trailing_slashes(api_base)
+    if base.ends_with("/credits") { base.clone() } else { "${base}/credits" }
+}
+
+/// URL des métadonnées de la clé (`GET /key`).
+pub fn key_url(api_base: str) -> str {
+    let base: str = trim_trailing_slashes(api_base)
+    if base.ends_with("/key") { base.clone() } else { "${base}/key" }
+}
+
+/// Convertit un prix OpenRouter en USD par token (chaîne décimale, ex.
+/// `"0.000003"`) en micros-USD par million de tokens (`3_000_000` = 3 $/M).
+/// `"-1"` (prix variable) ou invalide => `0`. Pur.
+pub fn usd_per_token_to_micros_per_mtok(raw: str) -> u64 {
+    let s: str = raw.trim().clone()
+    if s.is_empty() || s.starts_with("-") {
+        return 0u64
+    }
+    let body: str = if s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() }
+    let dot_opt: Option<u64> = try { .Some(body.find(".")?) } catch { std.NotFound { .. } => .None }
+    let int_txt: str = match dot_opt {
+        .Some(d) => body[0..d].clone(),
+        .None => body.clone(),
+    }
+    let frac_txt: str = match dot_opt {
+        .Some(d) => body[d + 1u64..body.len()].clone(),
+        .None => "",
+    }
+    let int_val: u64 = 0u64
+    for i in 0..int_txt.len() {
+        let b: u8 = int_txt.byte(i)
+        if b < '0' || b > '9' {
+            return 0u64
+        }
+        if int_val > 18_000_000u64 {
+            return 18_000_000_000_000_000_000u64
+        }
+        int_val = int_val * 10u64 + (b - '0').to_u64()
+    }
+    let micros: u64 = int_val * 1_000_000_000_000u64
+    let scale: u64 = 100_000_000_000u64
+    let frac_val: u64 = 0u64
+    let count: u64 = if frac_txt.len() > 12u64 { 12u64 } else { frac_txt.len() }
+    for i in 0..count {
+        let b: u8 = frac_txt.byte(i)
+        if b < '0' || b > '9' {
+            return micros
+        }
+        frac_val += (b - '0').to_u64() * scale
+        scale /= 10u64
+    }
+    micros + frac_val
+}
+
+/// Convertit un montant USD décimal (ex. `"12.5"`, `"3"`) en micros-USD.
+/// Négatif => `Some(0)` ; invalide => `None`. Pur.
+pub fn usd_to_micros(raw: str) -> Option<u64> {
+    let s: str = raw.trim().clone()
+    if s.is_empty() {
+        return .None
+    }
+    if s.starts_with("-") {
+        return .Some(0u64)
+    }
+    let body: str = if s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() }
+    let dot_opt: Option<u64> = try { .Some(body.find(".")?) } catch { std.NotFound { .. } => .None }
+    let int_txt: str = match dot_opt {
+        .Some(d) => body[0..d].clone(),
+        .None => body.clone(),
+    }
+    let frac_txt: str = match dot_opt {
+        .Some(d) => body[d + 1u64..body.len()].clone(),
+        .None => "",
+    }
+    let int_val: u64 = 0u64
+    if !int_txt.is_empty() {
+        for i in 0..int_txt.len() {
+            let b: u8 = int_txt.byte(i)
+            if b < '0' || b > '9' {
+                return .None
+            }
+            if int_val > 18_000_000_000_000u64 {
+                return .None
+            }
+            int_val = int_val * 10u64 + (b - '0').to_u64()
+        }
+    }
+    let micros: u64 = int_val * 1_000_000u64
+    let scale: u64 = 100_000u64
+    let frac_val: u64 = 0u64
+    let count: u64 = if frac_txt.len() > 6u64 { 6u64 } else { frac_txt.len() }
+    for i in 0..count {
+        let b: u8 = frac_txt.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        frac_val += (b - '0').to_u64() * scale
+        scale /= 10u64
+    }
+    .Some(micros + frac_val)
+}
+
+priv fn json_price_micros_per_mtok(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(raw) => match raw.as_str_view() {
+            .Some(s) => usd_per_token_to_micros_per_mtok(s.to_owned()),
+            .None => if raw.is_number() { usd_per_token_to_micros_per_mtok(raw.encode()) } else { 0u64 },
+        },
+        .None => 0u64,
+    }
+}
+
+priv fn json_array_has_str(v: std.json.Value, key: str, needle: str) -> bool {
+    match v.get_view(key) {
+        .Some(arr) => {
+            if !arr.is_array() {
+                return false
+            }
+            for i in 0..arr.len() {
+                let .Some(item) = arr.at_view(i) else { continue }
+                match item.as_str_view() {
+                    .Some(s) => if s == needle { return true },
+                    .None => {}
+                }
+            }
+            false
+        }
+        .None => false,
+    }
+}
+
+/// Parse la réponse `GET /api/v1/models?output_modalities=text` en liste de
+/// modèles chat : `id`, `name`, `context_length`, `top_provider.max_completion_tokens`,
+/// `architecture.input_modalities` (image => `supports_image`),
+/// `supported_parameters` (tools => `tools_supported`), tarifs `pricing.*`.
+/// Les entrées sans `id` sont ignorées. Pur.
+pub fn parse_models_response(text: str) -> Result<Vec<ModelInfo>, a1code.model.ModelError> {
+    let root: std.json.Value = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => return .Err(a1code.model.ModelError.BadResponse { detail: "catalogue /models : JSON invalide" }),
+    }
+    let .Some(data) = root.get_view("data") else {
+        return .Err(a1code.model.ModelError.BadResponse { detail: "catalogue /models : champ data absent" })
+    }
+    if !data.is_array() {
+        return .Err(a1code.model.ModelError.BadResponse { detail: "catalogue /models : data non tableau" })
+    }
+    let out: Vec<ModelInfo> = []
+    for i in 0..data.len() {
+        let .Some(item) = data.at_view(i) else { continue }
+        let id: str = opt_str(item.clone(), "id") ?? ""
+        if id.is_empty() {
+            continue
+        }
+        let name: str = opt_str(item.clone(), "name") ?? id.clone()
+        let context_tokens: u64 = match item.get_view("context_length") {
+            .Some(raw) => raw.as_u64() ?? 0u64,
+            .None => 0u64,
+        }
+        let max_output_tokens: u64 = match item.get_view("top_provider") {
+            .Some(tp) => match tp.get_view("max_completion_tokens") {
+                .Some(raw) => raw.as_u64() ?? 0u64,
+                .None => 0u64,
+            },
+            .None => 0u64,
+        }
+        let supports_image: bool = match item.get_view("architecture") {
+            .Some(arch) => json_array_has_str(arch.clone(), "input_modalities", "image"),
+            .None => false,
+        }
+        let tools_supported: bool = json_array_has_str(item.clone(), "supported_parameters", "tools")
+        let input_micros: u64 = match item.get_view("pricing") {
+            .Some(pr) => json_price_micros_per_mtok(pr.clone(), "prompt"),
+            .None => 0u64,
+        }
+        let cached_micros: u64 = match item.get_view("pricing") {
+            .Some(pr) => json_price_micros_per_mtok(pr.clone(), "input_cache_read"),
+            .None => 0u64,
+        }
+        let output_micros: u64 = match item.get_view("pricing") {
+            .Some(pr) => json_price_micros_per_mtok(pr.clone(), "completion"),
+            .None => 0u64,
+        }
+        out.push(ModelInfo { id, name, context_tokens, max_output_tokens, supports_image, tools_supported, input_usd_micros_per_mtok: input_micros, cached_usd_micros_per_mtok: cached_micros, output_usd_micros_per_mtok: output_micros })
+    }
+    .Ok(out)
+}
+
+/// Parse `GET /api/v1/credits` : `remaining = total_credits - total_usage` en
+/// micros-USD (`0` si négatif). Erreur explicite si les champs manquent.
+pub fn parse_credits_response(text: str) -> Result<u64, str> {
+    let root: std.json.Value = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => return .Err("corps /credits JSON invalide"),
+    }
+    let .Some(data) = root.get_view("data") else { return .Err("champ data absent") }
+    let .Some(tc_v) = data.get_view("total_credits") else { return .Err("champ total_credits absent") }
+    let .Some(tu_v) = data.get_view("total_usage") else { return .Err("champ total_usage absent") }
+    if !tc_v.is_number() || !tu_v.is_number() {
+        return .Err("champs de crédits non numériques")
+    }
+    let .Some(tc) = usd_to_micros(tc_v.encode()) else { return .Err("total_credits illisible") }
+    let .Some(tu) = usd_to_micros(tu_v.encode()) else { return .Err("total_usage illisible") }
+    if tc > tu {
+        .Ok(tc - tu)
+    } else {
+        .Ok(0u64)
+    }
+}
+
+/// Parse `GET /api/v1/key` : `data.limit_remaining` (plafond de la clé) sinon
+/// `data.effective_budget.remaining_usd` (budget appliqué), en micros-USD.
+/// `None` si aucun plafond chiffré n'est présent (clé illimitée).
+pub fn parse_key_response(text: str) -> Option<u64> {
+    let root: std.json.Value = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .None }
+    let .Some(data) = root.get_view("data") else { return .None }
+    match data.get_view("limit_remaining") {
+        .Some(raw) if raw.is_number() => {
+            match usd_to_micros(raw.encode()) {
+                .Some(v) => return .Some(v),
+                .None => {}
+            }
+        }
+        _ => {}
+    }
+    match data.get_view("effective_budget") {
+        .Some(b) => match b.get_view("remaining_usd") {
+            .Some(raw) => if raw.is_number() { return usd_to_micros(raw.encode()) },
+            .None => {}
+        },
+        .None => {}
+    }
+    .None
+}
+
+/// GET borné (max `max_bytes`) avec en-têtes OpenRouter ; rend `(statut, corps)`.
+/// Les erreurs transport/annulation deviennent `ModelError.Unavailable`.
+priv fn http_get_bounded(url: str, api_key: str, max_bytes: u64) -> Result<(u16, Vec<u8>), a1code.model.ModelError> needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } {
+    let req: a1code.wire.ClientRequest = try { authed_get(url, api_key)? } catch {
+        e => return .Err(a1code.model.ModelError.Unavailable { detail: invalid_header_detail(e) }),
+    }
+    let opened: Result<a1code.wire.OpenedResponse, a1code.wire.ClientError> = open_cancellable(req)
+    let resp: a1code.wire.OpenedResponse = match opened {
+        .Ok(o) => o,
+        .Err(err) => {
+            if a1code.agent.CancelToken.cancelled() || is_cancelled_error(err.clone()) {
+                return .Err(a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL })
+            }
+            return .Err(a1code.model.ModelError.Unavailable { detail: client_error_detail(err) })
+        }
+    }
+    let (status, _headers, handle): (u16, a1code.wire.Headers, a1code.wire.BodyHandle) = a1code.wire.OpenedResponse.into_parts(move resp)
+    let body: Vec<u8> = []
+    let read_err: Option<a1code.wire.ClientError> = .None
+    let too_big: bool = false
+    loop {
+        let read_res: Result<a1code.wire.ClientBodyChunk, a1code.wire.ClientError> = read_body_cancellable(mut handle, 65_536u64)
+        match read_res {
+            .Ok(chunk) => {
+                let done: bool = chunk.done
+                body.push_bytes(chunk.data.view_of())
+                if body.len() > max_bytes {
+                    too_big = true
+                    break
+                }
+                if done {
+                    break
+                }
+            }
+            .Err(err) => {
+                read_err = .Some(err)
+                break
+            }
+        }
+    }
+    a1code.wire.Client.close_body_quiet(move handle)
+    match read_err {
+        .Some(err) => {
+            if a1code.agent.CancelToken.cancelled() || is_cancelled_error(err.clone()) {
+                return .Err(a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL })
+            }
+            return .Err(a1code.model.ModelError.Unavailable { detail: client_error_detail(err) })
+        }
+        .None => {}
+    }
+    if too_big {
+        return .Err(a1code.model.ModelError.BadResponse { detail: "réponse trop volumineuse (> ${max_bytes} octets)" })
+    }
+    .Ok((status, body))
+}
+
+/// Télécharge le catalogue chat OpenRouter (`GET /models?output_modalities=text`).
+pub fn fetch_models(api_base: str, api_key: str) -> Result<Vec<ModelInfo>, a1code.model.ModelError> needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } {
+    let got: Result<(u16, Vec<u8>), a1code.model.ModelError> = http_get_bounded(models_url(api_base), api_key, 4_194_304u64)
+    let pair: (u16, Vec<u8>) = match got {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let (status, body) = pair
+    if status < 200u16 || status >= 300u16 {
+        return .Err(a1code.model.ModelError.Unavailable { detail: "HTTP ${status} : ${body_excerpt(body)}" })
+    }
+    let text: str = try { std.text.from_utf8(body)? } catch {
+        std.Malformed { .. } => return .Err(a1code.model.ModelError.BadResponse { detail: "catalogue /models non UTF-8" }),
+    }
+    parse_models_response(text)
+}
+
+/// Résultat de la lecture du solde OpenRouter.
+@derive(Eq, Show)
+pub enum CreditsResult {
+    Available { remaining_micros: u64, from_key: bool }
+    Unavailable
+}
+
+/// Solde restant OpenRouter : `GET /credits` (clé Management / org-admin) ;
+/// sur `403`, repli `GET /key` (toute clé : `limit_remaining` ou
+/// `effective_budget.remaining_usd`). Toute erreur => `Unavailable` (l'UI
+/// garde la dernière valeur connue, aucun échec intrusif).
+pub fn fetch_credits(api_base: str, api_key: str) -> CreditsResult needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } {
+    if api_key.is_empty() {
+        return .Unavailable
+    }
+    let credits_res: Result<(u16, Vec<u8>), a1code.model.ModelError> = http_get_bounded(credits_url(api_base), api_key, 1_048_576u64)
+    let pair_c: (u16, Vec<u8>) = match credits_res {
+        .Ok(v) => v,
+        .Err(_) => return .Unavailable,
+    }
+    let (status_c, body_c) = pair_c
+    if status_c == 200u16 {
+        let text_c: Option<str> = try { .Some(std.text.from_utf8(body_c)?) } catch { std.Malformed { .. } => .None }
+        match text_c {
+            .Some(raw_c) => match parse_credits_response(raw_c) {
+                .Ok(micros) => return .Available { remaining_micros: micros, from_key: false },
+                .Err(_) => return .Unavailable,
+            },
+            .None => return .Unavailable,
+        }
+    }
+    if status_c != 403u16 {
+        return .Unavailable
+    }
+    let key_res: Result<(u16, Vec<u8>), a1code.model.ModelError> = http_get_bounded(key_url(api_base), api_key, 1_048_576u64)
+    let pair_k: (u16, Vec<u8>) = match key_res {
+        .Ok(v) => v,
+        .Err(_) => return .Unavailable,
+    }
+    let (status_k, body_k) = pair_k
+    if status_k != 200u16 {
+        return .Unavailable
+    }
+    let text_k: Option<str> = try { .Some(std.text.from_utf8(body_k)?) } catch { std.Malformed { .. } => .None }
+    match text_k {
+        .Some(raw_k) => match parse_key_response(raw_k) {
+            .Some(micros_k) => .Available { remaining_micros: micros_k, from_key: true },
+            .None => .Unavailable,
+        },
+        .None => .Unavailable,
+    }
+}
+
+/// Libellé compact du solde : `"crédits $12.34"` (compte) ou `"clé $4.50"`
+/// (plafond de la clé). Arrondi aux cents. Pur.
+pub fn format_credits(micros: u64, from_key: bool) -> str {
+    let cents: u64 = (micros + 5_000u64) / 10_000u64
+    let dollars: u64 = cents / 100u64
+    let rest: u64 = cents % 100u64
+    let sym: str = std.text.from_scalar(36u32)
+    let amount: str = if rest < 10u64 { "${sym}${dollars}.0${rest}" } else { "${sym}${dollars}.${rest}" }
+    if from_key {
+        "clé ${amount}"
+    } else {
+        "crédits ${amount}"
+    }
+}
+
+/// Chemin du cache disque du catalogue (`models_cache.json`, frère de
+/// `config.toml`).
+pub fn models_cache_path() -> str needs { std.sys.Env } {
+    let dir: str = a1code.config_file.config_dir()
+    if dir == "." { "models_cache.json" } else { std.path.join(dir, "models_cache.json") }
+}
+
+/// Catalogue en cache (vide si absent/illisible/invalide). Ne lève jamais.
+pub fn load_models_cache() -> Vec<ModelInfo> needs { std.sys.Env, std.sys.Fs } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(models_cache_path())?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(raw) = text else { return [] }
+    let decoded: Option<Vec<ModelInfo>> = try { .Some(std.json.decode<Vec<ModelInfo>>(raw)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    decoded ?? []
+}
+
+/// Persiste le catalogue en cache (`models_cache.json`).
+pub fn save_models_cache(models: Vec<ModelInfo>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path: str = models_cache_path()
+    let parent: Option<str> = try { .Some(std.path.parent(path.clone())?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    let ok: bool = try {
+        match parent {
+            .Some(p) => if !p.is_empty() { std.sys.Fs.make_dir_all(p)? },
+            .None => {},
+        }
+        std.sys.write_text(path, std.json.encode(models))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+/// Fiche du modèle `id` depuis le cache du catalogue (capacités + tarifs).
+pub fn spec_for_runtime(id: str) -> Option<ModelInfo> needs { std.sys.Env, std.sys.Fs } {
+    for m in load_models_cache() {
+        if m.id == id {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+/// Renseigne les capacités/tarifs effectifs du modèle dans `cfg` depuis le
+/// cache du catalogue (`/models`) : fenêtre, plafond de sortie, tools, tarifs.
+pub fn config_with_spec(move cfg: a1code.config.Config) -> a1code.config.Config needs { std.sys.Env, std.sys.Fs } {
+    match spec_for_runtime(cfg.model.clone()) {
+        .Some(spec) => {
+            cfg.has_spec = true
+            cfg.tools_supported = spec.tools_supported
+            cfg.supports_stream_options = true
+            cfg.use_max_completion_tokens = false
+            cfg.supports_prompt_cache_key = false
+            cfg.context_tokens = spec.context_tokens
+            cfg.max_output_tokens = spec.max_output_tokens
+            cfg.input_usd_micros_per_mtok = spec.input_usd_micros_per_mtok
+            cfg.cached_usd_micros_per_mtok = spec.cached_usd_micros_per_mtok
+            cfg.output_usd_micros_per_mtok = spec.output_usd_micros_per_mtok
+            cfg
+        }
+        .None => cfg,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Couche modèle unique (Chat Completions / OpenRouter)
+// ---------------------------------------------------------------------------
+
+/// Adapter unique Chat Completions (OpenRouter) : expose [[a1code.model.Model]],
+/// [[a1code.model.StreamingModel]] et [[a1code.model.StreamingPull]] sur le
+/// transport `a1code.wire.Client` (curl).
+pub layer a1code.model_http.HttpModel(move cfg: a1code.config.Config, api_key: str): a1code.model.Model, a1code.model.StreamingModel, a1code.model.StreamingPull needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } {
+    let tools_cached: str = chat_tools_json()
+    let pull_http: std.sync.Mutex<PullHttpState> = std.sync.Mutex.new<PullHttpState>(pull_http_state_new())
+    defer pull_http_state_drop(move pull_http)
+
+    fn reply(messages: Vec<a1code.chat.ApiMessage>) -> a1code.model.Reply fails { a1code.model.ModelError } {
+        chat_reply_once(cfg, messages, api_key, tools_cached)?
+    }
+
+    fn reply_streaming(messages: Vec<a1code.chat.ApiMessage>) -> (Vec<str>, a1code.model.Reply) fails { a1code.model.ModelError } {
+        chat_reply_streaming(cfg, messages, api_key, tools_cached)?
+    }
+
+    fn open(messages: Vec<a1code.chat.ApiMessage>) -> u64 fails { a1code.model.ModelError } {
+        require_model(cfg)?
+        let body: str = request_body_with_tools(cfg, messages, true, tools_cached)
+        let (_, _, handle): (u16, a1code.wire.Headers, a1code.wire.BodyHandle) = open_stream_with_retry(chat_url(cfg.api_base), body, api_key)?
+        pull_http.with(|mut st: PullHttpState| -> u64 { pull_http_insert(mut st, move handle) })
+    }
+
+    fn next_chunk(id: u64) -> a1code.model.PullChunk fails { a1code.model.ModelError } {
+        let taken: Option<PullHttpStream> = pull_http.with(|mut st: PullHttpState| -> Option<PullHttpStream> { pull_http_take(mut st, id) })
+        let stream: PullHttpStream = match taken {
+            .Some(value) => value,
+            .None => fail a1code.model.ModelError.BadResponse { detail: "stream pull inconnu ou fermé : ${id}" },
+        }
+        let (next_stream, chunk): (PullHttpStream, a1code.model.PullChunk) = pull_http_next_one(move stream)?
+        pull_http.with(|mut st: PullHttpState| -> () { pull_http_put(mut st, move next_stream) })
+        chunk
+    }
+
+    fn finish(id: u64) -> a1code.model.Reply fails { a1code.model.ModelError } {
+        let taken: Option<PullHttpStream> = pull_http.with(|mut st: PullHttpState| -> Option<PullHttpStream> { pull_http_take(mut st, id) })
+        let stream: PullHttpStream = match taken {
+            .Some(value) => value,
+            .None => fail a1code.model.ModelError.BadResponse { detail: "stream pull inconnu ou fermé : ${id}" },
+        }
+        pull_http_finish_stream(move stream)?
+    }
+
+    fn close(id: u64) fails { a1code.model.ModelError } {
+        let taken: Option<PullHttpStream> = pull_http.with(|mut st: PullHttpState| -> Option<PullHttpStream> { pull_http_take(mut st, id) })
+        match taken {
+            .Some(stream) => pull_http_close_stream(move stream),
+            .None => fail a1code.model.ModelError.BadResponse { detail: "stream pull inconnu ou fermé : ${id}" },
+        }
+    }
 }

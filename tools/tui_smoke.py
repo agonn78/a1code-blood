@@ -6,7 +6,10 @@ Couvre les régressions de la review qui n'étaient testées qu'à la main :
   - `!<commande>` : sortie affichée, non journalisée, approbation oui/non ;
   - `!sleep 37` interrompu par Échap, puis /exit quitte rapidement ;
   - Échap pendant l'attente des en-têtes avec BLOOD_THREADS=1 : le tour est
-    annulé (TurnFinished annulé) et curl est tué.
+    annulé (TurnFinished annulé) et curl est tué ;
+  - sonde de crédits lente : le tour suivant n'attend pas la sonde annulée en
+    fin de tour, et /exit n'attend pas le GET /credits initial (threads
+    par défaut et BLOOD_THREADS=1).
 
 Usage : python3 tools/tui_smoke.py [chemin/binaire]  (défaut : ./a1code)
 Prérequis : python3, curl.
@@ -30,7 +33,7 @@ import time
 import fcntl
 
 BIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./a1code")
-STATE = {"mode": "ok", "hits": 0, "stop": None}
+STATE = {"mode": "ok", "hits": 0, "stop": None, "credits_hits": 0, "credits_gate": None}
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -38,6 +41,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+    def do_GET(self):
+        if self.path.endswith("/credits"):
+            STATE["credits_hits"] += 1
+            gate = STATE.get("credits_gate")
+            if gate is not None:
+                gate.wait(25.0)
+            body = b'{"error":"smoke"}'
+            try:
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+            except OSError:
+                pass
+            return
+        self.send_error(404)
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -50,6 +72,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if STATE["mode"] == "hang":
             STATE["stop"].wait(25.0)
             return
+        if STATE["mode"] == "slow_turn" and STATE["hits"] == 1:
+            time.sleep(float(STATE.get("first_post_delay", 2.4)))
         if req.get("stream") is True:
             body = b'data: {"choices":[{"delta":{"content":"texte-a-copier"}}]}\n\ndata: [DONE]\n\n'
             self.send_response(200)
@@ -185,6 +209,60 @@ def read_journal(work_dir):
         return f.read()
 
 
+def wait_until(pred, timeout, reader=None):
+    end = time.time() + timeout
+    while time.time() < end:
+        if pred():
+            return True
+        if reader is not None:
+            reader.read(0.02)
+        else:
+            time.sleep(0.02)
+    return pred()
+
+
+def slow_credits_scenario(work_dir, extra=None):
+    """GET /credits bloqué : la sonde périodique doit être annulée en fin de
+    tour (2e prompt traité vite) et le worker de crédits à /exit."""
+    os.makedirs(work_dir)
+    STATE["mode"] = "slow_turn"
+    STATE["hits"] = 0
+    STATE["credits_hits"] = 0
+    gate = threading.Event()
+    STATE["credits_gate"] = gate
+    STATE["first_post_delay"] = 2.4
+    t = Tui(work_dir, extra)
+    try:
+        t.send("salut\r", 0.3)
+        if not wait_until(lambda: STATE["hits"] >= 1, 2.0, t):
+            raise AssertionError("crédits lents: premier POST non reçu")
+        # Le premier POST dure 2,4 s : la sonde périodique (2 s) doit lancer un
+        # GET /credits bloqué pendant ce tour.
+        if not wait_until(lambda: STATE["credits_hits"] >= 2, 3.0, t):
+            raise AssertionError("crédits lents: sonde périodique non lancée (hits=%d)" % STATE["credits_hits"])
+        if not wait_until(lambda: read_journal(work_dir).count('"TurnFinished"') >= 1, 4.0, t):
+            raise AssertionError("crédits lents: premier tour non terminé")
+        # Un second prompt doit être reçu vite : le worker ne peut pas rester
+        # bloqué sur le join d'une sonde dont le GET /credits pend.
+        t0 = time.monotonic()
+        t.send("encore\r", 0.1)
+        if not wait_until(lambda: STATE["hits"] >= 2, 1.5, t):
+            raise AssertionError("crédits lents: second tour retardé par la sonde (%s)" % extra)
+        elapsed = time.monotonic() - t0
+        if elapsed > 1.5:
+            raise AssertionError("crédits lents: second prompt reçu après %.2fs" % elapsed)
+        if not wait_until(lambda: read_journal(work_dir).count('"TurnFinished"') >= 2, 2.0, t):
+            raise AssertionError("crédits lents: second tour non terminé")
+        # /exit alors que le GET /credits initial du worker de crédits pend
+        # toujours : la sortie doit annuler la requête, même à 1 thread.
+        t.send("/exit\r", 0.1)
+        if not t.wait_exit(1.5):
+            raise AssertionError("crédits lents: /exit bloqué (%s)" % extra)
+    finally:
+        t.close()
+        gate.set()
+
+
 def no_sleep37():
     for pid in os.listdir("/proc"):
         if not pid.isdigit():
@@ -294,10 +372,17 @@ def main():
                 raise AssertionError("annulation (BLOOD_THREADS=1): /exit bloqué")
         finally:
             t.close()
-        print("ok: TUI (/copy, !cmd, approbation, interruption, Échap BLOOD_THREADS=1)")
+
+        # 5) crédits lents : sortie rapide en fin de tour et à /exit
+        slow_credits_scenario(os.path.join(tmp_root, "credits-default"))
+        slow_credits_scenario(os.path.join(tmp_root, "credits-one-thread"), {"BLOOD_THREADS": "1"})
+        print("ok: TUI (/copy, !cmd, approbation, interruption, Échap BLOOD_THREADS=1, crédits lents)")
         return 0
     finally:
         STATE["stop"].set()
+        gate = STATE.get("credits_gate")
+        if gate is not None:
+            gate.set()
         srv.shutdown()
         srv.server_close()
         shutil.rmtree(tmp_root, ignore_errors=True)

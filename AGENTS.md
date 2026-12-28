@@ -9,7 +9,7 @@ invariants et le workflow de développement.
 ## État du dépôt
 
 - GitHub : `agonn78/a1code-blood` (le dossier local peut porter un autre nom).
-- Version courante : **0.1.1** (pre-alpha, Phases 0–3 du plan d'évolution).
+- Version courante : **0.1.2** (pre-alpha, OpenRouter unique, TUI markdown/footer).
 - Compilateur épinglé : **Blood 0.0.22** (voir § Installation).
 - Docs locaux NON versionnés (présents seulement sur la machine d'origine, dans
   `.gitignore`) : `DESIGN.md` (conception du harness), `PLAN.md`, `FEATURES.md`
@@ -67,19 +67,17 @@ agent.blood       Machine à états du tour (run_turn), dispatch outils, grants,
 events.blood      Événements du journal + projection d'état (transcript, history, tours)
 store.blood       Journal JSONL : load / append incrémental / load_prefix
 model.blood       Ports Model + StreamingModel + StreamingPull(PullChunk) + Scripted (tests)
-model_provider.blood ProviderModel : aiguillage unique Chat/Responses/Anthropic selon cfg.api_kind
-model_http.blood  Chat Completions + Responses (SSE pull, cache keys, lecture annulable, helpers communs)
-model_anthropic.blood Anthropic Messages (SSE, cache_control, tool_use)
-wire.blood        Transport HTTP minimal : client curl (config/corps par stdin), service Cancel partagé
+model_http.blood  HttpModel OpenRouter (Chat Completions SSE, /models + cache, /credits, helpers)
+wire.blood        Transport HTTP minimal : client curl GET/POST (config/corps par stdin), service Cancel partagé
 wire_tests.blood  StubClient/StubCtrl + tests wire, dont CurlClient contre un serveur local (hors build)
 tools.blood       16 outils + ToolSpec (source de vérité) + checkpoints + sandbox bwrap + MCP/LSP stdio
 policy.blood      Allow/Ask/Deny, motifs sensibles, profils Default/AutoEdit, règles déclaratives
 prompt.blood      Prompt système : BASE + environnement (cwd, git durci) + outils + AGENTS.md + skills
 skills.blood      Découverte SKILL.md (projet + utilisateur), index injecté au prompt
-config.blood      Config runtime : modèle, base, api_kind, session_id, effort
-config_file.blood Config persistante TOML via toml_mini (modèle/base/provider/profil/sandbox/permissions) + resolve()
+config.blood      Config runtime : modèle, base (défaut OpenRouter), session_id, effort
+config_file.blood Config persistante TOML via toml_mini (modèle/base/profil/sandbox/permissions) + resolve()
 toml_mini.blood   PUR : mini parseur TOML (remplace pkg/toml)
-auth.blood        Providers prédéfinis (OpenCode Zen, Ollama local) + clés dans auth.toml séparé
+auth.blood        Clé OpenRouter dans openrouter.key (0600 atomique) + A1CODE_API_KEY
 chat.blood        Type de message du protocole (ApiMessage + ToolCall)
 ```
 
@@ -101,8 +99,8 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, `Stub
   chemin sensible) court-circuite tout, y compris l'approbation auto. Les grants
   « toujours » sont en mémoire de **session UI uniquement** (clés outil+chemin, argv exact
   pour `bash`), jamais persistés ; le journal garde chaque `ApprovalDecided`.
-  La clé API ne va **jamais** dans `config.toml` : uniquement `auth.toml` (créé via
-  `/connect`, effaçable via `/disconnect`) ou l'environnement. L'env des sous-processus
+  La clé API ne va **jamais** dans `config.toml` : uniquement `openrouter.key` (créé via
+  `/connect`, effaçable via `/disconnect`) ou l'environnement `A1CODE_API_KEY`. L'env des sous-processus
   `bash` est filtré (`*_API_KEY` retirées).
 - **Chemin chaud** : `read_file` borné (2000 lignes/64 Ko), sorties d'outils tronquées,
   diffs bornés (60 lignes, élagage préfixe/suffixe — pas de LCS), compaction à
@@ -111,21 +109,40 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, `Stub
 - **Anti-boucle** : 3 échecs d'outils identiques consécutifs arrêtent le tour
   (`TurnFinished{boucle}`) ; les deltas ne sont journalisés que pour une réponse texte
   finale (les pseudo-tool-calls textuels ne polluent plus le transcript).
-- **Protocole modèle** : une couche unique `ProviderModel` derrière les mêmes ports —
-  Chat Completions (Zen, Ollama, llama-server, tout endpoint compatible), Responses
-  (`api_kind == "responses"`) et Anthropic Messages (`api_kind == "anthropic"`),
-  choisis par `/models` et persistés dans `config.toml`. Le catalogue `/models` est un **registre local**
-  (`auth.model_catalog`, specs ajoutées une par une : fenêtre de contexte +
-  plafond de sortie, qui pilotent compaction/jauge/`max_tokens`) — aucun
-  appel `GET /models` au fournisseur. Les autres `api_kind` sont refusés
-  à la sélection. Les 429/503 sont retentés avec backoff + `Retry-After` via
-  `execute_with_retry`/`open_stream_with_retry` (`model_http`), sur le transport `curl` (`wire.blood`). L'extracteur de tool-calls textuels
+- **Protocole modèle** : OpenRouter est l'unique fournisseur — couche unique `HttpModel`
+  (`model_http`) en Chat Completions (`{base}/chat/completions`, défaut
+  `https://openrouter.ai/api/v1`). Le catalogue `/models` est dynamique :
+  `GET /api/v1/models?output_modalities=text` (modèles chat uniquement, badges
+  `[img]`/contexte/tarif, filtre `img`, `refresh`) mis en cache dans
+  `models_cache.json` (fenêtre/plafond/tarifs pilotent compaction, jauge et coût).
+  Le solde est lu via `GET /api/v1/credits` (repli `GET /api/v1/key` sur 403) au
+  démarrage, après `/connect`/`/key`/`/base`, en fin de tour et périodiquement pendant
+  un tour ; affiché dans le footer. Ces lectures sont asynchrones (worker de crédits
+  dédié, sonde périodique avec `CurlClient`/`CancelCell` dédiés annulée en fin de tour
+  et à la sortie, jamais bloquante pour la boucle UI ni pour le worker de tour).
+  Migration 0.1.1 : `provider`/`api_kind` legacy sont ignorés et leur `api_base`
+  héritée abandonnée au chargement (seule une `api_base` explicite sans marqueur
+  legacy ou `A1CODE_API_BASE` est conservée) ; reconnecter OpenRouter via `/connect`
+  (`openrouter.key`, `auth.toml` n'est plus lu). Les 429/503 sont retentés avec backoff +
+  `Retry-After` via `execute_with_retry`/`open_stream_with_retry` (`model_http`), sur le
+  transport `curl` (`wire.blood`, GET et POST). L'extracteur de tool-calls textuels
   (fence JSON, `<tool_call>`, `<tools>`, `<function/>`, JSON nu intégral) est un repli
   gardé par les noms de `tool_specs()` — ne pas l'élargir sans garde-fou équivalent.
 - **TUI** : `pkg/tui` uniquement (widgets kit, spans, flex natif) — style
-  minimaliste façon `typ0` (header 1 ligne, rail `┃ `, groupes d'outils
-  `● / ├ / └`, menu unique entre deux règles `─`, composer nu sans boîte,
-  barre de statut 1 ligne, `tick_ms: 500`, cache unique des rangées).
+  minimaliste façon `typ0` (header 1 ligne, groupes d'outils compactés par défaut
+  `● résumé ✓ · ctrl+o`, arbre `├ / └` et diffs pleine largeur via `Ctrl+O` /
+  `/details`, erreurs toujours visibles, menu unique entre deux règles `─`,
+  composer nu sans boîte, barre de statut 1 ligne, `tick_ms: 500`, cache unique
+  des rangées). Messages utilisateur en rouge `#FF5F5F`, réponses modèle en blanc
+  pur `#FFFFFF`. Markdown rendu sans délimiteurs (`styled_markdown_line` :
+  titres H1 rouge sang / H2 blanc / H3 accent, `**`/`__`/`*`/`_`/`~~`/backticks/
+  `[texte](url)` → `texte (url)`, échappements, `~~~` et ```` ``` ```` en bloc
+  de code cadre `╭─ lang` / `│ ` / `╰─` fond `#121212` pleine largeur, règles
+  `---`/`***`/`___` en `───` pleine largeur, `styled_line` conservé pour les
+  diffs). Footer : `cache XX%` (ou `cache —`) et crédits (ou `crédits —`)
+  TOUJOURS présents à droite, jamais remplacés par notice/file ; la notice est
+  à gauche après `dossier (branche) · plan`, tronquée d'abord, puis `ctx`/coût
+  optionnels ; seuls `cache` + crédits survivent à un terminal étroit.
   `Env` n'est pas shareable à travers un `fork` : le worker reçoit un `Env.Snapshot`.
 - **Pré-alpha** : Blood 0.0.22 n'a pas de compat descendante ; épingler la version dans
   la CI et `package.lock`. Zéro code mort : un helper public sans appelant production
@@ -135,16 +152,13 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, `Stub
 
 - **Stub SSE de CI** : `tools/ci_stub_server.py` (127.0.0.1:11499) — le smoke e2e
   du workflow pilote `ask` contre lui.
-- **Ollama** : `ollama serve` sur 127.0.0.1:11434, modèle `qwen2.5-coder:7b`,
-  `A1CODE_API_BASE=http://localhost:11434/v1`, aucune clé requise.
-- **llama-server** : GGUF sous `~/models/`, `--jinja` requis pour les outils ;
-  sert les mêmes formes (utilisé pour la validation initiale, Ollama l'a remplacé).
-- Config de test rapide : `A1CODE_MODEL=<id exact vu dans /v1/models>`.
+- **Serveur local** : `A1CODE_API_BASE=http://localhost:11434/v1` reste un override
+  possible pour tests/miroir (le défaut est OpenRouter).
+- Config de test rapide : `A1CODE_MODEL=<id OpenRouter>`.
 
 ## Reste à faire (ordre indicatif)
 
-1. Validation en réel des endpoints Responses (`/v1/responses` Zen/OpenAI) et
-   Anthropic Messages (`/v1/messages`), y compris cache hit et usage.
+1. Pièces jointes images/GIF dans le composer (base64 `image_url`, presse-papiers OS).
 2. Sandbox `bwrap` : masquer les secrets utilisateur dans `$HOME` (`.ssh`,
    `.aws`, etc.) en plus du réseau coupé et du workspace en écriture.
 3. Évaluations reproductibles (`evals/`) : succès, tours moyens, cache hit,

@@ -1,7 +1,8 @@
 namespace a1code.tui_style
 
 /// Ton d'un span de la TUI : tons de diff (premiers), tons de code v1 et
-/// tons markdown léger (titres, gras, italique, code en ligne, liens).
+/// tons markdown léger (titres, gras, italique, barré, code en ligne,
+/// liens, règle horizontale).
 /// Le modèle est à un seul ton par span (pas de fond diff + avant-plan code
 /// simultanés) : voir le compromis documenté sur `styled_line`.
 @derive(Copy, Eq, Show)
@@ -24,6 +25,8 @@ pub enum Tone {
     CodeSpan
     Link
     SearchMatch
+    Strike
+    Hr
 }
 
 /// Fragment de ligne coloré. `text` est un découpage exact de la ligne
@@ -230,6 +233,20 @@ pub fn strip_entry_prefix(line: str) -> (str, str) {
     ("", line.clone())
 }
 
+/// Profondeur de citation markdown : nombre de préfixes `"> "` en tête
+/// (après [[strip_entry_prefix]]). Sert au rail `"│ "` de [[styled_markdown_line]]
+/// et au préfixe des rangées de suite ([[wrap_spans_rail]]). Pur.
+pub fn quote_depth(line: str) -> u64 {
+    let (_prefix, rest): (str, str) = strip_entry_prefix(line)
+    let depth: u64 = 0u64
+    let off: u64 = 0u64
+    while off + 1u64 < rest.len() && rest.byte(off) == '>' && rest.byte(off + 1u64) == ' ' {
+        depth += 1u64
+        off += 2u64
+    }
+    depth
+}
+
 /// Marqueur de liste détecté par [[list_marker]] : indentation source en
 /// points de code (espaces/tabulations en tête), numéro pour les listes
 /// numérotées (`0` sinon), case à cocher (`0` = pas une case, `1` =
@@ -275,11 +292,56 @@ pub fn list_marker(line: str) -> Option<(ListMark, u64)> {
     .None
 }
 
+/// Largeur en points de code du marqueur de liste **rendu** (indentation +
+/// puce/case/numéro + espace, ex. `  • ` = 4, `10. ` = 4) : retrait
+/// suspendu des suites de listes. `0` si `line` n'est pas une liste. Pur.
+pub fn list_hang_width(line: str) -> u64 {
+    let (_prefix, rest): (str, str) = strip_entry_prefix(line)
+    match list_marker(rest) {
+        .Some(pair) => {
+            let (mark, rendered): (ListMark, u64) = pair
+            mark.indent_cp + rendered
+        }
+        .None => 0u64,
+    }
+}
+
 /// Recherche `needle` dans `line` à partir de `from` (bytes), `None` si absent.
 priv fn find_from_opt(line: str, needle: str, from: u64) -> Option<u64> {
     try { .Some(line.find_from(needle, from)?) } catch {
         std.NotFound { .. } => .None,
     }
+}
+
+/// Vrai si l'octet à `pos` est précédé d'un nombre impair de `\` (donc
+/// échappé en markdown : `\*` littéral, `\\*` non échappé). Pur.
+priv fn is_backslash_escaped(s: str, pos: u64) -> bool {
+    let count: u64 = 0u64
+    let j: u64 = pos
+    while j > 0u64 && s.byte(j - 1u64) == '\\' {
+        count += 1u64
+        j -= 1u64
+    }
+    (count % 2u64) == 1u64
+}
+
+/// Recherche `needle` non échappé à partir de `from` (octets), `None` si
+/// absent : un délimiteur précédé d'un nombre impair de `\` (`\*`, `\)`)
+/// est ignoré et n'est jamais pris pour une fermeture. Pur.
+priv fn find_unescaped_from(s: str, needle: str, from: u64) -> Option<u64> {
+    let at: u64 = from
+    while at <= s.len() {
+        match find_from_opt(s, needle, at) {
+            .Some(pos) => {
+                if !is_backslash_escaped(s, pos) {
+                    return .Some(pos)
+                }
+                at = pos + 1u64
+            }
+            .None => return .None,
+        }
+    }
+    .None
 }
 
 /// Spans markdown léger d'une ligne de prose : `**gras**`, `*italique*`
@@ -386,6 +448,291 @@ priv fn markdown_inline_spans(line: str) -> Vec<Span> {
         spans.push(Span { text: line[start..line.len()].clone(), tone: .Plain })
     }
     spans
+}
+
+/// Vrai si `b` est une lettre ou un chiffre ASCII (frontière de mot pour
+/// `_italique_` / `__gras__` : `snake_case` reste littéral). Pur.
+priv fn md_is_word_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+/// Vrai si le caractère ASCII `b` peut être échappé par `\` en markdown
+/// inline (ponctuation courante). Pur.
+priv fn md_is_escapable(b: u8) -> bool {
+    b == '*' || b == '_' || b == '`' || b == '~' || b == '\\' || b == '[' || b == ']' || b == '(' || b == ')' || b == '#' || b == '-' || b == '+' || b == '.' || b == '!' || b == '|'
+}
+
+/// Retire les antislashs d'échappement markdown d'un fragment littéral
+/// (URL de lien, par exemple `https://x/y\\)z` → `https://x/y)z`) sans
+/// interpréter le markdown restant. Pur.
+priv fn unescape_md(s: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == '\\' && i + 1u64 < s.len() && md_is_escapable(s.byte(i + 1u64)) {
+            out.push_scalar(s.byte(i + 1u64).to_u32())
+            i += 2u64
+        } else {
+            let d = std.text.decode_char(s, i)
+            out.push_scalar(d.c)
+            i += d.len
+        }
+    }
+    out
+}
+
+/// Spans inline markdown **rendus** (sans délimiteurs) : `**gras**` /
+/// `__gras__`, `*italique*` / `_italique_` (hors milieu de mot),
+/// `~~barré~~`, `` `code` `` et `[texte](url)` → `texte` (lien) suivi de
+/// ` (url)` en Dim. Échappements `\*`, `\_`, `` \` ``, `\~`, `\\`… rendus
+/// littéralement sans l'antislash. Délimiteurs non appariés = texte
+/// ordinaire. `base` est le ton des fragments nus (Bold dans un titre ou
+/// un gras, etc.) ; les tons inline explicites (Bold/Italic/Strike/
+/// CodeSpan/Link) priment sur `base`. Profondeur d'imbrication bornée à 4 :
+/// au-delà, le reste est émis tel quel au ton `base`. Une passe, recherches
+/// bornées par la fin de ligne. Pur.
+priv fn inline_rendered(s: str, base: Tone, depth: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    if s.is_empty() {
+        return out
+    }
+    if depth >= 4u64 {
+        out.push(Span { text: s.clone(), tone: base })
+        return out
+    }
+    let run: str = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == '\\' && i + 1u64 < s.len() && md_is_escapable(s.byte(i + 1u64)) {
+            run.push(std.text.from_scalar(s.byte(i + 1u64).to_u32()))
+            i += 2u64
+        } else if b == '`' {
+            match find_from_opt(s, "`", i + 1u64) {
+                .Some(close_c) => {
+                    if !run.is_empty() {
+                        out.push(Span { text: run, tone: base })
+                        run = ""
+                    }
+                    if close_c > i + 1u64 {
+                        out.push(Span { text: s[i + 1u64..close_c].clone(), tone: .CodeSpan })
+                    }
+                    i = close_c + 1u64
+                }
+                .None => {
+                    run.push("`")
+                    i += 1u64
+                }
+            }
+        } else if b == '*' && i + 2u64 < s.len() && s.byte(i + 1u64) == '*' && s.byte(i + 2u64) == '*' {
+            let done: bool = false
+            match find_unescaped_from(s, "***", i + 3u64) {
+                .Some(close_b) => {
+                    if close_b > i + 3u64 {
+                        if !run.is_empty() {
+                            out.push(Span { text: run, tone: base })
+                            run = ""
+                        }
+                        let inner = inline_rendered(s[i + 3u64..close_b].clone(), .Bold, depth + 1u64)
+                        for k in 0..inner.len() {
+                            out.push(inner[k].clone())
+                        }
+                        i = close_b + 3u64
+                        done = true
+                    }
+                }
+                .None => {}
+            }
+            if !done {
+                run.push("*")
+                i += 1u64
+            }
+        } else if b == '*' && i + 1u64 < s.len() && s.byte(i + 1u64) == '*' {
+            let done: bool = false
+            match find_unescaped_from(s, "**", i + 2u64) {
+                .Some(close_b) => {
+                    if close_b > i + 2u64 {
+                        if !run.is_empty() {
+                            out.push(Span { text: run, tone: base })
+                            run = ""
+                        }
+                        let inner = inline_rendered(s[i + 2u64..close_b].clone(), .Bold, depth + 1u64)
+                        for k in 0..inner.len() {
+                            out.push(inner[k].clone())
+                        }
+                        i = close_b + 2u64
+                        done = true
+                    }
+                }
+                .None => {}
+            }
+            if !done {
+                run.push("**")
+                i += 2u64
+            }
+        } else if b == '_' && i + 1u64 < s.len() && s.byte(i + 1u64) == '_' {
+            let prev_ok: bool = i == 0u64 || !md_is_word_byte(s.byte(i - 1u64))
+            let next_ok: bool = i + 2u64 < s.len() && s.byte(i + 2u64) != ' ' && s.byte(i + 2u64) != '_'
+            let done: bool = false
+            if prev_ok && next_ok {
+                match find_unescaped_from(s, "__", i + 2u64) {
+                    .Some(close_b) => {
+                        let content_ok: bool = close_b > i + 2u64 && s.byte(close_b - 1u64) != ' '
+                        let after_ok: bool = close_b + 2u64 >= s.len() || !md_is_word_byte(s.byte(close_b + 2u64))
+                        if content_ok && after_ok {
+                            if !run.is_empty() {
+                                out.push(Span { text: run, tone: base })
+                                run = ""
+                            }
+                            let inner = inline_rendered(s[i + 2u64..close_b].clone(), .Bold, depth + 1u64)
+                            for k in 0..inner.len() {
+                                out.push(inner[k].clone())
+                            }
+                            i = close_b + 2u64
+                            done = true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if !done {
+                run.push("__")
+                i += 2u64
+            }
+        } else if b == '*' {
+            let next_ok: bool = i + 1u64 < s.len() && s.byte(i + 1u64) != ' ' && s.byte(i + 1u64) != '*'
+            let done: bool = false
+            if next_ok {
+                match find_unescaped_from(s, "*", i + 1u64) {
+                    .Some(close_i) => {
+                        let content_ok: bool = close_i > i + 1u64 && s.byte(close_i - 1u64) != ' '
+                        if content_ok {
+                            if !run.is_empty() {
+                                out.push(Span { text: run, tone: base })
+                                run = ""
+                            }
+                            let inner = inline_rendered(s[i + 1u64..close_i].clone(), .Italic, depth + 1u64)
+                            for k in 0..inner.len() {
+                                out.push(inner[k].clone())
+                            }
+                            i = close_i + 1u64
+                            done = true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if !done {
+                run.push("*")
+                i += 1u64
+            }
+        } else if b == '_' {
+            let prev_ok: bool = i == 0u64 || !md_is_word_byte(s.byte(i - 1u64))
+            let next_ok: bool = i + 1u64 < s.len() && s.byte(i + 1u64) != ' ' && s.byte(i + 1u64) != '_'
+            let done: bool = false
+            if prev_ok && next_ok {
+                match find_unescaped_from(s, "_", i + 1u64) {
+                    .Some(close_i) => {
+                        let content_ok: bool = close_i > i + 1u64 && s.byte(close_i - 1u64) != ' '
+                        let after_ok: bool = close_i + 1u64 >= s.len() || !md_is_word_byte(s.byte(close_i + 1u64))
+                        if content_ok && after_ok {
+                            if !run.is_empty() {
+                                out.push(Span { text: run, tone: base })
+                                run = ""
+                            }
+                            let inner = inline_rendered(s[i + 1u64..close_i].clone(), .Italic, depth + 1u64)
+                            for k in 0..inner.len() {
+                                out.push(inner[k].clone())
+                            }
+                            i = close_i + 1u64
+                            done = true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if !done {
+                run.push("_")
+                i += 1u64
+            }
+        } else if b == '~' && i + 1u64 < s.len() && s.byte(i + 1u64) == '~' {
+            let next_ok: bool = i + 2u64 < s.len() && s.byte(i + 2u64) != ' '
+            let done: bool = false
+            if next_ok {
+                match find_unescaped_from(s, "~~", i + 2u64) {
+                    .Some(close_s) => {
+                        let content_ok: bool = close_s > i + 2u64 && s.byte(close_s - 1u64) != ' '
+                        if content_ok {
+                            if !run.is_empty() {
+                                out.push(Span { text: run, tone: base })
+                                run = ""
+                            }
+                            let inner = inline_rendered(s[i + 2u64..close_s].clone(), .Strike, depth + 1u64)
+                            for k in 0..inner.len() {
+                                out.push(inner[k].clone())
+                            }
+                            i = close_s + 2u64
+                            done = true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if !done {
+                run.push("~~")
+                i += 2u64
+            }
+        } else if b == '[' {
+            let done: bool = false
+            match find_unescaped_from(s, "](", i + 1u64) {
+                .Some(mid_l) => {
+                    match find_unescaped_from(s, ")", mid_l + 2u64) {
+                        .Some(end_l) => {
+                            if !run.is_empty() {
+                                out.push(Span { text: run, tone: base })
+                                run = ""
+                            }
+                            if mid_l > i + 1u64 {
+                                let inner_link = inline_rendered(s[i + 1u64..mid_l].clone(), .Link, depth + 1u64)
+                                for k in 0..inner_link.len() {
+                                    out.push(inner_link[k].clone())
+                                }
+                            }
+                            if end_l > mid_l + 2u64 {
+                                let url: str = unescape_md(s[mid_l + 2u64..end_l].clone())
+                                out.push(Span { text: " (${url})", tone: .Dim })
+                            }
+                            i = end_l + 1u64
+                            done = true
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            if !done {
+                run.push("[")
+                i += 1u64
+            }
+        } else {
+            let d = std.text.decode_char(s, i)
+            run.push(std.text.from_scalar(d.c))
+            i += d.len
+        }
+    }
+    if !run.is_empty() {
+        out.push(Span { text: run, tone: base })
+    }
+    out
+}
+
+/// Spans inline rendus d'une cellule/ligne (base Plain) : voir [[inline_rendered]].
+priv fn markdown_inline_spans_rendered(line: str) -> Vec<Span> {
+    inline_rendered(line, .Plain, 0u64)
 }
 
 /// Ton du contenu d'un titre selon son niveau (1..=6) : H1/H2/H3
@@ -515,6 +862,112 @@ pub fn styled_line(line: str, in_diff: bool) -> Vec<Span> {
     let inner = markdown_inline_spans(rest)
     for i in 0..inner.len() {
         out.push(inner[i].clone())
+    }
+    out
+}
+
+/// Vrai si `line` (hors préfixe d'entrée) est une règle horizontale
+/// markdown : après trim, au moins 3 caractères tous identiques parmi
+/// `-`, `*`, `_` (`---`, `***`, `___`). Pur.
+pub fn is_hr_line(line: str) -> bool {
+    let (_prefix, rest): (str, str) = strip_entry_prefix(line)
+    let t: str = rest.trim().clone()
+    if t.len() < 3u64 {
+        return false
+    }
+    let c: u8 = t.byte(0u64)
+    if c != '-' && c != '*' && c != '_' {
+        return false
+    }
+    for i in 0..t.len() {
+        if t.byte(i) != c {
+            return false
+        }
+    }
+    true
+}
+
+/// Ligne markdown **rendue** : comme [[styled_line]] (mêmes gardes diff,
+/// préfixe d'entrée Dim, listes, citations), mais SANS les délimiteurs
+/// syntaxiques à l'écran :
+/// - titres : le marqueur `# `…`###### ` disparaît, le contenu prend le
+///   ton du niveau ([[heading_tone]]) avec inline rendu ;
+/// - citations : rail `"│ "` Dim par niveau puis inline rendu du reste ;
+/// - listes : marqueur rendu (`• `, `☐ `, `☑ `, `N. `) en Dim, contenu en
+///   inline rendu ;
+/// - règle horizontale : un span `.Hr` sur la ligne (le rendu pleine
+///   largeur est fait par l'appelant) ;
+/// - prose : inline rendu ([[inline_rendered]]) — `**`, `*`, `` ` ``, `~~`,
+///   `[...](...)` ne s'affichent plus.
+/// Invariant : `plain_concat(styled_markdown_line(l, false))` ne contient
+/// aucun délimiteur de style (sauf échappé/texte ordinaire). Pur.
+pub fn styled_markdown_line(line: str, in_diff: bool) -> Vec<Span> {
+    let tone = classify_line(line, in_diff)
+    if tone == .DiffHeader || tone == .Dim || tone == .DiffAdd || tone == .DiffDel {
+        return [Span { text: line.clone(), tone }]
+    }
+    if line.is_empty() {
+        return []
+    }
+    let (prefix, rest): (str, str) = strip_entry_prefix(line)
+    let out: Vec<Span> = []
+    if !prefix.is_empty() {
+        out.push(Span { text: prefix.clone(), tone: .Dim })
+    }
+    let hl: u64 = heading_level(rest)
+    if hl > 0u64 {
+        let marker_len: u64 = hl + 1u64
+        let content: str = if marker_len < rest.len() { rest[marker_len..rest.len()].clone() } else { "" }
+        let inner = inline_rendered(content, heading_tone(hl), 0u64)
+        for k in 0..inner.len() {
+            out.push(inner[k].clone())
+        }
+        return out
+    }
+    let qdepth: u64 = quote_depth(rest)
+    if qdepth > 0u64 {
+        out.push(Span { text: repeat_text("│ ", qdepth), tone: .Dim })
+        let content: str = rest[qdepth * 2u64..rest.len()].clone()
+        let inner = inline_rendered(content, .Plain, 0u64)
+        for k in 0..inner.len() {
+            out.push(inner[k].clone())
+        }
+        return out
+    }
+    if is_hr_line(rest) {
+        out.push(Span { text: rest.clone(), tone: .Hr })
+        return out
+    }
+    let lm = list_marker(rest)
+    match lm {
+        .Some(pair) => {
+            let (mark, rendered): (ListMark, u64) = pair
+            let src_len: u64 = if mark.checkbox > 0u8 { 6u64 } else { rendered }
+            let indent_text: str = rest[0..mark.indent_cp].clone()
+            let rendered_mark: str = if mark.checkbox == 1u8 {
+                "${indent_text}☐ "
+            } else if mark.checkbox == 2u8 {
+                "${indent_text}☑ "
+            } else if mark.number > 0u64 || is_numbered_mark(rest, mark.indent_cp) {
+                "${indent_text}${rest[mark.indent_cp..mark.indent_cp + src_len].clone()}"
+            } else {
+                "${indent_text}• "
+            }
+            out.push(Span { text: rendered_mark, tone: .Dim })
+            let content_off: u64 = mark.indent_cp + src_len
+            if content_off < rest.len() {
+                let inner = inline_rendered(rest[content_off..rest.len()].clone(), .Plain, 0u64)
+                for k in 0..inner.len() {
+                    out.push(inner[k].clone())
+                }
+            }
+            return out
+        }
+        .None => {}
+    }
+    let inner = inline_rendered(rest, .Plain, 0u64)
+    for k in 0..inner.len() {
+        out.push(inner[k].clone())
     }
     out
 }
@@ -694,9 +1147,9 @@ priv fn hl_string_end(line: str, start: u64) -> u64 {
 ///   matche jamais un délimiteur, il tombe dans le run CodeSpan courant ;
 /// - borne : ligne de plus de 4096 octets => un seul span CodeSpan.
 /// Ligne vide => `[]`, comme [[styled_line]] sur le vide. Le suivi d'état
-/// fence (entrée/sortie de bloc) est côté appelant ; [[styled_line]]
-/// (prose) et les diffs ne sont JAMAIS lexés, [[styled_fence_line]] est
-/// inchangé. Invariant : `plain_concat(styled_code_line(l)) == l`, toujours.
+/// fence (entrée/sortie de bloc) est côté appelant ; [[styled_line]] et
+/// [[styled_markdown_line]] (prose) et les diffs ne sont JAMAIS lexés.
+/// Invariant : `plain_concat(styled_code_line(l)) == l`, toujours.
 pub fn styled_code_line(line: str) -> Vec<Span> {
     if line.is_empty() {
         return []
@@ -776,17 +1229,24 @@ pub fn styled_code_line(line: str) -> Vec<Span> {
 /// Balayage d'une ligne fence : `(indent_len, fin_des_ticks,
 /// début_token, fin_token)` en octets dans `s`, ou `None` si la ligne
 /// (après indentation espaces/tabulations) ne commence pas par au
-/// moins 3 backticks. Le token (= langage) démarre après les ticks et
-/// d'éventuels séparateurs espace/tabulation/virgule, et se termine au
-/// premier séparateur de même nature. Utilisé par [[fence_lang]],
-/// [[styled_fence_line]] et [[classify_md_line]].
+/// moins 3 backticks (`` ``` ``) ou 3 tildes (`~~~`). Le token (= langage)
+/// démarre après les ticks et d'éventuels séparateurs
+/// espace/tabulation/virgule, et se termine au premier séparateur de même
+/// nature. Utilisé par [[fence_lang]] et [[classify_md_line]].
 priv fn fence_scan(s: str) -> Option<(u64, u64, u64, u64)> {
     let indent: u64 = 0u64
     while indent < s.len() && (s.byte(indent) == ' ' || s.byte(indent) == '\t') {
         indent += 1u64
     }
+    if indent >= s.len() {
+        return .None
+    }
+    let fence_ch: u8 = s.byte(indent)
+    if fence_ch != '`' && fence_ch != '~' {
+        return .None
+    }
     let ticks_end: u64 = indent
-    while ticks_end < s.len() && s.byte(ticks_end) == '`' {
+    while ticks_end < s.len() && s.byte(ticks_end) == fence_ch {
         ticks_end += 1u64
     }
     if ticks_end - indent < 3u64 {
@@ -819,46 +1279,54 @@ pub fn fence_lang(line: str) -> Option<str> {
     .Some(rest[token_start..token_end].clone())
 }
 
-/// Spans d'une ligne délimiteur de fence. Ouverture : Dim sur les
-/// ticks (indentation et séparateurs avant le langage inclus dans ce
-/// premier span Dim), Keyword sur le langage si non vide, Dim sur le
-/// reste éventuel après le langage. Fermeture : Dim sur les ticks
-/// puis Dim sur tout le reste éventuel après les ticks. Un préfixe
-/// d'entrée est réémis en premier span Dim. Hors fence : repli
-/// documenté, un span Dim sur la ligne entière (`[]` si vide).
-/// La concaténation redonne la ligne d'entrée. Pur.
-pub fn styled_fence_line(line: str, opening: bool) -> Vec<Span> {
-    if line.is_empty() {
-        return []
-    }
-    let (prefix, rest): (str, str) = strip_entry_prefix(line)
+/// Caractère et longueur (`>= 3`) du délimiteur d'ouverture d'une fence :
+/// ``(`', 3)`` pour ```` ```blood ````, `('~', 3)` pour `~~~`, `('`', 4)`
+/// pour ````` ````md `````. `None` si la ligne (après préfixe d'entrée)
+/// n'ouvre pas de fence. Pur.
+pub fn fence_delimiter(line: str) -> Option<(u8, u64)> {
+    let (_prefix, rest): (str, str) = strip_entry_prefix(line)
     let scanned = fence_scan(rest)
     let parts = match scanned {
         .Some(t) => t,
-        .None => return [Span { text: line.clone(), tone: .Dim }],
+        .None => return .None,
     }
-    let (_indent, ticks_end, token_start, token_end): (u64, u64, u64, u64) = parts
-    let out: Vec<Span> = []
-    if !prefix.is_empty() {
-        out.push(Span { text: prefix.clone(), tone: .Dim })
+    let (indent, ticks_end, _token_start, _token_end): (u64, u64, u64, u64) = parts
+    .Some((rest.byte(indent), ticks_end - indent))
+}
+
+/// Vrai si `line` ferme une fence ouverte par le délimiteur `open_ch`
+/// répété `open_len` fois : même caractère (`'`'` ou `'~'`), au moins
+/// `open_len` occurrences après indentation, puis uniquement espaces ou
+/// tabulations. Une fence d'un autre caractère ou plus courte à l'intérieur
+/// d'un bloc (ex. ```` ```sh ```` dans un bloc `~~~md`) ne le ferme pas.
+/// Pur.
+pub fn fence_closes(line: str, open_ch: u8, open_len: u64) -> bool {
+    if open_ch != '`' && open_ch != '~' {
+        return false
     }
-    let lang: str = match fence_lang(line) {
-        .Some(l) => l,
-        .None => "",
+    let (_prefix, rest): (str, str) = strip_entry_prefix(line)
+    let indent: u64 = 0u64
+    while indent < rest.len() && (rest.byte(indent) == ' ' || rest.byte(indent) == '\t') {
+        indent += 1u64
     }
-    if opening && !lang.is_empty() {
-        out.push(Span { text: rest[0..token_start].clone(), tone: .Dim })
-        out.push(Span { text: lang, tone: .Keyword })
-        if token_end < rest.len() {
-            out.push(Span { text: rest[token_end..rest.len()].clone(), tone: .Dim })
+    if indent >= rest.len() || rest.byte(indent) != open_ch {
+        return false
+    }
+    let ticks_end: u64 = indent
+    while ticks_end < rest.len() && rest.byte(ticks_end) == open_ch {
+        ticks_end += 1u64
+    }
+    if ticks_end - indent < open_len {
+        return false
+    }
+    let i: u64 = ticks_end
+    while i < rest.len() {
+        if rest.byte(i) != ' ' && rest.byte(i) != '\t' {
+            return false
         }
-        return out
+        i += 1u64
     }
-    out.push(Span { text: rest[0..ticks_end].clone(), tone: .Dim })
-    if ticks_end < rest.len() {
-        out.push(Span { text: rest[ticks_end..rest.len()].clone(), tone: .Dim })
-    }
-    out
+    true
 }
 
 /// Nature d'une ligne markdown pour l'espacement du transcript
@@ -875,21 +1343,22 @@ pub enum MdKind {
     TableRow
     Code
     Blank
+    Hr
 }
 
 /// Classe une ligne markdown, préfixe d'entrée (`"assistant: "`/
 /// `"user: "`) tenu compte (classé sur le reste). `in_code` : `Code`
-/// partout, sauf un délimiteur de fence (au moins 3 backticks après
-/// indentation) qui donne `FenceClose`. Hors code, dans l'ordre :
+/// partout, sauf un délimiteur de fence (au moins 3 backticks ou 3 tildes
+/// après indentation) qui donne `FenceClose`. Hors code, dans l'ordre :
 /// vide (espaces seuls inclus) = Blank, fence = FenceOpen, titre
 /// ([[heading_level]]) = Heading, `"> "` en tête = Quote, marqueur de
 /// liste ([[list_marker]], pur syntaxique : `"- …"` de diff aussi,
-/// l'appelant écarte le contexte diff) = ListItem, ligne contenant
-/// `|` = TableHead, sinon Para. Table : une ligne seule ne permet
-/// pas de distinguer en-tête et rangées du corps — toute ligne `|`
-/// hors code sort donc en TableHead et l'appelant convertit en
-/// TableRow celles qui suivent le séparateur (le séparateur lui-même
-/// n'est pas classé ici). Pur.
+/// l'appelant écarte le contexte diff) = ListItem, règle horizontale
+/// ([[is_hr_line]]) = Hr, ligne contenant `|` = TableHead, sinon Para.
+/// Table : une ligne seule ne permet pas de distinguer en-tête et rangées
+/// du corps — toute ligne `|` hors code sort donc en TableHead et
+/// l'appelant convertit en TableRow celles qui suivent le séparateur (le
+/// séparateur lui-même n'est pas classé ici). Pur.
 pub fn classify_md_line(line: str, in_code: bool) -> MdKind {
     let (_prefix, rest): (str, str) = strip_entry_prefix(line)
     if in_code {
@@ -914,6 +1383,9 @@ pub fn classify_md_line(line: str, in_code: bool) -> MdKind {
     if list_marker(rest).is_some() {
         return .ListItem
     }
+    if is_hr_line(rest) {
+        return .Hr
+    }
     if rest.contains("|") {
         return .TableHead
     }
@@ -921,17 +1393,17 @@ pub fn classify_md_line(line: str, in_code: bool) -> MdKind {
 }
 
 /// Faut-il une ligne vide avant `cur` ? Vrai si `cur` est un titre,
-/// une ouverture de fence ou un en-tête de table, ou si `cur` est un
-/// item de liste / une citation suivant un kind différent — sauf si
-/// la ligne précédente est déjà vide (`prev_blank`) ou de kind Blank
-/// (ce qui couvre la tête de document, où `prev` vaut Blank côté
-/// appelant). Jamais avant Code, TableRow, FenceClose, Para ni un
+/// une ouverture de fence, un en-tête de table ou une règle horizontale,
+/// ou si `cur` est un item de liste / une citation suivant un kind
+/// différent — sauf si la ligne précédente est déjà vide (`prev_blank`) ou
+/// de kind Blank (ce qui couvre la tête de document, où `prev` vaut Blank
+/// côté appelant). Jamais avant Code, TableRow, FenceClose, Para ni un
 /// ListItem/une Quote suivant le même kind. Pur.
 pub fn needs_blank_before(prev: MdKind, cur: MdKind, prev_blank: bool) -> bool {
     if prev_blank || prev == .Blank {
         return false
     }
-    if cur == .Heading || cur == .FenceOpen || cur == .TableHead {
+    if cur == .Heading || cur == .FenceOpen || cur == .TableHead || cur == .Hr {
         return true
     }
     if (cur == .ListItem || cur == .Quote) && prev != cur {
@@ -949,23 +1421,50 @@ priv fn codepoint_len(s: str) -> u64 {
     n
 }
 
-/// Cellules d'une rangée de table : split sur `|`, trim par cellule, et
-/// segment vide initial/final (bordure de ligne) écarté s'il existe.
+/// Dans une cellule de table GFM, `\|` est un pipe littéral (y compris dans
+/// un code span inline : GFM exige `\|` dans les tables et rend `|`) : retire
+/// l'antislash d'échappement devant `|`, sans toucher aux autres échappements.
+/// Pur.
+priv fn unescape_table_pipes(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == '\\' && i + 1u64 < s.len() && s.byte(i + 1u64) == '|' {
+            out.push("|")
+            i += 2u64
+        } else {
+            let d = std.text.decode_char(s, i)
+            out.push_scalar(d.c)
+            i += d.len
+        }
+    }
+    out
+}
+
+/// Cellules d'une rangée de table : split sur les `|` NON échappés, puis
+/// `\|` est déséchappé en `|` dans chaque cellule (même dans un code span),
+/// trim par cellule, et segment vide initial/final (bordure de ligne)
+/// écarté s'il existe. Pur.
 priv fn split_table_row(line: str) -> Vec<str> {
-    let parts: Vec<str> = line.split("|")
-    let out: Vec<str> = []
+    let parts: Vec<str> = []
     let start: u64 = 0u64
-    let end: u64 = parts.len()
-    if end > 0u64 && parts[0].trim().is_empty() {
-        start += 1u64
-    }
-    if end > start && parts[end - 1u64].trim().is_empty() {
-        end -= 1u64
-    }
-    let i: u64 = start
-    while i < end {
-        out.push(parts[i].trim().clone())
+    let i: u64 = 0u64
+    while i < line.len() {
+        if line.byte(i) == '|' && !is_backslash_escaped(line, i) {
+            parts.push(unescape_table_pipes(line[start..i].trim().clone()))
+            start = i + 1u64
+        }
         i += 1u64
+    }
+    parts.push(unescape_table_pipes(line[start..line.len()].trim().clone()))
+    let out: Vec<str> = []
+    let begin: u64 = if !parts.is_empty() && parts[0].is_empty() { 1u64 } else { 0u64 }
+    let end: u64 = if parts.len() > begin && parts[parts.len() - 1u64].is_empty() { parts.len() - 1u64 } else { parts.len() }
+    let j: u64 = begin
+    while j < end {
+        out.push(parts[j].clone())
+        j += 1u64
     }
     out
 }
@@ -1193,14 +1692,16 @@ priv fn table_data_row(cells: Vec<Vec<Span>>, widths: Vec<u64>, aligns: Vec<u8>,
 /// séparateur vide/non conforme retombe en tout-gauche).
 /// L'appelant passe `header` SANS préfixe d'entrée (via
 /// [[strip_entry_prefix]] sur la 1re ligne du bloc).
-/// Cellules : [[split_table_row]], rendues en markdown inline
-/// ([[markdown_inline_spans]], spans Plain relevés au ton de base :
-/// Bold en en-tête, Plain au corps) puis ajustées à la largeur de
+/// Cellules : [[split_table_row]], rendues en markdown inline **rendu**
+/// ([[markdown_inline_spans_rendered]] : `**`/`__`/`*`/`_`/`~~`/backticks
+/// ne s'affichent pas, liens `texte (url)`), spans Plain relevés au ton de
+/// base (Bold en en-tête, Plain au corps) puis ajustées à la largeur de
 /// colonne en points de code par [[fit_table_spans]] (troncature
 /// « … » tons conservés, padding selon alignement au ton de base).
 /// Rangées trop courtes complétées par "", trop longues tronquées
 /// au nombre de colonnes de l'en-tête. Largeurs naturelles = max en
-/// points de code par colonne (en-tête + corps).
+/// points de code par colonne (en-tête + corps) sur le texte AFFICHÉ
+/// (sans délimiteurs markdown).
 /// Budget : la grille Σ(w_i + 2) + (ncols + 1) doit tenir dans `width` —
 /// sinon la colonne la plus large est réduite d'1 point de code à la fois,
 /// jusqu'à tenir ou jusqu'à 1 point par colonne. Cellules trop longues
@@ -1229,14 +1730,27 @@ pub fn render_table_rows(header: str, separator: str, rows: Vec<str>, width: u64
         }
         body.push(row)
     }
-    let widths: Vec<u64> = []
+    let header_spans: Vec<Vec<Span>> = []
     for c in 0..ncols {
-        widths.push(codepoint_len(header_cells[c].clone()))
+        header_spans.push(spans_with_base_tone(markdown_inline_spans_rendered(header_cells[c].clone()), .Bold))
     }
+    let body_spans: Vec<Vec<Vec<Span>>> = []
     for r in 0..body.len() {
         let body_row: Vec<str> = body[r].clone()
+        let row_spans: Vec<Vec<Span>> = []
         for c in 0..ncols {
-            let len_c: u64 = codepoint_len(body_row[c].clone())
+            row_spans.push(spans_with_base_tone(markdown_inline_spans_rendered(body_row[c].clone()), .Plain))
+        }
+        body_spans.push(row_spans)
+    }
+    let widths: Vec<u64> = []
+    for c in 0..ncols {
+        widths.push(spans_width(header_spans[c].clone()))
+    }
+    for r in 0..body_spans.len() {
+        let body_row = body_spans[r].clone()
+        for c in 0..ncols {
+            let len_c: u64 = spans_width(body_row[c].clone())
             if len_c > widths[c] {
                 widths[c] = len_c
             }
@@ -1261,19 +1775,6 @@ pub fn render_table_rows(header: str, separator: str, rows: Vec<str>, width: u64
         }
     }
     let aligns: Vec<u8> = table_aligns(separator, ncols)
-    let header_spans: Vec<Vec<Span>> = []
-    for c in 0..ncols {
-        header_spans.push(spans_with_base_tone(markdown_inline_spans(header_cells[c].clone()), .Bold))
-    }
-    let body_spans: Vec<Vec<Vec<Span>>> = []
-    for r in 0..body.len() {
-        let body_row: Vec<str> = body[r].clone()
-        let row_spans: Vec<Vec<Span>> = []
-        for c in 0..ncols {
-            row_spans.push(spans_with_base_tone(markdown_inline_spans(body_row[c].clone()), .Plain))
-        }
-        body_spans.push(row_spans)
-    }
     let out: Vec<Vec<Span>> = []
     out.push(table_border_row(widths, "┌", "┬", "┐"))
     out.push(table_data_row(header_spans, widths, aligns, .Bold))
@@ -1283,6 +1784,15 @@ pub fn render_table_rows(header: str, separator: str, rows: Vec<str>, width: u64
     }
     out.push(table_border_row(widths, "└", "┴", "┘"))
     out
+}
+
+/// Largeur totale en points de code de spans (Σ `codepoint_len`).
+priv fn spans_width(spans: Vec<Span>) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..spans.len() {
+        total += codepoint_len(spans[i].text.clone())
+    }
+    total
 }
 
 /// Nature d'une ENTRÉE de transcript pour les séparateurs d'affichage
@@ -1610,6 +2120,36 @@ pub fn wrap_spans_hanging(spans: Vec<Span>, width: u64, hang_cp: u64, hang_tone:
             out.push(row)
         } else {
             let prefixed: Vec<Span> = [Span { text: hang_text.clone(), tone: hang_tone }]
+            for j in 0..row.len() {
+                prefixed.push(row[j].clone())
+            }
+            out.push(prefixed)
+        }
+    }
+    out
+}
+
+/// [[wrap_spans]] avec rail de citation répété sur les rangées de suite :
+/// la ligne est wrappée à `width - depth * 2` points de code (minimum 1)
+/// et chaque rangée de continuation est préfixée de `depth` fois `"│ "` au
+/// ton `rail_tone` (la 1re rangée porte déjà ses rails dans `spans`), de
+/// sorte qu'aucune rangée ne dépasse `width` points de code. Repli
+/// documenté sur [[wrap_spans]] si `depth == 0` ou `width <= depth * 2`.
+/// Ligne vide : `[[]]` comme [[wrap_spans]]. Pur.
+pub fn wrap_spans_rail(spans: Vec<Span>, width: u64, depth: u64, rail_tone: Tone) -> Vec<Vec<Span>> {
+    if depth == 0u64 || width <= depth * 2u64 {
+        return wrap_spans(spans, width)
+    }
+    let inner: u64 = width - depth * 2u64
+    let rows = wrap_spans(spans, inner)
+    let out: Vec<Vec<Span>> = []
+    let rail: str = repeat_text("│ ", depth)
+    for i in 0..rows.len() {
+        let row: Vec<Span> = rows[i].clone()
+        if i == 0u64 {
+            out.push(row)
+        } else {
+            let prefixed: Vec<Span> = [Span { text: rail.clone(), tone: rail_tone }]
             for j in 0..row.len() {
                 prefixed.push(row[j].clone())
             }
@@ -2047,7 +2587,7 @@ test "tui_style: render_table_rows alignements droite et centre depuis le sépar
 
 test "tui_style: render_table_rows cellules inline gras/code, troncature gardant les tons" {
     let out = render_table_rows("| Nom | Note |", "|---|---|", ["| **Alice** | `code` long |"], 60u64)
-    assert rows_plain(out)[3u64] == "│ **Alice** │ `code` long │"
+    assert rows_plain(out)[3u64] == "│ Alice │ code long │"
     let body_row: Vec<Span> = out[3].clone()
     let has_bold_alice: bool = false
     let has_code: bool = false
@@ -2061,7 +2601,7 @@ test "tui_style: render_table_rows cellules inline gras/code, troncature gardant
     }
     assert has_bold_alice && has_code
     let narrow = render_table_rows("| A |", "|---|", ["| **abcdef** |"], 8u64)
-    assert rows_plain(narrow)[3u64] == "│ **a… │"
+    assert rows_plain(narrow)[3u64] == "│ abc… │"
     let narrow_row: Vec<Span> = narrow[3].clone()
     let has_bold_ellipsis: bool = false
     for i in 0..narrow_row.len() {
@@ -2138,7 +2678,7 @@ test "tui_style: styled_line listes segmentées et combos préfixe+titre/liste/q
     check_concat("user: ## Sous-titre")
 }
 
-test "tui_style: fence_lang avec langage, nue, absente + styled_fence_line ouvert/fermé" {
+test "tui_style: fence_lang avec langage, nue, absente (``` et ~~~)" {
     assert fence_lang("```blood") == .Some("blood")
     assert fence_lang("```") == .Some("")
     assert fence_lang("fn main()").is_none()
@@ -2146,14 +2686,8 @@ test "tui_style: fence_lang avec langage, nue, absente + styled_fence_line ouver
     assert fence_lang("```blood,json") == .Some("blood")
     assert fence_lang("``` blood") == .Some("blood")
     assert fence_lang("`code`").is_none()
-    assert styled_fence_line("```blood", true) == [Span { text: "```", tone: .Dim }, Span { text: "blood", tone: .Keyword }]
-    assert styled_fence_line("```", true) == [Span { text: "```", tone: .Dim }]
-    assert styled_fence_line("```blood title", true) == [Span { text: "```", tone: .Dim }, Span { text: "blood", tone: .Keyword }, Span { text: " title", tone: .Dim }]
-    assert styled_fence_line("```", false) == [Span { text: "```", tone: .Dim }]
-    assert styled_fence_line("```blood", false) == [Span { text: "```", tone: .Dim }, Span { text: "blood", tone: .Dim }]
-    assert plain_concat(styled_fence_line("```blood title", true)) == "```blood title"
-    assert plain_concat(styled_fence_line("```blood", false)) == "```blood"
-    assert styled_fence_line("", true) == []
+    assert fence_lang("~~~python") == .Some("python")
+    assert fence_lang("~~~") == .Some("")
 }
 
 test "tui_style: classify_md_line et needs_blank_before table de vérité" {
@@ -2207,4 +2741,166 @@ test "tui_style: wrap_spans_hanging suites préfixées, bornes width<=hang et ha
     assert wrap_spans_hanging(line, 4u64, 0u64, .Dim) == wrap_spans(line, 4u64)
     assert wrap_spans_hanging([], 5u64, 2u64, .Dim) == [[]]
     assert rows_plain(wrap_spans_hanging(styled_line("ab cd ef", false), 5u64, 2u64, .Keyword)) == ["ab ", "  cd ", "  ef"]
+}
+
+test "tui_style: styled_markdown_line rendu propre — titres, inline, échappements, listes, citations" {
+    // Titres : le marqueur disparaît, le contenu prend le ton du niveau.
+    assert styled_markdown_line("# Grand titre", false) == [Span { text: "Grand titre", tone: .Heading1 }]
+    assert styled_markdown_line("## Sous-titre", false) == [Span { text: "Sous-titre", tone: .Heading2 }]
+    assert styled_markdown_line("### Petit", false) == [Span { text: "Petit", tone: .Heading3 }]
+    assert styled_markdown_line("#### Petit4", false) == [Span { text: "Petit4", tone: .Bold }]
+    assert styled_markdown_line("assistant: ## Module `tui`", false) == [
+        Span { text: "assistant: ", tone: .Dim },
+        Span { text: "Module ", tone: .Heading2 },
+        Span { text: "tui", tone: .CodeSpan },
+    ]
+    // Inline : délimiteurs masqués.
+    assert styled_markdown_line("un **gras** et *ital* fin", false) == [
+        Span { text: "un ", tone: .Plain },
+        Span { text: "gras", tone: .Bold },
+        Span { text: " et ", tone: .Plain },
+        Span { text: "ital", tone: .Italic },
+        Span { text: " fin", tone: .Plain },
+    ]
+    assert styled_markdown_line("__gras__ et _ital_", false) == [
+        Span { text: "gras", tone: .Bold },
+        Span { text: " et ", tone: .Plain },
+        Span { text: "ital", tone: .Italic },
+    ]
+    // snake_case reste littéral.
+    assert styled_markdown_line("foo_bar_baz", false) == [Span { text: "foo_bar_baz", tone: .Plain }]
+    assert styled_markdown_line("un `code` et ~~barré~~", false) == [
+        Span { text: "un ", tone: .Plain },
+        Span { text: "code", tone: .CodeSpan },
+        Span { text: " et ", tone: .Plain },
+        Span { text: "barré", tone: .Strike },
+    ]
+    assert styled_markdown_line("voir [doc](https://ex.fr) ici", false) == [
+        Span { text: "voir ", tone: .Plain },
+        Span { text: "doc", tone: .Link },
+        Span { text: " (https://ex.fr)", tone: .Dim },
+        Span { text: " ici", tone: .Plain },
+    ]
+    // Imbrication : gras + code, et gras-italique `***…***` rendu en gras.
+    assert styled_markdown_line("**gras avec `code`**", false) == [
+        Span { text: "gras avec ", tone: .Bold },
+        Span { text: "code", tone: .CodeSpan },
+    ]
+    assert styled_markdown_line("***fort***", false) == [Span { text: "fort", tone: .Bold }]
+    // Échappements et délimiteurs non appariés = texte ordinaire.
+    assert styled_markdown_line("\\*pas ital\\* et \\`pas code\\`", false) == [Span { text: "*pas ital* et `pas code`", tone: .Plain }]
+    assert styled_markdown_line("**non fermé et *aussi", false) == [Span { text: "**non fermé et *aussi", tone: .Plain }]
+    assert styled_markdown_line("a * b", false) == [Span { text: "a * b", tone: .Plain }]
+    // Un délimiteur échappé ne ferme pas l'emphase ouverte.
+    assert styled_markdown_line("*a\\*b*", false) == [Span { text: "a*b", tone: .Italic }]
+    assert styled_markdown_line("**a\\*\\*b**", false) == [Span { text: "a**b", tone: .Bold }]
+    assert styled_markdown_line("~~a\\~~b~~", false) == [Span { text: "a~~b", tone: .Strike }]
+    assert styled_markdown_line("[a\\]b](https://ex.fr/x\\)y)", false) == [
+        Span { text: "a]b", tone: .Link },
+        Span { text: " (https://ex.fr/x)y)", tone: .Dim },
+    ]
+    // Listes / citations / règle : rendu propre.
+    assert styled_markdown_line("- item **gras**", false) == [
+        Span { text: "• ", tone: .Dim },
+        Span { text: "item ", tone: .Plain },
+        Span { text: "gras", tone: .Bold },
+    ]
+    assert styled_markdown_line("> citation **forte**", false) == [
+        Span { text: "│ ", tone: .Dim },
+        Span { text: "citation ", tone: .Plain },
+        Span { text: "forte", tone: .Bold },
+    ]
+    assert styled_markdown_line("---", false) == [Span { text: "---", tone: .Hr }]
+    // Gardes diff inchangées.
+    assert styled_markdown_line("+ let x = 1", true) == [Span { text: "+ let x = 1", tone: .DiffAdd }]
+    assert styled_markdown_line("--- src/a.blood", false) == [Span { text: "--- src/a.blood", tone: .DiffHeader }]
+}
+
+test "tui_style: fences ~~~, règles horizontales, retraits et rail de citation" {
+    assert fence_lang("~~~blood") == .Some("blood")
+    assert fence_lang("~~~") == .Some("")
+    assert classify_md_line("~~~python", false) == .FenceOpen
+    assert classify_md_line("~~~", true) == .FenceClose
+    assert is_hr_line("---")
+    assert is_hr_line("***")
+    assert is_hr_line("___")
+    assert is_hr_line("-----")
+    assert is_hr_line("assistant: ---")
+    assert !is_hr_line("--")
+    assert !is_hr_line("- - -")
+    assert !is_hr_line("--- x")
+    assert !is_hr_line("abc")
+    assert classify_md_line("---", false) == .Hr
+    assert classify_md_line("***", false) == .Hr
+    assert classify_md_line("___", false) == .Hr
+    assert needs_blank_before(.Para, .Hr, false)
+    assert !needs_blank_before(.Para, .Hr, true)
+    assert list_hang_width("- item") == 2u64
+    assert list_hang_width("  - item") == 4u64
+    assert list_hang_width("10. item") == 4u64
+    assert list_hang_width("- [ ] todo") == 2u64
+    assert list_hang_width("paragraphe") == 0u64
+    assert quote_depth("> citation") == 1u64
+    assert quote_depth("> > double") == 2u64
+    assert quote_depth("assistant: > cit") == 1u64
+    assert quote_depth("pas") == 0u64
+    let spans = styled_markdown_line("> citation assez longue pour wrapper", false)
+    let rows = wrap_spans_rail(spans.clone(), 16u64, 1u64, .Dim)
+    assert rows.len() > 1u64
+    let second: str = plain_concat(rows[1].clone())
+    assert second.starts_with("│ ")
+    for r in 0..rows.len() {
+        let txt: str = plain_concat(rows[r].clone())
+        let cps: u64 = 0u64
+        for _cp in txt.chars() {
+            cps += 1u64
+        }
+        assert cps <= 16u64
+    }
+    // depth 0 : identique à wrap_spans.
+    assert wrap_spans_rail(spans.clone(), 16u64, 0u64, .Dim) == wrap_spans(spans, 16u64)
+}
+
+test "tui_style: render_table_rows largeurs sur texte rendu (gras/code sans décalage)" {
+    let out = render_table_rows("| Nom | Note |", "|---|---|", ["| **Alice** | `code` long |"], 60u64)
+    assert rows_plain(out) == ["┌───────┬───────────┐", "│ Nom   │ Note      │", "├───────┼───────────┤", "│ Alice │ code long │", "└───────┴───────────┘"]
+}
+
+test "tui_style: table GFM — pipe échappé reste dans la cellule (pas de colonne fantôme)" {
+    // `\|` ne coupe pas la cellule et devient `|` dans le texte rendu.
+    assert split_table_row("| a\\|b | ok |") == ["a|b", "ok"]
+    // Deux antislashs = antislash échappé, le pipe suivant sépare bien.
+    assert split_table_row("| a\\\\|b |") == ["a\\\\", "b"]
+    // Trois antislashs : `\\` littéral + `\|` échappé dans la même cellule.
+    assert split_table_row("| a\\\\\\|b | ok |") == ["a\\\\|b", "ok"]
+    let out = render_table_rows("| Col | Statut |", "|---|---|", ["| a\\|b | ok |"], 60u64)
+    assert rows_plain(out) == ["┌─────┬────────┐", "│ Col │ Statut │", "├─────┼────────┤", "│ a|b │ ok     │", "└─────┴────────┘"]
+    let out2 = render_table_rows("| a\\|b | ok |", "|---|---|", ["| x | y |"], 80u64)
+    assert rows_plain(out2)[1u64] == "│ a|b │ ok │"
+    // Code span inline dans une table : `\|` rendu `|` sans antislash résiduel.
+    let out3 = render_table_rows("| Col | Statut |", "|---|---|", ["| `a\\|b` | ok |"], 80u64)
+    assert rows_plain(out3) == ["┌─────┬────────┐", "│ Col │ Statut │", "├─────┼────────┤", "│ a|b │ ok     │", "└─────┴────────┘"]
+    // Hors table, un code span garde son antislash littéral.
+    assert styled_markdown_line("`a\\|b`", false) == [Span { text: "a\\|b", tone: .CodeSpan }]
+}
+
+test "tui_style: fence_delimiter et fence_closes — délimiteur d'ouverture mémorisé" {
+    assert fence_delimiter("```blood") == .Some(('`', 3u64))
+    assert fence_delimiter("~~~md") == .Some(('~', 3u64))
+    assert fence_delimiter("````blood") == .Some(('`', 4u64))
+    assert fence_delimiter("  ~~~") == .Some(('~', 3u64))
+    assert fence_delimiter("assistant: ```sh") == .Some(('`', 3u64))
+    assert fence_delimiter("pas une fence").is_none()
+    // Même caractère, longueur >= ouverture, espaces finaux tolérés.
+    assert fence_closes("```", '`', 3u64)
+    assert fence_closes("```   ", '`', 3u64)
+    assert fence_closes("````", '`', 3u64)
+    assert fence_closes("````", '`', 4u64)
+    assert !fence_closes("```", '`', 4u64)
+    assert !fence_closes("```sh", '`', 3u64)
+    assert !fence_closes("```", '~', 3u64)
+    assert !fence_closes("~~~", '`', 3u64)
+    assert !fence_closes("```md", '~', 3u64)
+    assert !fence_closes("  ~~~  ", '~', 5u64)
+    assert !fence_closes("pas", '`', 3u64)
 }

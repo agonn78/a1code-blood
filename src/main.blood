@@ -1,6 +1,6 @@
 namespace a1code
 
-pub const VERSION: str = "0.1.1"
+pub const VERSION: str = "0.1.2"
 
 pub const USAGE: str = """
 usage: a1code <commande> [arguments]
@@ -22,7 +22,7 @@ commandes de session (TUI) :
   /diff            résumé git des changements du workspace
   /compact [focus] compacte l'historique via le modèle
   /init            crée AGENTS.md dans le workspace
-  /effort [niveau] effort de raisonnement Responses (low|medium|high|off)
+  /effort [niveau] effort de raisonnement (low|medium|high|off)
   /trust           approuve .a1code/permissions.toml du workspace
   /todos           liste les tâches de la session (outil todo_write)
   /export [fichier] exporte le transcript (défaut : a1code-export.md)
@@ -30,8 +30,8 @@ commandes de session (TUI) :
   /cd <dossier>    change le répertoire de travail de la session (chemins relatifs, policy, prompt)
   /title [texte]   affiche ou définit le titre de la session (dérivé du premier prompt sinon)
   /model <nom>     change le modèle courant pour la suite de la session
-  /connect [id]    connecte un fournisseur du catalogue (liste si sans argument)
-  /models [texte]  modèles du fournisseur configuré (recherche si texte), en choisit un
+  /connect [clé]    connecte OpenRouter (saisie masquée de la clé, ou clé en argument)
+  /models [filtre|refresh|img]  catalogue chat OpenRouter (badge [img]), en choisit un
   /key <valeur>    met à jour la clé API courante (jamais réaffichée)
   /rewind <seq> [--files]  revient à l'événement <seq> (+ restaure les fichiers)
   /undo            annule le dernier tour et restaure ses fichiers
@@ -43,10 +43,9 @@ commandes de session (TUI) :
   !<commande>      exécute une commande shell directe sans passer par le modèle (approbation sauf lecture seule)
 
 variables d'environnement :
-  A1CODE_API_KEY    clé du fournisseur (obligatoire pour chat distant)
-  A1CODE_MODEL      modèle à utiliser (optionnel pour tui : /model en session)
-  A1CODE_API_BASE   base API (défaut : http://localhost:11434/v1)
-  A1CODE_API_KIND   protocole du modèle : chat-completions (défaut) ou responses
+  A1CODE_API_KEY    clé API OpenRouter (sinon openrouter.key ou /connect en TUI)
+  A1CODE_MODEL      modèle OpenRouter à utiliser (optionnel pour tui : /model en session)
+  A1CODE_API_BASE   base API (défaut : https://openrouter.ai/api/v1)
 """
 
 /// Retire un '\r' final éventuel d'un tampon de ligne accumulé.
@@ -255,7 +254,7 @@ priv layer HeadlessApprovals(approve_all: bool, workspace: str): a1code.agent.Ap
 /// ici ([[HeadlessApprovals]] construite avec le workspace de `state`,
 /// `FixedQuestions` qui décide seul faute d'utilisateur, `NullDeltaSink`,
 /// `NeverCancelled`). Le modèle (`StreamingPull`) n'est PAS fourni ici :
-/// le dispatch CLI le branche en `provide` externe (`ProviderModel`,
+/// le dispatch CLI le branche en `provide` externe (`HttpModel`,
 /// patron du worker TUI), les tests y branchent
 /// `Scripted` à la place. Retourne `(state, emitted)` comme `run_turn` ;
 /// le journal n'est pas écrit ici — l'appelant appende chaque `emitted`
@@ -446,8 +445,8 @@ priv fn read_stdin_prompt() -> str needs { std.sys.Stdio } fails { std.sys.IoErr
 /// même défaut, `--new` archive d'abord puis démarre une session vierge),
 /// choisit le modèle (`config_file.resolve()`, repli sur `state.model`
 /// d'une session reprise si le modèle configuré est vide, sinon exit 2),
-/// exécute UN tour via [[ask_core]] sous le modèle externe (`ProviderModel`,
-/// qui choisit le protocole selon `api_kind`), appende les événements émis
+/// exécute UN tour via [[ask_core]] sous le modèle externe (`HttpModel`,
+/// Chat Completions OpenRouter), appende les événements émis
 /// au journal après le tour, et
 /// rend stdout = texte final seul (ou le JSON honnête si `--json`), tout
 /// le reste sur stderr. Exits : 0 (`stop`), 1 (budget/boucle/erreur
@@ -492,10 +491,10 @@ priv fn run_ask(args: Vec<str>) -> u8 needs { a1code.wire.Client, std.sys.Fs, st
     let session_id_before: str = state.session_id.clone()
     let start_ns: u64 = std.sys.Clock.now()
     let outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = {
-        let eff_cfg = a1code.auth.config_with_spec(a1code.config.Config { model: effective_model.clone(), api_base: cfg.api_base.clone(), api_kind: cfg.api_kind.clone(), session_id: session_id_before.clone() })
+        let eff_cfg = a1code.model_http.config_with_spec(a1code.config.Config { model: effective_model.clone(), api_base: cfg.api_base.clone(), session_id: session_id_before.clone() })
         let key_arg: str = api_key.clone()
         try {
-            Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(provide { a1code.model_provider.ProviderModel(move eff_cfg, key_arg), a1code.agent.NeverCancelled } {
+            Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(provide { a1code.model_http.HttpModel(move eff_cfg, key_arg), a1code.agent.NeverCancelled } {
                 ask_core(move state, prompt.clone(), parsed.approve_all)?
             })
         } catch { e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e) }
@@ -668,7 +667,7 @@ pub fn delete_simulated(workspace: str) -> Vec<str> needs { std.sys.Fs, std.os.L
 /// caractères d'historique estimés (somme des `len` des `content`) et
 /// lignes de transcript de l'état projeté. `pub` : réutilisée par la TUI
 /// (`a1code.usage_line`) pour sa commande `/usage`, au lieu d'être dupliquée.
-pub fn usage_line(state: a1code.events.State) -> str {
+pub fn usage_line(state: a1code.events.State) -> str needs { std.sys.Env, std.sys.Fs } {
     let chars: u64 = 0
     for i in 0..state.history.len() {
         chars += state.history[i].content.len()
@@ -1021,24 +1020,6 @@ pub fn fork_session(path: str) -> Option<str> needs { std.sys.Fs } fails { std.s
     .Some(dest)
 }
 
-/// Session désignée par `arg` dans `items` : numéro 1-based
-/// ([[parse_choice]]), sinon basename exact, sinon chemin complet exact ;
-/// `None` si inconnue. Pur.
-priv fn resolve_session_choice(arg: str, items: Vec<SessionInfo>) -> Option<SessionInfo> {
-    match parse_choice(arg, items.len()) {
-        .Some(n) => return .Some(items[n - 1u64].clone()),
-        .None => {}
-    }
-    let wanted = arg.trim()
-    for i in 0..items.len() {
-        let info = items[i].clone()
-        if info.path == wanted || session_basename(info.path) == wanted {
-            return .Some(info)
-        }
-    }
-    .None
-}
-
 /// `call_id` des écritures/éditions réussies après `seq`, en ordre
 /// chronologique (à restaurer en ordre inverse).
 pub fn checkpoints_after_seq(records: Vec<a1code.events.Record>, seq: u64) -> Vec<str> {
@@ -1277,9 +1258,9 @@ pub fn init_agents_md(workspace: str) -> (bool, str) needs { std.sys.Fs } {
 /// `/compact [focus]` : compacte l'historique de `state` via le modèle du `cfg`
 /// (repli tronqué si échec) et rend l'état projeté + les événements à journaliser.
 pub fn compact_session_with(move cfg: a1code.config.Config, api_key: str, move state: a1code.events.State, focus: str) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.wire.Client, std.sys.Clock, std.tasks.Tasks, std.sys.Env, std.sys.Fs, a1code.agent.CancelToken } {
-    let cfg = a1code.auth.config_with_spec(cfg)
+    let cfg = a1code.model_http.config_with_spec(cfg)
     let key_c: str = api_key.clone()
-    provide { a1code.model_provider.ProviderModel(move cfg, key_c) } {
+    provide { a1code.model_http.HttpModel(move cfg, key_c) } {
         a1code.agent.manual_compact(move state, focus)
     }
 }
@@ -1299,92 +1280,9 @@ priv fn model_error_detail(move err: a1code.model.ModelError) -> str {
     }
 }
 
-/// Vrai si `api_base` désigne un endpoint local en clair (`http://localhost`
-/// ou `http://127.0.0.1` suivi d'une fin de chaîne, d'un `/` ou d'un `:`) :
-/// même règle que `a1code.auth.is_configured` pour les presets locaux.
-/// Pur ; `pub` pour la TUI (`a1code.is_local_base`).
-pub fn is_local_base(api_base: str) -> bool {
-    for prefix in ["http://localhost", "http://127.0.0.1"] {
-        if api_base.starts_with(prefix) {
-            if api_base.len() == prefix.len() {
-                return true
-            }
-            let c: u8 = api_base.byte(prefix.len())
-            if c == ':' || c == '/' {
-                return true
-            }
-        }
-    }
-    false
-}
-
-/// Un modèle est utilisable si son `api_kind` (catalogue distant) est vide
-/// (défaut Chat Completions), `chat-completions` ou `responses`. Pur ;
-/// `pub` pour la TUI.
+/// Un modèle est utilisable s'il a un identifiant non vide. Pur ; `pub` pour la TUI.
 pub fn model_supported(info: a1code.model_http.ModelInfo) -> bool {
-    info.api_kind.is_empty() || info.api_kind == "chat-completions" || info.api_kind == "responses" || info.api_kind == "anthropic"
-}
-
-/// Étiquette d'`api_kind` pour l'affichage : vide = défaut Chat Completions.
-pub fn api_kind_label(api_kind: str) -> str {
-    if api_kind.is_empty() { "chat-completions" } else { api_kind.clone() }
-}
-
-/// Projection d'une spec du registre local (`a1code.auth.ModelSpec`) vers
-/// la fiche d'affichage `/models`. `pub` : partagée REPL/TUI. Le slug
-/// `id` envoyé à l'API ne change pas ; seul le badge fournisseur
-/// d'affichage (`provider_name`, ex. `[OpenCode]`) est ajouté.
-pub fn spec_to_info(spec: a1code.auth.ModelSpec) -> a1code.model_http.ModelInfo {
-    a1code.model_http.ModelInfo { id: spec.id.clone(), name: spec.name.clone(), api_kind: spec.api_kind.clone(), tools_supported: spec.tools_supported, provider_name: a1code.auth.provider_name(spec.provider) }
-}
-
-/// Modèles affichables par `/models` pour `provider` (vide = tous les
-/// fournisseurs du registre) : specs du registre local dont le
-/// fournisseur est configuré ([[a1code.auth.is_configured]] : clé
-/// `auth.toml`, `A1CODE_API_KEY`, ou preset local sans clé), plus — si
-/// `has_session_key` — tout fournisseur dès qu'une clé de session
-/// éphémère est présente (`/key` REPL, clé de lancement TUI), comme la
-/// clé d'environnement générique. Un modèle dont le fournisseur n'est
-/// pas configuré (ex. OpenCode sans clé) n'apparaît donc jamais ;
-/// `/model <nom>` reste libre hors liste. Partagée REPL/TUI.
-pub fn configured_models(provider: str, has_session_key: bool) -> Vec<a1code.model_http.ModelInfo> needs { std.sys.Fs, std.sys.Env } {
-    let out: Vec<a1code.model_http.ModelInfo> = []
-    for spec in a1code.auth.specs_for_provider(provider.clone()) {
-        if has_session_key || a1code.auth.is_configured(spec.provider.clone()) {
-            out.push(spec_to_info(spec))
-        }
-    }
-    out
-}
-
-/// Parse un choix utilisateur (`parse_choice`) : `line` trimée doit être un
-/// numéro décimal 1-based dans `1..=count` ; rend ce numéro (1-based), sinon
-/// `None`. Pur.
-pub fn parse_choice(line: str, count: u64) -> Option<u64> {
-    let trimmed = line.trim()
-    let .Some(n) = parse_seq_arg(trimmed) else { return .None }
-    if n >= 1u64 && n <= count {
-        .Some(n)
-    } else {
-        .None
-    }
-}
-
-/// Fournisseur du catalogue désigné par `arg` : numéro 1-based
-/// ([[parse_choice]]) ou `id` exact ; `None` si inconnu. Pur.
-pub fn provider_by_choice(arg: str, providers_list: Vec<a1code.auth.ProviderInfo>) -> Option<a1code.auth.ProviderInfo> {
-    match parse_choice(arg, providers_list.len()) {
-        .Some(n) => return .Some(providers_list[n - 1u64].clone()),
-        .None => {}
-    }
-    let wanted = arg.trim()
-    for i in 0..providers_list.len() {
-        let info = providers_list[i].clone()
-        if info.id == wanted {
-            return .Some(info)
-        }
-    }
-    .None
+    !info.id.is_empty()
 }
 
 fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, a1code.wire.Client, a1code.wire.Cancel, std.sys.Process, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys, terminal.HostSys, std.os.ExitCleanup, std.tasks.Tasks , std.sys.Clock} fails { std.sys.IoError, std.Malformed, a1code.model.ModelError } {
@@ -1395,8 +1293,7 @@ fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, a1code.wire.Clien
         // en pipe, USAGE sur stdout et sortie 0 (aucun échappement émis).
         if std.sys.Stdio.is_tty(0i32) && std.sys.Stdio.is_tty(1i32) {
             let (cfg, api_key) = a1code.config_file.resolve()
-            let provider_start = a1code.config_file.load().provider
-            return a1code.tui.run_loop(move cfg, move api_key, provider_start)?
+            return a1code.tui.run_loop(move cfg, move api_key)?
         }
         std.sys.Stdio.write_out(USAGE)?
         return 0
@@ -1423,12 +1320,12 @@ fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, a1code.wire.Clien
             std.sys.Stdio.eprintln("erreur : ${a1code.config.MODEL_ENV} est absente de l'environnement")
             return 2
         }
-        let cfg = a1code.auth.config_with_spec(cfg0)
+        let cfg = a1code.model_http.config_with_spec(cfg0)
         let .Some(api_key) = a1code.config.api_key() else {
             std.sys.Stdio.eprintln("erreur : ${a1code.config.API_KEY_ENV} est absente de l'environnement")
             return 2
         }
-        let (_, reply) = provide { a1code.agent.NeverCancelled, a1code.model_provider.ProviderModel(move cfg, api_key) } {
+        let (_, reply) = provide { a1code.agent.NeverCancelled, a1code.model_http.HttpModel(move cfg, api_key) } {
             a1code.model.StreamingModel.reply_streaming([a1code.chat.ApiMessage { role: "user", content: prompt.clone() }])?
         }
         match move reply {
@@ -1463,8 +1360,7 @@ fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, a1code.wire.Clien
             std.sys.Stdio.eprintln("erreur : la commande tui exige un terminal interactif (stdin/stdout non-tty détecté, aucun échappement émis)")
             return 2
         }
-        let provider_start = a1code.config_file.load().provider
-        return a1code.tui.run_loop(move cfg, move api_key, provider_start)?
+        return a1code.tui.run_loop(move cfg, move api_key)?
     }
     std.sys.Stdio.eprintln("commande inconnue : ${cmd}\n\n${USAGE}")
     2
@@ -1659,6 +1555,7 @@ test "simulate : le tour scripté crée les fichiers, delete_simulated les effac
 }
 
 test "usage_line compte tours, compactages, historique et transcript" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
     let s = a1code.events.State {
         session_id: "s1",
         model: "m-test",
@@ -1697,6 +1594,7 @@ test "usage_line compte tours, compactages, historique et transcript" {
         last_prompt_tokens: 24000,
     }
     assert usage_line(s3) == "tours=1 compactages=0 historique=0 messages ≈0 caractères (0% du budget de compaction), transcript=0 lignes, tokens prompt=45000 completion=1200 (dernier tour 24000 ≈100%)"
+    }
 }
 
 test "resolve_workspace : absolu normalisé, relatif joint au workspace ou au lancement ; is_existing_dir" {
@@ -1797,67 +1695,6 @@ test "modified_files repéré depuis les events d'un tour (helper REPL)" {
         .ToolCompleted { call_id: "e1", ok: true, summary: "édité: y.txt" },
     ]
     assert a1code.agent.modified_files(emitted) == ["x.txt", "y.txt"]
-}
-
-test "model_supported et spec_to_info : support par l'adaptateur et badge fournisseur" {
-    let a = a1code.model_http.ModelInfo { id: "glm-5", name: "GLM 5", api_kind: "chat-completions", tools_supported: true }
-    let b = a1code.model_http.ModelInfo { id: "qwen3:8b", name: "qwen3:8b", api_kind: "", tools_supported: false }
-    let c = a1code.model_http.ModelInfo { id: "img-1", name: "Image One", api_kind: "images", tools_supported: false }
-    assert model_supported(a)
-    assert model_supported(b)
-    assert !model_supported(c)
-    let luna = spec_to_info(a1code.auth.spec_for("gpt-6-luna") ?? a1code.auth.ModelSpec { id: "gpt-6-luna", name: "GPT-6 Luna", provider: "opencode", api_kind: "chat-completions", context_tokens: 1u64, max_output_tokens: 1u64, tools_supported: true })
-    assert luna.id == "gpt-6-luna"
-    assert luna.provider_name == "OpenCode"
-}
-
-test "configured_models : fournisseur non configuré exclu" {
-    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
-    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
-        // OpenCode sans clé : aucun modèle affiché, même fournisseur vide.
-        assert configured_models("opencode", false).is_empty()
-        assert configured_models("", false).is_empty()
-        assert configured_models("ollama", false).is_empty()
-        // Clé de session éphémère (`/key`, lancement) : configuré aussi.
-        assert configured_models("opencode", true).len() == 1u64
-        std.sys.Fs.make_dir_all("/cfg/a1code")?
-        std.sys.write_text("/cfg/a1code/auth.toml", "\"opencode\" = \"cle-test\"\n")?
-        let items = configured_models("opencode", false)
-        assert items.len() == 1u64
-        assert items[0].id == "gpt-6-luna"
-        assert items[0].provider_name == "OpenCode"
-        assert configured_models("", false).len() == 1u64
-        assert configured_models("ollama", false).is_empty()
-    }
-}
-
-test "parse_choice : numéro 1-based borné, trim, refus du reste" {
-    assert parse_choice("1", 3u64) == .Some(1u64)
-    assert parse_choice(" 3 ", 3u64) == .Some(3u64)
-    assert parse_choice("0", 3u64) == .None
-    assert parse_choice("4", 3u64) == .None
-    assert parse_choice("", 3u64) == .None
-    assert parse_choice("abc", 3u64) == .None
-    assert parse_choice("12a", 30u64) == .None
-    assert parse_choice("-1", 3u64) == .None
-    assert parse_choice("1", 0u64) == .None
-}
-
-test "provider_by_choice : numéro, id exact" {
-    let provs = a1code.auth.providers()
-    let p2 = provider_by_choice("2", provs)
-    let p2_id: str = match p2 { .Some(info) => info.id, .None => "aucun" }
-    assert p2_id == "ollama"
-    let p_id = provider_by_choice("opencode", provs)
-    let p_id_id: str = match p_id { .Some(info) => info.id, .None => "aucun" }
-    assert p_id_id == "opencode"
-    assert provider_by_choice("inconnu", provs) is .None
-    assert is_local_base("http://localhost:11434/v1")
-    assert is_local_base("http://127.0.0.1:11434/v1")
-    assert !is_local_base("https://opencode.ai/inference/openai/v1")
-    assert !is_local_base("http://localhost.evil.example/v1")
-    assert USAGE.contains("/connect")
-    assert USAGE.contains("/models")
 }
 
 test "transcript_export (helper pur)" {
@@ -1978,7 +1815,7 @@ test "resume_session : reprend une archive, l'ancienne courante est archivée" {
     }
 }
 
-test "delete_session vide une archive et refuse hors motif ; resolve_session_choice" {
+test "delete_session vide une archive et refuse hors motif" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all(".a1code")?
         std.sys.write_text(".a1code/session-0.jsonl", "contenu\n")?
@@ -1989,11 +1826,6 @@ test "delete_session vide une archive et refuse hors motif ; resolve_session_cho
         assert !delete_session(".a1code/session-0.txt")
         assert !delete_session("session.jsonl")
     }
-    let items: Vec<SessionInfo> = [SessionInfo { path: ".a1code/session-0.jsonl", current: false, events: 1u64, model: "m", preview: "p" }]
-    assert resolve_session_choice("1", items).is_some()
-    assert resolve_session_choice("session-0.jsonl", items).is_some()
-    assert resolve_session_choice(".a1code/session-0.jsonl", items).is_some()
-    assert resolve_session_choice("inconnue", items).is_none()
 }
 
 test "ask_core : texte simple, final dérivé et événements appendus au journal MemFs" {
