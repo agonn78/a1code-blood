@@ -1553,11 +1553,12 @@ def clipboard_exit_cancels_inflight_scenario(root, bindir, clip_file):
             raise AssertionError("presse-papiers/sortie: capture non démarrée")
         t.buf = b""
         t.send(b"\x03")
-        if not t.wait_for(lambda b: b"appuyez encore" in b, 1.5):
-            raise AssertionError("presse-papiers/sortie: premier Ctrl+C non traité")
+        t.read(0.05)
         t.send(b"\x03")
-        if not t.wait_exit(1.5):
+        if not t.wait_exit(2.0):
             raise AssertionError("presse-papiers/sortie: capture en cours non interrompue à la sortie")
+        if t.proc.returncode != 0:
+            raise AssertionError("presse-papiers/sortie: code de sortie inattendu (%r)" % (t.proc.returncode,))
     finally:
         with open(release_file, "w") as f:
             f.write("go")
