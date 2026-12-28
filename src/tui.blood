@@ -35,6 +35,7 @@ pub struct TurnRequest {
     generation: u64
     credits_generation: u64 = 0u64
     effort: str = ""
+    web_tools: bool = false
     compact_focus: Option<str> = Option.None
     bang: bool = false
     images: Vec<a1code.image_input.ImageAttachment> = []
@@ -169,6 +170,8 @@ pub struct App {
     api_key: str
     configured: bool
     effort: str
+    /// Outils web serveur OpenRouter (`web_search` + `web_fetch`, moteur Exa).
+    web_tools: bool
     model_spec: Option<a1code.model_http.ModelInfo>
     credits_label: str
     credits_generation: u64
@@ -265,6 +268,7 @@ pub fn new_app(move session: a1code.events.State, cfg: AppConfig) -> App {
         api_key: cfg.api_key.clone(),
         configured: cfg.configured,
         effort: cfg.effort.clone(),
+        web_tools: false,
         model_spec: cfg.model_spec.clone(),
         credits_label: "",
         credits_generation: 0u64,
@@ -668,6 +672,7 @@ priv fn apply_api_base(mut app: App, url: str) {
     app.model_spec = Option.None
     app.models_cache = []
     app.models_cache_loaded = false
+    app.web_tools = false
     app.credits_label = ""
 }
 
@@ -811,6 +816,40 @@ priv fn request_clipboard(mut app: App, clipboard_sink: std.sync.Sink<ClipboardR
     tui.Action.Redraw
 }
 
+/// `/web [on|off]` : active les server tools OpenRouter `web_search` et
+/// `web_fetch` (moteur Exa), uniquement sur la base OpenRouter globale.
+priv fn apply_web_command(mut app: App, arg: str) -> tui.Action {
+    let mode: str = std.text.lower(arg.trim().clone())
+    if mode.is_empty() {
+        let state_txt: str = if app.web_tools { "activés" } else { "désactivés" }
+        app.notice = "outils web : ${state_txt} (web_search + web_fetch, Exa) — usage : /web on|off"
+        return tui.Action.Redraw
+    }
+    if mode == "on" {
+        if !a1code.model_http.web_tools_supported(app.api_base.clone()) {
+            app.web_tools = false
+            app.notice = "erreur : outils web indisponibles (base OpenRouter globale requise)"
+            return tui.Action.Redraw
+        }
+        app.web_tools = true
+        app.notice = "outils web activés (web_search + web_fetch, moteur Exa)"
+        return tui.Action.Redraw
+    }
+    if mode == "off" {
+        app.web_tools = false
+        app.notice = "outils web désactivés"
+        return tui.Action.Redraw
+    }
+    app.notice = "usage : /web [on|off]"
+    tui.Action.Redraw
+}
+
+/// Vrai si la file peut avancer : non vide, aucun tour actif et pas de saisie
+/// de clé en cours (`/connect` différé la met en pause sans la vider).
+priv fn queue_can_drain(app: App) -> bool {
+    !app.queue.is_empty() && !app.busy && !app.key_mode
+}
+
 /// `/queue` (état) ou `/queue pop` (récupérer la tête dans le composer sans
 /// toucher aux éléments suivants). Refuse de pop si le brouillon courant ou
 /// ses images ne sont pas vides pour ne rien écraser.
@@ -843,7 +882,7 @@ priv fn process_queue_command(mut app: App, trimmed: str) -> tui.Action {
         app.notice = if app.queue.is_empty() {
             "message récupéré depuis la file (elle est vide)"
         } else {
-            "message récupéré depuis la file (${app.queue.len()} restant(s))"
+            "message récupéré depuis la file (${app.queue.len()} restant(s) — la suite repart)"
         }
         return tui.Action.Redraw
     }
@@ -972,6 +1011,7 @@ pub enum ConfigCmd {
     Plan
     Todos
     Models { query: str }
+    Web { arg: str }
     Sessions
     New
     Rewind { seq: u64 }
@@ -1082,6 +1122,7 @@ pub fn parse_config_cmd(trimmed: str) -> Option<ConfigCmd> {
     if cmd == "/plan" { return .Some(.Plan) }
     if cmd == "/todos" { return .Some(.Todos) }
     if cmd == "/models" { return .Some(.Models { query: slash_arg(trimmed, "/models") ?? "" }) }
+    if cmd == "/web" { return .Some(.Web { arg: slash_arg(trimmed, "/web") ?? "" }) }
     if cmd == "/sessions" { return .Some(.Sessions) }
     if cmd == "/new" { return .Some(.New) }
     if cmd == "/rewind" {
@@ -1117,10 +1158,11 @@ commandes :
   /models [filtre]   catalogue chat OpenRouter ([img] = entrées image)
   /models refresh    rafraîchir le catalogue depuis l'API
   /models img        filtrer les modèles qui acceptent les images
+  /web [on|off]      outils web OpenRouter (web_search + web_fetch, moteur Exa)
   /image <chemin>    joindre une image locale (PNG, JPEG, WebP, GIF ; max 4, 8 Mio)
   /image remove <n>  retirer l'image n du brouillon
   /paste-image       coller l'image du presse-papiers (hors boucle UI)
-  /queue [pop]       voir la file d'attente ou récupérer sa tête dans le brouillon
+  /queue [pop]       voir la file d'attente ou récupérer sa tête (la suite repart)
   /model <nom>       définir un modèle libre
   /base <url>        changer l'URL de l'API (défaut OpenRouter)
   /key <valeur>      définir la clé API en session
@@ -1892,6 +1934,7 @@ priv fn slash_menu_items() -> Vec<MenuItem> {
     [
         MenuItem { name: "/connect", about: "connecter OpenRouter (clé API)", tail: "", value: "/connect" },
         MenuItem { name: "/models", about: "catalogue chat OpenRouter", tail: "[filtre|refresh|img]", value: "/models" },
+        MenuItem { name: "/web", about: "outils web OpenRouter (Exa)", tail: "[on|off]", value: "/web " },
         MenuItem { name: "/image", about: "joindre une image locale", tail: "<chemin>|remove <n>", value: "/image " },
         MenuItem { name: "/paste-image", about: "coller l'image du presse-papiers", tail: "alt+v", value: "/paste-image" },
         MenuItem { name: "/queue", about: "voir ou récupérer la file d'attente", tail: "[pop]", value: "/queue" },
@@ -2719,7 +2762,7 @@ priv fn worker_loop(prompt_ch: std.sync.Channel<TurnRequest>, done_sink: std.syn
                         credits_poll_loop(std.sync.Shared.share(poll_stop), std.sync.Shared.share(poll_cancel), std.sync.Sink.share(done_sink), waker, poll_base, poll_key, poll_generation)
                     }
                     let backup = req.session.clone()
-                    let req_cfg = a1code.model_http.config_with_spec(a1code.config.Config { model: req.model.clone(), api_base: req.api_base.clone(), session_id: req.session.session_id.clone(), effort: req.effort.clone() })
+                    let req_cfg = a1code.model_http.config_with_spec(a1code.config.Config { model: req.model.clone(), api_base: req.api_base.clone(), session_id: req.session.session_id.clone(), effort: req.effort.clone(), web_tools: req.web_tools })
                     let outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = match req.compact_focus.clone() {
                         .Some(focus_w) => {
                             let cancel_compact: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.share(cancel_cell)
@@ -2781,7 +2824,7 @@ priv fn launch_prompt(mut app: App, text: str, prompt_sink: std.sync.Sink<TurnRe
     app.turn_started_ns = app.last_now_ns
     app.notice = ""
     app.pending_was_compact = false
-    let req = TurnRequest { prompt: text.clone(), session: app.session.clone(), model: app.model.clone(), api_base: app.api_base.clone(), api_key: app.api_key.clone(), generation: app.turn_generation, credits_generation: app.credits_generation, effort: app.effort.clone(), bang, images: images.clone() }
+    let req = TurnRequest { prompt: text.clone(), session: app.session.clone(), model: app.model.clone(), api_base: app.api_base.clone(), api_key: app.api_key.clone(), generation: app.turn_generation, credits_generation: app.credits_generation, effort: app.effort.clone(), web_tools: app.web_tools, bang, images: images.clone() }
     match prompt_sink.send(req) {
         .Ok(_) => true,
         .Err(_) => {
@@ -2854,7 +2897,7 @@ priv fn drain_queue_loop(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, 
     let act: tui.Action = tui.Action.Redraw
     // Une capture du brouillon courant n'empêche jamais la file de repartir :
     // un message déjà en attente ne dépend pas de cette capture.
-    while !app.queue.is_empty() && !app.busy {
+    while queue_can_drain(app) {
         if discard_stale_queue_head(mut app) {
             continue
         }
@@ -2877,7 +2920,7 @@ priv fn drain_queue_loop(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, 
             if removed is .None {
                 break
             }
-            if app.busy {
+            if app.busy || app.key_mode {
                 break
             }
             continue
@@ -3174,11 +3217,12 @@ priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink
             return tui.Action.Redraw
         }
         .Some(.Base { url }) => {
+            let had_web: bool = app.web_tools
             apply_api_base(mut app, url.clone())
             consume_composer(mut app, consume)
             let _ = a1code.config_file.save(a1code.config_file.FileConfig { model: app.model.clone(), api_base: url.clone() })
             refresh_credits(mut app)
-            app.notice = "base API : ${url}"
+            app.notice = if had_web { "base API : ${url} (outils web désactivés)" } else { "base API : ${url}" }
             return tui.Action.Redraw
         }
         .Some(.Connect { arg }) => {
@@ -3198,12 +3242,14 @@ priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink
                     return tui.Action.Redraw
                 }
                 .None => {
-                    close_menu(mut app)
-                    consume_composer(mut app, consume)
-                    // Le brouillon (éventuellement différé) est mis de côté ;
-                    // le mode clé utilise un tampon vide dédié puis le restaure.
-                    app.key_saved_input = std.mem.replace(mut app.input, a1code.tui_input.new())
-                    app.key_mode = true
+                    if !app.key_mode {
+                        close_menu(mut app)
+                        consume_composer(mut app, consume)
+                        // Le brouillon (éventuellement différé) est mis de côté ;
+                        // le mode clé utilise un tampon vide dédié puis le restaure.
+                        app.key_saved_input = std.mem.replace(mut app.input, a1code.tui_input.new())
+                        app.key_mode = true
+                    }
                     app.notice = "clé API OpenRouter"
                     return tui.Action.Redraw
                 }
@@ -3298,6 +3344,10 @@ priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink
         .Some(.Models { query }) => {
             consume_composer(mut app, consume)
             return open_models_menu(mut app, query)
+        }
+        .Some(.Web { arg }) => {
+            consume_composer(mut app, consume)
+            return apply_web_command(mut app, arg)
         }
         .Some(.Sessions) => {
             consume_composer(mut app, consume)
@@ -4016,7 +4066,14 @@ priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: st
             return tui.Action.None
         }
         if app.key_mode {
-            return key_mode_key(mut app, code, mods)
+            let ka: tui.Action = key_mode_key(mut app, code, mods)
+            if !app.key_mode && queue_can_drain(app) {
+                let drained: tui.Action = drain_queue_loop(mut app, prompt_sink, clipboard_sink, clipboard_cancel_cell)
+                if drained == tui.Action.Quit {
+                    return drained
+                }
+            }
+            return ka
         }
         // Alt+V : collage image du presse-papiers, y compris pendant un tour
         // et sans attendre la capture (worker d'arrière-plan hors boucle UI).
@@ -6086,6 +6143,46 @@ test "tui: /queue pop récupère la tête avec ses images sans toucher au reste"
     assert app.notice.contains("usage : /queue")
 }
 
+test "tui: /web active les outils web Exa seulement sur la base OpenRouter globale" {
+    let app = new_app(empty_session(), AppConfig { model: "openai/gpt-5.2", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+    assert parse_config_cmd("/web on") is .Some(.Web { arg: "on" })
+    assert parse_config_cmd("/web") is .Some(.Web { arg: "" })
+    assert help_text().contains("/web [on|off]")
+    let _ = apply_web_command(mut app, "on")
+    assert app.web_tools
+    assert app.notice.contains("activés")
+    let _ = apply_web_command(mut app, "")
+    assert app.notice.contains("activés")
+    let _ = apply_web_command(mut app, "off")
+    assert !app.web_tools
+    assert app.notice.contains("désactivés")
+    let _ = apply_web_command(mut app, "autre")
+    assert app.notice.contains("usage : /web")
+    // Base régionale ou locale : refus sans activer.
+    apply_api_base(mut app, "https://eu.openrouter.ai/api/v1")
+    let _ = apply_web_command(mut app, "on")
+    assert !app.web_tools
+    assert app.notice.contains("indisponibles")
+    apply_api_base(mut app, "http://localhost:11434/v1")
+    let _ = apply_web_command(mut app, "on")
+    assert !app.web_tools
+    assert app.notice.contains("indisponibles")
+}
+
+test "tui: file en pause pendant la saisie de clé et pendant un tour" {
+    let app = new_app(empty_session(), AppConfig { model: "m", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+    app.queue.push(QueuedPrompt { text: "/connect ", session_epoch: app.session_epoch })
+    app.queue.push(QueuedPrompt { text: "après", session_epoch: app.session_epoch })
+    assert queue_can_drain(app)
+    app.key_mode = true
+    assert !queue_can_drain(app)
+    app.key_mode = false
+    app.busy = true
+    assert !queue_can_drain(app)
+    app.busy = false
+    assert queue_can_drain(app)
+}
+
 test "tui: file rattachée à la session — changement de session vide la file et rejette les entrées obsolètes" {
     let app = new_app(empty_session(), AppConfig { model: "vision/m", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
     let epoch: u64 = app.session_epoch
@@ -6106,8 +6203,10 @@ test "tui: /base invalide la fiche active, refresh lit la réponse en mémoire s
         let spec = a1code.model_http.ModelInfo { id: "vision/m", name: "Vision", supports_image: true, image_capability_known: true, catalog_base: "https://openrouter.ai/api/v1" }
         let app = new_app(empty_session(), AppConfig { model: "vision/m", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true, model_spec: .Some(spec) })
         assert image_model_status(app) == .Ready
+        app.web_tools = true
         apply_api_base(mut app, "https://autre.test/v1")
         assert app.api_base == "https://autre.test/v1"
+        assert !app.web_tools
         assert app.model_spec is .None
         assert app.models_cache.is_empty()
         assert image_model_status(app) == .Unknown

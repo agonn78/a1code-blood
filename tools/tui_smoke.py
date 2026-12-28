@@ -462,6 +462,8 @@ with open(p, "rb") as f:
     raw = f.read()
 if os.environ.get("A1CODE_TEST_CLIP_TOO_LARGE") == "1":
     sys.stdout.write("TOO_LARGE")
+elif os.environ.get("A1CODE_TEST_CLIP_HUGE") == "1":
+    sys.stdout.write("A" * 6000000)
 else:
     sys.stdout.write(base64.b64encode(raw).decode("ascii"))
 """
@@ -1304,6 +1306,104 @@ def queue_pop_recovers_head_scenario(root, bindir, clip_file):
         t.close()
 
 
+def queued_connect_pauses_queue_scenario(root):
+    """File [/connect , prompt] : la saisie de clé met le drainage en pause
+    (aucun prompt ne part, pas de second /connect ni de commande exécutée) ;
+    Échap quitte le mode clé et la file reprend normalement."""
+    os.makedirs(root)
+    started = threading.Event()
+    gate = threading.Event()
+    reset_backend(mode="gated", gated_hits=(1,), turn_gate=gate, turn_started=started)
+    t = Tui(root)
+    try:
+        t.buf = b""
+        t.send("premier\r")
+        if not wait_until(started.is_set, 3.0, t):
+            raise AssertionError("connect/file: premier POST non reçu")
+        t.buf = b""
+        t.send("/connect \r")
+        if not t.wait_for(lambda b: b"en file (1)" in b, 2.0):
+            raise AssertionError("connect/file: /connect non mis en file")
+        t.buf = b""
+        t.send("prompt-derriere\r")
+        # Laisse l'UI mettre le prompt en file avant de libérer le tour.
+        t.read(0.2)
+        t.buf = b""
+        gate.set()
+        if not t.wait_for(lambda b: "entrée valider".encode() in b, 3.0):
+            raise AssertionError("connect/file: mode clé non ouvert après le tour")
+        if wait_until(lambda: len(STATE["bodies"]) >= 2, 0.5, t):
+            raise AssertionError("connect/file: le prompt de la file est parti pendant la saisie de clé")
+        t.buf = b""
+        t.send("\x1b")
+        if not wait_posts(2, 4.0, t):
+            raise AssertionError("connect/file: la file n'a pas repris après Échap")
+        users_q = user_messages(STATE["bodies"][1])
+        if not users_q or users_q[-1].get("content") != "prompt-derriere":
+            raise AssertionError("connect/file: mauvais prompt repris (%r)" % (users_q[-1:],))
+        if not wait_turns(root, 2, 3.0, t):
+            raise AssertionError("connect/file: second tour non terminé")
+        t.buf = b""
+        t.send("/exit\r")
+        if not t.wait_exit(2.0):
+            raise AssertionError("connect/file: /exit bloqué")
+    finally:
+        gate.set()
+        t.close()
+
+
+def clipboard_stdout_cap_scenario(root, bindir, clip_file):
+    """Sortie presse-papiers au-delà du plafond Base64 : la capture est
+    interrompue sans dépasser la mémoire ni envoyer de POST."""
+    os.makedirs(root)
+    with open(clip_file, "wb") as f:
+        f.write(PNG_BYTES)
+    reset_backend()
+    env = image_env(root, bindir, clip_file)
+    env["A1CODE_TEST_CLIP_HUGE"] = "1"
+    t = Tui(root, env)
+    try:
+        t.buf = b""
+        t.send(b"\x1bv")
+        if not t.wait_for(lambda b: "trop volumineuse".encode() in b, 3.0):
+            raise AssertionError("presse-papiers/plafond: sortie 6 Mo non rejetée (%r)" % (t.buf[-400:],))
+        if STATE["hits"] != 0:
+            raise AssertionError("presse-papiers/plafond: collage a envoyé un POST")
+        t.buf = b""
+        t.send("/exit\r")
+        if not t.wait_exit(2.0):
+            raise AssertionError("presse-papiers/plafond: /exit bloqué")
+    finally:
+        t.close()
+
+
+def web_command_scenario(root):
+    """`/web` affiche l'état et refuse l'activation hors base OpenRouter globale."""
+    os.makedirs(root)
+    reset_backend()
+    t = Tui(root)
+    try:
+        t.buf = b""
+        t.send("/web \r")
+        if not t.wait_for(lambda b: "outils web : désactivés".encode() in b, 2.0):
+            raise AssertionError("web: état initial absent (%r)" % (t.buf[-400:],))
+        t.buf = b""
+        t.send("/web on\r")
+        if not t.wait_for(lambda b: "base OpenRouter globale requise".encode() in b, 2.0):
+            raise AssertionError("web: activation hors OpenRouter non refusée")
+        t.buf = b""
+        t.send("salut\r")
+        if not wait_posts(1, 4.0, t):
+            raise AssertionError("web: POST normal absent")
+        if "openrouter:web_search" in (STATE["last_body"] or ""):
+            raise AssertionError("web: server tools envoyés après refus")
+        t.send("/exit\r")
+        if not t.wait_exit(2.0):
+            raise AssertionError("web: /exit bloqué")
+    finally:
+        t.close()
+
+
 def deferred_connect_preserves_draft_scenario(root):
     """`/connect` mis en file puis brouillon saisi avant la fin du tour :
     Échap n'efface pas le brouillon et Entrée enregistre la clé tapée dans
@@ -1671,13 +1771,16 @@ def main():
             queue_unblock_on_model_change_scenario(os.path.join(tmp_root, "queue-model"), bindir, clip_file)
             queue_scoped_to_session_scenario(os.path.join(tmp_root, "queue-session"), bindir, clip_file)
             queue_pop_recovers_head_scenario(os.path.join(tmp_root, "queue-pop"), bindir, clip_file)
+            queued_connect_pauses_queue_scenario(os.path.join(tmp_root, "connect-queue"))
             deferred_connect_preserves_draft_scenario(os.path.join(tmp_root, "connect-draft"))
+            web_command_scenario(os.path.join(tmp_root, "web-cmd"))
+            clipboard_stdout_cap_scenario(os.path.join(tmp_root, "clip-cap"), bindir, clip_file)
             clipboard_cancelled_requests_skip_scenario(os.path.join(tmp_root, "clip-cancel"), bindir, clip_file)
             clipboard_exit_cancels_inflight_scenario(os.path.join(tmp_root, "clip-exit"), bindir, clip_file)
             ctrl_p_paste_preserves_draft_scenario(os.path.join(tmp_root, "palette-paste"), bindir, clip_file)
             clipboard_independent_credits_scenario(os.path.join(tmp_root, "clip-credits"), bindir, clip_file)
             bases_same_model_capabilities_scenario(os.path.join(tmp_root, "bases"), bindir, clip_file)
-        print("ok: TUI (/copy, !cmd, approbation, interruption, BLOOD_THREADS=1, /effort, crédits lents, images/presse-papiers, 2x4 Mio, file/capture, commandes locales, file/session, /queue pop, /connect, arrêt capture, palette, bases)")
+        print("ok: TUI (/copy, !cmd, approbation, interruption, BLOOD_THREADS=1, /effort, crédits lents, images/presse-papiers, 2x4 Mio, file/capture, commandes locales, file/session, /queue pop, /connect+file, /web, plafond capture, arrêt capture, palette, bases)")
         return 0
     finally:
         srv.shutdown()

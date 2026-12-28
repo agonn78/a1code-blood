@@ -163,8 +163,17 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, `Stub
   tant que la capture du brouillon courant est en cours, le résultat est remis par
   `Sink.send` fiable et l'inbox est fermée avant de joindre les workers ; les
   requêtes annulées/remplacées sont ignorées, le sous-processus en cours est
-  interrompu (Échap/sortie) et un canal fermé ne draine plus les entrées en attente.
-  Le mode clé (`/connect` sans argument) met le brouillon de côté puis le restaure.
+  interrompu (Échap/sortie), la sortie `stdout` est plafonnée avant accumulation
+  et un canal fermé ne draine plus les entrées en attente.
+  Le mode clé (`/connect` sans argument) met le brouillon de côté puis le restaure,
+  et met la file en pause (`queue_can_drain`) jusqu'à la sortie du mode clé.
+  Web : `/web [on|off]` (opt-in) ajoute via `chat_tools_json_for` les server tools
+  OpenRouter `openrouter:web_search` et `openrouter:web_fetch` (moteur `exa`,
+  plafonds `max_results: 5`, `max_total_results: 15`, `max_uses: 5`,
+  `max_content_tokens: 20000`) au tableau `tools` de Chat Completions ; ils sont
+  envoyés uniquement si la base est l'OpenRouter global
+  (`https://openrouter.ai/api/v1`), refusés sur les bases régionales/locales, et
+  `/base` les désactive. Outils Beta facturés par OpenRouter.
   Le drainage de la file ne dépend pas d'une capture en cours, envoie directement
   sans écraser `app.input`/`app.images`, exécute les commandes locales (`/…`, `!cmd`,
   `exit`/`quit`) sans réinjecter leur texte ni consommer les images, ne retire le

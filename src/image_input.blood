@@ -211,6 +211,7 @@ priv fn run_capture(program: str, args: Vec<str>) -> Result<str, str> needs { st
     let start: u64 = std.sys.Clock.now()
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     let done: bool = false
+    let stdout_eof: bool = false
     while !done {
         if ClipboardCancel.cancelled() {
             child.abort()
@@ -221,9 +222,16 @@ priv fn run_capture(program: str, args: Vec<str>) -> Result<str, str> needs { st
             return .Err("délai dépassé (${program})")
         }
         let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+        let timed_out_read: bool = false
         let n: u64 = try { child.read_stdout_within(mut tmp, 25_000_000u64)? } catch {
-            std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => 0u64,
-            std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => 0u64,
+            std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => {
+                timed_out_read = true
+                0u64
+            },
+            std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => {
+                timed_out_read = true
+                0u64
+            },
             std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, .. } => 0u64,
             e => {
                 child.abort()
@@ -231,16 +239,42 @@ priv fn run_capture(program: str, args: Vec<str>) -> Result<str, str> needs { st
             },
         }
         if n > 0u64 {
+            if out.len() + n > MAX_BASE64_CHARS + 16u64 {
+                child.abort()
+                return .Err("image du presse-papiers trop volumineuse")
+            }
             out.push_bytes(tmp.view_of())
         } else {
-            let exited: Option<std.sys.Exit> = try { child.try_wait()? } catch {
-                e => {
-                    child.abort()
-                    return .Err("échec de ${program}")
-                },
+            if !timed_out_read {
+                stdout_eof = true
             }
-            if exited is .Some(_) {
-                done = true
+            // Après EOF sur stdout, attendre la sortie du processus au lieu
+            // de relire immédiatement EOF (boucle active) ; un timeout de
+            // lecture signifie que le processus tourne encore.
+            if stdout_eof {
+                let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+                    Result<Option<std.sys.Exit>, std.sys.IoError>.Ok(child.wait_within(25_000_000u64)?)
+                } catch {
+                    e => Result<Option<std.sys.Exit>, std.sys.IoError>.Err(e),
+                }
+                match move waited {
+                    .Ok(.Some(_)) => { done = true }
+                    .Ok(.None) => {}
+                    .Err(_) => {
+                        child.abort()
+                        return .Err("échec de ${program}")
+                    }
+                }
+            } else {
+                let exited: Option<std.sys.Exit> = try { child.try_wait()? } catch {
+                    e => {
+                        child.abort()
+                        return .Err("échec de ${program}")
+                    },
+                }
+                if exited is .Some(_) {
+                    done = true
+                }
             }
         }
     }
@@ -250,6 +284,9 @@ priv fn run_capture(program: str, args: Vec<str>) -> Result<str, str> needs { st
     let zero_exit: std.sys.Exit = std.sys.Exit.Code { code: 0u8 }
     if output.status != zero_exit {
         return .Err("échec de ${program}")
+    }
+    if out.len() + output.stdout.len() > MAX_BASE64_CHARS + 16u64 {
+        return .Err("image du presse-papiers trop volumineuse")
     }
     out.push_str(output.stdout)
     let text: str = try { out.to_str()? } catch {
