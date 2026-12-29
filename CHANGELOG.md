@@ -3,6 +3,14 @@
 Toutes les modifications notables de **a1code** sont documentées dans ce fichier.
 Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
+## [0.1.4-update] - 2026-12-29
+
+### Streaming live des événements d'outils & timeline entrelacée ([PR #18](https://github.com/agonn78/a1code-blood/pull/18))
+- **Agent & pont runtime** (`src/agent.blood`, `src/runtime_bridge.blood`) : service `a1code.agent.EventSink` (`NullEventSink`, `RecordingEventSink`) + `emit_live(...)`, émission au fil de l'eau des lots séquentiels `task`, `NullEventSink` interne dans `run_subagent_turn` (aucune fuite d'outils enfants vers le parent), les wrappers `run_turn*` (`src/main.blood` inchangé) et `runtime_bridge.bridge_call`. `manual_compact` reste sur `emit` et `emit_tool_progress` reste limité à `depth > 0`.
+- **TUI & smoke E2E** (`src/tui.blood`, `tools/tui_smoke.py`) : `Msg.TurnEvent { event }` + `TuiEventSink` (`sink.send` fiable/FIFO), état live isolé (`live_state`, `live_pending` borné à 64, `cache_turn_rows` séparé avec `live_compaction_base`), nettoyage symétrique (`reset_live_turn`) sur `launch_prompt`, `/compact`, changement de session, `TurnDone`, `TurnFailed`, `BangDone`, Échap / Ctrl-C, promotion sans doublon de `app.live` sur `AssistantDelta`/`AssistantText`, purge sur `ToolRequested`, `UserPrompt` ignoré (déjà dans `pending_echo`), `UsageRecorded` sans vider `app.live`, affichage des outils en cours (`ToolPending`, appariés par `call_id`, visibles même en mode compact), repli sous-agent live dans `find_subagent_summary`.
+- **Correctifs de `.GroupHead`** : la troncature préserve `✓`/`✗` et ` · ctrl+o`, et ajout de `(+N)` au-delà de 4 catégories.
+- **Vérifications (Blood `0.0.26`)** : **867/867 tests** (`BLOOD_THREADS=1`), `blood check` OK, `blood lint` exit 0 (0 warning bloquant, 0 `unwired_export`), `build-slim.sh` (**1 111 935** octets compressé / **3 442 608** brut), `proxy_smoke.py`, `tui_smoke.py` (dont `événements live`) et smoke `ask` OK, CI PR #18 verte.
+
 ## [0.1.4-hotfix] - 2026-12-29
 
 ### Migration Blood 0.0.26 ([PR #15](https://github.com/agonn78/a1code-blood/pull/15))
