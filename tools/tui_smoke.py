@@ -2320,6 +2320,94 @@ def subagents_scenario(work_dir):
         t.close()
 
 
+def newline_scenario(work_dir):
+    """Shift+Enter (Kitty CSI u), LF (0x0A) et Alt+Enter (ESC CR) insèrent un
+    saut de ligne dans le composer sans soumettre ; \\r envoie le prompt
+    multiligne tel quel."""
+    os.makedirs(work_dir)
+    reset_backend()
+    t = Tui(work_dir)
+    try:
+        # Shift+Enter Kitty CSI u : deux lignes visibles dans le composer,
+        # aucun POST avant la validation par \r.
+        t.send("ligne1")
+        t.send(b"\x1b[13;2u")
+        t.send("ligne2")
+        if not wait_until(
+            lambda: "> ligne1" in t.screen_text()
+            and "> ligne2" in t.screen_text()
+            and t.screen_text().index("> ligne1") < t.screen_text().index("> ligne2")
+            and len(STATE["bodies"]) == 0,
+            2.0,
+            t,
+        ):
+            raise AssertionError(
+                "newline: composer multi-ligne absent après Shift+Enter (%r)"
+                % (t.screen_text()[-500:],)
+            )
+        t.send("\r")
+        if not wait_posts(1, 4.0, t):
+            raise AssertionError("newline: POST après \\r absent")
+        users = user_messages(STATE["bodies"][0])
+        if not users or users[-1].get("content") != "ligne1\nligne2":
+            raise AssertionError("newline: contenu POST incorrect (%r)" % (users[-1:],))
+        if not wait_turns(work_dir, 1, 3.0, t):
+            raise AssertionError("newline: tour Shift+Enter non terminé")
+        # LF seul (0x0A, Ctrl+J ou certains terminaux) : repli saut de ligne.
+        t.send("ligne3")
+        t.send(b"\n")
+        t.send("ligne4")
+        if not wait_until(
+            lambda: "> ligne3" in t.screen_text()
+            and "> ligne4" in t.screen_text()
+            and t.screen_text().index("> ligne3") < t.screen_text().index("> ligne4")
+            and len(STATE["bodies"]) == 1,
+            2.0,
+            t,
+        ):
+            raise AssertionError(
+                "newline: LF n'insère pas de saut de ligne (%r)"
+                % (t.screen_text()[-500:],)
+            )
+        t.send("\r")
+        if not wait_posts(2, 4.0, t):
+            raise AssertionError("newline: POST après LF absent")
+        users = user_messages(STATE["bodies"][1])
+        if not users or users[-1].get("content") != "ligne3\nligne4":
+            raise AssertionError("newline: contenu POST LF incorrect (%r)" % (users[-1:],))
+        if not wait_turns(work_dir, 2, 3.0, t):
+            raise AssertionError("newline: tour LF non terminé")
+        # Alt+Enter (ESC CR) : repli saut de ligne.
+        t.send("ligne5")
+        t.send(b"\x1b\r")
+        t.send("ligne6")
+        if not wait_until(
+            lambda: "> ligne5" in t.screen_text()
+            and "> ligne6" in t.screen_text()
+            and t.screen_text().index("> ligne5") < t.screen_text().index("> ligne6")
+            and len(STATE["bodies"]) == 2,
+            2.0,
+            t,
+        ):
+            raise AssertionError(
+                "newline: Alt+Enter n'insère pas de saut de ligne (%r)"
+                % (t.screen_text()[-500:],)
+            )
+        t.send("\r")
+        if not wait_posts(3, 4.0, t):
+            raise AssertionError("newline: POST après Alt+Enter absent")
+        users = user_messages(STATE["bodies"][2])
+        if not users or users[-1].get("content") != "ligne5\nligne6":
+            raise AssertionError("newline: contenu POST Alt+Enter incorrect (%r)" % (users[-1:],))
+        if not wait_turns(work_dir, 3, 3.0, t):
+            raise AssertionError("newline: tour Alt+Enter non terminé")
+        t.send("/exit\r")
+        if not t.wait_exit(2.0):
+            raise AssertionError("newline: /exit bloqué")
+    finally:
+        t.close()
+
+
 def main():
     if not os.path.exists(BIN):
         sys.stderr.write("binaire introuvable : %s\n" % BIN)
@@ -2361,7 +2449,8 @@ def main():
             clipboard_independent_credits_scenario(os.path.join(tmp_root, "clip-credits"), bindir, clip_file)
             bases_same_model_capabilities_scenario(os.path.join(tmp_root, "bases"), bindir, clip_file)
             subagents_scenario(os.path.join(tmp_root, "subagents"))
-        print("ok: TUI (/copy, !cmd, approbation, interruption, BLOOD_THREADS=1, /effort, crédits lents, images/presse-papiers, retrait clavier/souris, 2x4 Mio, file/capture, commandes locales, file/session, /queue pop, /connect+file, /connect échec/file, /web, plafond capture, arrêt capture, palette, bases, sous-agents)")
+            newline_scenario(os.path.join(tmp_root, "newline"))
+        print("ok: TUI (/copy, !cmd, approbation, interruption, BLOOD_THREADS=1, /effort, crédits lents, images/presse-papiers, retrait clavier/souris, 2x4 Mio, file/capture, commandes locales, file/session, /queue pop, /connect+file, /connect échec/file, /web, plafond capture, arrêt capture, palette, bases, sous-agents, shift+enter)")
         return 0
     finally:
         srv.shutdown()
