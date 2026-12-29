@@ -463,6 +463,37 @@ class Handler(http.server.BaseHTTPRequestHandler):
             ]
         return "".join(events).encode("utf-8")
 
+    def _live_tool_sse(self, req):
+        model = req.get("model") or "test-model"
+        STATE["parent_hits"] += 1
+        parent_hit = STATE["parent_hits"]
+        if parent_hit == 1:
+            args = json.dumps({"limit": 5})
+            delta = {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "call_live_models_1",
+                        "type": "function",
+                        "function": {"name": "list_models", "arguments": args},
+                    }
+                ],
+            }
+            events = [
+                self._sse_chunk(model, delta),
+                self._sse_chunk(model, {"content": ""}, "tool_calls"),
+                "data: [DONE]\n\n",
+            ]
+        else:
+            events = [
+                self._sse_chunk(model, {"role": "assistant", "content": "réponse finale"}),
+                self._sse_chunk(model, {"content": ""}, "stop"),
+                "data: [DONE]\n\n",
+            ]
+        return "".join(events).encode("utf-8")
+
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n)
@@ -489,6 +520,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 gate.wait(15.0)
         if STATE["mode"] == "subagents":
             body = self._subagents_sse(req)
+        elif STATE["mode"] == "live_tool":
+            body = self._live_tool_sse(req)
         elif STATE["mode"] == "syntax":
             model = req.get("model") or "test-model"
             body = "".join(
@@ -2366,6 +2399,64 @@ def subagents_scenario(work_dir):
         t.close()
 
 
+def live_tool_scenario(work_dir):
+    """Événements live : un appel d'outil devient visible à l'écran pendant le
+    tour, avant que le 2e POST (retenu par la gate) ne rende la réponse finale
+    et n'écrive TurnFinished dans le journal ; la réponse finale n'apparaît
+    qu'une fois après TurnDone."""
+    os.makedirs(work_dir)
+    gate = threading.Event()
+    started = threading.Event()
+    reset_backend(mode="live_tool", gated_hits=(2,), turn_started=started, turn_gate=gate)
+    t = Tui(work_dir)
+    try:
+        t.buf = b""
+        t.send("lis les modèles\r")
+        if not wait_until(started.is_set, 5.0, t):
+            raise AssertionError("live tool: second POST non reçu avant la gate")
+        if not wait_until(
+            lambda: "Utilisé 1 outil" in t.screen_text() and "ctrl+o" in t.screen_text(),
+            3.0,
+            t,
+        ):
+            raise AssertionError(
+                "live tool: groupe d'outil absent avant TurnDone (%r)"
+                % (t.screen_text()[-800:],)
+            )
+        if '"TurnFinished"' in read_journal(work_dir):
+            raise AssertionError("live tool: TurnFinished déjà journalisé avant la gate")
+        if "réponse finale" in t.screen_text():
+            raise AssertionError("live tool: réponse finale visible avant libération de la gate")
+        gate.set()
+        if not wait_turns(work_dir, 1, 4.0, t):
+            raise AssertionError("live tool: tour non terminé après libération")
+        if not wait_until(
+            lambda: "réponse finale" in t.screen_text() and "Utilisé 1 outil" in t.screen_text(),
+            3.0,
+            t,
+        ):
+            raise AssertionError(
+                "live tool: rendu final incomplet (%r)" % (t.screen_text()[-800:],)
+            )
+        screen = t.screen_text()
+        if screen.count("réponse finale") != 1:
+            raise AssertionError(
+                "live tool: réponse finale dupliquée (%d)" % screen.count("réponse finale")
+            )
+        if screen.count("Utilisé 1 outil") != 1:
+            raise AssertionError(
+                "live tool: groupe d'outil dupliqué (%d)" % screen.count("Utilisé 1 outil")
+            )
+        if '"TurnFinished"' not in read_journal(work_dir):
+            raise AssertionError("live tool: TurnFinished absent du journal final")
+        t.send("/exit\r")
+        if not t.wait_exit(2.0):
+            raise AssertionError("live tool: /exit bloqué")
+    finally:
+        gate.set()
+        t.close()
+
+
 def newline_scenario(work_dir):
     """Shift+Enter (Kitty CSI u), LF (0x0A) et Alt+Enter (ESC CR) insèrent un
     saut de ligne dans le composer sans soumettre ; \\r envoie le prompt
@@ -2574,10 +2665,11 @@ def main():
             clipboard_independent_credits_scenario(os.path.join(tmp_root, "clip-credits"), bindir, clip_file)
             bases_same_model_capabilities_scenario(os.path.join(tmp_root, "bases"), bindir, clip_file)
             subagents_scenario(os.path.join(tmp_root, "subagents"))
+            live_tool_scenario(os.path.join(tmp_root, "live-tool"))
             newline_scenario(os.path.join(tmp_root, "newline"))
             syntax_scenario(os.path.join(tmp_root, "syntax"))
             clickable_footer_scenario(os.path.join(tmp_root, "clickable-footer"))
-        print("ok: TUI (/copy, !cmd, approbation, interruption, BLOOD_THREADS=1, /effort, crédits lents, images/presse-papiers, retrait clavier/souris, 2x4 Mio, file/capture, commandes locales, file/session, /queue pop, /connect+file, /connect échec/file, /web, plafond capture, arrêt capture, palette, bases, sous-agents, shift+enter, syntaxe éditoriale, footer cliquable)")
+        print("ok: TUI (/copy, !cmd, approbation, interruption, BLOOD_THREADS=1, /effort, crédits lents, images/presse-papiers, retrait clavier/souris, 2x4 Mio, file/capture, commandes locales, file/session, /queue pop, /connect+file, /connect échec/file, /web, plafond capture, arrêt capture, palette, bases, sous-agents, événements live, shift+enter, syntaxe éditoriale, footer cliquable)")
         return 0
     finally:
         srv.shutdown()
