@@ -20,7 +20,7 @@ pub enum Event {
     PlanModeChanged { active: bool }
     TodoUpdated { items: Vec<TodoItem> }
     SubagentSpawned { id: str, call_id: str, agent: str, model: str, description: str, workspace: str }
-    SubagentFinished { id: str, call_id: str, ok: bool, summary: str, files_modified: Vec<str> = [], prompt_tokens: u64 = 0u64, completion_tokens: u64 = 0u64, cached_tokens: u64 = 0u64, cost_micros: u64 = 0u64 }
+    SubagentFinished { id: str, call_id: str, ok: bool, summary: str, files_modified: Vec<str> = [], prompt_tokens: u64 = 0u64, completion_tokens: u64 = 0u64, cached_tokens: u64 = 0u64, cost_micros: u64 = 0u64, duration_ms: u64 = 0u64 }
 }
 
 /// Un élément de la liste de tâches de session (outil `todo_write`) :
@@ -48,6 +48,7 @@ pub struct SubagentSummary {
     completion_tokens: u64 = 0u64
     cached_tokens: u64 = 0u64
     cost_micros: u64 = 0u64
+    duration_ms: u64 = 0u64
 }
 
 @derive(std.Json, Eq, Show)
@@ -152,6 +153,56 @@ pub fn derive_title(text: str) -> str {
         n += 1u64
     }
     out
+}
+
+/// Nom court d'un sous-agent pour l'affichage compact : dernier segment non
+/// vide du modèle après `/` (`openrouter/deepseek/deepseek-coder` →
+/// `deepseek-coder`), sinon `agent`, sinon `id`. Pur.
+pub fn short_subagent_name(model: str, agent: str, id: str) -> str {
+    let parts: Vec<str> = model.split("/")
+    let last: str = ""
+    for i in 0..parts.len() {
+        let seg: str = parts[i].trim().clone()
+        if !seg.is_empty() {
+            last = seg
+        }
+    }
+    if !last.is_empty() {
+        return last
+    }
+    let ag: str = agent.trim().clone()
+    if !ag.is_empty() {
+        return ag
+    }
+    id.trim().clone()
+}
+
+/// Durée en dixièmes de seconde : `12400` → `"12.4s"`, `8200` → `"8.2s"`,
+/// `50` → `"0.0s"`. Tronque aux dixièmes (`secs = ms / 1000`,
+/// `tenths = (ms % 1000) / 100`). Pur.
+pub fn format_duration_tenth_s(duration_ms: u64) -> str {
+    let secs: u64 = duration_ms / 1000u64
+    let tenths: u64 = (duration_ms % 1000u64) / 100u64
+    "${secs}.${tenths}s"
+}
+
+/// Notification compacte d'un sous-agent fini (une seule ligne) :
+/// `✓ nom · terminé en 12.4s`, `✓ nom · terminé`, `✗ nom · échec après 8.2s`
+/// ou `✗ nom · échec` quand la durée est inconnue (`duration_ms == 0`). Pur.
+pub fn format_subagent_notice(name: str, ok: bool, duration_ms: u64) -> str {
+    if ok {
+        if duration_ms > 0u64 {
+            "✓ ${name} · terminé en ${format_duration_tenth_s(duration_ms)}"
+        } else {
+            "✓ ${name} · terminé"
+        }
+    } else {
+        if duration_ms > 0u64 {
+            "✗ ${name} · échec après ${format_duration_tenth_s(duration_ms)}"
+        } else {
+            "✗ ${name} · échec"
+        }
+    }
 }
 
 /// Applique un événement à l'état projeté. Fonction totale : tout événement
@@ -383,7 +434,7 @@ pub fn apply(move s: State, rec: Record) -> State {
             }
             s.transcript.push("subagent ${id} [${agent} · ${model}] démarré : ${description}")
         }
-        .SubagentFinished { id, call_id, ok, summary, files_modified, prompt_tokens, completion_tokens, cached_tokens, cost_micros } => {
+        .SubagentFinished { id, call_id, ok, summary, files_modified, prompt_tokens, completion_tokens, cached_tokens, cost_micros, duration_ms } => {
             s.last_delta = false
             let status: str = if ok { "ok" } else { "error" }
             let found: bool = false
@@ -396,6 +447,7 @@ pub fn apply(move s: State, rec: Record) -> State {
                     s.subagents[i].completion_tokens += completion_tokens
                     s.subagents[i].cached_tokens += cached_tokens
                     s.subagents[i].cost_micros += cost_micros
+                    s.subagents[i].duration_ms = duration_ms
                     found = true
                     break
                 }
@@ -414,13 +466,26 @@ pub fn apply(move s: State, rec: Record) -> State {
                     completion_tokens: completion_tokens,
                     cached_tokens: cached_tokens,
                     cost_micros: cost_micros,
+                    duration_ms: duration_ms,
                 })
             }
             s.tokens_prompt += prompt_tokens
             s.tokens_completion += completion_tokens
             s.tokens_cached += cached_tokens
             s.subagent_cost_micros += cost_micros
-            s.transcript.push("sous-agent ${id} ${status}: ${summary}")
+            // Le résumé complet reste dans `subagents[i].summary` (et dans le
+            // journal) ; le transcript ne porte qu'une notification compacte.
+            let eff_model: str = ""
+            let eff_agent: str = ""
+            for i in 0..s.subagents.len() {
+                if s.subagents[i].id == id {
+                    eff_model = s.subagents[i].model.clone()
+                    eff_agent = s.subagents[i].agent.clone()
+                    break
+                }
+            }
+            let short_name: str = short_subagent_name(eff_model, eff_agent, id.clone())
+            s.transcript.push(format_subagent_notice(short_name, ok, duration_ms))
         }
     }
     s
@@ -842,4 +907,40 @@ test "events: ContextCompacted sérialise et relit tokens_in/tokens_out (rétroc
     assert legacy == Record { seq: 4, event: .ContextCompacted { summary: "ancien résumé", covered_up_to: 7u64 } }
     s = apply(move s, legacy)
     assert s.transcript[s.transcript.len() - 1u64] == "compacté jusqu'à 7: ancien résumé"
+}
+
+test "subagents: notification compacte ok avec durée, résumé conservé hors transcript" {
+    let s = initial()
+    s = apply(move s, Record { seq: 1, event: .SubagentSpawned { id: "sa1", call_id: "c1", agent: "general", model: "deepseek/deepseek-coder", description: "audit", workspace: "." } })
+    let full_summary: str = "## Énorme rapport\nligne secrète"
+    s = apply(move s, Record { seq: 2, event: .SubagentFinished { id: "sa1", call_id: "c1", ok: true, summary: full_summary.clone(), duration_ms: 12400u64 } })
+    assert s.transcript[s.transcript.len() - 1u64] == "✓ deepseek-coder · terminé en 12.4s"
+    for i in 0..s.transcript.len() {
+        assert !s.transcript[i].contains("Énorme rapport")
+    }
+    assert s.subagents[0].summary == full_summary
+    assert s.subagents[0].duration_ms == 12400u64
+    assert short_subagent_name("openrouter/deepseek/deepseek-coder", "general", "sa1") == "deepseek-coder"
+    assert short_subagent_name("", "explore", "sa1") == "explore"
+    assert short_subagent_name("", "", "sa1") == "sa1"
+    assert format_duration_tenth_s(50u64) == "0.0s"
+}
+
+test "subagents: notification compacte en échec avec durée" {
+    let s = initial()
+    s = apply(move s, Record { seq: 1, event: .SubagentSpawned { id: "sa1", call_id: "c1", agent: "general", model: "deepseek/deepseek-coder", description: "audit", workspace: "." } })
+    s = apply(move s, Record { seq: 2, event: .SubagentFinished { id: "sa1", call_id: "c1", ok: false, summary: "gros échec", duration_ms: 8200u64 } })
+    assert s.transcript[s.transcript.len() - 1u64] == "✗ deepseek-coder · échec après 8.2s"
+    assert s.subagents[0].summary == "gros échec"
+    assert s.subagents[0].duration_ms == 8200u64
+}
+
+test "subagents: ancien JSON sans duration_ms → terminé sans durée" {
+    let legacy_spawn: str = "{\"seq\":1,\"event\":{\"SubagentSpawned\":{\"id\":\"sa9\",\"call_id\":\"c9\",\"agent\":\"explore\",\"model\":\"openrouter/deepseek/deepseek-coder\",\"description\":\"d\",\"workspace\":\".\"}}}"
+    let legacy_fin: str = "{\"seq\":2,\"event\":{\"SubagentFinished\":{\"id\":\"sa9\",\"call_id\":\"c9\",\"ok\":true,\"summary\":\"gros\"}}}"
+    let s = initial()
+    s = apply(move s, std.json.decode<Record>(legacy_spawn)?)
+    s = apply(move s, std.json.decode<Record>(legacy_fin)?)
+    assert s.subagents[0].duration_ms == 0u64
+    assert s.transcript[s.transcript.len() - 1u64] == "✓ deepseek-coder · terminé"
 }

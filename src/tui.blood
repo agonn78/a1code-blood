@@ -144,6 +144,8 @@ priv enum RowKind {
     ModFoot
     NoticeInfo
     NoticeErr
+    NoticeOk
+    NoticeFail
     Shell
     Rule
     CodeHead
@@ -1346,6 +1348,89 @@ priv fn parse_subagent_line_id(entry: str) -> Option<str> {
         return .None
     }
     .Some(rest[0..end].clone())
+}
+
+/// Ligne de transcript au nouveau format compact de fin de sous-agent :
+/// `✓ <nom> · terminé…` ou `✗ <nom> · échec…`.
+priv fn is_compact_subagent_notice(entry: str) -> bool {
+    if !(entry.starts_with("✓ ") || entry.starts_with("✗ ")) {
+        return false
+    }
+    entry.contains(" · terminé") || entry.contains(" · échec")
+}
+
+/// Retrouve l'id du sous-agent correspondant à une notification compacte en
+/// associant son texte formaté aux `session.subagents` (nom court + statut +
+/// durée exacte, repli sur nom court + statut ; occurrence = ordre
+/// d'apparition dans le transcript). Vide si introuvable.
+priv fn resolve_compact_subagent_id(session: a1code.events.State, idx: u64, entry: str) -> str {
+    let occ: u64 = 0u64
+    for j in 0..idx {
+        if session.transcript[j] == entry {
+            occ += 1u64
+        }
+    }
+    let exact: Vec<str> = []
+    let by_prefix: Vec<str> = []
+    let ok_e: bool = entry.starts_with("✓ ")
+    for k in 0..session.subagents.len() {
+        let sa = session.subagents[k].clone()
+        let ok_s: bool = sa.status == "ok"
+        if ok_s == ok_e {
+            let name: str = a1code.events.short_subagent_name(sa.model.clone(), sa.agent.clone(), sa.id.clone())
+            let exact_txt: str = a1code.events.format_subagent_notice(name.clone(), ok_s, sa.duration_ms)
+            if exact_txt == entry {
+                exact.push(sa.id.clone())
+            }
+            let prefix: str = if ok_s { "✓ ${name} · terminé" } else { "✗ ${name} · échec" }
+            if entry.starts_with(prefix) {
+                by_prefix.push(sa.id.clone())
+            }
+        }
+    }
+    if !exact.is_empty() {
+        if occ < exact.len() {
+            return exact[occ].clone()
+        }
+        return exact[0u64].clone()
+    }
+    if !by_prefix.is_empty() {
+        if occ < by_prefix.len() {
+            return by_prefix[occ].clone()
+        }
+        return by_prefix[0u64].clone()
+    }
+    ""
+}
+
+/// Ancien format de journal `sous-agent <id> ok|error: <gros résumé>` ramené
+/// à la notification compacte cliquable (sans jamais afficher le résumé).
+priv fn legacy_subagent_notice(entry: str, session: a1code.events.State) -> Option<(bool, str, str)> {
+    match parse_subagent_line_id(entry.clone()) {
+        .Some(sid) => {
+            let ok: bool = entry.starts_with("sous-agent ${sid} ok:")
+            let name: str = sid.clone()
+            for k in 0..session.subagents.len() {
+                if session.subagents[k].id == sid {
+                    name = a1code.events.short_subagent_name(session.subagents[k].model.clone(), session.subagents[k].agent.clone(), sid.clone())
+                    break
+                }
+            }
+            let text: str = a1code.events.format_subagent_notice(name, ok, 0u64)
+            .Some((ok, text, sid))
+        }
+        .None => .None,
+    }
+}
+
+/// Pousse la notification compacte sur UNE seule rangée (tronquée, jamais
+/// repliée en bloc markdown), cliquable via `meta = id`.
+priv fn push_compact_subagent_notice(mut out: Vec<RenderRow>, ok: bool, text: str, width: u64, sid: str) {
+    let w: u64 = if width == 0u64 { 1u64 } else { width }
+    let clean: str = sanitize_display(text.clone())
+    let shown: str = truncate_display(clean, w)
+    let kind: RowKind = if ok { .NoticeOk } else { .NoticeFail }
+    out.push(RenderRow { kind, text: shown, spans: [], first: true, meta: sid.clone() })
 }
 
 priv fn push_live_log(mut live: SubagentLive, line: str) {
@@ -3219,6 +3304,26 @@ priv fn append_settled_entries(mut out: Vec<RenderRow>, session: a1code.events.S
         if entry.trim().is_empty() || entry.starts_with("session ") || entry.starts_with("approbation ") || entry.trim().starts_with("tour terminé") {
             continue
         }
+        if is_compact_subagent_notice(entry.clone()) {
+            flush_tool_group(mut out, mut grp_tools, mut grp_branches, w, expanded)
+            push_block_gap(mut out)
+            let ok_c: bool = entry.starts_with("✓ ")
+            let sid_c: str = resolve_compact_subagent_id(session, i, entry.clone())
+            push_compact_subagent_notice(mut out, ok_c, entry, w, sid_c)
+            continue
+        }
+        if entry.starts_with("sous-agent ") {
+            flush_tool_group(mut out, mut grp_tools, mut grp_branches, w, expanded)
+            match legacy_subagent_notice(entry.clone(), session) {
+                .Some(pack) => {
+                    let (ok_l, text_l, sid_l) = pack
+                    push_block_gap(mut out)
+                    push_compact_subagent_notice(mut out, ok_l, text_l, w, sid_l)
+                }
+                .None => {}
+            }
+            continue
+        }
         let nature = a1code.tui_style.entry_nature(entry)
         if nature == .Tool {
             match a1code.tui_style.parse_result_line(entry) {
@@ -4351,6 +4456,7 @@ priv layer SubagentCancelToken(registry: std.sync.Shared<std.sync.Mutex<Vec<(str
 }
 
 priv fn subagent_run_one_impl(req: a1code.agent.SubagentRequest, api_base: str, api_key: str, parent_cancel: std.sync.Shared<std.sync.Mutex<u64>>, parent_generation: u64, registry: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>>) -> a1code.agent.SubagentOutcome needs { a1code.wire.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks, a1code.agent.Approvals, a1code.agent.CancelToken, a1code.agent.SubagentProgress } fails { a1code.model.ModelError } {
+    let start_ns: u64 = std.sys.Clock.now()
     let sub_cfg = a1code.config_file.load_subagent_config()
     let models: Vec<a1code.model_http.ModelInfo> = a1code.model_http.load_or_fetch_models_for(api_base.clone(), api_key.clone())?
     let fallback_model: str = if !req.parent_model.is_empty() {
@@ -4406,13 +4512,8 @@ priv fn subagent_run_one_impl(req: a1code.agent.SubagentRequest, api_base: str, 
     let seed_cached: u64 = child_s.tokens_cached
     let cfg_raw = a1code.config.Config { model: spec.id.clone(), api_base: api_base.clone(), session_id: req.id.clone(), effort: eff.clone(), web_tools: false }
     let cfg_child = a1code.model_http.config_with_spec(move cfg_raw)
-    let ctx: str = req.parent_context.trim().clone()
-    let prompt_with_ctx: str = if ctx.is_empty() {
-        req.prompt.clone()
-    } else {
-        "[contexte du tour parent]\n${ctx}\n\nMission :\n${req.prompt.clone()}"
-    }
     let max_turns: u64 = req.max_turns
+    let mission: str = req.prompt.clone()
     let run_res: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = try {
         .Ok(provide {
             a1code.model_http.HttpModel(move cfg_child, api_key.clone()),
@@ -4420,7 +4521,7 @@ priv fn subagent_run_one_impl(req: a1code.agent.SubagentRequest, api_base: str, 
             a1code.agent.NoQuestions,
             SubagentCancelToken(registry, req.id.clone(), parent_cancel, parent_generation),
         } {
-            a1code.agent.run_subagent_turn(move child_s, prompt_with_ctx, a1code.agent.Limits { max_turns })?
+            a1code.agent.run_subagent_turn(move child_s, mission, a1code.agent.Limits { max_turns })?
         })
     } catch {
         e => .Err(e),
@@ -4464,6 +4565,8 @@ priv fn subagent_run_one_impl(req: a1code.agent.SubagentRequest, api_base: str, 
             let digest_clean: str = truncate_chars(digest_raw, 2000u64)
             let fallback_summary: str = if finish_reason.is_empty() { "(sous-agent sans réponse texte)" } else { "tour ${finish_reason}" }
             let summary: str = if digest_clean.is_empty() { fallback_summary } else { digest_clean }
+            let end_ns: u64 = std.sys.Clock.now()
+            let duration_ms: u64 = if end_ns > start_ns { (end_ns - start_ns) / 1_000_000u64 } else { 0u64 }
             a1code.agent.SubagentOutcome {
                 id: req.id.clone(),
                 call_id: req.call_id.clone(),
@@ -4476,6 +4579,7 @@ priv fn subagent_run_one_impl(req: a1code.agent.SubagentRequest, api_base: str, 
                 completion_tokens,
                 cached_tokens,
                 cost_micros,
+                duration_ms,
             }
         }
     }
@@ -5568,6 +5672,7 @@ priv fn apply_subagent_done(mut app: App, outcome: a1code.agent.SubagentOutcome)
         completion_tokens: outcome.completion_tokens,
         cached_tokens: outcome.cached_tokens,
         cost_micros: outcome.cost_micros,
+        duration_ms: outcome.duration_ms,
     }
     let rec_res: Result<a1code.events.Record, str> = try {
         Result<a1code.events.Record, str>.Ok(a1code.store.append_log(mut app.journal, ev.clone())?)
@@ -7088,6 +7193,16 @@ priv fn draw_render_row(mut v: tui.View<Msg>, row: RenderRow, pal: tui.Theme, te
             v.rich(.{ wrap: false, width: .Fill }) { v =>
                 v.span("▪ ", tui.Style { foreground: tui.Color.hex(0xFF5F5F) })
                 v.span(row.text, tui.Style { foreground: dim })
+            }
+        }
+        .NoticeOk => {
+            v.rich(.{ wrap: false, width: .Fill }) { v =>
+                v.span(row.text, tui.Style { foreground: tui.Color.hex(0x87D787) })
+            }
+        }
+        .NoticeFail => {
+            v.rich(.{ wrap: false, width: .Fill }) { v =>
+                v.span(row.text, tui.Style { foreground: pal.danger.foreground })
             }
         }
         .Shell => {
@@ -10837,6 +10952,7 @@ test "tui: Msg.SubagentDone persiste SubagentFinished et met à jour statut/coû
                 completion_tokens: 5u64,
                 cached_tokens: 2u64,
                 cost_micros: 1_500_000u64,
+                duration_ms: 12400u64,
             }
             let act = on_msg(mut app, .SubagentDone { outcome }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
             assert act == tui.Action.Redraw
@@ -10847,8 +10963,10 @@ test "tui: Msg.SubagentDone persiste SubagentFinished et met à jour statut/coû
             assert app.session.subagents[0u64].completion_tokens == 5u64
             assert app.session.subagents[0u64].cached_tokens == 2u64
             assert app.session.subagents[0u64].cost_micros == 1_500_000u64
+            assert app.session.subagents[0u64].duration_ms == 12400u64
             assert app.session.subagent_cost_micros == 1_500_000u64
             assert app.session.tokens_prompt == 10u64
+            assert app.session.transcript[app.session.transcript.len() - 1u64] == "✓ m · terminé en 12.4s"
             assert app.notice.contains("sous-agent sa1 terminé (terminé)")
             let recs_res: Result<Vec<a1code.events.Record>, str> = try {
                 .Ok(a1code.store.load(a1code.SESSION_PATH)?)
@@ -10864,8 +10982,8 @@ test "tui: Msg.SubagentDone persiste SubagentFinished et met à jour statut/coû
             for i in 0..recs.len() {
                 let ev = recs[i].event.clone()
                 match move ev {
-                    .SubagentFinished { id, cost_micros, .. } => {
-                        if id == "sa1" && cost_micros == 1_500_000u64 {
+                    .SubagentFinished { id, cost_micros, duration_ms, .. } => {
+                        if id == "sa1" && cost_micros == 1_500_000u64 && duration_ms == 12400u64 {
                             found = true
                         }
                     }
@@ -12078,6 +12196,135 @@ test "tui: souris — sous-agents, groupes d'outils, approbation et menus" {
         let act_sm = handle_key_cancellable(mut app_sm, click_sm, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
         assert act_sm == tui.Action.Redraw
         match app_sm.subagent_view.clone() {
+            .Some(v) => assert v.id == "sa1",
+            .None => assert false,
+        }
+    }
+    std.sync.Sink.release(move ans_sink)
+    drain_approval_channel(move ans_ch)
+    std.sync.Sink.release(move prompt_sink)
+    prompt_ch.close()
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    std.sync.Sink.release(move credits_sink)
+    credits_ch.close()
+    let _ = std.sync.Channel.into_vec(move credits_ch)
+    std.sync.Sink.release(move clip_sink)
+    clip_ch.close()
+    let _ = std.sync.Channel.into_vec(move clip_ch)
+    std.sync.Shared.release_mutex<u64>(move clip_cancel)
+    std.sync.Shared.release_mutex<u64>(move cancel_cell)
+    release_question_cell(move question_cell)
+    std.sync.Shared.release_mutex<Vec<(str, bool)>>(move ctl_reg)
+}
+
+test "tui: notification compacte de fin de sous-agent — 1 ligne, sans résumé, cliquable (nouveau + ancien format)" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    let ans_ch: std.sync.Channel<ApprovalEvent> = std.sync.Channel.new<ApprovalEvent>(4u64)
+    let ans_sink = ans_ch.sink()
+    let prompt_ch: std.sync.Channel<TurnRequest> = std.sync.Channel.new<TurnRequest>(4u64)
+    let prompt_sink = prompt_ch.sink()
+    let credits_ch: std.sync.Channel<CreditsRequest> = std.sync.Channel.new<CreditsRequest>(4u64)
+    let credits_sink = credits_ch.sink()
+    let clip_ch: std.sync.Channel<ClipboardRequest> = std.sync.Channel.new<ClipboardRequest>(4u64)
+    let clip_sink = clip_ch.sink()
+    let clip_cancel: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let cancel_cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let question_cell: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>> = std.sync.Shared.new_mutex<Option<std.sync.Sink<str>>>(.None)
+    let ctl_reg: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>> = std.sync.Shared.new_mutex<Vec<(str, bool)>>([])
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Null, a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]), a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, TuiSubagentControl(ctl_reg) } {
+        // Nouveau format : une seule ligne compacte, groupe d'outils replié,
+        // résumé absent du rendu mais conservé dans SubagentSummary.
+        let session = empty_session()
+        session.transcript = [
+            "user: délègue",
+            "tool task (c1): {\"prompt\":\"audit\",\"model\":\"deepseek/deepseek-coder\"}",
+            "résultat c1 ok=true: sous-agent sa1 · modèle deepseek/deepseek-coder · statut ok\n## Énorme rapport\nligne secrète",
+            "✓ deepseek-coder · terminé en 12.4s",
+        ]
+        session.subagents.push(a1code.events.SubagentSummary { id: "sa1", call_id: "c1", agent: "general", model: "deepseek/deepseek-coder", description: "audit", status: "ok", summary: "## Énorme rapport\nligne secrète", duration_ms: 12400u64 })
+        let app = new_app(session, AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        let built = build_settled_rows(app.session.clone(), 100u64, false, ".")
+        let notice_rows: u64 = 0u64
+        for ri in 0..built.len() {
+            if built[ri].kind == .NoticeOk {
+                notice_rows += 1u64
+                assert built[ri].text == "✓ deepseek-coder · terminé en 12.4s"
+                assert built[ri].meta == "sa1"
+            }
+            assert !built[ri].text.contains("Énorme rapport")
+            for si in 0..built[ri].spans.len() {
+                assert !built[ri].spans[si].text.contains("Énorme rapport")
+            }
+        }
+        assert notice_rows == 1u64
+        let t = tui.TestApp.new<Msg>(100, 30)
+        t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert t.contains("✓ deepseek-coder · terminé en 12.4s")
+        assert !t.contains("Énorme rapport")
+        assert !t.contains("ligne secrète")
+        assert t.contains("Utilisé 1 outil ✓")
+        assert t.contains("ctrl+o")
+        assert !t.contains("sous-agent sa1 · modèle")
+        let click_row: u32 = 999u32
+        for ri in 0..30u64 {
+            if t.row(ri).contains("✓ deepseek-coder · terminé en 12.4s") {
+                click_row = ri.to_u32()
+            }
+        }
+        assert click_row != 999u32
+        let click = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: 5u32, row: click_row, mods: 0u8 }
+        let act = handle_key_cancellable(mut app, click, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act == tui.Action.Redraw
+        match app.subagent_view.clone() {
+            .Some(v) => assert v.id == "sa1",
+            .None => assert false,
+        }
+        // Ancien format `sous-agent <id> ok|error: <gros résumé>` compacté.
+        let legacy = empty_session()
+        legacy.transcript = [
+            "user: délègue",
+            "sous-agent sa1 ok: ## Énorme rapport\nligne secrète",
+            "sous-agent sa2 error: trace monstre",
+        ]
+        legacy.subagents.push(a1code.events.SubagentSummary { id: "sa1", call_id: "c1", agent: "general", model: "deepseek/deepseek-coder", description: "audit", status: "ok", summary: "## Énorme rapport\nligne secrète" })
+        legacy.subagents.push(a1code.events.SubagentSummary { id: "sa2", call_id: "c2", agent: "explore", model: "", description: "x", status: "error", summary: "trace monstre" })
+        let app2 = new_app(legacy, AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        let built2 = build_settled_rows(app2.session.clone(), 100u64, false, ".")
+        let ok_rows: u64 = 0u64
+        let err_rows: u64 = 0u64
+        for ri in 0..built2.len() {
+            if built2[ri].kind == .NoticeOk {
+                ok_rows += 1u64
+                assert built2[ri].text == "✓ deepseek-coder · terminé"
+                assert built2[ri].meta == "sa1"
+            }
+            if built2[ri].kind == .NoticeFail {
+                err_rows += 1u64
+                assert built2[ri].text == "✗ explore · échec"
+                assert built2[ri].meta == "sa2"
+            }
+            assert !built2[ri].text.contains("Énorme rapport")
+            assert !built2[ri].text.contains("trace monstre")
+        }
+        assert ok_rows == 1u64
+        assert err_rows == 1u64
+        let t2 = tui.TestApp.new<Msg>(100, 30)
+        t2.draw { mut v => draw_app(mut app2, mut v, theme_palette()) }
+        assert t2.contains("✓ deepseek-coder · terminé")
+        assert t2.contains("✗ explore · échec")
+        assert !t2.contains("Énorme rapport")
+        assert !t2.contains("trace monstre")
+        let click_row2: u32 = 999u32
+        for ri in 0..30u64 {
+            if t2.row(ri).contains("✓ deepseek-coder · terminé") {
+                click_row2 = ri.to_u32()
+            }
+        }
+        assert click_row2 != 999u32
+        let click2 = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: 5u32, row: click_row2, mods: 0u8 }
+        let act2 = handle_key_cancellable(mut app2, click2, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act2 == tui.Action.Redraw
+        match app2.subagent_view.clone() {
             .Some(v) => assert v.id == "sa1",
             .None => assert false,
         }
