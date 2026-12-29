@@ -3,6 +3,28 @@
 Toutes les modifications notables de **a1code** sont documentées dans ce fichier.
 Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
+## [0.1.4] - 2026-12-29
+
+### A1 Runtime & Code Mode opt-in ([PR #14](https://github.com/agonn78/a1code-blood/pull/14))
+- Intégration complète d'**A1 Runtime** (Lots 0–8) en pur Blood (`runtime_lexer`, `runtime_parser`, `runtime_ast`, `runtime_bytecode`, `runtime_compiler`, `runtime_value`, `runtime_builtins`, `runtime_vm`, `runtime_bridge`) et suites `runtime_*_tests.blood` (dont 25 tests E2E/DoS, compatibles `BLOOD_THREADS=1`).
+- **Code Mode opt-in** (`code_mode` dans `config.toml` et `ask --code-mode`) : n'expose que `search` et `execute` (`chat_tools_json_for` exclut `web_tools` quand `code_mode = true`), pont `JsHost` sécurisé (allowlist, budgets, `spill_note`, borne JSON `search_runtime_tools_limit(..., lim_s.max_output_bytes)`), et événements `SubToolRequested`, `SubToolApprovalDecided`, `SubToolCompleted` (projetés dans le transcript, exclus de `history`, câblés dans `checkpoints_after_seq`/`edit_headers`/`modified_files`).
+- Gain mesuré en contexte avec `code_mode` (incluant `## Format des réponses`) : **16 095 → 6 990 octets** (**−9 105 octets / ~−2 276 tokens**, **−56,6 %**).
+- Durcissement OSC BEL/ST et `ESC \` hors OSC dans `sanitize_arg_text` (`src/tui_style.blood`).
+- Fusion propre avec l'ensemble des correctifs `v0.1.3-patch2` (PR #6–#11) et `v0.1.3-patch3`.
+
+### Notification compacte & contexte indépendant des sous-agents ([PR #12](https://github.com/agonn78/a1code-blood/pull/12))
+- Remplace le pavé de résumé automatique dans le transcript par **1 seule ligne compacte cliquable** : `✓ <nom> · terminé en 12.4s` / `✗ <nom> · échec après 8.2s` (`duration_ms: u64 = 0u64` mesuré via `std.sys.Clock.now()`, rétrocompatible avec les anciens `session.jsonl`). Le résumé complet reste conservé dans `subagents[i].summary` et le journal, accessible à la demande (clic ou `/subagents open <id>`).
+- Rétrocompatibilité d'affichage des anciennes lignes `sous-agent <id> ok|error: …` repliées en 1 ligne compacte cliquable.
+- **Contexte indépendant** : `parent_context = ""` (suppression de la copie des 10 derniers messages parent et du préfixe `[contexte du tour parent]`). Seule la mission (`req.prompt`) est transmise au modèle enfant, et le retour revient uniquement vers le parent (`ToolCompleted` / `tool_result`).
+
+### Auto-expiration des notices temporaires & séparateur utilisateur ([PR #13](https://github.com/agonn78/a1code-blood/pull/13))
+- Les notices temporaires de la barre de statut disparaissent automatiquement après **2,5 s** (`NOTICE_TTL_NS = 2_500_000_000u64`, `sync_notice_ttl` exécuté dans `draw_app` grâce à `tick_ms: 500` de `pkg/tui` 0.0.22). Les erreurs, avertissements (`attention`/`avertissement`), opérations en cours (`…`) et `en file (…)` restent persistants.
+- Séparateur horizontal discret `─` pleine largeur (`pal.faint`) ajouté avant chaque nouveau message utilisateur (`user:` réglé et `pending_echo` live), sans jamais doubler deux règles consécutives et sans séparateur avant le tout premier message sous le hero.
+
+### CI & Tests
+- `.github/workflows/ci.yml` exécute désormais `BLOOD_THREADS=1 blood test` pour éviter l'OOM sur runner `ubuntu-24.04` (16 Go RAM) : ex. `agent.blood` **15,1 Go → 0,8 Go**, `runtime_e2e_tests.blood` **11,7 Go → 0,6 Go / 13,5 s → 2,7 s**.
+- Vérifications locales : `merge/a1-runtime-014` (`d8ebe16`) = **40/40 fichiers / 814 tests uniques** verts sous `BLOOD_THREADS=1`, `build-slim.sh` (**1 381 579 octets** packés, brut **4 499 392**), `tui_smoke.py` et `proxy_smoke.py` OK ; `release/0.1.4` (`50b29c0`, PR #12 + #13 + #14) = `package.lock` inchangé, `blood check` OK, `blood lint` (**0 warning, 0 `unwired_export`**), **331/331 tests** verts sur `events.blood`, `agent.blood`, `tui.blood`, `runtime_e2e_tests.blood`.
+
 ## [0.1.3-patch3] - 2026-12-29
 
 ### Prompt de compaction structuré en 8 sections (`d56bc0d`)
