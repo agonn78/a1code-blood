@@ -2497,6 +2497,42 @@ def syntax_scenario(work_dir):
         t.close()
 
 
+def clickable_footer_scenario(root):
+    """Zone cliquable du footer : clic SGR sur la pilule `?` ouvre l'aide,
+    un clic dans l'aide la referme ; cache et crédits restent visibles."""
+    os.makedirs(root)
+    reset_backend()
+    t = Tui(root)
+    try:
+        if not wait_until(lambda: "crédits" in t.screen_text() and "cache" in t.screen_text(), 2.0, t):
+            raise AssertionError("footer cliquable: footer initial absent")
+        row_idx = None
+        q_col = None
+        for r in range(t.screen.rows):
+            line = "".join(t.screen.grid[r])
+            if "crédits" in line and "cache" in line:
+                pos = line.rfind("?")
+                if pos >= 0:
+                    row_idx = r
+                    q_col = pos
+                    break
+        if row_idx is None or q_col is None:
+            raise AssertionError("footer cliquable: pilule ? introuvable (%r)" % (t.screen_text(),))
+        t.buf = b""
+        t.send(("\x1b[<0;%d;%dM\x1b[<0;%d;%dm" % (q_col + 1, row_idx + 1, q_col + 1, row_idx + 1)).encode())
+        if not wait_until(lambda: "aide · échap fermer" in t.screen_text() and "/subagents" in t.screen_text(), 2.0, t):
+            raise AssertionError("footer cliquable: clic sur ? n'ouvre pas l'aide (%r)" % (t.screen_text(),))
+        t.buf = b""
+        t.send(("\x1b[<0;%d;%dM\x1b[<0;%d;%dm" % (3, 3, 3, 3)).encode())
+        if not wait_until(lambda: "crédits" in t.screen_text() and "cache" in t.screen_text(), 2.0, t):
+            raise AssertionError("footer cliquable: clic dans l'aide ne la referme pas (%r)" % (t.screen_text(),))
+        t.send("/exit\r")
+        if not t.wait_exit(2.0):
+            raise AssertionError("footer cliquable: /exit bloqué")
+    finally:
+        t.close()
+
+
 def main():
     if not os.path.exists(BIN):
         sys.stderr.write("binaire introuvable : %s\n" % BIN)
@@ -2540,7 +2576,8 @@ def main():
             subagents_scenario(os.path.join(tmp_root, "subagents"))
             newline_scenario(os.path.join(tmp_root, "newline"))
             syntax_scenario(os.path.join(tmp_root, "syntax"))
-        print("ok: TUI (/copy, !cmd, approbation, interruption, BLOOD_THREADS=1, /effort, crédits lents, images/presse-papiers, retrait clavier/souris, 2x4 Mio, file/capture, commandes locales, file/session, /queue pop, /connect+file, /connect échec/file, /web, plafond capture, arrêt capture, palette, bases, sous-agents, shift+enter, syntaxe éditoriale)")
+            clickable_footer_scenario(os.path.join(tmp_root, "clickable-footer"))
+        print("ok: TUI (/copy, !cmd, approbation, interruption, BLOOD_THREADS=1, /effort, crédits lents, images/presse-papiers, retrait clavier/souris, 2x4 Mio, file/capture, commandes locales, file/session, /queue pop, /connect+file, /connect échec/file, /web, plafond capture, arrêt capture, palette, bases, sous-agents, shift+enter, syntaxe éditoriale, footer cliquable)")
         return 0
     finally:
         srv.shutdown()
