@@ -272,6 +272,64 @@ test "accumulateur SSE : reasoning_content/reasoning/thinking lèvent pending_th
     assert reply == a1code.model.Reply.Text { text: "Bonjour" }
 }
 
+test "accumulateur SSE : reasoning/reasoning_content/reasoning_details extraits sans entrer dans le texte" {
+    let acc: DeltaAcc = delta_acc_new()
+    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"reasoning_content\":\"raison-1 \"}}]}"))?
+    assert acc.pending_thinking
+    assert acc.pending_thinking_text == "raison-1 "
+    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"reasoning\":\"raison-2\",\"content\":\"Bonjour\"}}]}"))?
+    assert acc.pending_thinking_text == "raison-1 raison-2"
+    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\" détail-3\"}]}}]}"))?
+    assert acc.pending_thinking_text == "raison-1 raison-2 détail-3"
+    let (chunks, reply) = delta_acc_finish(move acc)?
+    assert chunks == ["Bonjour"]
+    assert reply == a1code.model.Reply.Text { text: "Bonjour" }
+}
+
+test "accumulateur SSE : le texte de raisonnement reste borné à 16 Kio" {
+    let acc: DeltaAcc = delta_acc_new()
+    let big: str = ""
+    for _i in 0..20_000u64 {
+        big.push("é")
+    }
+    let encoded: str = std.json.encode(big.clone())
+    let chunk_raw: str = "{\"choices\":[{\"delta\":{\"reasoning\":${encoded}}}]}"
+    delta_acc_apply_value(mut acc, parse_fixture(chunk_raw.clone()))?
+    assert acc.pending_thinking
+    assert acc.pending_thinking_text.len() <= 16_384u64
+    assert !acc.pending_thinking_text.is_empty()
+}
+
+test "HttpModel pull : reasoning/reasoning_content/reasoning_details rendus en ThinkingText sans polluer le texte" {
+    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
+        a1code.wire.StubCtrl.on_post(
+            "/v1/chat/completions",
+            200,
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"A\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"B\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"reasoning_details\":[{\"text\":\"C\"}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Bonjour\"}}]}\n\ndata: [DONE]\n\n",
+        )
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
+        let id: u64 = a1code.model.StreamingPull.open(messages)?
+        assert a1code.model.StreamingPull.next_chunk(id)? == .Thinking
+        let seen_thinking: str = ""
+        let seen_text: str = ""
+        loop {
+            match a1code.model.StreamingPull.next_chunk(id)? {
+                .Usage { .. } => {}
+                .Cancelled => break,
+                .Thinking => {}
+                .ThinkingText { text } => seen_thinking.push(text)
+                .Text { text } => seen_text.push(text)
+                .Done => break,
+            }
+        }
+        assert seen_thinking == "ABC"
+        assert seen_text == "Bonjour"
+        let reply = a1code.model.StreamingPull.finish(id)?
+        assert reply == a1code.model.Reply.Text { text: "Bonjour" }
+        assert a1code.wire.StubCtrl.open_body_count() == 0u64
+    }
+}
+
 test "HttpModel pull : reasoning_content puis texte donne Thinking avant le texte, sans le contenu reasoning" {
     provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
         a1code.wire.StubCtrl.on_post(
@@ -289,6 +347,7 @@ test "HttpModel pull : reasoning_content puis texte donne Thinking avant le text
                 .Usage { .. } => {}
                 .Cancelled => break,
                 .Thinking => thinking_count += 1u64,
+                .ThinkingText { .. } => {}
                 .Text { text } => {
                     assert text == "salut"
                     saw_text = true
@@ -385,7 +444,7 @@ test "delta_acc_finish reconnaît le JSON nu Ollama arrivé en plusieurs deltas"
 
 test "delta_acc_finish convertit la fixture d accumulée en ToolCalls" {
     let text: str = "```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"package.blood\"}}\n```"
-    let acc = DeltaAcc { chunks: [text.clone()], text, calls: [], seen_delta: true, pending_thinking: false, prompt_tokens: 0u64, completion_tokens: 0u64, cached_tokens: 0u64, usage_seen: false }
+    let acc = DeltaAcc { chunks: [text.clone()], text, calls: [], seen_delta: true, pending_thinking: false, pending_thinking_text: "", prompt_tokens: 0u64, completion_tokens: 0u64, cached_tokens: 0u64, usage_seen: false }
     let (_chunks, reply) = delta_acc_finish(move acc)?
     assert reply == a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_text_0", name: "read_file", args_json: "{\"path\":\"package.blood\"}" }] }
 }
@@ -741,6 +800,134 @@ test "HttpModel pull : chunk final usage (stream_options) devient un chunk Usage
         assert a1code.model.StreamingPull.next_chunk(id)? == .Done
         assert a1code.model.StreamingPull.finish(id)? == .Text { text: "salut" }
         assert a1code.wire.StubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "retry_decision_429 : X-Should-Retry false arrête immédiatement même avec Retry-After" {
+    let headers: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    headers.add("X-Should-Retry", "false")
+    headers.add("Retry-After", "2")
+    let decision = retry_decision_429(headers, 0u64, .Some(1_730_000_000_000u64))
+    match decision {
+        .Stop { reason, detail } => {
+            assert reason == RetryStopReason.ShouldNotRetry
+            assert detail.contains("429")
+            assert detail.contains("X-Should-Retry: false")
+            assert detail.contains("/compact")
+            assert detail.contains("/new")
+        }
+        .Retry { .. } => assert false,
+    }
+}
+
+test "retry_decision_429 : Reset dans 5 s sans Retry-After -> attente 5000 ms + retry" {
+    let now: u64 = 1_730_000_000_000u64
+    let headers: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    headers.add("X-RateLimit-Limit", "20")
+    headers.add("X-RateLimit-Remaining", "0")
+    headers.add("X-RateLimit-Reset", "${now + 5_000u64}")
+    let decision = retry_decision_429(headers, 0u64, .Some(now))
+    assert decision == RetryDecision429.Retry { delay_ms: 5_000u64 }
+}
+
+test "retry_decision_429 : Reset dans 3 h (cap journalier :free) -> stop immédiat, 0/50 et ~3h" {
+    let now: u64 = 1_730_000_000_000u64
+    let headers: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    headers.add("X-RateLimit-Limit", "50")
+    headers.add("X-RateLimit-Remaining", "0")
+    headers.add("X-RateLimit-Reset", "${now + 10_800_000u64}")
+    let decision = retry_decision_429(headers, 0u64, .Some(now))
+    match decision {
+        .Stop { reason, detail } => {
+            assert reason == RetryStopReason.ResetTooFar
+            assert detail.contains("429")
+            assert detail.contains("0/50")
+            assert detail.contains("~3h")
+        }
+        .Retry { .. } => assert false,
+    }
+}
+
+test "retry_decision_429 : sans en-têtes -> backoff exponentiel inchangé, Retry-After honoré et plafonné" {
+    let empty: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    assert retry_decision_429(empty, 0u64, .None) == RetryDecision429.Retry { delay_ms: 1_000u64 }
+    assert retry_decision_429(empty, 1u64, .None) == RetryDecision429.Retry { delay_ms: 2_000u64 }
+    assert retry_decision_429(empty, 2u64, .None) == RetryDecision429.Retry { delay_ms: 4_000u64 }
+    let ra: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    ra.add("Retry-After", "2")
+    assert retry_decision_429(ra, 0u64, .None) == RetryDecision429.Retry { delay_ms: 2_000u64 }
+    let ra_huge: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    ra_huge.add("Retry-After", "120")
+    assert retry_decision_429(ra_huge, 0u64, .None) == RetryDecision429.Retry { delay_ms: 60_000u64 }
+    // Reset passé -> 1 s ; sans horloge murale fiable -> repli backoff (1 s).
+    let past: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    past.add("X-RateLimit-Reset", "1000")
+    assert retry_decision_429(past, 0u64, .Some(2_000u64)) == RetryDecision429.Retry { delay_ms: 1_000u64 }
+    assert retry_decision_429(past, 0u64, .None) == RetryDecision429.Retry { delay_ms: 1_000u64 }
+    // Plafond de tentatives : 4e requête (attempt=3) => stop.
+    match retry_decision_429(empty, 3u64, .None) {
+        .Stop { reason, detail } => {
+            assert reason == RetryStopReason.AttemptsExhausted
+            assert detail.contains("429")
+        }
+        .Retry { .. } => assert false,
+    }
+    // X-Should-Retry true laisse la décision normale s'appliquer.
+    let yes: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    yes.add("X-Should-Retry", "true")
+    assert retry_decision_429(yes, 0u64, .None) == RetryDecision429.Retry { delay_ms: 1_000u64 }
+}
+
+test "retry_decision_429 : rate_limit_hint formate quotas et délais lisibles" {
+    let info = a1code.wire.RateLimitInfo { limit: .Some(50u64), remaining: .Some(0u64), reset_ms: .Some(1_730_010_800_000u64) }
+    let hint: str = rate_limit_hint(info, .Some(1_730_000_000_000u64))
+    assert hint.contains("0/50")
+    assert hint.contains("~3h")
+    let partial = a1code.wire.RateLimitInfo { limit: .None, remaining: .Some(7u64), reset_ms: .None }
+    assert rate_limit_hint(partial, .None) == "7 restants"
+    let none_info = a1code.wire.RateLimitInfo { limit: .None, remaining: .None, reset_ms: .None }
+    assert rate_limit_hint(none_info, .None) == ""
+}
+
+test "HttpModel : 429 X-Should-Retry false -> une seule tentative (open_stream_with_retry)" {
+    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, std.sys.Clock.Test, a1code.agent.NeverCancelled, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
+        a1code.wire.StubCtrl.on_post("/v1/chat/completions", 429, "{\"error\":{\"message\":\"prompt too long\"}}")
+        a1code.wire.StubCtrl.add_response_header("X-Should-Retry", "false")
+        a1code.wire.StubCtrl.add_response_header("Retry-After", "2")
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
+        let res: Result<u64, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.open(messages)?) } catch { e => .Err(e) }
+        match res {
+            .Err(a1code.model.ModelError.Unavailable { detail }) => {
+                assert detail.contains("429")
+                assert detail.contains("X-Should-Retry: false")
+                assert detail.contains("/compact")
+                assert !detail.contains("test-key")
+            }
+            _ => assert false,
+        }
+        assert a1code.wire.StubCtrl.request_count() == 1u64
+        assert a1code.wire.StubCtrl.open_body_count() == 0u64
+        assert std.sys.Clock.Test.reading() == 0u64
+    }
+}
+
+test "HttpModel : 429 X-Should-Retry false -> une seule tentative (execute_with_retry)" {
+    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, std.sys.Clock.Test, a1code.agent.NeverCancelled, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
+        a1code.wire.StubCtrl.on_post("/v1/chat/completions", 429, "{\"error\":{\"message\":\"prompt too long\"}}")
+        a1code.wire.StubCtrl.add_response_header("X-Should-Retry", "false")
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
+        let res: Result<a1code.model.Reply, a1code.model.ModelError> = try { .Ok(a1code.model.Model.reply(messages)?) } catch { e => .Err(e) }
+        match res {
+            .Err(a1code.model.ModelError.Unavailable { detail }) => {
+                assert detail.contains("429")
+                assert detail.contains("X-Should-Retry: false")
+                assert detail.contains("/compact")
+                assert !detail.contains("test-key")
+            }
+            _ => assert false,
+        }
+        assert a1code.wire.StubCtrl.request_count() == 1u64
+        assert std.sys.Clock.Test.reading() == 0u64
     }
 }
 

@@ -9,7 +9,7 @@ invariants et le workflow de développement.
 ## État du dépôt
 
 - GitHub : `agonn78/a1code-blood` (le dossier local peut porter un autre nom).
-- Version courante : **0.1.3-patch1** (OpenRouter unique, TUI markdown/footer, `/effort` selon le modèle, images/presse-papiers avec suppression interactive clavier/souris, `/web`, cartes de diff et coloration syntaxique, sous-agents multi-modèles, wildcard de session « toujours » (`*`) et padding global ; saut de ligne `Shift+Enter`/`Alt+Enter`/`Ctrl+J`/LF).
+- Version courante : **0.1.3-patch2** (OpenRouter unique, TUI markdown/footer, `/effort` selon le modèle, images/presse-papiers avec suppression interactive clavier/souris, `/web`, cartes de diff et coloration syntaxique éditoriale (lexeur stateful, `CodeLang.Diff`, cellules terminal, palette canonique WCAG), sous-agents multi-modèles avec suivi live et vue session lecture seule, wildcard de session « toujours » (`*`), `/thinking [on|off]` en temps réel jamais journalisé, gestion `X-Should-Retry`/`X-RateLimit-*` sur HTTP 429 OpenRouter, et padding global ; saut de ligne `Shift+Enter`/`Alt+Enter`/`Ctrl+J`/LF).
 - Compilateur épinglé : **Blood 0.0.22** (voir § Installation).
 - Docs locaux NON versionnés (présents seulement sur la machine d'origine, dans
   `.gitignore`) : `DESIGN.md` (conception du harness), `PLAN.md`, `FEATURES.md`
@@ -98,7 +98,9 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, `Stub
   `seq` assigné par `store.append`). L'état est une projection (`events.project`) ;
   reprise, `/rewind` (préfixe) et archivage (`/new` → `session-<n>.jsonl`) en découlent.
   Jamais d'état autoritaire hors du journal. Les deltas `thinking` ne sont JAMAIS
-  journalisés ni affichés en contenu — seul un signal « Thinking… » transite.
+  journalisés ; leur texte peut être affiché en direct en mémoire uniquement via
+  `/thinking on` (`show_thinking = true`, opt-in `config.toml`) en gris discret,
+  avec l'indicateur `Thought for X.Y sec` en fin de raisonnement.
 - **Sécurité** : `policy.decide_in`/`decide_with_config` est l'unique lieu de décision ;
   `Deny` (écriture sur chemin sensible, `.env`, `.ssh`, `.key`, `.pem`…) court-circuite
   tout, y compris l'approbation auto. Les grants « toujours » sont en mémoire de

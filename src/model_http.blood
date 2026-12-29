@@ -784,17 +784,24 @@ priv struct ToolCallAcc {
     priv args: str
 }
 
+/// Plafond mémoire du texte de raisonnement accumulé dans un flux (octets,
+/// frontière UTF-8) : le raisonnement reste volatile et ne doit jamais faire
+/// croître la RAM sans borne.
+priv const MAX_REASONING_MEM: u64 = 16_384u64
+
 /// État d'assemblage d'un flux SSE Chat Completions : deltas de texte dans l'ordre
 /// d'arrivée (`chunks`, concaténés dans `text`) et fragments de tool_calls par index.
 /// `pending_thinking` : un delta de raisonnement a été vu et pas encore signalé
-/// à l'appelant du pull — seul ce booléen survit, jamais le contenu du
-/// raisonnement (il n'entre ni dans `text`/`chunks`, ni dans les tool-calls).
+/// à l'appelant du pull ; `pending_thinking_text` porte le fragment (borné à
+/// [[MAX_REASONING_MEM]]) à rendre ensuite en `.ThinkingText`, sans jamais entrer
+/// dans `text`/`chunks` ni dans les tool-calls.
 priv struct DeltaAcc {
     priv chunks: Vec<str>
     priv text: str
     priv calls: Vec<ToolCallAcc>
     priv seen_delta: bool
     priv pending_thinking: bool
+    priv pending_thinking_text: str
     /// Usage rapporté par le fournisseur (chunk final `usage` Chat) :
     /// tokens prompt/complétion.
     priv prompt_tokens: u64
@@ -804,7 +811,99 @@ priv struct DeltaAcc {
 }
 
 priv fn delta_acc_new() -> DeltaAcc {
-    DeltaAcc { chunks: [], text: "", calls: [], seen_delta: false, pending_thinking: false, prompt_tokens: 0u64, completion_tokens: 0u64, cached_tokens: 0u64, usage_seen: false }
+    DeltaAcc { chunks: [], text: "", calls: [], seen_delta: false, pending_thinking: false, pending_thinking_text: "", prompt_tokens: 0u64, completion_tokens: 0u64, cached_tokens: 0u64, usage_seen: false }
+}
+
+/// Texte d'un tableau `reasoning_details` OpenRouter (objets `{text: ...}` ou
+/// `{summary: ...}`) ; concaténé dans l'ordre, vide sinon.
+priv fn reasoning_details_text(details: std.json.Value) -> str {
+    let out: str = ""
+    if details.is_array() {
+        for i in 0..details.len() {
+            let .Some(item) = details.at_view(i) else { continue }
+            if !item.is_object() {
+                continue
+            }
+            let piece: str = match item.get_view("text") {
+                .Some(raw) => match raw.as_str_view() {
+                    .Some(s) => s.to_owned(),
+                    .None => "",
+                },
+                .None => match item.get_view("summary") {
+                    .Some(raw) => match raw.as_str_view() {
+                        .Some(s) => s.to_owned(),
+                        .None => "",
+                    },
+                    .None => "",
+                },
+            }
+            out.push(piece)
+        }
+    } else if details.is_object() {
+        match details.get_view("text") {
+            .Some(raw) => match raw.as_str_view() {
+                .Some(s) => out.push(s),
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    out
+}
+
+/// Extrait un delta de raisonnement (`reasoning_content`/`reasoning`/`thinking`
+/// ou `reasoning_details`) : un champ présent non-null lève `pending_thinking`
+/// (même vide), son texte alimente `pending_thinking_text` sans jamais toucher
+/// `text`/`chunks` et reste borné à [[MAX_REASONING_MEM]] (frontière UTF-8).
+priv fn delta_acc_apply_reasoning(mut acc: DeltaAcc, delta: std.json.Value) {
+    let seen: bool = false
+    let piece: str = ""
+    for field in ["reasoning_content", "reasoning", "thinking"] {
+        match delta.get_view(field) {
+            .Some(raw) if !raw.is_null() => {
+                seen = true
+                if piece.is_empty() {
+                    match raw.as_str_view() {
+                        .Some(s) => {
+                            if !s.is_empty() {
+                                piece = s.to_owned()
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    match delta.get_view("reasoning_details") {
+        .Some(raw) if !raw.is_null() => {
+            seen = true
+            if piece.is_empty() {
+                let detail_piece: str = reasoning_details_text(raw.clone())
+                if !detail_piece.is_empty() {
+                    piece = detail_piece
+                }
+            }
+        }
+        _ => {}
+    }
+    if seen {
+        acc.pending_thinking = true
+    }
+    if !piece.is_empty() {
+        let existing: str = acc.pending_thinking_text.clone()
+        if existing.len() >= MAX_REASONING_MEM {
+            acc.pending_thinking_text = existing[0..existing.floor_char_boundary(MAX_REASONING_MEM)].clone()
+        } else {
+            let combined: str = "${existing}${piece}"
+            if combined.len() > MAX_REASONING_MEM {
+                acc.pending_thinking_text = combined[0..combined.floor_char_boundary(MAX_REASONING_MEM)].clone()
+            } else {
+                acc.pending_thinking_text = combined
+            }
+        }
+    }
 }
 
 /// Emplacement (position dans `calls`) du fragment d'`index` donné, créé si absent.
@@ -925,16 +1024,9 @@ priv fn delta_acc_apply_value(mut acc: DeltaAcc, chunk: std.json.Value) fails { 
         fail a1code.model.ModelError.BadResponse { detail: "delta présent mais non objet dans le flux" }
     }
     acc.seen_delta = true
-    // Signal Thinking : tranche retenue = champ de raisonnement présent et
-    // non-null (`reasoning_content`/`reasoning`/`thinking` selon les
-    // fournisseurs), même vide — le signal d'activité suffit. Le contenu
-    // n'est jamais lu au-delà de ce test : il n'entre dans aucun champ.
-    for field in ["reasoning_content", "reasoning", "thinking"] {
-        match delta.get_view(field) {
-            .Some(raw) if !raw.is_null() => acc.pending_thinking = true,
-            _ => {}
-        }
-    }
+    // Signal + texte de raisonnement : le contenu reste en mémoire volatile
+    // (champ `pending_thinking_text`, jamais dans `text`/`chunks`/tool-calls).
+    delta_acc_apply_reasoning(mut acc, delta.clone())
     // `content: null` (premier chunk de llama.cpp : {"role":"assistant","content":null})
     // est un delta vide légitime ; seul un autre type présent reste un BadResponse.
     match delta.get_view("content") {
@@ -1085,6 +1177,148 @@ pub fn streaming_timeout() -> a1code.wire.ClientTimeout {
     a1code.wire.ClientTimeout { connect_ms: 10_000u64, headers_ms: 120_000u64, total_ms: 0u64, idle_ms: 15_000u64 }
 }
 
+/// Raison d'un arrêt immédiat sur HTTP 429.
+@derive(Eq, Show)
+pub enum RetryStopReason {
+    /// `X-Should-Retry: false` : OpenRouter demande explicitement de ne pas retenter.
+    ShouldNotRetry
+    /// `X-RateLimit-Reset` est au-delà de 60 s (quota journalier des modèles `:free`).
+    ResetTooFar
+    /// Plafond de 4 tentatives atteint (3 retentatives).
+    AttemptsExhausted
+}
+
+/// Décision pure après une réponse HTTP 429.
+@derive(Eq, Show)
+pub enum RetryDecision429 {
+    Retry { delay_ms: u64 }
+    Stop { reason: RetryStopReason, detail: str }
+}
+
+/// Horloge murale Unix en millisecondes pour comparer `X-RateLimit-Reset`
+/// (epoch ms). `None` si l'horloge n'est pas exploitable (horloge figée à
+/// l'époque 0, par ex. `Clock.Test` avant toute avance) : l'appel retombe
+/// alors sur le backoff exponentiel plutôt que d'attendre un délai absurde.
+pub fn wall_unix_ms() -> Option<u64> needs { std.sys.Clock } {
+    let ns: i64 = std.time.wall_ns()
+    if ns <= 0i64 {
+        .None
+    } else {
+        .Some(ns.to_u64() / 1_000_000u64)
+    }
+}
+
+priv fn format_reset_delay(delta_ms: u64) -> str {
+    if delta_ms >= 3_600_000u64 {
+        let hours: u64 = delta_ms / 3_600_000u64
+        let mins: u64 = (delta_ms % 3_600_000u64) / 60_000u64
+        if mins > 0u64 { "~${hours}h${mins}m" } else { "~${hours}h" }
+    } else if delta_ms >= 60_000u64 {
+        let mins: u64 = (delta_ms + 59_999u64) / 60_000u64
+        "~${mins}m"
+    } else if delta_ms == 0u64 {
+        "~0s"
+    } else {
+        let secs: u64 = (delta_ms + 999u64) / 1000u64
+        "~${secs}s"
+    }
+}
+
+/// Résumé lisible des en-têtes `X-RateLimit-*` (jamais la clé API) :
+/// quota `remaining/limit` et délai avant reset quand une horloge murale
+/// fiable est disponible (`~3h`, `~5m`…). Vide si aucun en-tête exploitable.
+pub fn rate_limit_hint(info: a1code.wire.RateLimitInfo, now_unix_ms: Option<u64>) -> str {
+    let out: str = ""
+    match info.remaining {
+        .Some(r) => match info.limit {
+            .Some(l) => out.push("${r}/${l}"),
+            .None => out.push("${r} restants"),
+        },
+        .None => match info.limit {
+            .Some(l) => out.push("limite ${l}"),
+            .None => {}
+        },
+    }
+    match info.reset_ms {
+        .Some(reset) => match now_unix_ms {
+            .Some(now) => {
+                if !out.is_empty() {
+                    out.push(", ")
+                }
+                if reset <= now {
+                    out.push("reset dépassé")
+                } else {
+                    out.push("reset dans ${format_reset_delay(reset - now)}")
+                }
+            }
+            .None => {}
+        },
+        .None => {}
+    }
+    out
+}
+
+priv fn with_rate_limit_hint(base: str, info: a1code.wire.RateLimitInfo, now_unix_ms: Option<u64>) -> str {
+    let hint: str = rate_limit_hint(info, now_unix_ms)
+    if hint.is_empty() {
+        base.clone()
+    } else {
+        "${base.clone()} (${hint})"
+    }
+}
+
+/// Décision pure face à un HTTP 429 (OpenRouter) :
+/// 1. `X-Should-Retry: false` => arrêt immédiat, zéro retentative ;
+/// 2. plafond `attempt >= 3` (4 tentatives max) => arrêt ;
+/// 3. `Retry-After` présent => délai existant honoré jusqu'à 60 s ;
+/// 4. `X-RateLimit-Reset` (epoch ms) exploitable avec horloge murale :
+///    reset passé => 1 s ; reset dans <= 60 s => attente exacte ; au-delà
+///    (quota journalier `:free`) => arrêt immédiat ;
+/// 5. sinon backoff exponentiel existant (1 s, 2 s, 4 s, plafonné 30 s).
+pub fn retry_decision_429(headers: a1code.wire.Headers, attempt: u64, now_unix_ms: Option<u64>) -> RetryDecision429 {
+    let info: a1code.wire.RateLimitInfo = a1code.wire.rate_limit_from_headers(headers)
+    let should: Option<bool> = a1code.wire.should_retry_from_headers(headers)
+    if should is .Some(false) {
+        let base: str = "HTTP 429 : X-Should-Retry: false — ne pas réessayer ; réduisez le prompt avec /compact ou /new, ou changez de modèle ou relevez la limite"
+        return RetryDecision429.Stop { reason: RetryStopReason.ShouldNotRetry, detail: with_rate_limit_hint(base, info, now_unix_ms) }
+    }
+    if attempt >= 3u64 {
+        let base: str = "HTTP 429 : tentatives épuisées (4 requêtes), limite du fournisseur maintenue"
+        return RetryDecision429.Stop { reason: RetryStopReason.AttemptsExhausted, detail: with_rate_limit_hint(base, info, now_unix_ms) }
+    }
+    match a1code.wire.retry_after_from_headers(headers) {
+        .Some(secs) => return RetryDecision429.Retry { delay_ms: retry_delay_ms(.Some(secs), attempt) },
+        .None => {}
+    }
+    match info.reset_ms {
+        .Some(reset) => match now_unix_ms {
+            .Some(now) => {
+                if reset <= now {
+                    return RetryDecision429.Retry { delay_ms: 1_000u64 }
+                }
+                let delta: u64 = reset - now
+                if delta <= 60_000u64 {
+                    return RetryDecision429.Retry { delay_ms: delta }
+                }
+                let base: str = "HTTP 429 : limite journalière/quota atteinte — inutile de réessayer avant la réouverture ; attendez la fenêtre suivante, réduisez le prompt avec /compact ou /new, ou changez de modèle"
+                return RetryDecision429.Stop { reason: RetryStopReason.ResetTooFar, detail: with_rate_limit_hint(base, info, now_unix_ms) }
+            }
+            .None => {}
+        },
+        .None => {}
+    }
+    RetryDecision429.Retry { delay_ms: retry_delay_ms(.None, attempt) }
+}
+
+priv fn http_429_detail(base: str, body: Vec<u8>) -> str {
+    let excerpt: str = body_excerpt(body)
+    if excerpt.is_empty() {
+        base.clone()
+    } else {
+        "${base.clone()} : ${excerpt}"
+    }
+}
+
 /// Délai avant retentative sur statut/erreur retryable (429/503 des
 /// fournisseurs) : `Retry-After` honoré jusqu'à 60 s, sinon backoff
 /// exponentiel 1000 ms × 2^attempt plafonné à 30 s. Quatre tentatives au
@@ -1150,7 +1384,19 @@ pub fn execute_with_retry(url: str, body: str, api_key: str) -> a1code.wire.Clie
                 }
             }
             .Ok(resp) => {
-                if attempt < 3u64 && a1code.wire.is_retryable_status(resp.status) {
+                if resp.status == 429u16 {
+                    match retry_decision_429(resp.headers, attempt, wall_unix_ms()) {
+                        .Retry { delay_ms } => {
+                            if sleep_cancellable(delay_ms) {
+                                fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
+                            }
+                            attempt += 1u64
+                        }
+                        .Stop { reason: _, detail } => {
+                            fail a1code.model.ModelError.Unavailable { detail: http_429_detail(detail, resp.body) }
+                        }
+                    }
+                } else if attempt < 3u64 && a1code.wire.is_retryable_status(resp.status) {
                     let delay: u64 = retry_delay_ms(a1code.wire.ClientResponse.retry_after_secs(resp), attempt)
                     if sleep_cancellable(delay) {
                         fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
@@ -1197,42 +1443,61 @@ pub fn open_stream_with_retry(url: str, body: str, api_key: str) -> (u16, a1code
             .Ok(opened) => {
                 let retry_after: Option<u64> = a1code.wire.OpenedResponse.retry_after_secs(opened)
                 let (status, headers, handle): (u16, a1code.wire.Headers, a1code.wire.BodyHandle) = a1code.wire.OpenedResponse.into_parts(move opened)
-                if attempt < 3u64 && a1code.wire.is_retryable_status(status) {
-                    a1code.wire.Client.close_body_quiet(move handle)
-                    if sleep_cancellable(retry_delay_ms(retry_after, attempt)) {
-                        fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
+                let retry_delay: Option<u64> = .None
+                let fail_detail: Option<str> = .None
+                if status == 429u16 {
+                    match retry_decision_429(headers, attempt, wall_unix_ms()) {
+                        .Retry { delay_ms } => retry_delay = .Some(delay_ms),
+                        .Stop { reason: _, detail } => fail_detail = .Some(detail),
                     }
-                    attempt += 1u64
+                } else if attempt < 3u64 && a1code.wire.is_retryable_status(status) {
+                    retry_delay = .Some(retry_delay_ms(retry_after, attempt))
                 } else if status < 200u16 || status >= 300u16 {
-                    let excerpt: Vec<u8> = []
-                    let handle: a1code.wire.BodyHandle = handle
-                    loop {
-                        let read_res: Result<a1code.wire.ClientBodyChunk, a1code.wire.ClientError> = read_body_cancellable(mut handle, 4096u64)
-                        let err_chunk: a1code.wire.ClientBodyChunk = match read_res {
-                            .Ok(value) => value,
-                            .Err(error) => {
-                                a1code.wire.Client.close_body_quiet(move handle)
-                                if a1code.agent.CancelToken.cancelled() || is_cancelled_error(error.clone()) {
-                                    fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
-                                }
-                                fail a1code.model.ModelError.Unavailable { detail: client_error_detail(error) }
-                            }
-                        }
-                        let err_done: bool = err_chunk.done
-                        excerpt.push_bytes(err_chunk.data.view_of())
-                        if err_done || excerpt.len() >= 4096u64 {
-                            break
-                        }
-                    }
-                    a1code.wire.Client.close_body_quiet(move handle)
-                    let msg: str = if status == 429u16 {
-                        "HTTP 429 (limite du fournisseur — attends la fenêtre suivante) : ${body_excerpt(excerpt)}"
-                    } else {
-                        "HTTP ${status} : ${body_excerpt(excerpt)}"
-                    }
-                    fail a1code.model.ModelError.Unavailable { detail: msg }
+                    fail_detail = .Some("HTTP ${status}")
                 } else {
                     return (status, headers, handle)
+                }
+                match retry_delay {
+                    .Some(delay) => {
+                        a1code.wire.Client.close_body_quiet(move handle)
+                        if sleep_cancellable(delay) {
+                            fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
+                        }
+                        attempt += 1u64
+                    }
+                    .None => {
+                        let base_detail: str = match fail_detail {
+                            .Some(d) => d,
+                            .None => "HTTP ${status}",
+                        }
+                        let excerpt: Vec<u8> = []
+                        let handle: a1code.wire.BodyHandle = handle
+                        loop {
+                            let read_res: Result<a1code.wire.ClientBodyChunk, a1code.wire.ClientError> = read_body_cancellable(mut handle, 4096u64)
+                            let err_chunk: a1code.wire.ClientBodyChunk = match read_res {
+                                .Ok(value) => value,
+                                .Err(error) => {
+                                    a1code.wire.Client.close_body_quiet(move handle)
+                                    if a1code.agent.CancelToken.cancelled() || is_cancelled_error(error.clone()) {
+                                        fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
+                                    }
+                                    fail a1code.model.ModelError.Unavailable { detail: client_error_detail(error) }
+                                }
+                            }
+                            let err_done: bool = err_chunk.done
+                            excerpt.push_bytes(err_chunk.data.view_of())
+                            if err_done || excerpt.len() >= 4096u64 {
+                                break
+                            }
+                        }
+                        a1code.wire.Client.close_body_quiet(move handle)
+                        let msg: str = if status == 429u16 {
+                            http_429_detail(base_detail, excerpt)
+                        } else {
+                            "HTTP ${status} : ${body_excerpt(excerpt)}"
+                        }
+                        fail a1code.model.ModelError.Unavailable { detail: msg }
+                    }
                 }
             }
         }
@@ -1259,7 +1524,7 @@ priv fn delta_acc_apply_line(mut acc: DeltaAcc, line: str) -> bool fails { a1cod
 /// sans appel d'outil, la réponse est le texte concaténé des deltas. Un flux sans
 /// aucun delta exploitable est un `BadResponse`.
 priv fn delta_acc_finish(move acc: DeltaAcc) -> (Vec<str>, a1code.model.Reply) fails { a1code.model.ModelError } {
-    let DeltaAcc { chunks, text, calls, seen_delta, pending_thinking: _, prompt_tokens: _, completion_tokens: _, cached_tokens: _, usage_seen: _ } = move acc
+    let DeltaAcc { chunks, text, calls, seen_delta, pending_thinking: _, pending_thinking_text: _, prompt_tokens: _, completion_tokens: _, cached_tokens: _, usage_seen: _ } = move acc
     if !calls.is_empty() {
         let sorted: Vec<ToolCallAcc> = calls
         let n: u64 = sorted.len()
@@ -1407,6 +1672,11 @@ pub fn pull_http_next_one(move stream: PullHttpStream) -> (PullHttpStream, a1cod
             acc.pending_thinking = false
             return (PullHttpStream { id, handle, acc, pending, done, handed, usage_handed }, .Thinking)
         }
+        if !acc.pending_thinking_text.is_empty() {
+            let text: str = acc.pending_thinking_text.clone()
+            acc.pending_thinking_text = ""
+            return (PullHttpStream { id, handle, acc, pending, done, handed, usage_handed }, .ThinkingText { text })
+        }
         if handed < acc.chunks.len() {
             let text: str = acc.chunks[handed].clone()
             return (PullHttpStream { id, handle, acc, pending, done, handed: handed + 1u64, usage_handed }, .Text { text })
@@ -1473,6 +1743,7 @@ pub fn pull_http_finish_stream(move stream: PullHttpStream) -> a1code.model.Repl
         match chunk {
             .Text { .. } => {}
             .Thinking => {}
+            .ThinkingText { .. } => {}
             .Usage { .. } => {}
             .Cancelled => {
                 a1code.wire.Client.close_body_quiet(move current.handle)

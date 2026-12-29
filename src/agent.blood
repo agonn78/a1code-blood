@@ -291,17 +291,20 @@ priv fn grant_scope_label(tool: str, path: str, args_json: str) -> str {
 /// Réception des deltas de texte en direct d'un tour (affichage live) :
 /// appelé à chaque chunk reçu, avant la journalisation de l'`AssistantDelta`.
 /// `thinking()` signale une activité de raisonnement du modèle (une fois par
-/// fetch côté agent) : c'est un signal d'affichage seul, jamais journalisé,
-/// et il ne porte aucun contenu.
+/// fetch côté agent) ; `thinking_delta(text)` transporte un fragment de texte
+/// de raisonnement. Les deux sont des signaux d'affichage seuls, jamais
+/// journalisés.
 pub service DeltaSink {
     fn delta(text: str);
     fn thinking();
+    fn thinking_delta(text: str);
 }
 
 /// Puits de deltas qui ne fait rien (défaut des tests).
 pub layer NullDeltaSink: DeltaSink {
     fn delta(_text: str) {}
     fn thinking() {}
+    fn thinking_delta(_text: str) {}
 }
 
 /// Progression live d'un sous-agent (TUI) : démarrage, appels d'outils et
@@ -329,14 +332,18 @@ priv fn subagent_tool_label(tool: str, args_json: str) -> str {
 /// Puits de deltas de test : chaque chunk est poussé dans le `Mutex` passé en
 /// argument (emprunté, comme les canaux de `TuiApprovals`), que le test relit
 /// après le tour pour vérifier exactement les chunks reçus. Un signal
-/// thinking y est poussé sous le marqueur `<<thinking>>` (comptable par le
-/// test, jamais confondu avec un chunk de texte ordinaire).
+/// thinking y est poussé sous le marqueur `<<thinking>>` et un fragment de
+/// raisonnement sous `<<thinking_delta>>texte` (jamais confondus avec un
+/// chunk de texte ordinaire ni journalisés).
 pub layer RecordingDeltaSink(recorded: view std.sync.Mutex<Vec<str>>): DeltaSink {
     fn delta(text: str) {
         recorded.with(|mut v: Vec<str>| -> () { v.push(text.clone()) })
     }
     fn thinking() {
         recorded.with(|mut v: Vec<str>| -> () { v.push("<<thinking>>") })
+    }
+    fn thinking_delta(text: str) {
+        recorded.with(|mut v: Vec<str>| -> () { v.push("<<thinking_delta>>${text}") })
     }
 }
 
@@ -1925,6 +1932,7 @@ Aucun appel d'outil.
             match a1code.model.StreamingPull.next_chunk(id)? {
                 .Text { .. } => {}
                 .Thinking => {}
+                .ThinkingText { .. } => {}
                 .Usage { .. } => {}
                 .Cancelled => {
                     let _closed: Result<(), a1code.model.ModelError> = try { a1code.model.StreamingPull.close(id)?; .Ok(()) } catch { e => .Err(e) }
@@ -3317,6 +3325,15 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
                                 thinking_signaled = true
                             }
                         }
+                        .ThinkingText { text } => {
+                            if !thinking_signaled {
+                                a1code.agent.DeltaSink.thinking()
+                                thinking_signaled = true
+                            }
+                            if !text.is_empty() {
+                                a1code.agent.DeltaSink.thinking_delta(text)
+                            }
+                        }
                         .Done => break,
                     }
                 }
@@ -4021,7 +4038,8 @@ priv fn transcript_has(s: a1code.events.State, needle: str) -> bool {
 /// Flux pull de test à chunks explicites (miroir de `a1code.model.Scripted`,
 /// qui ne produit aucun chunk pour des `ToolCalls`) : chaque `open` consomme
 /// l'entrée suivante — une liste de chunks rendus par `next_chunk` dans
-/// l'ordre (le chunk marqueur `<<THINKING>>` devient `PullChunk.Thinking`),
+/// l'ordre (le chunk marqueur `<<THINKING>>` devient `PullChunk.Thinking`,
+/// `<<THINKING_TEXT:...>>` devient `PullChunk.ThinkingText { text }`),
 /// puis la réponse finale du `finish`. Sert à prouver que des chunks
 /// reçus avant un `finish` en ToolCalls (pseudo-tool-call textuel d'Ollama)
 /// sont bien affichés en direct mais jamais journalisés en `AssistantDelta`.
@@ -4057,9 +4075,11 @@ priv fn chunked_pull_open(mut st: ChunkedState) -> Result<u64, a1code.model.Mode
     .Ok(id)
 }
 
-/// Marqueur de test `ChunkedPull` : un chunk égal à cette chaîne est rendu
-/// comme `PullChunk.Thinking` (consommé) au lieu d'un chunk texte.
+/// Marqueurs de test `ChunkedPull` : un chunk égal à cette chaîne est rendu
+/// comme `PullChunk.Thinking` (consommé) au lieu d'un chunk texte ;
+/// `<<THINKING_TEXT:...>>` devient `PullChunk.ThinkingText { text }`.
 priv const CHUNKED_THINKING_MARKER: str = "<<THINKING>>"
+priv const CHUNKED_THINKING_TEXT_PREFIX: str = "<<THINKING_TEXT:"
 
 priv fn chunked_pull_next(mut st: ChunkedState, id: u64) -> Result<a1code.model.PullChunk, a1code.model.ModelError> {
     let .Some(pull) = st.pulls.remove(id) else {
@@ -4070,6 +4090,8 @@ priv fn chunked_pull_next(mut st: ChunkedState, id: u64) -> Result<a1code.model.
         pull.next_chunk_idx = pull.next_chunk_idx + 1u64
         if text == CHUNKED_THINKING_MARKER {
             .Thinking
+        } else if text.starts_with(CHUNKED_THINKING_TEXT_PREFIX) && text.ends_with(">>") {
+            .ThinkingText { text: text[CHUNKED_THINKING_TEXT_PREFIX.len()..text.len() - 2u64].clone() }
         } else if text.starts_with("<<USAGE:") && text.ends_with(">>") {
             let inner: str = text[8..text.len() - 2u64].clone()
             let parts: Vec<str> = inner.split(",")
@@ -5153,6 +5175,39 @@ test "agent: Thinking signalé une fois par fetch au DeltaSink, jamais journalis
     assert chunks == ["<<thinking>>", "bonjour"]
 }
 
+test "agent: ThinkingText transmis comme thinking_delta au DeltaSink, jamais journalisé" {
+    let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move recorded) }
+    provide { ChunkedPull([
+        ["<<THINKING>>", "<<THINKING_TEXT:raison A>>", "<<THINKING_TEXT:raison B>>", "bonjour"],
+    ], [
+        .Text { text: "bonjour" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, RecordingDeltaSink(recorded), a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let (s, emitted) = run_turn(move a1code.events.initial(), "salut", default_limits())?
+        assert transcript_has(s, "assistant: bonjour")
+        assert !transcript_has(s, "raison A")
+        assert !transcript_has(s, "raison B")
+        let kinds: Vec<str> = []
+        for ev in move emitted {
+            let kind: str = match move ev {
+                .UserPrompt { .. } => "UserPrompt",
+                .AssistantDelta { .. } => "AssistantDelta",
+                .TurnFinished { .. } => "TurnFinished",
+                .SessionTitled { .. } => "SessionTitled",
+                .WorkspaceChanged { .. } => "WorkspaceChanged",
+                .UsageRecorded { .. } => "UsageRecorded",
+                .PlanModeChanged { .. } => "PlanModeChanged",
+                .TodoUpdated { .. } => "TodoUpdated",
+                _ => "autre",
+            }
+            kinds.push(kind)
+        }
+        assert kinds == ["UserPrompt", "AssistantDelta", "TurnFinished"]
+    }
+    let chunks: Vec<str> = recorded.with(|mut v: Vec<str>| -> Vec<str> { v.clone() })
+    assert chunks == ["<<thinking>>", "<<thinking_delta>>raison A", "<<thinking_delta>>raison B", "bonjour"]
+}
+
 test "agent: un edit approuvé produit un résumé contenant le diff -/+ exact" {
     provide { a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "e1", name: "edit", args_json: "{\"path\":\"a.txt\",\"old\":\"ancien\",\"new\":\"nouveau\"}" }] },
@@ -5333,6 +5388,7 @@ priv layer CancelRecordingDeltaSink(cell: view std.sync.Mutex<bool>, recorded: v
         cell.with(|mut v: bool| -> () { v = true })
     }
     fn thinking() {}
+    fn thinking_delta(_text: str) {}
 }
 
 test "agent: context_limits_from_spec (80 %) et défauts sans cache catalogue" {
