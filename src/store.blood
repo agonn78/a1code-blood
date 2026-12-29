@@ -120,6 +120,80 @@ pub fn append_log(mut log: SessionLog, event: a1code.events.Event) -> a1code.eve
     rec
 }
 
+/// Identifiant de sous-agent sûr pour un nom de fichier : seuls les octets
+/// ASCII `[A-Za-z0-9_-]` sont conservés, tronqué à 64 caractères, `"sub"` si
+/// vide (protège contre toute traversée de chemin).
+pub fn sanitize_subagent_id(id: str) -> str {
+    let out: str = ""
+    for i in 0..id.len() {
+        if out.len() >= 64u64 {
+            break
+        }
+        let b: u8 = id.byte(i)
+        let okc: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if okc {
+            out.push(id[i..i + 1u64].clone())
+        }
+    }
+    if out.is_empty() { "sub" } else { out }
+}
+
+/// Répertoire des journaux de sous-agents pour `workspace` : `.a1code/subagents`
+/// si le workspace est vide ou `"."`, sinon sous le workspace.
+pub fn subagent_dir(workspace: str) -> str {
+    if workspace.is_empty() || workspace == "." {
+        ".a1code/subagents"
+    } else {
+        std.path.join(workspace, ".a1code/subagents")
+    }
+}
+
+/// Chemin du journal d'un sous-agent (identifiant assaini).
+pub fn subagent_log_path(workspace: str, id: str) -> str {
+    std.path.join(subagent_dir(workspace), "${sanitize_subagent_id(id)}.jsonl")
+}
+
+/// Relit le journal d'un sous-agent (vide s'il n'existe pas encore).
+pub fn load_subagent(workspace: str, id: str) -> Vec<a1code.events.Record> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    load(subagent_log_path(workspace, id))?
+}
+
+/// Ouvre (ou resynchronise) le curseur d'append du journal d'un sous-agent,
+/// en créant le répertoire `.a1code/subagents` au besoin.
+pub fn open_subagent_log(workspace: str, id: str) -> SessionLog needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all(subagent_dir(workspace))?
+    open_session_log(subagent_log_path(workspace, id))?
+}
+
+/// Identifiants des sous-agents présents dans le répertoire du workspace
+/// (`*.jsonl` sans extension), triés. Liste vide si le répertoire est absent
+/// ou illisible.
+priv fn list_subagent_ids(workspace: str) -> Vec<str> needs { std.sys.Fs } {
+    let ids: Vec<str> = []
+    let dir: str = subagent_dir(workspace)
+    let present: bool = try { std.sys.Fs.exists(dir.clone())? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !present {
+        return ids
+    }
+    let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(entries) = entries else { return ids }
+    for i in 0..entries.len() {
+        if entries[i].kind is std.sys.FileKind.Dir {
+            continue
+        }
+        let name: str = entries[i].name.clone()
+        if name.ends_with(".jsonl") {
+            ids.push(name[0u64..name.len() - 6u64].clone())
+        }
+    }
+    ids.sort()
+    ids
+}
+
 /// Ajoute tout un lot via le curseur (`O(K)` sans relecture du journal).
 pub fn append_log_batch(mut log: SessionLog, events: Vec<a1code.events.Event>) -> Vec<a1code.events.Record> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     if events.is_empty() {
@@ -273,6 +347,39 @@ test "load échoue sur une dernière ligne corrompue terminée par newline" {
             std.sys.IoError { .. } => false,
         }
         assert ok
+    }
+}
+
+test "sous-agents : sanitization, chemins, save/load/reprise et liste triée" {
+    assert sanitize_subagent_id("") == "sub"
+    assert sanitize_subagent_id("../evil") == "evil"
+    assert sanitize_subagent_id("a/b\\c..d") == "abcd"
+    assert sanitize_subagent_id("ok_id-1") == "ok_id-1"
+    assert sanitize_subagent_id(std.text.repeat("x", 80u64)) == std.text.repeat("x", 64u64)
+    assert subagent_dir("") == ".a1code/subagents"
+    assert subagent_dir(".") == ".a1code/subagents"
+    assert subagent_dir("/ws") == "/ws/.a1code/subagents"
+    assert subagent_log_path(".", "sa1") == ".a1code/subagents/sa1.jsonl"
+    assert subagent_log_path("/ws", "../evil") == "/ws/.a1code/subagents/evil.jsonl"
+    provide { std.sys.MemFs } {
+        assert list_subagent_ids("/ws") == []
+        assert load_subagent("/ws", "sa1")? == []
+        let log1 = open_subagent_log("/ws", "sa1")?
+        let _r1 = append_log(mut log1, .SubagentSpawned { id: "sa1", call_id: "c1", agent: "explore", model: "m1", description: "d", workspace: "/ws" })?
+        let _r2 = append_log(mut log1, .SubagentFinished { id: "sa1", call_id: "c1", ok: true, summary: "ok", files_modified: [], prompt_tokens: 10u64, completion_tokens: 5u64, cached_tokens: 3u64, cost_micros: 42u64 })?
+        let loaded1 = load_subagent("/ws", "sa1")?
+        assert loaded1.len() == 2u64
+        assert loaded1[0u64].seq == 1u64
+        assert loaded1[1u64].seq == 2u64
+        // Reprise : nouvel open sur le même journal repart à seq 3.
+        let log2 = open_subagent_log("/ws", "sa1")?
+        let r3 = append_log(mut log2, .SubagentFinished { id: "sa1", call_id: "c2", ok: true, summary: "reprise" })?
+        assert r3.seq == 3u64
+        let loaded2 = load_subagent("/ws", "sa1")?
+        assert loaded2.len() == 3u64
+        let log_b = open_subagent_log("/ws", "sa2")?
+        let _rb = append_log(mut log_b, .UserPrompt { text: "x" })?
+        assert list_subagent_ids("/ws") == ["sa1", "sa2"]
     }
 }
 

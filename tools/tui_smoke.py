@@ -61,6 +61,7 @@ STATE = {
     "gated_hits": (),
     "turn_started": None,
     "turn_gate": None,
+    "parent_hits": 0,
 }
 MODELS_BODY = b'{"data":[{"id":"google/gemini-3.5-flash","name":"Gemini 3.5 Flash","context_length":1000000,"architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},"supported_parameters":["tools"],"reasoning":{"supported_efforts":["high","medium","low","minimal"],"default_effort":"medium","default_enabled":true,"mandatory":true}},{"id":"meta/texte-seul","name":"Texte seul","context_length":128000,"architecture":{"input_modalities":["text"],"output_modalities":["text"]},"supported_parameters":["tools"]}]}'
 MEME_VISION_BODY = b'{"data":[{"id":"meta/meme","name":"Meme","context_length":128000,"architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},"supported_parameters":["tools"]}]}'
@@ -292,6 +293,7 @@ def reset_backend(mode="ok", gated_hits=(), turn_gate=None, turn_started=None, c
         gated_hits=tuple(gated_hits),
         turn_started=turn_started,
         turn_gate=turn_gate,
+        parent_hits=0,
     )
 
 
@@ -336,6 +338,81 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         self.send_error(404)
 
+    @staticmethod
+    def _sse_chunk(model, delta, finish_reason=None):
+        payload = {
+            "id": "chatcmpl-smoke",
+            "object": "chat.completion.chunk",
+            "model": model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+        }
+        return "data: %s\n\n" % json.dumps(payload, ensure_ascii=False)
+
+    def _subagents_sse(self, req):
+        model = req.get("model") or "test-model"
+        if model == "meta/texte-seul":
+            events = [
+                self._sse_chunk(model, {"role": "assistant", "content": "sous-agent ok"}),
+                self._sse_chunk(model, {"content": ""}, "stop"),
+                "data: [DONE]\n\n",
+            ]
+            return "".join(events).encode("utf-8")
+        STATE["parent_hits"] += 1
+        parent_hit = STATE["parent_hits"]
+        if parent_hit == 1:
+            args = json.dumps({"limit": 20})
+            delta = {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "call_list_models_1",
+                        "type": "function",
+                        "function": {"name": "list_models", "arguments": args},
+                    }
+                ],
+            }
+            events = [
+                self._sse_chunk(model, delta),
+                self._sse_chunk(model, {"content": ""}, "tool_calls"),
+                "data: [DONE]\n\n",
+            ]
+        elif parent_hit == 2:
+            args = json.dumps(
+                {
+                    "prompt": "réponds ok",
+                    "description": "audit sous-agent",
+                    "agent": "general",
+                    "model": "meta/texte-seul",
+                },
+                ensure_ascii=False,
+            )
+            delta = {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "call_task_1",
+                        "type": "function",
+                        "function": {"name": "task", "arguments": args},
+                    }
+                ],
+            }
+            events = [
+                self._sse_chunk(model, delta),
+                self._sse_chunk(model, {"content": ""}, "tool_calls"),
+                "data: [DONE]\n\n",
+            ]
+        else:
+            events = [
+                self._sse_chunk(model, {"role": "assistant", "content": "sous-agent termine"}),
+                self._sse_chunk(model, {"content": ""}, "stop"),
+                "data: [DONE]\n\n",
+            ]
+        return "".join(events).encode("utf-8")
+
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n)
@@ -360,7 +437,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             gate = STATE.get("turn_gate")
             if gate is not None:
                 gate.wait(15.0)
-        body = b'data: {"choices":[{"delta":{"content":"texte-a-copier"}}]}\n\ndata: [DONE]\n\n'
+        if STATE["mode"] == "subagents":
+            body = self._subagents_sse(req)
+        else:
+            body = b'data: {"choices":[{"delta":{"content":"texte-a-copier"}}]}\n\ndata: [DONE]\n\n'
         try:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -2055,6 +2135,77 @@ def bases_same_model_capabilities_scenario(root, bindir, clip_file):
         t.close()
 
 
+def subagents_scenario(work_dir):
+    """Sous-agent HTTP hors-ligne : list_models puis task (agent general,
+    modèle distinct du parent), POST sous-agent avec le bon modèle, réponse
+    finale et /subagents."""
+    os.makedirs(work_dir)
+    reset_backend(mode="subagents")
+    t = Tui(work_dir)
+    try:
+        t.buf = b""
+        t.send("audite le projet\r")
+        if not wait_until(
+            lambda: any(
+                isinstance(b, dict) and b.get("model") == "meta/texte-seul"
+                for b in STATE["bodies"]
+            ),
+            6.0,
+            t,
+        ):
+            raise AssertionError(
+                "subagents: POST du sous-agent (meta/texte-seul) non reçu"
+            )
+        if not wait_turns(work_dir, 1, 5.0, t):
+            raise AssertionError("subagents: tour parent non terminé")
+        sub_bodies = [
+            b for b in STATE["bodies"] if isinstance(b, dict) and b.get("model") == "meta/texte-seul"
+        ]
+        if not sub_bodies:
+            raise AssertionError("subagents: aucun POST sous-agent enregistré")
+        if sub_bodies[0].get("model") != "meta/texte-seul":
+            raise AssertionError(
+                "subagents: mauvais modèle sur le POST sous-agent (%r)"
+                % (sub_bodies[0].get("model"),)
+            )
+        parent_bodies = [
+            b for b in STATE["bodies"] if isinstance(b, dict) and b.get("model") != "meta/texte-seul"
+        ]
+        if len(parent_bodies) < 3:
+            raise AssertionError(
+                "subagents: %d POST parent au lieu de 3 (list_models, task, réponse)"
+                % len(parent_bodies)
+            )
+        ctx_second = json.dumps(parent_bodies[1].get("messages", []), ensure_ascii=False)
+        if "meta/texte-seul" not in ctx_second:
+            raise AssertionError(
+                "subagents: résultat de list_models absent du contexte du POST task"
+            )
+        ctx_third = json.dumps(parent_bodies[2].get("messages", []), ensure_ascii=False)
+        if "sous-agent ok" not in ctx_third:
+            raise AssertionError(
+                "subagents: digest du sous-agent absent du contexte parent final"
+            )
+        if not wait_until(lambda: "sous-agent termine" in t.screen_text(), 2.0, t):
+            raise AssertionError("subagents: réponse finale absente de l'écran")
+        journal = read_journal(work_dir)
+        if "SubagentFinished" not in journal or "meta/texte-seul" not in journal:
+            raise AssertionError("subagents: SubagentFinished absent du journal parent")
+        t.buf = b""
+        t.send("/subagents \r")
+        if not wait_until(
+            lambda: "sous-agents" in t.screen_text() and "sa-" in t.screen_text(),
+            2.0,
+            t,
+        ):
+            raise AssertionError("/subagents: sous-agent absent de la notice")
+        t.send("/exit\r")
+        if not t.wait_exit(2.0):
+            raise AssertionError("subagents: /exit bloqué")
+    finally:
+        t.close()
+
+
 def main():
     if not os.path.exists(BIN):
         sys.stderr.write("binaire introuvable : %s\n" % BIN)
@@ -2094,7 +2245,8 @@ def main():
             ctrl_p_paste_preserves_draft_scenario(os.path.join(tmp_root, "palette-paste"), bindir, clip_file)
             clipboard_independent_credits_scenario(os.path.join(tmp_root, "clip-credits"), bindir, clip_file)
             bases_same_model_capabilities_scenario(os.path.join(tmp_root, "bases"), bindir, clip_file)
-        print("ok: TUI (/copy, !cmd, approbation, interruption, BLOOD_THREADS=1, /effort, crédits lents, images/presse-papiers, 2x4 Mio, file/capture, commandes locales, file/session, /queue pop, /connect+file, /connect échec/file, /web, plafond capture, arrêt capture, palette, bases)")
+            subagents_scenario(os.path.join(tmp_root, "subagents"))
+        print("ok: TUI (/copy, !cmd, approbation, interruption, BLOOD_THREADS=1, /effort, crédits lents, images/presse-papiers, 2x4 Mio, file/capture, commandes locales, file/session, /queue pop, /connect+file, /connect échec/file, /web, plafond capture, arrêt capture, palette, bases, sous-agents)")
         return 0
     finally:
         srv.shutdown()
