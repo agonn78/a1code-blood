@@ -970,18 +970,53 @@ priv fn is_sensitive_env_key(key: str) -> bool {
         || upper == "PAGER"
 }
 
+/// Clé d'une entrée "K=V" (texte avant le premier `=`, ou l'entrée entière).
+priv fn env_entry_key(entry: str) -> str {
+    let idx: Option<u64> = try { .Some(entry.find("=")?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    match idx {
+        .Some(i) => entry[0..i].clone(),
+        .None => entry.clone(),
+    }
+}
+
+/// Vrai si `key` figure dans `keys`.
+priv fn env_key_in(key: str, keys: Vec<str>) -> bool {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            return true
+        }
+    }
+    false
+}
+
 /// Entrées "K=V" de l'environnement courant (`std.sys.Env.vars()`), filtrées
-/// des clés sensibles (`is_sensitive_env_key`). Les entrées non UTF-8 sont
-/// déjà écartées par `vars()`.
-priv fn sanitized_env_entries() -> Vec<str> needs { std.sys.Env } {
+/// des clés sensibles (`is_sensitive_env_key`), puis surchargées par
+/// `extra` : les clés déjà présentes dans l'environnement hérité et
+/// redéfinies dans `extra` sont retirées avant d'ajouter les entrées extra.
+/// Les entrées non UTF-8 sont déjà écartées par `vars()`.
+priv fn sanitized_env_entries_with(extra: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let extra_keys: Vec<str> = []
+    for i in 0..extra.len() {
+        extra_keys.push(env_entry_key(extra[i].clone()))
+    }
     let vars = std.sys.Env.vars()
     let entries: Vec<str> = []
     for i in 0..vars.len() {
-        if !is_sensitive_env_key(vars[i].0) {
+        if !is_sensitive_env_key(vars[i].0) && !env_key_in(vars[i].0.clone(), extra_keys.clone()) {
             entries.push("${vars[i].0}=${vars[i].1}")
         }
     }
+    for i in 0..extra.len() {
+        entries.push(extra[i].clone())
+    }
     entries
+}
+
+/// Entrées "K=V" assainies sans surcharge.
+priv fn sanitized_env_entries() -> Vec<str> needs { std.sys.Env } {
+    sanitized_env_entries_with([])
 }
 
 /// Exécute `argv[0]` avec `argv[1..]` comme arguments, SANS shell : les arguments
@@ -1002,7 +1037,7 @@ priv fn sanitized_env_entries() -> Vec<str> needs { std.sys.Env } {
 /// `*_API_KEY` filtrées, voir `is_sensitive_env_key`). Conséquence : les
 /// appelants doivent fournir un provider `std.sys.Env` (en test, ex.
 /// `std.sys.Env.Fixed(EnvMap.from([("PATH", "...")])?)`).
-priv fn bash_raw(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResult needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+priv fn bash_raw_env(argv: Vec<str>, cwd: str, timeout_s: u64, extra_env: Vec<str>) -> BashResult needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     if argv.is_empty() {
         return BashResult { ok: false, stdout: "", stderr: "argv vide" }
     }
@@ -1015,7 +1050,7 @@ priv fn bash_raw(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResult needs {
     }
     let timeout_safe: u64 = effective_bash_timeout_s(timeout_s)
     std.sys.timeout(mut cmd, timeout_safe * 1_000_000_000u64)
-    cmd.env = .Some(sanitized_env_entries())
+    cmd.env = .Some(sanitized_env_entries_with(extra_env))
     try {
         let output = std.sys.Process.run(cmd)?
         BashResult { ok: true, stdout: output.stdout, stderr: output.stderr, code: Option.Some(0u8) }
@@ -1028,9 +1063,21 @@ priv fn bash_raw(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResult needs {
     }
 }
 
-pub fn bash(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResult needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
-    let raw = bash_raw(argv, cwd, timeout_s)?
+priv fn bash_raw(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResult needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    bash_raw_env(argv, cwd, timeout_s, [])?
+}
+
+/// Variante de [[bash]] avec entrées d'environnement supplémentaires
+/// (`K=V`) ajoutées après le filtrage assaini : une clé déjà présente dans
+/// l'environnement hérité est remplacée, jamais dupliquée. Les clés
+/// sensibles restent toujours filtrées.
+pub fn bash_with_env(argv: Vec<str>, cwd: str, timeout_s: u64, extra_env: Vec<str>) -> BashResult needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let raw = bash_raw_env(argv, cwd, timeout_s, extra_env)?
     BashResult { ok: raw.ok, stdout: truncate_bash_output(raw.stdout.clone()), stderr: truncate_bash_output(raw.stderr.clone()), code: raw.code, timed_out: raw.timed_out, cancelled: raw.cancelled }
+}
+
+pub fn bash(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResult needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    bash_with_env(argv, cwd, timeout_s, [])?
 }
 
 priv fn append_bounded(mut dst: std.bytes.Bytes, tmp: std.bytes.Bytes, max_bytes: u64) {
@@ -1285,28 +1332,92 @@ pub enum SandboxKind {
     Bwrap
 }
 
-/// Détecte `bwrap` dans le PATH puis vérifie qu'il fonctionne réellement
-/// (namespace utilisateur accessible : Ubuntu AppArmor/WSL2 peuvent le bloquer).
-pub fn detect_sandbox() -> SandboxKind needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+/// Dossiers sensibles sous `$HOME` masqués par un `--tmpfs` dans la sandbox.
+priv const SANDBOX_SECRET_DIRS: [str; 5] = [
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".config/gcloud",
+    ".kube",
+]
+
+/// Fichiers sensibles sous `$HOME` masqués par `--ro-bind /dev/null`.
+priv const SANDBOX_SECRET_FILES: [str; 5] = [
+    ".docker/config.json",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+]
+
+/// Chemins de métadonnées du workspace remontés en lecture seule après le
+/// bind lecture/écriture du workspace.
+priv const SANDBOX_WORKSPACE_RO: [str; 5] = [
+    ".git/hooks",
+    ".git/config",
+    ".git/info",
+    ".git/commondir",
+    ".a1code",
+]
+
+/// Plan de montage prêt pour [[build_sandbox_argv_hardened]] : seuls les
+/// chemins réellement présents côté hôte y figurent.
+@derive(Eq, Show)
+pub struct SandboxPlan {
+    kind: SandboxKind
+    unshare_user: bool
+    mask_dirs: Vec<str>
+    mask_files: Vec<str>
+    ro_paths: Vec<str>
+}
+
+/// Chemin absolu de `bwrap` dans le PATH ; refuse un résultat vide, relatif,
+/// ou contenant une remontée `..`.
+priv fn absolute_bwrap_path() -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     match std.sys.which("bwrap", std.sys.WhichMode.BinaryOnly) {
-        .Some(bwrap_path) => {
-            let cmd: std.sys.Command = std.sys.command(bwrap_path)
-            std.sys.arg(mut cmd, "--ro-bind")
-            std.sys.arg(mut cmd, "/")
-            std.sys.arg(mut cmd, "/")
-            std.sys.arg(mut cmd, "/bin/true")
-            std.sys.timeout(mut cmd, 2_000_000_000)
-            let ok: bool = try {
-                let _out = std.sys.Process.run(cmd)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-                std.sys.Nonzero { .. } => false,
+        .Some(raw_path) => {
+            let path: str = raw_path.trim().clone()
+            if path.is_empty() || !path.starts_with("/") || path.contains("/../") || path.ends_with("/..") || path == ".." {
+                return .None
             }
-            if ok { .Bwrap } else { .None }
+            .Some(path)
         }
         .None => .None,
     }
+}
+
+/// Sonde réelle d'exécution de `bwrap` : `bwrap [--unshare-user] --ro-bind / / /bin/true`.
+priv fn bwrap_probe(bwrap_path: str, unshare_user: bool) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(bwrap_path)
+    if unshare_user {
+        std.sys.arg(mut cmd, "--unshare-user")
+    }
+    std.sys.arg(mut cmd, "--ro-bind")
+    std.sys.arg(mut cmd, "/")
+    std.sys.arg(mut cmd, "/")
+    std.sys.arg(mut cmd, "/bin/true")
+    std.sys.timeout(mut cmd, 2_000_000_000)
+    try {
+        let _out = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
+/// Vrai si `bwrap` accepte `--unshare-user` sur cette machine (Ubuntu
+/// AppArmor/WSL2 peuvent le refuser). Sonde exécutée à chaque construction.
+priv fn bwrap_supports_unshare_user() -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let .Some(bwrap_path) = absolute_bwrap_path() else { return false }
+    bwrap_probe(bwrap_path, true)
+}
+
+/// Détecte `bwrap` dans le PATH (chemin absolu uniquement) puis vérifie
+/// qu'il fonctionne réellement (`--ro-bind / / /bin/true`).
+pub fn detect_sandbox() -> SandboxKind needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let .Some(bwrap_path) = absolute_bwrap_path() else { return .None }
+    if bwrap_probe(bwrap_path, false) { .Bwrap } else { .None }
 }
 
 /// Mode configuré (`sandbox = "off" | "auto" | "strict"`) -> backend effectif.
@@ -1319,14 +1430,132 @@ pub fn sandbox_kind_for_mode(mode: str) -> SandboxKind needs { std.sys.Process, 
     }
 }
 
-/// Construit l'argv `bwrap` minimal : réseau coupé, système en lecture seule,
-/// workspace monté en lecture/écriture, `/tmp` temporaire, `cwd` à l'intérieur.
-/// Pur (testable) ; `argv_v` est la commande à exécuter.
-pub fn build_sandbox_argv(kind: SandboxKind, argv_v: Vec<str>, cwd: str, workspace_abs: str) -> Vec<str> {
+/// Chemin enfant sûr sous `base_abs` : `base_abs` doit être absolu non vide,
+/// `rel` relatif sans `..`, et le résultat différent de `base_abs`.
+priv fn sandbox_child_path(base_abs: str, rel: str) -> Option<str> {
+    if base_abs.is_empty() || !base_abs.starts_with("/") || rel.is_empty() || rel.starts_with("/") {
+        return .None
+    }
+    if rel.contains("..") {
+        return .None
+    }
+    let target: str = std.path.join(base_abs.clone(), rel.clone())
+    if target.is_empty() || !target.starts_with("/") || target == base_abs {
+        return .None
+    }
+    .Some(target)
+}
+
+/// Existence côté hôte via `lstat` (sans suivre un lien symbolique) : un lien
+/// symbolique existant est vu comme présent, puis le montage sur sa
+/// destination échouera côté bwrap (fail-closed) au lieu de le suivre.
+priv fn sandbox_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _st = std.sys.Fs.lstat(path.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// `$HOME` absolu normalisé, sinon `None` (vide, absent ou relatif).
+priv fn sandbox_home_abs() -> Option<str> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("HOME") else { return .None }
+    let home: str = raw.trim().clone()
+    if home.is_empty() || !home.starts_with("/") {
+        return .None
+    }
+    let normalized: str = std.path.normalize(home)
+    if normalized.is_empty() || !normalized.starts_with("/") {
+        return .None
+    }
+    .Some(normalized)
+}
+
+/// Collecte les masques secrets sous `$HOME` qui existent réellement.
+priv fn collect_sandbox_secret_masks(home_opt: Option<str>) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    let files: Vec<str> = []
+    let .Some(home) = home_opt else { return (dirs, files) }
+    for i in 0..SANDBOX_SECRET_DIRS.len() {
+        let rel: str = SANDBOX_SECRET_DIRS[i].clone()
+        let .Some(target) = sandbox_child_path(home, rel) else { continue }
+        if sandbox_path_exists(target.clone()) {
+            dirs.push(target)
+        }
+    }
+    for i in 0..SANDBOX_SECRET_FILES.len() {
+        let rel: str = SANDBOX_SECRET_FILES[i].clone()
+        let .Some(target) = sandbox_child_path(home, rel) else { continue }
+        if sandbox_path_exists(target.clone()) {
+            files.push(target)
+        }
+    }
+    (dirs, files)
+}
+
+/// Collecte les métadonnées du workspace à remonter en lecture seule.
+priv fn collect_sandbox_ro_paths(workspace_abs: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if workspace_abs.is_empty() || !workspace_abs.starts_with("/") {
+        return out
+    }
+    for i in 0..SANDBOX_WORKSPACE_RO.len() {
+        let rel: str = SANDBOX_WORKSPACE_RO[i].clone()
+        let .Some(target) = sandbox_child_path(workspace_abs, rel) else { continue }
+        if sandbox_path_exists(target.clone()) {
+            out.push(target)
+        }
+    }
+    out
+}
+
+/// Découvre le plan de sandbox effectif (sonde unshare-user, chemins existants).
+priv fn collect_sandbox_plan(kind: SandboxKind, workspace_abs: str) -> SandboxPlan needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     match kind {
+        .None => SandboxPlan { kind: .None, unshare_user: false, mask_dirs: [], mask_files: [], ro_paths: [] },
+        .Bwrap => {
+            let unshare_user: bool = bwrap_supports_unshare_user()
+            let home_opt: Option<str> = sandbox_home_abs()
+            let (mask_dirs, mask_files) = collect_sandbox_secret_masks(home_opt)
+            let ro_paths: Vec<str> = collect_sandbox_ro_paths(workspace_abs.clone())
+            SandboxPlan { kind: .Bwrap, unshare_user: unshare_user, mask_dirs: mask_dirs, mask_files: mask_files, ro_paths: ro_paths }
+        }
+    }
+}
+
+/// Construit l'argv `bwrap` durci à partir d'un plan explicite (pur, testable) :
+/// namespaces réseau/pid/ipc/uts (+ user si `unshare_user`), capacités
+/// supprimées, `/proc/sys` et `/run` verrouillés, variables de session
+/// retirées, workspace monté en lecture/écriture, secrets `$HOME` masqués
+/// après ce bind, métadonnées du workspace remontées en lecture seule, puis
+/// `chdir` et commande. `argv_v` est la commande à exécuter.
+pub fn build_sandbox_argv_hardened(plan: SandboxPlan, argv_v: Vec<str>, cwd: str, workspace_abs: str) -> Vec<str> {
+    match plan.kind {
         .None => argv_v.clone(),
         .Bwrap => {
-            let out: Vec<str> = ["bwrap", "--unshare-net", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--bind", workspace_abs.clone(), workspace_abs.clone()]
+            let out: Vec<str> = ["bwrap", "--unshare-net"]
+            if plan.unshare_user {
+                out.push("--unshare-user")
+            }
+            let base: Vec<str> = ["--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--ro-bind", "/proc/sys", "/proc/sys", "--tmpfs", "/tmp", "--tmpfs", "/run", "--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--unsetenv", "SSH_AUTH_SOCK", "--unsetenv", "XDG_RUNTIME_DIR", "--unsetenv", "TMUX", "--bind", workspace_abs.clone(), workspace_abs.clone()]
+            for i in 0..base.len() {
+                out.push(base[i].clone())
+            }
+            for i in 0..plan.mask_dirs.len() {
+                out.push("--tmpfs")
+                out.push(plan.mask_dirs[i].clone())
+            }
+            for i in 0..plan.mask_files.len() {
+                out.push("--ro-bind")
+                out.push("/dev/null")
+                out.push(plan.mask_files[i].clone())
+            }
+            for i in 0..plan.ro_paths.len() {
+                out.push("--ro-bind")
+                out.push(plan.ro_paths[i].clone())
+                out.push(plan.ro_paths[i].clone())
+            }
             let inside_cwd: str = if cwd.is_empty() { workspace_abs.clone() } else if cwd.starts_with("/") { cwd.clone() } else { std.path.join(workspace_abs.clone(), cwd) }
             out.push("--chdir")
             out.push(inside_cwd)
@@ -1337,6 +1566,14 @@ pub fn build_sandbox_argv(kind: SandboxKind, argv_v: Vec<str>, cwd: str, workspa
             out
         }
     }
+}
+
+/// Découvre l'état hôte (sonde `--unshare-user`, secrets et métadonnées
+/// existants) puis construit l'argv `bwrap` durci via
+/// [[build_sandbox_argv_hardened]]. `argv_v` est la commande à exécuter.
+pub fn build_sandbox_argv(kind: SandboxKind, argv_v: Vec<str>, cwd: str, workspace_abs: str) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let plan: SandboxPlan = collect_sandbox_plan(kind, workspace_abs.clone())
+    build_sandbox_argv_hardened(plan, argv_v, cwd, workspace_abs)
 }
 
 /// job_id sûr pour un nom de fichier : [A-Za-z0-9_-] conservés, autres -> '_'.
@@ -2466,6 +2703,21 @@ test "bash transmet un environnement assaini sans les clés API" {
     }
 }
 
+test "bash_with_env : surcharge une variable et conserve le filtrage des clés sensibles" {
+    let env_map = std.sys.EnvMap.from([("GIT_ALLOW_PROTOCOL", "file"), ("OPENAI_API_KEY", "secret-openai"), ("A1CODE_API_KEY", "secret-harness"), ("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.Env.Fixed(env_map), std.sys.SystemProcess } {
+        let r = bash_with_env(["env"], "", 0, ["GIT_ALLOW_PROTOCOL=none"])?
+        assert r.ok
+        assert r.stdout.contains("GIT_ALLOW_PROTOCOL=none")
+        assert !r.stdout.contains("GIT_ALLOW_PROTOCOL=file")
+        assert !r.stdout.contains("OPENAI_API_KEY")
+        assert !r.stdout.contains("secret-openai")
+        assert !r.stdout.contains("A1CODE_API_KEY")
+        assert !r.stdout.contains("secret-harness")
+        assert r.stdout.contains("PATH=/usr/bin:/bin")
+    }
+}
+
 test "bash_spilled conserve la sortie complète et rend tête+queue bornées" {
     let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
     provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.SystemProcess } {
@@ -2730,16 +2982,213 @@ test "save_checkpoint : call_id invalide refusé sans échec, restore d'un check
     }
 }
 
-test "build_sandbox_argv : bwrap coupe le réseau, ro-bind /, bind le workspace et chdir" {
-    let a = build_sandbox_argv(.Bwrap, ["echo", "ok"], "src", "/ws")
-    assert a.contains("--unshare-net")
-    assert a.contains("--die-with-parent")
-    assert a.contains("--ro-bind")
-    assert a.contains("--bind")
-    assert a.contains("--chdir")
-    assert a.contains("/ws/src")
-    assert a[a.len() - 1u64] == "ok"
-    assert build_sandbox_argv(.None, ["echo", "ok"], "", "/ws") == ["echo", "ok"]
+test "build_sandbox_argv : bwrap durci coupe le réseau, monte le workspace et chdir" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = build_sandbox_argv(.Bwrap, ["echo", "ok"], "src", "/ws")
+        assert a.contains("--unshare-net")
+        assert a.contains("--unshare-pid")
+        assert a.contains("--unshare-ipc")
+        assert a.contains("--unshare-uts")
+        assert a.contains("--die-with-parent")
+        assert a.contains("--new-session")
+        assert a.contains("--cap-drop")
+        assert a.contains("ALL")
+        assert a.contains("--ro-bind")
+        assert a.contains("--dev")
+        assert a.contains("--proc")
+        assert a.contains("/proc/sys")
+        assert a.contains("--tmpfs")
+        assert a.contains("/run")
+        assert a.contains("--unsetenv")
+        assert a.contains("DBUS_SESSION_BUS_ADDRESS")
+        assert a.contains("SSH_AUTH_SOCK")
+        assert a.contains("XDG_RUNTIME_DIR")
+        assert a.contains("TMUX")
+        assert a.contains("--bind")
+        assert a.contains("--chdir")
+        assert a.contains("/ws/src")
+        assert a[a.len() - 1u64] == "ok"
+        assert build_sandbox_argv(.None, ["echo", "ok"], "", "/ws") == ["echo", "ok"]
+    }
+}
+
+test "build_sandbox_argv_hardened : unshare-user avec/sans support et masques après le bind" {
+    let a = build_sandbox_argv_hardened(
+        SandboxPlan { kind: .Bwrap, unshare_user: true, mask_dirs: [], mask_files: [], ro_paths: [] },
+        ["echo", "ok"],
+        "src",
+        "/ws",
+    )
+    assert a == [
+        "bwrap",
+        "--unshare-net",
+        "--unshare-user",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--die-with-parent",
+        "--new-session",
+        "--cap-drop",
+        "ALL",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--ro-bind",
+        "/proc/sys",
+        "/proc/sys",
+        "--tmpfs",
+        "/tmp",
+        "--tmpfs",
+        "/run",
+        "--unsetenv",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "--unsetenv",
+        "SSH_AUTH_SOCK",
+        "--unsetenv",
+        "XDG_RUNTIME_DIR",
+        "--unsetenv",
+        "TMUX",
+        "--bind",
+        "/ws",
+        "/ws",
+        "--chdir",
+        "/ws/src",
+        "--",
+        "echo",
+        "ok",
+    ]
+    let b = build_sandbox_argv_hardened(
+        SandboxPlan { kind: .Bwrap, unshare_user: false, mask_dirs: [], mask_files: [], ro_paths: [] },
+        ["echo"],
+        "",
+        "/ws",
+    )
+    assert !b.contains("--unshare-user")
+    assert b.contains("--unshare-net")
+    let c = build_sandbox_argv_hardened(
+        SandboxPlan {
+            kind: .Bwrap,
+            unshare_user: false,
+            mask_dirs: ["/home/u/.ssh"],
+            mask_files: ["/home/u/.npmrc"],
+            ro_paths: ["/ws/.git/hooks", "/ws/.a1code", "/ws/.git/config", "/ws/.git/info"],
+        },
+        ["true"],
+        "",
+        "/ws",
+    )
+    assert c.contains("/home/u/.ssh")
+    assert c.contains("/home/u/.npmrc")
+    assert c.contains("/dev/null")
+    assert c.contains("/ws/.git/hooks")
+    assert c.contains("/ws/.a1code")
+    let bind_idx: u64 = 999_999u64
+    let ssh_idx: u64 = 999_999u64
+    let hooks_idx: u64 = 999_999u64
+    let npmrc_idx: u64 = 999_999u64
+    for i in 0..c.len() {
+        if c[i] == "--bind" && i + 1u64 < c.len() && c[i + 1u64] == "/ws" {
+            bind_idx = i
+        }
+        if c[i] == "/home/u/.ssh" {
+            ssh_idx = i
+        }
+        if c[i] == "/home/u/.npmrc" {
+            npmrc_idx = i
+        }
+        if c[i] == "/ws/.git/hooks" && i >= 2u64 && c[i - 2u64] == "--ro-bind" {
+            hooks_idx = i
+        }
+    }
+    assert bind_idx < ssh_idx
+    assert bind_idx < npmrc_idx
+    assert bind_idx < hooks_idx
+    assert c[hooks_idx - 2u64] == "--ro-bind"
+    assert c[hooks_idx - 1u64] == "/ws/.git/hooks"
+    assert c[hooks_idx] == "/ws/.git/hooks"
+    assert c[npmrc_idx - 2u64] == "--ro-bind"
+    assert c[npmrc_idx - 1u64] == "/dev/null"
+    assert c[npmrc_idx] == "/home/u/.npmrc"
+    assert c[ssh_idx - 1u64] == "--tmpfs"
+    assert build_sandbox_argv_hardened(
+        SandboxPlan { kind: .None, unshare_user: true, mask_dirs: ["/home/u/.ssh"], mask_files: [], ro_paths: [] },
+        ["echo", "ok"],
+        "src",
+        "/ws",
+    ) == ["echo", "ok"]
+}
+
+test "build_sandbox_argv : masque les secrets HOME existants et protège les métadonnées du workspace" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/home/u/.ssh")?
+        std.sys.Fs.make_dir_all("/home/u/.config/gcloud")?
+        std.sys.Fs.make_dir_all("/home/u/.docker")?
+        std.sys.write_text("/home/u/.docker/config.json", "{\"auths\":{}}")?
+        std.sys.write_text("/home/u/.npmrc", "registry=...")?
+        std.sys.write_text("/home/u/.netrc", "machine ...")?
+        std.sys.Fs.make_dir_all("/ws/.git/hooks")?
+        std.sys.write_text("/ws/.git/config", "[core]\n")?
+        std.sys.Fs.make_dir_all("/ws/.a1code")?
+        let a = build_sandbox_argv(.Bwrap, ["echo", "ok"], "", "/ws")
+        let has_ssh_tmpfs: bool = false
+        let has_gcloud_tmpfs: bool = false
+        let has_npmrc_null: bool = false
+        let has_netrc_null: bool = false
+        let has_docker_null: bool = false
+        let has_hooks_ro: bool = false
+        let has_git_config_ro: bool = false
+        let has_a1code_ro: bool = false
+        for i in 0..a.len() - 2u64 {
+            if a[i] == "--tmpfs" && a[i + 1u64] == "/home/u/.ssh" {
+                has_ssh_tmpfs = true
+            }
+            if a[i] == "--tmpfs" && a[i + 1u64] == "/home/u/.config/gcloud" {
+                has_gcloud_tmpfs = true
+            }
+            if a[i] == "--ro-bind" && a[i + 1u64] == "/dev/null" && a[i + 2u64] == "/home/u/.npmrc" {
+                has_npmrc_null = true
+            }
+            if a[i] == "--ro-bind" && a[i + 1u64] == "/dev/null" && a[i + 2u64] == "/home/u/.netrc" {
+                has_netrc_null = true
+            }
+            if a[i] == "--ro-bind" && a[i + 1u64] == "/dev/null" && a[i + 2u64] == "/home/u/.docker/config.json" {
+                has_docker_null = true
+            }
+            if a[i] == "--ro-bind" && a[i + 1u64] == "/ws/.git/hooks" && a[i + 2u64] == "/ws/.git/hooks" {
+                has_hooks_ro = true
+            }
+            if a[i] == "--ro-bind" && a[i + 1u64] == "/ws/.git/config" && a[i + 2u64] == "/ws/.git/config" {
+                has_git_config_ro = true
+            }
+            if a[i] == "--ro-bind" && a[i + 1u64] == "/ws/.a1code" && a[i + 2u64] == "/ws/.a1code" {
+                has_a1code_ro = true
+            }
+        }
+        assert has_ssh_tmpfs
+        assert has_gcloud_tmpfs
+        assert has_npmrc_null
+        assert has_netrc_null
+        assert has_docker_null
+        assert has_hooks_ro
+        assert has_git_config_ro
+        assert has_a1code_ro
+        assert !a.contains("/home/u/.aws")
+        assert !a.contains("/home/u/.kube")
+        assert !a.contains("/home/u/.pypirc")
+        assert !a.contains("/ws/.git/info")
+        assert !a.contains("/ws/.git/commondir")
+    }
+    let env_rel = std.sys.EnvMap.from([("HOME", "relatif")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_rel), std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/relatif/.ssh")?
+        let a = build_sandbox_argv(.Bwrap, ["true"], "", "/ws")
+        assert !a.contains("/relatif/.ssh")
+    }
 }
 
 test "glob_match : **, *, ?, accolades et segments" {
