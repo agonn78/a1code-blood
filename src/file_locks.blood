@@ -1,0 +1,169 @@
+namespace a1code.file_locks
+
+// Table pure de verrous de fichiers entre sous-agents concurrents.
+// Aucun état global ni d'E/S : les transitions rendent une nouvelle table,
+// ce qui permet un « tout-ou-rien » strict (un conflit laisse la table
+// d'origine intacte).
+
+/// Association d'un chemin normalisé à son propriétaire (sous-agent).
+@derive(Eq, Show)
+pub struct LockEntry {
+    path: str
+    owner: str
+}
+
+/// Ensemble ordonné de verrous de fichiers.
+@derive(Eq, Show)
+pub struct LockTable {
+    entries: Vec<LockEntry>
+}
+
+/// Normalise un chemin de verrou : espaces extérieurs retirés et segments
+/// relatifs (`./`, `//`) résolus (`./a/b` == `a/b`). Chaîne vide => vide.
+priv fn normalize_path(path: str) -> str {
+    let trimmed: str = path.trim().clone()
+    if trimmed.is_empty() {
+        return ""
+    }
+    std.path.normalize(trimmed)
+}
+
+/// Recherche le propriétaire d'un chemin déjà normalisé dans une liste
+/// d'entrées, sans copier la table.
+priv fn owner_of_entries(entries: Vec<LockEntry>, normalized_path: str) -> Option<str> {
+    for i in 0..entries.len() {
+        if entries[i].path == normalized_path {
+            return .Some(entries[i].owner.clone())
+        }
+    }
+    .None
+}
+
+/// Réclame `paths` pour `owner`. Les chemins sont normalisés et dédupliqués.
+/// Tout-ou-rien : si un chemin appartient déjà à un autre `owner`, renvoie
+/// `.Err(chemin_en_conflit)` sans rien ajouter ; la table d'origine reste
+/// inchangée. Réclamer un chemin déjà détenu par le même `owner` est
+/// idempotent (aucun doublon).
+pub fn claim_files(table: LockTable, owner: str, paths: Vec<str>) -> Result<LockTable, str> {
+    let normalized: Vec<str> = []
+    for i in 0..paths.len() {
+        let p: str = normalize_path(paths[i].clone())
+        if p.is_empty() || normalized.contains(p.clone()) {
+            continue
+        }
+        normalized.push(p)
+    }
+    for i in 0..normalized.len() {
+        let p: str = normalized[i].clone()
+        let existing = owner_of_entries(table.entries, p.clone())
+        if existing is .Some(current) && current != owner {
+            return Result<LockTable, str>.Err(p)
+        }
+    }
+    let next: Vec<LockEntry> = table.entries.clone()
+    for i in 0..normalized.len() {
+        let p: str = normalized[i].clone()
+        if owner_of_entries(next, p.clone()) is .None {
+            next.push(LockEntry { path: p, owner: owner.clone() })
+        }
+    }
+    Result<LockTable, str>.Ok(LockTable { entries: next })
+}
+
+/// Libère tous les verrous détenus par `owner` et rend la nouvelle table.
+/// Les verrous des autres propriétaires sont conservés dans leur ordre.
+pub fn release_files(table: LockTable, owner: str) -> LockTable {
+    let kept: Vec<LockEntry> = []
+    for i in 0..table.entries.len() {
+        if table.entries[i].owner != owner {
+            kept.push(table.entries[i].clone())
+        }
+    }
+    LockTable { entries: kept }
+}
+
+/// Propriétaire du chemin `path` (normalisé avant recherche), `.None` s'il
+/// n'est verrouillé par personne.
+pub fn owner_of(table: LockTable, path: str) -> Option<str> {
+    owner_of_entries(table.entries, normalize_path(path))
+}
+
+/// Raccourci de test : réclame ou rend une table vide (les assertions sur
+/// le résultat détectent alors l'échec inattendu).
+priv fn claim_or_empty(table: LockTable, owner: str, paths: Vec<str>) -> LockTable {
+    match claim_files(table, owner, paths) {
+        .Ok(next) => next,
+        .Err(_) => LockTable { entries: [] },
+    }
+}
+
+test "claim_files : acquiert, normalise ./a/b et expose owner_of" {
+    let table = LockTable { entries: [] }
+    let claimed = claim_or_empty(table, "enfant-1", ["./a/b", "c//d"])
+    assert claimed.entries.len() == 2u64
+    assert claimed.entries[0] == LockEntry { path: "a/b", owner: "enfant-1" }
+    assert claimed.entries[1] == LockEntry { path: "c/d", owner: "enfant-1" }
+    assert owner_of(claimed.clone(), "a/b") == .Some("enfant-1")
+    assert owner_of(claimed.clone(), "./a/b") == .Some("enfant-1")
+    assert owner_of(claimed.clone(), "c/d") == .Some("enfant-1")
+    assert owner_of(claimed, "inconnu") == .None
+}
+
+test "claim_files : conflit d'un autre owner => Err(chemin) et table inchangée (tout-ou-rien)" {
+    let base = claim_or_empty(LockTable { entries: [] }, "parent", ["a/b"])
+    let before = base.clone()
+    let res = claim_files(base.clone(), "enfant", ["a/c", "./a/b", "d/e"])
+    let conflict: str = match res {
+        .Err(path) => path,
+        .Ok(_) => "",
+    }
+    assert conflict == "a/b"
+    assert base == before
+    assert base.entries.len() == 1u64
+    assert owner_of(base.clone(), "a/c") == .None
+    assert owner_of(base.clone(), "d/e") == .None
+    assert owner_of(base, "a/b") == .Some("parent")
+}
+
+test "claim_files : ré-acquisition par le même owner est idempotente" {
+    let t1 = claim_or_empty(LockTable { entries: [] }, "enfant", ["./a/b", "c"])
+    let t2 = claim_or_empty(t1.clone(), "enfant", ["a/b", "a/b", "c"])
+    assert t2 == t1
+    assert t2.entries.len() == 2u64
+    let t3 = claim_or_empty(t2.clone(), "enfant", ["a/b", "d"])
+    assert t3.entries.len() == 3u64
+    assert owner_of(t3, "d") == .Some("enfant")
+}
+
+test "claim_files : listes vides et chemins vides sans effet" {
+    let base = claim_or_empty(LockTable { entries: [] }, "a", ["x"])
+    let same = claim_or_empty(base.clone(), "b", [])
+    assert same == base
+    let still = claim_or_empty(base.clone(), "b", ["", "   "])
+    assert still == base
+}
+
+test "release_files : libère seulement les verrous du owner demandé" {
+    let t1 = claim_or_empty(LockTable { entries: [] }, "a", ["f1", "f2"])
+    let t2 = claim_or_empty(t1, "b", ["f3"])
+    let t3 = release_files(t2.clone(), "a")
+    assert t3.entries.len() == 1u64
+    assert owner_of(t3.clone(), "f1") == .None
+    assert owner_of(t3.clone(), "f2") == .None
+    assert owner_of(t3.clone(), "f3") == .Some("b")
+    assert owner_of(t3.clone(), "./f3") == .Some("b")
+    let unchanged = release_files(t3.clone(), "inconnu")
+    assert unchanged == t3
+    let empty = release_files(t2, "a")
+    assert empty.entries.len() == 1u64
+    let freed = release_files(unchanged, "b")
+    assert freed.entries.is_empty()
+}
+
+test "claim_files : après libération, un autre owner peut reprendre le chemin" {
+    let t1 = claim_or_empty(LockTable { entries: [] }, "a", ["src/x.blood"])
+    let t2 = release_files(t1, "a")
+    let t3 = claim_or_empty(t2, "b", ["./src/x.blood"])
+    assert owner_of(t3, "src/x.blood") == .Some("b")
+    assert t3.entries.len() == 1u64
+}
