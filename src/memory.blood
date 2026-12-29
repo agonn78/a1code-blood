@@ -1,0 +1,501 @@
+namespace a1code.memory
+
+// Mémoire persistante : fichiers markdown à frontmatter YAML-like
+// (`name`, `description`, `kind`) découverts dans un dossier global
+// (`$XDG_CONFIG_HOME/a1code/memory` si défini, sinon `$HOME/.a1code/memory`)
+// et dans `.a1code/memory` du projet. Chaque fichier est borné et son contenu
+// est injecté dans le prompt système sous `## Mémoire persistante`, lui-même
+// plafonné à MAX_MEMORY_PROMPT_BYTES pour rester stable et prévisible.
+
+/// Borne en octets du bloc rendu par [[memory_prompt]].
+pub const MAX_MEMORY_PROMPT_BYTES: u64 = 16_384
+/// Taille maximale d'un fichier mémoire lu : au-delà, il est ignoré.
+pub const MAX_MEMORY_FILE_BYTES: u64 = 16_384
+/// Dossier de mémoire du projet, relatif au répertoire courant.
+pub const PROJECT_MEMORY_DIR: str = ".a1code/memory"
+/// Variable XDG du dossier de configuration utilisateur.
+pub const XDG_CONFIG_HOME_ENV: str = "XDG_CONFIG_HOME"
+/// Variable du répertoire personnel, repli de [[XDG_CONFIG_HOME_ENV]].
+pub const HOME_ENV: str = "HOME"
+
+/// Nature d'une entrée de mémoire persistante.
+@derive(Eq, Show, Copy)
+pub enum MemoryKind {
+    User
+    Feedback
+    Project
+    Reference
+}
+
+/// Une entrée de mémoire découverte sur disque.
+@derive(Eq, Show)
+pub struct MemoryEntry {
+    slug: str
+    name: str
+    description: str
+    kind: MemoryKind
+    body: str
+    path: str
+}
+
+/// Résultat interne du découpage frontmatter/corps d'un fichier mémoire.
+priv struct ParsedMemory {
+    name: str
+    description: str
+    kind: Option<MemoryKind>
+    body: str
+}
+
+/// Mention ajoutée quand tout ne tient pas dans [[MAX_MEMORY_PROMPT_BYTES]].
+priv const TRUNCATED_SUFFIX: str = "\n… (mémoire tronquée)"
+
+priv fn env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var(name) else { return .None }
+    if v.is_empty() { .None } else { .Some(v) }
+}
+
+/// Dossier global de mémoire : `$XDG_CONFIG_HOME/a1code/memory` si la
+/// variable est non vide, sinon `$HOME/.a1code/memory` ; `None` si aucun
+/// des deux n'est défini.
+priv fn global_memory_dir() -> Option<str> needs { std.sys.Env } {
+    let xdg = env_nonempty(XDG_CONFIG_HOME_ENV)
+    if xdg is .Some(dir) {
+        return .Some(std.path.join(dir, "a1code/memory"))
+    }
+    let home = env_nonempty(HOME_ENV)
+    if home is .Some(h) {
+        return .Some(std.path.join(std.path.join(h, ".a1code"), "memory"))
+    }
+    .None
+}
+
+/// Valeur de `kind` reconnue (`user`, `feedback`, `project`, `reference`),
+/// insensible à la casse ; `None` sinon.
+priv fn parse_kind(raw: str) -> Option<MemoryKind> {
+    let v = std.text.lower(raw.trim().clone())
+    if v == "user" {
+        .Some(.User)
+    } else if v == "feedback" {
+        .Some(.Feedback)
+    } else if v == "project" {
+        .Some(.Project)
+    } else if v == "reference" {
+        .Some(.Reference)
+    } else {
+        .None
+    }
+}
+
+/// Extrait `name`, `description`, `kind` et le corps markdown de `text`.
+/// Sans frontmatter (première ligne non `---` ou délimiteur fermant absent),
+/// le nom retombe sur `fallback_name`, la description est vide, `kind` reste
+/// `None` et le corps est le texte entier.
+priv fn parse_memory_frontmatter(text: str, fallback_name: str) -> ParsedMemory {
+    let name: str = fallback_name.clone()
+    let description: str = ""
+    let parsed_kind: Option<MemoryKind> = .None
+    let lines = text.lines()
+    if lines.is_empty() || lines[0].trim() != "---" {
+        return ParsedMemory { name, description, kind: .None, body: text.trim().clone() }
+    }
+    let close: Option<u64> = .None
+    let j: u64 = 1u64
+    while j < lines.len() {
+        if lines[j].trim() == "---" {
+            close = .Some(j)
+            break
+        }
+        j += 1u64
+    }
+    let .Some(end_idx) = close else {
+        return ParsedMemory { name, description, kind: .None, body: text.trim().clone() }
+    }
+    for i in 1..end_idx {
+        let line = lines[i].clone()
+        let colon: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound { .. } => .None }
+        let .Some(idx) = colon else { continue }
+        let key = line[0..idx].trim().clone()
+        let value = line[idx + 1u64..].trim().clone()
+        if key == "name" {
+            if !value.is_empty() {
+                name = value.clone()
+            }
+        } else if key == "description" {
+            description = value.clone()
+        } else if key == "kind" {
+            parsed_kind = parse_kind(value)
+        }
+    }
+    let body_lines = lines.slice(end_idx + 1u64, lines.len())
+    let body = std.text.join(body_lines, "\n").trim().clone()
+    ParsedMemory { name, description, kind: parsed_kind, body }
+}
+
+/// Lit un fichier mémoire borné à [[MAX_MEMORY_FILE_BYTES]], `None` sur toute
+/// erreur (absent, trop gros, non régulier, illisible, UTF-8 invalide).
+priv fn read_memory_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded(path, MAX_MEMORY_FILE_BYTES)?
+        .Some(bytes.to_str()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    text
+}
+
+/// Slug sûr pour un nom de fichier de mémoire : seuls les octets ASCII
+/// `[A-Za-z0-9_-]` sont conservés, tronqué à 64 caractères ; `""` si rien
+/// ne subsiste. Les `/`, `\` et `.` (donc toute traversée `../`) sont retirés.
+priv fn sanitize_slug(slug: str) -> str {
+    let out: str = ""
+    for i in 0..slug.len() {
+        if out.len() >= 64u64 {
+            break
+        }
+        let b: u8 = slug.byte(i)
+        let okc: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if okc {
+            out.push(slug[i..i + 1u64].clone())
+        }
+    }
+    out
+}
+
+/// Charge les entrées `*.md` d'un dossier de mémoire ; dossier absent ou
+/// illisible, entrées non régulières et fichiers trop gros sont ignorés.
+priv fn load_dir_memories(dir: str, default_kind: MemoryKind) -> Vec<MemoryEntry> needs { std.sys.Fs } {
+    let entries: Vec<MemoryEntry> = []
+    let present: bool = try { std.sys.Fs.exists(dir)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !present {
+        return entries
+    }
+    let listed: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(dir_entries) = listed else { return entries }
+    for i in 0..dir_entries.len() {
+        if dir_entries[i].kind != .File {
+            continue
+        }
+        let file_name = dir_entries[i].name.clone()
+        if !file_name.ends_with(".md") {
+            continue
+        }
+        let file_path = std.path.join(dir, file_name)
+        let .Some(text) = read_memory_text(file_path) else { continue }
+        let stem = file_name[0u64..file_name.len() - 3u64].clone()
+        let slug = sanitize_slug(stem)
+        if slug.is_empty() {
+            continue
+        }
+        let parsed = parse_memory_frontmatter(text, slug)
+        let kind: MemoryKind = match parsed.kind {
+            .Some(k) => k,
+            .None => default_kind,
+        }
+        entries.push(MemoryEntry {
+            slug,
+            name: parsed.name.clone(),
+            description: parsed.description.clone(),
+            kind,
+            body: parsed.body.clone(),
+            path: file_path,
+        })
+    }
+    entries
+}
+
+/// Découvre toutes les mémoires persistantes : d'abord le global
+/// (`User`/`Feedback` par défaut), puis le projet `.a1code/memory`
+/// (`Project`/`Reference` par défaut). Tri déterministe par `(scope, slug)`
+/// — global puis projet, chaque groupe trié par slug — pour garder stable le
+/// début du prompt système. Ne lève jamais.
+pub fn load_memories() -> Vec<MemoryEntry> needs { std.sys.Env, std.sys.Fs } {
+    let global: Vec<MemoryEntry> = match global_memory_dir() {
+        .Some(dir) => load_dir_memories(dir, .User),
+        .None => [],
+    }
+    global.sort_by { a, b => std.text.cmp(a.slug, b.slug) }
+    let project: Vec<MemoryEntry> = load_dir_memories(PROJECT_MEMORY_DIR.clone(), .Project)
+    project.sort_by { a, b => std.text.cmp(a.slug, b.slug) }
+    let out: Vec<MemoryEntry> = global
+    for i in 0..project.len() {
+        out.push(project[i].clone())
+    }
+    out
+}
+
+priv fn memory_kind_label(kind: MemoryKind) -> str {
+    match kind {
+        .User => "user",
+        .Feedback => "feedback",
+        .Project => "project",
+        .Reference => "reference",
+    }
+}
+
+/// Rendu markdown d'une entrée : titre `### nom (kind)`, description plate
+/// si non vide, puis corps.
+priv fn memory_entry_block(entry: MemoryEntry) -> str {
+    let name_raw = entry.name.replace("\n", " ").replace("\r", " ").trim().clone()
+    let name: str = if name_raw.is_empty() { entry.slug.clone() } else { name_raw }
+    let description = entry.description.replace("\n", " ").replace("\r", " ").trim().clone()
+    let body = entry.body.trim().clone()
+    let out: str = "### ${name} (${memory_kind_label(entry.kind)})"
+    if !description.is_empty() {
+        out.push("\n${description}")
+    }
+    if !body.is_empty() {
+        out.push("\n${body}")
+    }
+    out
+}
+
+/// Préfixe de `s` limité à `max` octets, coupé sur la dernière frontière de
+/// ligne complète si possible, sinon sur une frontière UTF-8 valide.
+priv fn line_prefix(s: str, max: u64) -> str {
+    if s.len() <= max {
+        return s.clone()
+    }
+    if max == 0u64 {
+        return ""
+    }
+    let limit = s.floor_char_boundary(max)
+    let last_nl: u64 = 0
+    let i: u64 = 0
+    while i < limit {
+        if s.byte(i) == '\n' {
+            last_nl = i + 1u64
+        }
+        i += 1u64
+    }
+    if last_nl == 0u64 {
+        s[0..limit].clone()
+    } else {
+        s[0..last_nl].clone()
+    }
+}
+
+/// Bloc système de la mémoire persistante (PURE, consomme sa liste) : "" si
+/// aucune entrée, sinon `## Mémoire persistante` puis les entrées séparées
+/// par une ligne vide. Strictement borné à [[MAX_MEMORY_PROMPT_BYTES]] : si
+/// tout ne tient pas, la dernière entrée est coupée sur une frontière de
+/// ligne/UTF-8 et la mention `… (mémoire tronquée)` est ajoutée.
+pub fn memory_prompt(entries: Vec<MemoryEntry>) -> str {
+    if entries.is_empty() {
+        return ""
+    }
+    let out: str = "## Mémoire persistante"
+    let idx: u64 = 0
+    while idx < entries.len() {
+        let block = memory_entry_block(entries[idx].clone())
+        let remaining = entries.len() - (idx + 1u64)
+        let reserve: u64 = if remaining > 0u64 { TRUNCATED_SUFFIX.len() } else { 0u64 }
+        if out.len() + 1u64 + block.len() + reserve <= MAX_MEMORY_PROMPT_BYTES {
+            out.push("\n${block}")
+            idx += 1u64
+            continue
+        }
+        let budget: u64 = MAX_MEMORY_PROMPT_BYTES - out.len() - 1u64 - TRUNCATED_SUFFIX.len()
+        let partial = line_prefix(block, budget)
+        if !partial.is_empty() {
+            out.push("\n${partial}")
+        }
+        out.push(TRUNCATED_SUFFIX)
+        break
+    }
+    out
+}
+
+/// Écrit `content` dans `<dir>/<slug>.md` de façon atomique (fichier
+/// temporaire puis renommage), après assainissement du slug. Refuse un slug
+/// vide, un contenu dépassant [[MAX_MEMORY_FILE_BYTES]] ou toute erreur I/O.
+priv fn write_memory_file(dir: str, slug: str, content: str) -> bool needs { std.sys.Fs } {
+    let safe = sanitize_slug(slug)
+    if safe.is_empty() || content.len() > MAX_MEMORY_FILE_BYTES {
+        return false
+    }
+    let path: str = std.path.join(dir, "${safe}.md")
+    let ok: bool = try {
+        if !dir.is_empty() {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        let tmp_path: str = "${path}.tmp"
+        std.sys.write_text(tmp_path, content)?
+        std.sys.Fs.rename(tmp_path, path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+/// Supprime `<dir>/<slug>.md` après assainissement du slug ; `false` si le
+/// slug est vide, le fichier absent ou la suppression impossible.
+priv fn delete_memory_file(dir: str, slug: str) -> bool needs { std.sys.Fs } {
+    let safe = sanitize_slug(slug)
+    if safe.is_empty() {
+        return false
+    }
+    let path: str = std.path.join(dir, "${safe}.md")
+    let ok: bool = try {
+        if std.sys.Fs.exists(path)? {
+            std.sys.Fs.remove(path)?
+            true
+        } else {
+            false
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+test "memory : frontmatter complet, partiel, absent et défauts par scope" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/home/u/.a1code/memory")?
+        std.sys.write_text("/home/u/.a1code/memory/pref.md", "---\nname: Préférence\ndescription: Répondre en français\nkind: feedback\n---\nCorps global\n")?
+        std.sys.Fs.make_dir_all(".a1code/memory")?
+        std.sys.write_text(".a1code/memory/partial.md", "---\nname: Partiel\n---\nCorps partiel\n")?
+        std.sys.write_text(".a1code/memory/plain.md", "# Sans frontmatter\ntexte brut\n")?
+        std.sys.write_text(".a1code/memory/ref.md", "---\nname: Référence\ndescription: Doc utile\nkind: reference\n---\nLien\n")?
+        let memories = load_memories()
+        assert memories.len() == 4
+        assert memories[0].slug == "pref"
+        assert memories[0].name == "Préférence"
+        assert memories[0].description == "Répondre en français"
+        assert memories[0].kind == .Feedback
+        assert memories[0].body == "Corps global"
+        assert memories[0].path == "/home/u/.a1code/memory/pref.md"
+        assert memories[1].slug == "partial"
+        assert memories[1].name == "Partiel"
+        assert memories[1].description == ""
+        assert memories[1].kind == .Project
+        assert memories[1].body == "Corps partiel"
+        assert memories[2].slug == "plain"
+        assert memories[2].name == "plain"
+        assert memories[2].description == ""
+        assert memories[2].kind == .Project
+        assert memories[2].body == "# Sans frontmatter\ntexte brut"
+        assert memories[3].slug == "ref"
+        assert memories[3].kind == .Reference
+    }
+}
+
+test "memory : XDG prioritaire sur HOME pour la mémoire globale" {
+    let env_map = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/xdg"), ("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/xdg/a1code/memory")?
+        std.sys.write_text("/xdg/a1code/memory/note.md", "---\nname: Note\n---\ncorps\n")?
+        let memories = load_memories()
+        assert memories.len() == 1
+        assert memories[0].kind == .User
+        assert memories[0].path == "/xdg/a1code/memory/note.md"
+    }
+}
+
+test "memory : tri déterministe (scope puis slug)" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all(".a1code/memory")?
+        std.sys.write_text(".a1code/memory/zeta.md", "---\nname: Zeta\n---\n")?
+        std.sys.write_text(".a1code/memory/alpha.md", "---\nname: Alpha\n---\n")?
+        let env_map = std.sys.EnvMap.from([("HOME", "/home/u")])?
+        provide { std.sys.Env.Fixed(env_map) } {
+            std.sys.Fs.make_dir_all("/home/u/.a1code/memory")?
+            std.sys.write_text("/home/u/.a1code/memory/beta.md", "---\nname: Beta\n---\n")?
+            std.sys.write_text("/home/u/.a1code/memory/omega.md", "---\nname: Omega\n---\n")?
+            let memories = load_memories()
+            assert memories.len() == 4
+            assert memories[0].slug == "beta"
+            assert memories[1].slug == "omega"
+            assert memories[2].slug == "alpha"
+            assert memories[3].slug == "zeta"
+        }
+    }
+}
+
+test "memory : fichiers > 16 Ko rejetés, sous-dossiers et non-.md ignorés" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all(".a1code/memory/sous")?
+        std.sys.write_text(".a1code/memory/sous/inner.md", "---\nname: Inner\n---\n")?
+        std.sys.write_text(".a1code/memory/notes.txt", "pas md")?
+        std.sys.write_text(".a1code/memory/gros.md", "---\nname: Gros\n---\n${std.text.repeat("x", 17_000)}")?
+        std.sys.write_text(".a1code/memory/petit.md", "---\nname: Petit\ndescription: ok\n---\n")?
+        let memories = load_memories()
+        assert memories.len() == 1
+        assert memories[0].slug == "petit"
+    }
+}
+
+test "memory : sanitize_slug anti-traversée" {
+    assert sanitize_slug("ok_id-1") == "ok_id-1"
+    assert sanitize_slug("../evil") == "evil"
+    assert sanitize_slug("a/b\\c") == "abc"
+    assert sanitize_slug("..") == ""
+    assert sanitize_slug(".") == ""
+    assert sanitize_slug("a..b") == "ab"
+    assert sanitize_slug("") == ""
+    assert sanitize_slug(std.text.repeat("x", 80u64)) == std.text.repeat("x", 64u64)
+}
+
+test "memory : write_memory_file et delete_memory_file avec MemFs" {
+    provide { std.sys.MemFs } {
+        let content = "---\nname: Note\ndescription: Une note\nkind: project\n---\nCorps\n"
+        assert write_memory_file(".a1code/memory", "../note", content)
+        assert std.sys.Fs.exists(".a1code/memory/note.md")?
+        assert std.sys.Fs.read_text(".a1code/memory/note.md")? == content
+        assert !std.sys.Fs.exists("note.md")?
+        assert !write_memory_file(".a1code/memory", "..", content)
+        assert !write_memory_file(".a1code/memory", "gros", std.text.repeat("x", MAX_MEMORY_FILE_BYTES + 1u64))
+        assert delete_memory_file(".a1code/memory", "note")
+        assert !std.sys.Fs.exists(".a1code/memory/note.md")?
+        assert !delete_memory_file(".a1code/memory", "note")
+        assert !delete_memory_file(".a1code/memory", "../..")
+    }
+}
+
+test "memory_prompt : vide, format markdown et entrées séparées" {
+    assert memory_prompt([]) == ""
+    let entries: Vec<MemoryEntry> = [
+        MemoryEntry { slug: "pref", name: "Préférence", description: "Répondre en français", kind: .Feedback, body: "Toujours français.", path: "/g/pref.md" },
+        MemoryEntry { slug: "build", name: "", description: "", kind: .Project, body: "Utiliser blood test.", path: ".a1code/memory/build.md" },
+    ]
+    let out = memory_prompt(entries)
+    assert out.starts_with("## Mémoire persistante\n")
+    assert out.contains("### Préférence (feedback)\nRépondre en français\nToujours français.")
+    assert out.contains("### build (project)\nUtiliser blood test.")
+    assert !out.ends_with(TRUNCATED_SUFFIX)
+}
+
+test "memory_prompt : plafond 16 Ko, coupe propre et mention d'omission" {
+    let entries: Vec<MemoryEntry> = []
+    let i: u64 = 0
+    while i < 30u64 {
+        entries.push(MemoryEntry {
+            slug: "e${i}",
+            name: "Entrée ${i}",
+            description: "Description ${i}",
+            kind: .Project,
+            body: std.text.repeat("é", 500u64),
+            path: ".a1code/memory/e${i}.md",
+        })
+        i += 1u64
+    }
+    let out = memory_prompt(entries)
+    assert out.len() <= MAX_MEMORY_PROMPT_BYTES
+    assert out.starts_with("## Mémoire persistante\n")
+    assert out.contains("### Entrée 0 (project)")
+    assert !out.contains("### Entrée 29 (project)")
+    assert out.ends_with(TRUNCATED_SUFFIX)
+    let single: Vec<MemoryEntry> = [
+        MemoryEntry { slug: "big", name: "Gros", description: "long", kind: .User, body: std.text.repeat("é", 20_000u64), path: "/g/big.md" },
+    ]
+    let big_out = memory_prompt(single)
+    assert big_out.len() <= MAX_MEMORY_PROMPT_BYTES
+    assert big_out.contains("### Gros (user)")
+    assert big_out.ends_with(TRUNCATED_SUFFIX)
+}
