@@ -2312,7 +2312,25 @@ def subagents_scenario(work_dir):
             2.0,
             t,
         ):
-            raise AssertionError("/subagents: sous-agent absent de la notice")
+            raise AssertionError("/subagents: menu des sous-agents absent")
+        if not wait_until(lambda: "entrée ouvrir" in t.screen_text() and "c/suppr annuler" in t.screen_text(), 2.0, t):
+            raise AssertionError("/subagents: hint du menu des sous-agents absent")
+        # Entrée ouvre la vue session lecture seule (transcript persisté).
+        t.buf = b""
+        t.send("\r")
+        if not wait_until(
+            lambda: "sous-agent sa-" in t.screen_text()
+            and "échap/q fermer" in t.screen_text()
+            and "sous-agent ok" in t.screen_text(),
+            2.0,
+            t,
+        ):
+            raise AssertionError("/subagents: vue session du sous-agent non ouverte")
+        t.buf = b""
+        t.send("q")
+        if not wait_until(lambda: "échap/q fermer" not in t.screen_text(), 2.0, t):
+            raise AssertionError("/subagents: fermeture de la vue par q non rendue")
+        t.buf = b""
         t.send("/exit\r")
         if not t.wait_exit(2.0):
             raise AssertionError("subagents: /exit bloqué")
