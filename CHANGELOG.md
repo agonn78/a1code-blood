@@ -3,6 +3,21 @@
 Toutes les modifications notables de **a1code** sont documentées dans ce fichier.
 Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
+## [0.1.3-patch1] - 2026-12-29
+
+### Saut de ligne Shift+Enter ([PR #4](https://github.com/agonn78/a1code-blood/pull/4))
+- `is_newline_shortcut` insère un saut de ligne sur `Shift+Enter`, `Alt+Enter`, `Ctrl+J` et LF (`code == 10`) avant la soumission `KEY_ENTER`, y compris pendant `app.busy` (sans mise en file). `raw_is_bare_lf`/`normalize_key_event` rétablissent un LF brut normalisé par `terminal.decode` ; le menu slash auto se ferme proprement au lieu d'exécuter la commande. `help_text()` mis à jour, tests unitaires + `newline_scenario` (`tools/tui_smoke.py`).
+
+### Suppression interactive des images collées ([PR #5](https://github.com/agonn78/a1code-blood/pull/5))
+- Géométrie pure `chip_rects`/`chip_hit_at` (`src/image_input.blood`, format `[Image N · TYPE · TAILLE]` préservé) : corps de chip sélectionnable, zone `×` cliquable uniquement si entièrement visible.
+- Navigation clavier dans le composer : `↓` en dernière ligne hors historique sélectionne une pièce, `←`/`→` changent de chip, `Suppr`/`Backspace`/`x` la retirent, `↑`/`Échap` reviennent à la saisie sans annuler le tour ; toute autre touche rend la main au composer.
+- Clic souris gauche SGR sur `×` (coordonnées 0-based, `attach_row` calé sur `ui_padding` en accueil et en conversation) pour retirer une pièce, clic sur le corps pour la sélectionner ; `draw_composer_and_footer` dessine les chips avec le `×` et un indice contextuel.
+- `/image rm <n>` (alias de `/image remove <n>`), `/image clear` et `/image remove all` (alias `rm all`) retirent tout le brouillon en recalant la sélection ; aide, palette et tests unitaires mis à jour, plus `remove_image_keyboard_mouse_scenario` (`tools/tui_smoke.py`).
+
+### Tests & CI
+- Suite complète : **513 tests** ; `blood check` et `blood lint` (0 warning bloquant) verts ; `tools/tui_smoke.py` OK (`newline_scenario` et `remove_image_keyboard_mouse_scenario` inclus).
+- Compression : `xz --x86 --lzma2=preset=9e,dict=4MiB,pb=0,lc=4,mf=bt3,nice=112`. Mesure informative de la release : **1 058 983 octets** packés (payload xz 1 058 632, brut **3 327 904**).
+
 ## [0.1.3] - 2026-12-29
 
 ### Images & presse-papiers (TUI)
