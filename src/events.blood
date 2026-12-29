@@ -19,6 +19,8 @@ pub enum Event {
     UsageRecorded { prompt_tokens: u64, completion_tokens: u64, cached_tokens: u64 = 0u64 }
     PlanModeChanged { active: bool }
     TodoUpdated { items: Vec<TodoItem> }
+    SubagentSpawned { id: str, call_id: str, agent: str, model: str, description: str, workspace: str }
+    SubagentFinished { id: str, call_id: str, ok: bool, summary: str, files_modified: Vec<str> = [], prompt_tokens: u64 = 0u64, completion_tokens: u64 = 0u64, cached_tokens: u64 = 0u64, cost_micros: u64 = 0u64 }
 }
 
 /// Un élément de la liste de tâches de session (outil `todo_write`) :
@@ -27,6 +29,25 @@ pub enum Event {
 pub struct TodoItem {
     text: str
     done: bool
+}
+
+/// Résumé projeté d'un sous-agent (démarré par `SubagentSpawned`, complété
+/// par `SubagentFinished`). Les compteurs de tokens et de coût cumulent les
+/// reprises du même `id`.
+@derive(std.Json, Eq, Show)
+pub struct SubagentSummary {
+    id: str
+    call_id: str
+    agent: str
+    model: str
+    description: str
+    status: str
+    summary: str = ""
+    files_modified: Vec<str> = []
+    prompt_tokens: u64 = 0u64
+    completion_tokens: u64 = 0u64
+    cached_tokens: u64 = 0u64
+    cost_micros: u64 = 0u64
 }
 
 @derive(std.Json, Eq, Show)
@@ -84,6 +105,10 @@ pub struct State {
     /// Cache mémoire (non journalisé) du prompt système pour figer le préfixe
     /// KV-cache inter-tours tant que le workspace ne change pas.
     cached_system_prompt: str = ""
+    /// Sous-agents suivis dans la session (`SubagentSpawned`/`SubagentFinished`).
+    subagents: Vec<SubagentSummary> = []
+    /// Coût cumulé des sous-agents en micro-USD (`cost_micros`).
+    subagent_cost_micros: u64 = 0u64
 }
 
 pub fn initial() -> State {
@@ -105,6 +130,8 @@ pub fn initial() -> State {
         plan_mode: false,
         todos: [],
         subagent_depth: 0,
+        subagents: [],
+        subagent_cost_micros: 0u64,
     }
 }
 
@@ -325,6 +352,71 @@ pub fn apply(move s: State, rec: Record) -> State {
             s.todos = items.clone()
             s.last_delta = false
             s.transcript.push("todos : ${done_count}/${total_todos} terminées")
+        }
+        .SubagentSpawned { id, call_id, agent, model, description, workspace: _ } => {
+            s.last_delta = false
+            let found: bool = false
+            for i in 0..s.subagents.len() {
+                if s.subagents[i].id == id {
+                    s.subagents[i].call_id = call_id.clone()
+                    s.subagents[i].agent = agent.clone()
+                    s.subagents[i].model = model.clone()
+                    s.subagents[i].description = description.clone()
+                    s.subagents[i].status = "running"
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                s.subagents.push(SubagentSummary {
+                    id: id.clone(),
+                    call_id: call_id.clone(),
+                    agent: agent.clone(),
+                    model: model.clone(),
+                    description: description.clone(),
+                    status: "running",
+                })
+            }
+            s.transcript.push("subagent ${id} [${agent} · ${model}] démarré : ${description}")
+        }
+        .SubagentFinished { id, call_id, ok, summary, files_modified, prompt_tokens, completion_tokens, cached_tokens, cost_micros } => {
+            s.last_delta = false
+            let status: str = if ok { "ok" } else { "error" }
+            let found: bool = false
+            for i in 0..s.subagents.len() {
+                if s.subagents[i].id == id {
+                    s.subagents[i].status = status.clone()
+                    s.subagents[i].summary = summary.clone()
+                    s.subagents[i].files_modified = files_modified.clone()
+                    s.subagents[i].prompt_tokens += prompt_tokens
+                    s.subagents[i].completion_tokens += completion_tokens
+                    s.subagents[i].cached_tokens += cached_tokens
+                    s.subagents[i].cost_micros += cost_micros
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                s.subagents.push(SubagentSummary {
+                    id: id.clone(),
+                    call_id: call_id.clone(),
+                    agent: "",
+                    model: "",
+                    description: "",
+                    status: status.clone(),
+                    summary: summary.clone(),
+                    files_modified: files_modified.clone(),
+                    prompt_tokens: prompt_tokens,
+                    completion_tokens: completion_tokens,
+                    cached_tokens: cached_tokens,
+                    cost_micros: cost_micros,
+                })
+            }
+            s.tokens_prompt += prompt_tokens
+            s.tokens_completion += completion_tokens
+            s.tokens_cached += cached_tokens
+            s.subagent_cost_micros += cost_micros
+            s.transcript.push("sous-agent ${id} ${status}: ${summary}")
         }
     }
     s
@@ -614,6 +706,108 @@ test "events: ToolRequested consécutifs regroupés et cached_tokens projeté" {
     s = apply(move s, Record { seq: 5, event: .ContextCompacted { summary: "res", covered_up_to: 4u64 } })
     assert s.last_prompt_tokens == 0u64
     assert s.last_cached_tokens == 0u64
+}
+
+test "subagents : spawn, finish, cumul tokens/coût, reprise même id et aller-retour JSON" {
+    let s = initial()
+    s = apply(move s, Record {
+        seq: 1,
+        event: .SubagentSpawned { id: "sa1", call_id: "c1", agent: "explore", model: "m1", description: "cherche", workspace: "/ws" },
+    })
+    assert s.last_delta == false
+    assert s.subagents.len() == 1u64
+    assert s.subagents[0].id == "sa1"
+    assert s.subagents[0].agent == "explore"
+    assert s.subagents[0].model == "m1"
+    assert s.subagents[0].status == "running"
+    assert s.transcript[s.transcript.len() - 1u64] == "subagent sa1 [explore · m1] démarré : cherche"
+    assert s.history.len() == 0u64
+    let finished: Event = .SubagentFinished {
+        id: "sa1",
+        call_id: "c1",
+        ok: true,
+        summary: "fait",
+        files_modified: ["a.blood"],
+        prompt_tokens: 10u64,
+        completion_tokens: 5u64,
+        cached_tokens: 3u64,
+        cost_micros: 42u64,
+    }
+    s = apply(move s, Record { seq: 2, event: finished.clone() })
+    assert s.subagents.len() == 1u64
+    assert s.subagents[0].status == "ok"
+    assert s.subagents[0].summary == "fait"
+    assert s.subagents[0].files_modified == ["a.blood"]
+    assert s.subagents[0].prompt_tokens == 10u64
+    assert s.subagents[0].completion_tokens == 5u64
+    assert s.subagents[0].cached_tokens == 3u64
+    assert s.subagents[0].cost_micros == 42u64
+    assert s.tokens_prompt == 10u64
+    assert s.tokens_completion == 5u64
+    assert s.tokens_cached == 3u64
+    assert s.subagent_cost_micros == 42u64
+    // Reprise du même id : spawn remet running sans dupliquer, finish cumule.
+    s = apply(move s, Record {
+        seq: 3,
+        event: .SubagentSpawned { id: "sa1", call_id: "c2", agent: "explore", model: "m2", description: "reprend", workspace: "/ws" },
+    })
+    assert s.subagents.len() == 1u64
+    assert s.subagents[0].call_id == "c2"
+    assert s.subagents[0].model == "m2"
+    assert s.subagents[0].description == "reprend"
+    assert s.subagents[0].status == "running"
+    assert s.subagents[0].cost_micros == 42u64
+    s = apply(move s, Record {
+        seq: 4,
+        event: .SubagentFinished {
+            id: "sa1",
+            call_id: "c2",
+            ok: true,
+            summary: "fini",
+            files_modified: ["b.blood"],
+            prompt_tokens: 20u64,
+            completion_tokens: 7u64,
+            cached_tokens: 4u64,
+            cost_micros: 58u64,
+        },
+    })
+    assert s.subagents.len() == 1u64
+    assert s.subagents[0].prompt_tokens == 30u64
+    assert s.subagents[0].completion_tokens == 12u64
+    assert s.subagents[0].cached_tokens == 7u64
+    assert s.subagents[0].cost_micros == 100u64
+    assert s.tokens_prompt == 30u64
+    assert s.tokens_completion == 12u64
+    assert s.tokens_cached == 7u64
+    assert s.subagent_cost_micros == 100u64
+    // Finish pour un id jamais vu : ajout d'une entrée.
+    s = apply(move s, Record {
+        seq: 5,
+        event: .SubagentFinished {
+            id: "sa2",
+            call_id: "c3",
+            ok: false,
+            summary: "échec",
+            files_modified: [],
+            prompt_tokens: 1u64,
+            completion_tokens: 2u64,
+            cached_tokens: 0u64,
+            cost_micros: 3u64,
+        },
+    })
+    assert s.subagents.len() == 2u64
+    assert s.subagents[1].id == "sa2"
+    assert s.subagents[1].status == "error"
+    assert s.subagents[1].summary == "échec"
+    assert s.subagent_cost_micros == 103u64
+    // Aller-retour JSON du Record et du résumé.
+    let rec = Record { seq: 6, event: finished }
+    assert std.json.decode<Record>(std.json.encode(rec.clone()))? == rec
+    let sum1 = std.json.decode<SubagentSummary>(std.json.encode(s.subagents[0].clone()))?
+    assert sum1 == s.subagents[0]
+    let sum2 = std.json.decode<SubagentSummary>(std.json.encode(s.subagents[1].clone()))?
+    assert sum2 == s.subagents[1]
+    assert sum2.files_modified == []
 }
 
 test "events: compaction ne laisse pas de message tool orphelin" {
