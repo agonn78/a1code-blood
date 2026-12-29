@@ -1,0 +1,404 @@
+namespace a1code.update
+
+// Socle de l'auto-mise à jour : opérations pures et sûres (analyse de versions
+// semver, manifeste SHA-256, détection d'une installation gérée, reprise HTTP
+// et plan de remplacement atomique). Aucune entrée/sortie ni téléchargement :
+// `src/main.blood` branche ce module via `a1code update --check`, hors-ligne.
+
+@derive(Eq, Show)
+pub struct Semver {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    pub pre: str
+}
+
+priv fn parse_u64_strict(raw: str) -> Option<u64> {
+    if raw.is_empty() {
+        return .None
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    try {
+        .Some(std.num.parse_u64(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn is_numeric_ident(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strip_leading_zeros(s: str) -> str {
+    let i: u64 = 0u64
+    while i + 1u64 < s.len() && s.byte(i) == '0' {
+        i += 1u64
+    }
+    s[i..s.len()].clone()
+}
+
+priv fn compare_numeric_ident(a: str, b: str) -> i64 {
+    let a_trim = strip_leading_zeros(a)
+    let b_trim = strip_leading_zeros(b)
+    if a_trim.len() < b_trim.len() {
+        return -1i64
+    }
+    if a_trim.len() > b_trim.len() {
+        return 1i64
+    }
+    if a_trim < b_trim {
+        return -1i64
+    }
+    if a_trim > b_trim {
+        return 1i64
+    }
+    0i64
+}
+
+priv fn compare_pre_ident(a: str, b: str) -> i64 {
+    let an = is_numeric_ident(a)
+    let bn = is_numeric_ident(b)
+    if an && bn {
+        return compare_numeric_ident(a, b)
+    }
+    if an && !bn {
+        return -1i64
+    }
+    if !an && bn {
+        return 1i64
+    }
+    if a < b {
+        return -1i64
+    }
+    if a > b {
+        return 1i64
+    }
+    0i64
+}
+
+/// Compare deux suffixes de pré-release semver (`""` = version stable).
+/// Une version stable est toujours supérieure à la même version pré-release.
+priv fn compare_pre(a: str, b: str) -> i64 {
+    if a == b {
+        return 0i64
+    }
+    if a.is_empty() {
+        return 1i64
+    }
+    if b.is_empty() {
+        return -1i64
+    }
+    let pa = a.split(".")
+    let pb = b.split(".")
+    let n = if pa.len() < pb.len() { pa.len() } else { pb.len() }
+    for i in 0..n {
+        let c = compare_pre_ident(pa[i].clone(), pb[i].clone())
+        if c != 0i64 {
+            return c
+        }
+    }
+    if pa.len() < pb.len() {
+        return -1i64
+    }
+    if pa.len() > pb.len() {
+        return 1i64
+    }
+    0i64
+}
+
+/// Analyse une version semver (`v` initial accepté, métadonnées `+build`
+/// ignorées). Rend `None` pour toute forme invalide.
+pub fn parse_semver(raw: str) -> Option<Semver> {
+    let s0: str = raw.trim().clone()
+    if s0.is_empty() {
+        return .None
+    }
+    let s: str = if s0.starts_with("v") || s0.starts_with("V") {
+        s0[1u64..s0.len()].clone()
+    } else {
+        s0.clone()
+    }
+    if s.is_empty() {
+        return .None
+    }
+    let plus: Option<u64> = try { .Some(s.find("+")?) } catch { std.NotFound { .. } => .None }
+    let base: str = match plus {
+        .Some(p) => s[0..p].clone(),
+        .None => s.clone(),
+    }
+    if base.is_empty() {
+        return .None
+    }
+    let dash: Option<u64> = try { .Some(base.find("-")?) } catch { std.NotFound { .. } => .None }
+    let core: str = match dash {
+        .Some(d) => base[0..d].clone(),
+        .None => base.clone(),
+    }
+    let pre: str = match dash {
+        .Some(d) => {
+            let candidate = base[d + 1u64..base.len()].clone()
+            if candidate.is_empty() || candidate.starts_with(".") || candidate.ends_with(".") || candidate.contains("..") {
+                return .None
+            }
+            candidate
+        }
+        .None => "",
+    }
+    let parts = core.split(".")
+    if parts.len() != 3u64 {
+        return .None
+    }
+    let major_opt = parse_u64_strict(parts[0].clone())
+    let minor_opt = parse_u64_strict(parts[1].clone())
+    let patch_opt = parse_u64_strict(parts[2].clone())
+    let .Some(major) = major_opt else { return .None }
+    let .Some(minor) = minor_opt else { return .None }
+    let .Some(patch) = patch_opt else { return .None }
+    .Some(Semver { major: major, minor: minor, patch: patch, pre: pre })
+}
+
+/// Compare deux versions semver : `-1` si `a < b`, `0` si égales, `1` sinon.
+pub fn compare_semver(a: Semver, b: Semver) -> i64 {
+    if a.major < b.major {
+        return -1i64
+    }
+    if a.major > b.major {
+        return 1i64
+    }
+    if a.minor < b.minor {
+        return -1i64
+    }
+    if a.minor > b.minor {
+        return 1i64
+    }
+    if a.patch < b.patch {
+        return -1i64
+    }
+    if a.patch > b.patch {
+        return 1i64
+    }
+    compare_pre(a.pre, b.pre)
+}
+
+priv fn is_hex_char(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_hex_64(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    for i in 0..s.len() {
+        if !is_hex_char(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Extrait l'empreinte SHA-256 associée à `asset_name` dans un manifeste
+/// `sha256sum` (`<64 hex>  <nom>` ou `<64 hex> *<nom>`). Validation stricte
+/// de la longueur 64 et des caractères hexadécimaux.
+pub fn parse_checksum_manifest(text: str, asset_name: str) -> Option<str> {
+    if asset_name.is_empty() {
+        return .None
+    }
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line: str = lines[i].clone()
+        if line.ends_with("\r") {
+            line = line[0..line.len() - 1u64].clone()
+        }
+        if line.len() < 67u64 {
+            continue
+        }
+        let hex = line[0..64u64].clone()
+        if !is_hex_64(hex) {
+            continue
+        }
+        if line.byte(64u64) != ' ' {
+            continue
+        }
+        let marker = line.byte(65u64)
+        if marker != ' ' && marker != '*' {
+            continue
+        }
+        let name = line[66u64..line.len()].clone()
+        if name == asset_name {
+            return .Some(hex)
+        }
+    }
+    .None
+}
+
+/// Vérifie qu'une empreinte calculée correspond à l'empreinte attendue
+/// (insensible à la casse, longueur exacte 64, hexadécimal uniquement).
+pub fn verify_expected_sha256(actual_hex: str, expected_hex: str) -> bool {
+    if !is_hex_64(actual_hex) || !is_hex_64(expected_hex) {
+        return false
+    }
+    std.text.lower(actual_hex) == std.text.lower(expected_hex)
+}
+
+/// Vrai si `exe_path` désigne un emplacement géré par un paquet système ou un
+/// gestionnaire (Homebrew, Snap, Nix) qu'il ne faut pas écraser.
+pub fn is_managed_install_path(exe_path: str) -> bool {
+    let prefixes: Vec<str> = [
+        "/usr/bin/",
+        "/usr/local/bin/",
+        "/opt/homebrew/",
+        "/home/linuxbrew/",
+        "/snap/",
+        "/nix/store/",
+    ]
+    for i in 0..prefixes.len() {
+        if exe_path.starts_with(prefixes[i].clone()) {
+            return true
+        }
+    }
+    false
+}
+
+/// En-tête HTTP `Range` pour reprendre un téléchargement déjà commencé.
+/// `None` tant qu'aucun octet n'est présent (téléchargement complet).
+pub fn range_header_value(existing_bytes: u64) -> Option<str> {
+    if existing_bytes == 0u64 {
+        return .None
+    }
+    .Some("bytes=${existing_bytes}-")
+}
+
+/// Chemin de sauvegarde utilisé par le remplacement atomique du binaire.
+pub fn backup_path_for(exe_path: str, version: str) -> str {
+    "${exe_path}.old-${version}"
+}
+
+/// Statut lisible d'une vérification hors-ligne de mise à jour : comparaison
+/// des versions puis recherche de l'empreinte SHA-256 de l'actif dans le
+/// manifeste fourni.
+pub fn check_manifest_update(current_version: str, manifest_text: str, asset_name: str, latest_version: str) -> str {
+    let cur_opt = parse_semver(current_version)
+    let .Some(cur) = cur_opt else {
+        return "erreur : version courante invalide : ${current_version}"
+    }
+    let latest_opt = parse_semver(latest_version)
+    let .Some(latest) = latest_opt else {
+        return "erreur : version cible invalide : ${latest_version}"
+    }
+    if compare_semver(latest, cur) <= 0i64 {
+        return "à jour : ${current_version} (dernière : ${latest_version})"
+    }
+    match parse_checksum_manifest(manifest_text, asset_name) {
+        .None => "mise à jour disponible : ${latest_version} (somme SHA-256 absente pour ${asset_name})",
+        .Some(expected) => {
+            if verify_expected_sha256(expected, expected) {
+                "mise à jour disponible : ${latest_version} (SHA-256 ${expected})"
+            } else {
+                "mise à jour disponible : ${latest_version} (somme SHA-256 invalide pour ${asset_name})"
+            }
+        },
+    }
+}
+
+test "update: parse_semver et compare_semver (stable vs pré-release, préfixe v, invalides)" {
+    let .Some(a) = parse_semver("v0.1.4-update") else { assert false; return }
+    assert a.major == 0u64 && a.minor == 1u64 && a.patch == 4u64 && a.pre == "update"
+    let .Some(b) = parse_semver("0.1.4") else { assert false; return }
+    assert b.pre.is_empty()
+    let .Some(c) = parse_semver("0.1.4-rc.2") else { assert false; return }
+    let .Some(d) = parse_semver("0.1.4-rc.10") else { assert false; return }
+    let .Some(e) = parse_semver("0.1.4-alpha") else { assert false; return }
+    // stable > pré-release, rc.10 > rc.2 (numérique), rc > alpha
+    assert compare_semver(b, a) == 1i64
+    assert compare_semver(a, b) == -1i64
+    assert compare_semver(c, d) == -1i64
+    assert compare_semver(d, c) == 1i64
+    assert compare_semver(c, e) == 1i64
+    assert compare_semver(b, b) == 0i64
+    let .Some(f) = parse_semver("v1.2.3-rc.1") else { assert false; return }
+    assert compare_semver(f, a) == 1i64
+    assert parse_semver("").is_none()
+    assert parse_semver("v").is_none()
+    assert parse_semver("1.2").is_none()
+    assert parse_semver("1.2.3.4").is_none()
+    assert parse_semver("1.x.3").is_none()
+    assert parse_semver("-1.2.3").is_none()
+    assert parse_semver("1.2.3-").is_none()
+    assert parse_semver("1.2.3-rc..1").is_none()
+}
+
+test "update: parse_checksum_manifest et verify_expected_sha256" {
+    let h1 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let h2 = "ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    let manifest = "${h1}  a1code-linux-x86_64\n${h2} *a1code-darwin-arm64\n"
+    assert parse_checksum_manifest(manifest, "a1code-linux-x86_64") == .Some(h1.clone())
+    assert parse_checksum_manifest(manifest, "a1code-darwin-arm64") == .Some(h2.clone())
+    assert parse_checksum_manifest(manifest, "absent") is .None
+    assert parse_checksum_manifest("${h1} a1code-linux-x86_64\n", "a1code-linux-x86_64") is .None
+    let short = "0123456789abcdef"
+    assert parse_checksum_manifest("${short}  a1code\n", "a1code") is .None
+    let bad_hex = "zz23456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert parse_checksum_manifest("${bad_hex}  a1code\n", "a1code") is .None
+    assert parse_checksum_manifest(manifest, "") is .None
+    assert verify_expected_sha256(h1, h1)
+    assert verify_expected_sha256(h1, std.text.lower(h2)) == false
+    assert verify_expected_sha256(std.text.lower(h2), h2)
+    assert !verify_expected_sha256(h1, short)
+    assert !verify_expected_sha256(bad_hex, bad_hex)
+    assert !verify_expected_sha256("", "")
+}
+
+test "update: is_managed_install_path" {
+    assert is_managed_install_path("/usr/bin/a1code")
+    assert is_managed_install_path("/usr/local/bin/a1code")
+    assert is_managed_install_path("/opt/homebrew/bin/a1code")
+    assert is_managed_install_path("/home/linuxbrew/.linuxbrew/bin/a1code")
+    assert is_managed_install_path("/snap/a1code/current/a1code")
+    assert is_managed_install_path("/nix/store/abc-a1code/bin/a1code")
+    assert !is_managed_install_path("/home/ewan/.local/bin/a1code")
+    assert !is_managed_install_path("./a1code")
+    assert !is_managed_install_path("/usr/binx/a1code")
+    assert !is_managed_install_path("")
+}
+
+test "update: range_header_value et backup_path_for" {
+    assert range_header_value(0u64) is .None
+    assert range_header_value(1u64) == .Some("bytes=1-")
+    assert range_header_value(4096u64) == .Some("bytes=4096-")
+    assert backup_path_for("/home/ewan/.local/bin/a1code", "0.1.5") == "/home/ewan/.local/bin/a1code.old-0.1.5"
+    assert backup_path_for("a1code", "v0.1.4-update") == "a1code.old-v0.1.4-update"
+}
+
+test "update: check_manifest_update (à jour, disponible avec/sans somme, invalides)" {
+    let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let manifest = "${h}  a1code-linux-x86_64\n"
+    let same = check_manifest_update("v0.1.4-update", manifest, "a1code-linux-x86_64", "0.1.4")
+    assert same.contains("à jour")
+    let stable_newer = check_manifest_update("0.1.4", manifest, "a1code-linux-x86_64", "0.2.0")
+    assert stable_newer.contains("mise à jour disponible")
+    assert stable_newer.contains("0.2.0")
+    assert stable_newer.contains("SHA-256 ${h}")
+    let pre_newer = check_manifest_update("0.1.4-update", manifest, "a1code-linux-x86_64", "0.1.5")
+    assert pre_newer.contains("mise à jour disponible")
+    let missing = check_manifest_update("0.1.4", manifest, "autre-actif", "0.2.0")
+    assert missing.contains("somme SHA-256 absente")
+    let bad_cur = check_manifest_update("invalide", manifest, "a1code-linux-x86_64", "0.2.0")
+    assert bad_cur.contains("version courante invalide")
+    let bad_latest = check_manifest_update("0.1.4", manifest, "a1code-linux-x86_64", "x.y")
+    assert bad_latest.contains("version cible invalide")
+}
