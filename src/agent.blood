@@ -3336,13 +3336,36 @@ priv fn js_error_kind_name(kind: a1code.runtime.JsErrorKind) -> str {
     }
 }
 
-priv fn record_summary_for(records: Vec<a1code.runtime_bridge.SubToolRecord>, call_id: str, fallback: str, max_bytes: u64) -> str {
-    for i in 0..records.len() {
-        if records[i].call_id == call_id {
-            return records[i].summary.clone()
+/// Convertit un événement brut d'un sous-appel du pont A1 en événement
+/// `SubTool*` corrélé à l'appel `execute` parent. Tout autre événement est
+/// ignoré (`Option.None`) : aucun événement brut ne fuit vers l'EventSink
+/// parent. Le résumé d'un `ToolCompleted` est borné à `max_result_bytes` avec
+/// le marqueur de troncature standard (même règle pour le flux live et pour
+/// le lot `emitted` autoritaire).
+pub fn sub_tool_event_of(parent_call_id: str, move ev: a1code.events.Event, max_result_bytes: u64) -> Option<a1code.events.Event> {
+    match move ev {
+        .ToolRequested { call_id, tool, args_json } => .Some(.SubToolRequested {
+            parent_call_id: parent_call_id.clone(),
+            call_id: call_id,
+            tool: tool,
+            args_json: args_json,
+        }),
+        .ApprovalDecided { call_id, approved } => .Some(.SubToolApprovalDecided {
+            parent_call_id: parent_call_id.clone(),
+            call_id: call_id,
+            approved: approved,
+        }),
+        .ToolCompleted { call_id, ok, summary } => {
+            let bounded: str = a1code.runtime_bridge.truncate_utf8_bytes(summary, max_result_bytes, a1code.runtime_bridge.SUBTOOL_TRUNCATED_MARKER)
+            .Some(.SubToolCompleted {
+                parent_call_id: parent_call_id.clone(),
+                call_id: call_id,
+                ok: ok,
+                summary: bounded,
+            })
         }
+        _ => .None,
     }
-    a1code.runtime_bridge.truncate_utf8_bytes(fallback, max_bytes, a1code.runtime_bridge.SUBTOOL_TRUNCATED_MARKER)
 }
 
 /// Récupère le `BridgeState` unique de la cellule partagée. En cas de
@@ -3401,7 +3424,7 @@ priv fn run_execute_code(
     hook_post: Vec<str>,
     subcalls_turn_in: u64,
     mut procs: SessionProcs,
-) -> ExecuteRunOutcome needs { a1code.agent.Approvals, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, a1code.agent.BashRunner, std.sys.Clock } {
+) -> ExecuteRunOutcome needs { a1code.agent.Approvals, a1code.agent.CancelToken, a1code.agent.EventSink, std.sys.Fs, std.sys.Process, std.sys.Env, a1code.agent.BashRunner, std.sys.Clock } {
     let runtime_limits = a1code.runtime.default_limits()
     let max_script: u64 = runtime_limits.max_script_bytes
     let max_result: u64 = runtime_limits.max_subcall_result_bytes
@@ -3462,7 +3485,7 @@ priv fn run_execute_code(
     br.subcalls_turn = subcalls_turn_in
     let cell: std.sync.Shared<std.sync.Mutex<a1code.runtime_bridge.BridgeState>> = std.sync.Shared.new_mutex<a1code.runtime_bridge.BridgeState>(br)
     let vm_result: Result<a1code.runtime.JsOutput, a1code.runtime.JsError> = provide {
-        a1code.runtime_bridge.BridgeJsHost(cell),
+        a1code.runtime_bridge.BridgeJsHostLive(cell, call_id.clone()),
     } {
         let out_res: Result<a1code.runtime.JsOutput, a1code.runtime.JsError> = try {
             let vm: a1code.runtime.Vm = a1code.runtime.vm_new(prog, runtime_limits.clone())?
@@ -3500,7 +3523,7 @@ priv fn run_execute_code(
         paused_ns: _,
         logs: _,
         log_bytes: _,
-        records,
+        records: _,
         raw_emitted,
     } = move br
     let placeholder: SessionProcs = std.mem.replace(mut procs, returned_procs)
@@ -3510,18 +3533,9 @@ priv fn run_execute_code(
     let parent_id: str = call_id.clone()
     for ri in 0..raw_emitted.len() {
         let raw: a1code.events.Event = raw_emitted[ri].clone()
-        match move raw {
-            .ToolRequested { call_id: cid_s, tool, args_json: args_sub } => {
-                sub_events.push(.SubToolRequested { parent_call_id: parent_id.clone(), call_id: cid_s, tool, args_json: args_sub })
-            }
-            .ApprovalDecided { call_id: cid_a, approved } => {
-                sub_events.push(.SubToolApprovalDecided { parent_call_id: parent_id.clone(), call_id: cid_a, approved })
-            }
-            .ToolCompleted { call_id: cid_c, ok, summary } => {
-                let bounded: str = record_summary_for(records, cid_c.clone(), summary, max_result)
-                sub_events.push(.SubToolCompleted { parent_call_id: parent_id.clone(), call_id: cid_c, ok, summary: bounded })
-            }
-            _ => {}
+        match sub_tool_event_of(parent_id, move raw, max_result) {
+            .Some(sub_ev) => sub_events.push(sub_ev),
+            .None => {}
         }
     }
 
@@ -3849,9 +3863,13 @@ pub fn dispatch_tool_gated_mode(move state: a1code.events.State, call: a1code.mo
         }
         let max_output_code: u64 = a1code.runtime.default_limits().max_output_bytes
         let result_final: str = a1code.runtime_bridge.truncate_utf8_bytes(result_raw_final, max_output_code, a1code.runtime_bridge.SUBTOOL_TRUNCATED_MARKER)
+        // Les SubTool* ont déjà été diffusés en direct par le pont (sous
+        // `SubToolEventSink`) pendant l'exécution de la VM : on les applique
+        // ici au state et au lot `emitted` autoritaire sans rappeler l'EventSink
+        // (aucun doublon côté UI, ordre identique au flux live).
         for si in 0..sub_events.len() {
             let ev_s: a1code.events.Event = sub_events[si].clone()
-            state = emit_live(move state, move ev_s, mut emitted)
+            state = emit(move state, move ev_s, mut emitted)
         }
         let progress_mark: str = if ok_code { "✓" } else { "✗" }
         emit_tool_progress(state.subagent_depth, state.session_id.clone(), "tool_done", "${progress_label} ${progress_mark}")
@@ -7433,6 +7451,163 @@ test "agent: code_mode execute + AlwaysDeny — le script tourne, sous-appel ref
         }
         assert saw_sub_denied
         assert saw_ext
+    }
+}
+
+/// Approbations de test qui capturent, au moment exact de l'approbation d'un
+/// sous-appel, le nombre de `SubToolRequested`/`SubToolCompleted` déjà reçus
+/// par l'EventSink live (prouve la diffusion pendant la VM, pas après).
+priv layer LiveTimingApprovals(recorded: view std.sync.Mutex<Vec<a1code.events.Event>>, probes: view std.sync.Mutex<Vec<str>>): Approvals {
+    fn approve(_call_id: str, _tool: str, _path: str, _args_json: str, _diff_preview: str) -> bool {
+        let counts: (u64, u64) = recorded.with(|mut v: Vec<a1code.events.Event>| -> (u64, u64) {
+            let reqs: u64 = 0u64
+            let comps: u64 = 0u64
+            for i in 0..v.len() {
+                match v[i].clone() {
+                    .SubToolRequested { .. } => reqs += 1u64,
+                    .SubToolCompleted { .. } => comps += 1u64,
+                    _ => {}
+                }
+            }
+            (reqs, comps)
+        })
+        probes.with(|mut v: Vec<str>| -> () { v.push("${counts.0}|${counts.1}") })
+        true
+    }
+}
+
+test "agent: execute diffuse les SubTool* en direct pendant la VM (2 sous-outils), sans doublon" {
+    let recorded: std.sync.Mutex<Vec<a1code.events.Event>> = std.sync.Mutex.new<Vec<a1code.events.Event>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move recorded) }
+    let probes: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move probes) }
+    provide { std.sys.Clock.Live, LiveTimingApprovals(recorded, probes), a1code.agent.NeverCancelled, a1code.agent.NullSubagentProgress, a1code.agent.SpilledBashRunner, RecordingEventSink(recorded), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        std.sys.write_text("live_a.txt", "alpha\n")?
+        let policy_cfg = a1code.config_file.load_policy_config(".")
+        let procs = new_session_procs()
+        defer close_session_procs(move procs)
+        let script: str = "const a = await tools.fs.read({ path: 'live_a.txt' }); await tools.fs.write({ path: 'live_b.txt', content: 'beta' }); return a.trim();"
+        let args_json: str = "{\"code\":${std.json.encode(script)}}"
+        let call = a1code.model.ToolCallReq { id: "exec-live", name: "execute", args_json: args_json }
+        let out = dispatch_tool_gated_mode(move a1code.events.initial(), call, .None, false, [], [], ".", policy_cfg, "", 0u64, "", 0u64, true, 0u64, mut procs)
+        assert out.ok
+        let live: Vec<a1code.events.Event> = recorded.with(|mut v: Vec<a1code.events.Event>| -> Vec<a1code.events.Event> { v.clone() })
+        let emitted: Vec<a1code.events.Event> = out.emitted.clone()
+        // Flux live et lot autoritaire : mêmes 9 événements, dans le même ordre.
+        assert live.len() == 9u64
+        assert emitted.len() == 9u64
+        for i in 0..live.len() {
+            assert live[i].clone() == emitted[i].clone()
+        }
+        match live[0].clone() {
+            .ToolRequested { call_id, tool, .. } => {
+                assert call_id == "exec-live"
+                assert tool == "execute"
+            }
+            _ => assert false,
+        }
+        match live[1].clone() {
+            .ApprovalDecided { call_id, approved } => {
+                assert call_id == "exec-live"
+                assert approved
+            }
+            _ => assert false,
+        }
+        let cid1: str = ""
+        let cid2: str = ""
+        match live[2].clone() {
+            .SubToolRequested { parent_call_id, call_id, tool, .. } => {
+                assert parent_call_id == "exec-live"
+                assert tool == "read_file"
+                cid1 = call_id
+            }
+            _ => assert false,
+        }
+        match live[3].clone() {
+            .SubToolApprovalDecided { parent_call_id, call_id, approved } => {
+                assert parent_call_id == "exec-live"
+                assert call_id == cid1.clone()
+                assert approved
+            }
+            _ => assert false,
+        }
+        match live[4].clone() {
+            .SubToolCompleted { parent_call_id, call_id, ok, summary } => {
+                assert parent_call_id == "exec-live"
+                assert call_id == cid1.clone()
+                assert ok
+                assert summary.contains("alpha")
+            }
+            _ => assert false,
+        }
+        match live[5].clone() {
+            .SubToolRequested { parent_call_id, call_id, tool, .. } => {
+                assert parent_call_id == "exec-live"
+                assert tool == "write_file"
+                cid2 = call_id
+            }
+            _ => assert false,
+        }
+        assert cid1 != cid2
+        match live[6].clone() {
+            .SubToolApprovalDecided { parent_call_id, call_id, approved } => {
+                assert parent_call_id == "exec-live"
+                assert call_id == cid2.clone()
+                assert approved
+            }
+            _ => assert false,
+        }
+        match live[7].clone() {
+            .SubToolCompleted { parent_call_id, call_id, ok, summary } => {
+                assert parent_call_id == "exec-live"
+                assert call_id == cid2.clone()
+                assert ok
+                assert !summary.is_empty()
+            }
+            _ => assert false,
+        }
+        match live[8].clone() {
+            .ToolCompleted { call_id, ok, summary } => {
+                assert call_id == "exec-live"
+                assert ok
+                assert summary.contains("alpha")
+            }
+            _ => assert false,
+        }
+        // Preuve de diffusion pendant la VM : à l'approbation du 1er
+        // sous-appel, seul son SubToolRequested est déjà arrivé (1|0) ; à
+        // l'approbation du 2e, le 1er est complété et le 2e demandé (2|1).
+        let probe_vals: Vec<str> = probes.with(|mut v: Vec<str>| -> Vec<str> { v.clone() })
+        assert probe_vals.len() == 2u64
+        assert probe_vals[0] == "1|0"
+        assert probe_vals[1] == "2|1"
+        // Le state projeté reflète chaque SubTool* une seule fois (transcript).
+        let sub_n: u64 = 0u64
+        let res1_n: u64 = 0u64
+        let res2_n: u64 = 0u64
+        for t in out.state.transcript.clone() {
+            let has_tool: bool = t.starts_with("tool read_file (${cid1})") || t.starts_with("tool write_file (${cid2})")
+            let has_appr: bool = t == "approbation ${cid1}: true" || t == "approbation ${cid2}: true"
+            let has_res1: bool = t.starts_with("résultat ${cid1} ok=true:")
+            let has_res2: bool = t.starts_with("résultat ${cid2} ok=true:")
+            if has_tool {
+                sub_n += 1u64
+            }
+            if has_appr {
+                sub_n += 1u64
+            }
+            if has_res1 {
+                sub_n += 1u64
+                res1_n += 1u64
+            }
+            if has_res2 {
+                sub_n += 1u64
+                res2_n += 1u64
+            }
+        }
+        assert sub_n == 6u64
+        assert res1_n == 1u64
+        assert res2_n == 1u64
     }
 }
 
