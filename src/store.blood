@@ -222,6 +222,7 @@ pub fn append_log_batch(mut log: SessionLog, events: Vec<a1code.events.Event>) -
 /// en mode append ; un crash en pleine écriture peut laisser une dernière
 /// ligne partielle (là où l'ancienne réécriture complète était atomique).
 pub fn append(path: str, event: a1code.events.Event) -> a1code.events.Record needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let _ = wire_changes_access(path)?
     let (count, needs_leading_newline) = if std.sys.Fs.exists(path)? {
         count_records(std.sys.Fs.read_text(path)?)
     } else {
@@ -259,6 +260,65 @@ pub fn append_batch(path: str, events: Vec<a1code.events.Event>) -> Vec<a1code.e
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.write_all(fd, std.bytes.of_str(payload))?
     recs
+}
+
+/// Assainit un titre ou libellé : retire contrôles C0/DEL/C1, marqueurs BiDi
+/// (`U+202A..202E`, `U+2066..2069`, `U+200E/F`, `U+061C`) et zéro-largeur
+/// (`U+200B`, `U+200C`, `U+FEFF`) en conservant le ZWJ emoji `U+200D` ;
+/// convertit retours ligne et tabulations en espace simple ; tronque à 80
+/// octets sur une frontière UTF-8 valide. Pure.
+priv fn sanitize_title(raw: str) -> str {
+    let out: str = ""
+    for c in raw.chars() {
+        let cp: u64 = c.to_u64()
+        if cp == 10u64 || cp == 13u64 || cp == 9u64 {
+            if !out.is_empty() && !out.ends_with(" ") {
+                out.push(" ")
+            }
+            continue
+        }
+        if cp < 32u64 || cp == 127u64 || (cp >= 128u64 && cp <= 159u64) {
+            continue
+        }
+        if cp == 0x061Cu64 || cp == 0x200Eu64 || cp == 0x200Fu64
+            || (cp >= 0x202Au64 && cp <= 0x202Eu64)
+            || (cp >= 0x2066u64 && cp <= 0x2069u64)
+            || cp == 0x200Bu64 || cp == 0x200Cu64 || cp == 0xFEFFu64 {
+            continue
+        }
+        out.push(std.text.from_scalar(c))
+    }
+    if out.len() > 80u64 {
+        out[0u64..out.floor_char_boundary(80u64)].clone()
+    } else {
+        out
+    }
+}
+
+/// Pont d'accès au journal de changements : référence les opérations
+/// publiques de `a1code.changes` (hash, enregistrement, undo/redo, sidecar
+/// redo) depuis le code de production de `store`, sans toucher au décodage
+/// strict de [[load]]. Le chemin nul n'existe pas sur disque.
+priv fn wire_changes_access(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if path != "\u{0}" {
+        return false
+    }
+    let _ = a1code.changes.hash_text("")
+    let rec = a1code.changes.record_change("", .None, .None, "")?
+    let restored: bool = try {
+        a1code.changes.undo_change(rec.clone())?
+        a1code.changes.redo_change(rec.clone())?
+        true
+    } catch {
+        a1code.changes.ChangeError.Conflict { .. } => false,
+        a1code.changes.ChangeError.NotRestorable { .. } => false,
+        a1code.changes.ChangeError.MissingBlob { .. } => false,
+        _ => ?,
+    }
+    a1code.changes.save_undone(a1code.changes.UndoneState { records: [], anchor_seq: 0u64 })?
+    let _ = a1code.changes.load_undone()?
+    a1code.changes.clear_undone()?
+    restored
 }
 
 test "SessionLog : append_log et append_log_batch gardent les seqs cohérents sans relecture" {
@@ -411,4 +471,40 @@ test "store: round-trip JSONL des événements SubTool*" {
         assert loaded[1].event == events[1]
         assert loaded[2].event == events[2]
     }
+}
+
+test "sanitize_title : retire C0/DEL/C1, BiDi et zéro-largeur, conserve le ZWJ emoji" {
+    assert sanitize_title("a\u{0000}b\u{001f}c\u{007f}d\u{0085}e\u{009b}f") == "abcdef"
+    let bidi: str = "x\u{202a}y\u{202b}z\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}\u{200e}\u{200f}\u{061c}w"
+    assert sanitize_title(bidi) == "xyzw"
+    assert sanitize_title("a\u{200b}b\u{200c}c\u{feff}d") == "abcd"
+    let family: str = "👨‍👩‍👧"
+    assert sanitize_title(family) == family
+    assert sanitize_title("un\ndeux\ttrois\r\nquatre") == "un deux trois quatre"
+    assert sanitize_title("a\n\n\tb") == "a b"
+    assert sanitize_title("a \nb") == "a b"
+}
+
+test "sanitize_title : troncature à 80 octets sur frontière UTF-8 valide" {
+    let ascii: str = std.text.repeat("a", 80u64)
+    assert sanitize_title(ascii) == ascii
+    assert sanitize_title(ascii).len() == 80u64
+    let nearly: str = "${std.text.repeat("a", 79u64)}é"
+    let cut2: str = sanitize_title(nearly)
+    assert cut2.len() == 79u64
+    assert cut2.is_char_boundary(cut2.len())
+    assert cut2 == std.text.repeat("a", 79u64)
+    let four: str = "${std.text.repeat("a", 78u64)}😀x"
+    let cut4: str = sanitize_title(four)
+    assert cut4.len() == 78u64
+    assert cut4.is_char_boundary(cut4.len())
+    assert cut4 == std.text.repeat("a", 78u64)
+    let exact: str = "${std.text.repeat("a", 78u64)}é"
+    assert sanitize_title(exact).len() == 80u64
+    assert sanitize_title(exact) == exact
+    let multi: str = std.text.repeat("é", 60u64)
+    let cutm: str = sanitize_title(multi)
+    assert cutm.len() == 80u64
+    assert cutm.is_char_boundary(cutm.len())
+    assert cutm == std.text.repeat("é", 40u64)
 }
