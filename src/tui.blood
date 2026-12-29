@@ -166,6 +166,13 @@ pub struct App {
     /// argument) : le mode clé utilise `input` comme tampon dédié puis restaure.
     key_saved_input: a1code.tui_input.TextArea
     images: Vec<a1code.image_input.ImageAttachment>
+    /// Indice 0-based de la chip sélectionnée dans la barre de pièces jointes.
+    selected_image: Option<u64>
+    /// Ligne écran (absolue, padding compris) de la barre de pièces au dernier
+    /// `draw_app`, et géométrie horizontale associée (`pad_x`, largeur utile).
+    attach_row: Option<u64>
+    attach_pad_x: u64
+    attach_max_w: u64
     clipboard_pending: bool
     clipboard_seq: u64
     busy: bool
@@ -279,6 +286,10 @@ pub fn new_app(move session: a1code.events.State, cfg: AppConfig) -> App {
         input: a1code.tui_input.new(),
         key_saved_input: a1code.tui_input.new(),
         images: [],
+        selected_image: .None,
+        attach_row: .None,
+        attach_pad_x: 0u64,
+        attach_max_w: 0u64,
         clipboard_pending: false,
         clipboard_seq: 0u64,
         busy: false,
@@ -393,6 +404,7 @@ priv fn switch_session_context(mut app: App, move s: a1code.events.State) -> u64
     let dropped: u64 = app.queue.len()
     app.queue = []
     app.session_epoch += 1u64
+    app.selected_image = .None
     set_session(mut app, s)
     dropped
 }
@@ -824,6 +836,49 @@ priv fn add_candidate_image(mut app: App, move candidate: a1code.image_input.Ima
     }
 }
 
+/// Retire la pièce `index_0based` du brouillon et recale la sélection.
+priv fn remove_attached_image(mut app: App, index_0based: u64) -> tui.Action {
+    match a1code.image_input.remove_image(app.images.clone(), index_0based + 1u64) {
+        .Ok(list) => {
+            app.images = list
+            app.notice = if app.images.is_empty() { "images retirées" } else { "image retirée" }
+            app.selected_image = if app.images.is_empty() {
+                .None
+            } else {
+                .Some(std.num.min(index_0based, app.images.len() - 1u64))
+            }
+        }
+        .Err(msg) => {
+            app.notice = "erreur : ${msg}"
+            clamp_image_selection(mut app)
+        }
+    }
+    tui.Action.Redraw
+}
+
+/// Retire toutes les pièces du brouillon.
+priv fn remove_all_images(mut app: App) -> tui.Action {
+    if app.images.is_empty() {
+        app.notice = "aucune image à retirer"
+    } else {
+        app.images = []
+        app.notice = "images retirées"
+    }
+    app.selected_image = .None
+    tui.Action.Redraw
+}
+
+/// Ramène la sélection dans les bornes des pièces présentes.
+priv fn clamp_image_selection(mut app: App) {
+    if app.selected_image is .Some(sel) {
+        if app.images.is_empty() {
+            app.selected_image = .None
+        } else if sel >= app.images.len() {
+            app.selected_image = .Some(app.images.len() - 1u64)
+        }
+    }
+}
+
 /// Bloque toute soumission/mise en file pendant qu'une capture du presse-papiers
 /// est en cours pour ce brouillon : le texte ne doit pas partir sans l'image.
 priv fn clipboard_busy_notice(mut app: App) -> bool {
@@ -956,6 +1011,7 @@ priv fn process_queue_command(mut app: App, trimmed: str) -> tui.Action {
         }
         app.input = a1code.tui_input.set_text(move app.input, next.text.clone())
         app.images = next.images.clone()
+        app.selected_image = .None
         app.notice = if app.queue.is_empty() {
             "message récupéré depuis la file (elle est vide)"
         } else {
@@ -1018,30 +1074,48 @@ priv fn is_local_command(line: str) -> bool {
 }
 
 /// `/image <chemin>` (relatif au workspace, guillemets acceptés), `/image
-/// remove <n>`, ou sans argument : liste/usage. Seule la lecture touche le disque.
+/// remove <n>` (alias `rm`), `/image clear` / `remove all` / `rm all`, ou sans
+/// argument : liste/usage. Seule la lecture touche le disque.
 priv fn process_image_command(mut app: App, trimmed: str) -> tui.Action needs { std.sys.Env, std.sys.Fs } {
     let arg: str = match slash_arg(trimmed, "/image") {
         .Some(a) => a.trim().clone(),
         .None => "",
     }
     if arg.is_empty() {
-        app.notice = "usage : /image <chemin> | remove <n> | alt+v"
+        app.selected_image = .None
+        app.notice = "usage : /image <chemin> | remove <n> | clear | alt+v"
         return tui.Action.Redraw
     }
-    if arg == "remove" || arg.starts_with("remove ") {
-        let rest: str = if arg == "remove" { "" } else { arg[7u64..arg.len()].trim().clone() }
+    if arg == "clear" {
+        return remove_all_images(mut app)
+    }
+    let is_remove: bool = arg == "remove" || arg.starts_with("remove ") || arg == "rm" || arg.starts_with("rm ")
+    if is_remove {
+        let prefix_len: u64 = if arg == "remove" || arg.starts_with("remove ") { 6u64 } else { 2u64 }
+        let rest: str = if arg.len() == prefix_len { "" } else { arg[prefix_len..arg.len()].trim().clone() }
+        if rest == "all" {
+            return remove_all_images(mut app)
+        }
         match parse_seq_arg(rest) {
             .Some(idx) => match a1code.image_input.remove_image(app.images.clone(), idx) {
                 .Ok(list) => {
                     app.images = list
                     app.notice = if app.images.is_empty() { "images retirées" } else { "image retirée" }
+                    clamp_image_selection(mut app)
                 }
-                .Err(msg) => { app.notice = "erreur : ${msg}" },
+                .Err(msg) => {
+                    app.notice = "erreur : ${msg}"
+                    clamp_image_selection(mut app)
+                }
             },
-            .None => { app.notice = "usage : /image remove <n>" },
+            .None => {
+                app.selected_image = .None
+                app.notice = "usage : /image remove <n>"
+            },
         }
         return tui.Action.Redraw
     }
+    app.selected_image = .None
     let ws: str = a1code.session_workspace(app.session)
     match a1code.image_input.load_file(ws, arg) {
         .Ok(candidate) => {
@@ -1369,7 +1443,7 @@ commandes :
   /models img        filtrer les modèles qui acceptent les images
   /web [on|off]      outils web OpenRouter (Beta, facturés en plus des tokens, non persistés ; web_search + web_fetch, Exa)
   /image <chemin>    joindre une image locale (PNG, JPEG, WebP, GIF ; max 4, 8 Mio)
-  /image remove <n>  retirer l'image n du brouillon
+  /image remove <n>  retirer l'image n du brouillon (alias rm ; all ou /image clear pour tout retirer)
   /paste-image       coller l'image du presse-papiers (hors boucle UI)
   /queue [pop]       voir la file d'attente ou récupérer sa tête (la suite repart)
   /model <nom>       définir un modèle libre
@@ -1406,6 +1480,8 @@ raccourcis :
   shift+enter        insérer un saut de ligne (repli : alt+enter, ctrl+j)
   tab                compléter @fichier ou /commande
   alt+v              coller l'image du presse-papiers (pendant un tour aussi)
+  ↓ (dernière ligne) choisir une pièce jointe (←→, suppr/x, échap)
+  clic sur ×         retirer une pièce jointe
   ctrl+p             ouvrir le menu des commandes
   ctrl+o             déplier/replier les groupes d'outils
   pgup / pgdn        défiler le transcript
@@ -2569,7 +2645,7 @@ priv fn slash_menu_items() -> Vec<MenuItem> {
         MenuItem { name: "/connect", about: "connecter OpenRouter (clé API)", tail: "", value: "/connect" },
         MenuItem { name: "/models", about: "catalogue chat OpenRouter", tail: "[filtre|refresh|img]", value: "/models" },
         MenuItem { name: "/web", about: "outils web OpenRouter (Exa)", tail: "[on|off]", value: "/web " },
-        MenuItem { name: "/image", about: "joindre une image locale", tail: "<chemin>|remove <n>", value: "/image " },
+        MenuItem { name: "/image", about: "joindre une image locale", tail: "<chemin>|remove <n>|clear", value: "/image " },
         MenuItem { name: "/paste-image", about: "coller l'image du presse-papiers", tail: "alt+v", value: "/paste-image" },
         MenuItem { name: "/queue", about: "voir ou récupérer la file d'attente", tail: "[pop]", value: "/queue" },
         MenuItem { name: "/model", about: "définir un modèle libre", tail: "<nom>", value: "/model " },
@@ -2665,6 +2741,7 @@ priv fn open_slash_menu(mut app: App, auto: bool) {
     app.menu_auto = auto
     app.key_mode = false
     app.delete_armed = false
+    app.selected_image = .None
 }
 
 priv fn close_menu(mut app: App) {
@@ -3914,6 +3991,7 @@ priv fn submit_text(mut app: App, move text: str, prompt_sink: std.sync.Sink<Tur
 }
 
 priv fn queue_prompt(mut app: App, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env } {
+    app.selected_image = .None
     if clipboard_busy_notice(mut app) {
         return tui.Action.Redraw
     }
@@ -4021,6 +4099,7 @@ priv fn consume_composer(mut app: App, consume: bool) {
 }
 
 priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks, a1code.tui.SubagentControl } {
+    app.selected_image = .None
     if clipboard_busy_notice(mut app) {
         return tui.Action.Redraw
     }
@@ -5298,6 +5377,40 @@ priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: st
             }
             return ka
         }
+        // Focus sur la barre de pièces jointes : uniquement sans modale, menu
+        // ni saisie de clé. La chip sélectionnée se pilote au clavier ; toute
+        // autre touche rend le focus au composer sans jamais bloquer.
+        if !app.pending && !app.question_open && !app.help_open && !app.key_mode && app.menu.kind == .None && !app.images.is_empty() {
+            if app.selected_image is .Some(sel) {
+                let count: u64 = app.images.len()
+                if code == terminal.KEY_LEFT {
+                    app.selected_image = .Some(if sel == 0u64 { count - 1u64 } else { sel - 1u64 })
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_RIGHT {
+                    app.selected_image = .Some(if sel + 1u64 >= count { 0u64 } else { sel + 1u64 })
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_BACKSPACE || code == terminal.KEY_DELETE || (((code == 'x' || code == 'X') && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0u8)) {
+                    return remove_attached_image(mut app, sel)
+                }
+                if code == terminal.KEY_UP || code == terminal.KEY_ESCAPE {
+                    app.selected_image = .None
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_DOWN {
+                    return tui.Action.Redraw
+                }
+                // Entrée, Alt+V ou toute autre touche : rendre la main au
+                // traitement normal (sans jamais bloquer l'utilisateur).
+                app.selected_image = .None
+            } else if code == terminal.KEY_DOWN
+                && app.input.hist_pos is .None
+                && app.input.row + 1u64 >= app.input.lines.len() {
+                app.selected_image = .Some(0u64)
+                return tui.Action.Redraw
+            }
+        }
         // Alt+V : collage image du presse-papiers, y compris pendant un tour
         // et sans attendre la capture (worker d'arrière-plan hors boucle UI).
         if (mods & terminal.MOD_ALT) != 0u8 && (code == 'v' || code == 'V') {
@@ -5382,7 +5495,7 @@ priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: st
             }
             .None => tui.Action.None,
         }
-    } else if ev is terminal.Event.Mouse { kind, button, .. } {
+    } else if ev is terminal.Event.Mouse { kind, button, col, row, .. } {
         if kind == terminal.MOUSE_SCROLL_UP || button == 4u8 {
             app.scroll_back += 3u64
             return tui.Action.Redraw
@@ -5390,6 +5503,27 @@ priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: st
         if kind == terminal.MOUSE_SCROLL_DOWN || button == 5u8 {
             app.scroll_back = if app.scroll_back > 3u64 { app.scroll_back - 3u64 } else { 0u64 }
             return tui.Action.Redraw
+        }
+        // Clic gauche sur la barre de pièces jointes. Les coordonnées de
+        // `terminal.Event.Mouse` sont 0-based (SGR 1006, 1-based, décrémenté
+        // par le décodeur — vérifié via `tui.TestApp.feed_bytes`).
+        if kind == terminal.MOUSE_PRESS && button == 0u8
+            && !app.pending && !app.question_open && !app.help_open && !app.key_mode
+            && app.menu.kind == .None && !app.images.is_empty() {
+            let click_col: u64 = col.to_u64()
+            let click_row: u64 = row.to_u64()
+            if app.attach_row is .Some(attach_line_row)
+                && click_row == attach_line_row
+                && click_col >= app.attach_pad_x {
+                match a1code.image_input.chip_hit_at(app.images.clone(), click_col - app.attach_pad_x, app.attach_max_w) {
+                    .Remove(idx) => return remove_attached_image(mut app, idx),
+                    .Select(idx) => {
+                        app.selected_image = .Some(idx)
+                        return tui.Action.Redraw
+                    }
+                    .None => {}
+                }
+            }
         }
         tui.Action.None
     } else {
@@ -6107,9 +6241,52 @@ priv fn draw_composer_and_footer(mut v: tui.View<Msg>, app: App, input_rows: Vec
             }
         }
     }
-    let attach_line = a1code.image_input.format_line(app.images)
-    if !attach_line.is_empty() {
-        v.text_untrusted(truncate_chars(attach_line, term_w), .{ foreground: pal.accent.foreground, wrap: false, width: .Fill })
+    if !app.images.is_empty() {
+        let rects = a1code.image_input.chip_rects(app.images.clone(), term_w)
+        let spans: Vec<(str, tui.Style)> = []
+        let drawn_col: u64 = 0u64
+        for i in 0..rects.len() {
+            let r = rects[i]
+            if r.start_col > drawn_col {
+                spans.push((spaces_str(r.start_col - drawn_col), tui.Style {}))
+                drawn_col = r.start_col
+            }
+            let label_txt: str = "[${a1code.image_input.format_label(r.index + 1u64, app.images[r.index].mime.clone(), app.images[r.index].size_bytes)}]"
+            let selected: bool = app.selected_image is .Some(sel) && sel == r.index
+            let label_style: tui.Style = if selected {
+                tui.Style { foreground: pal.title.foreground, background: pal.selected, bold: true }
+            } else {
+                tui.Style { foreground: pal.accent.foreground }
+            }
+            spans.push((label_txt.clone(), label_style))
+            drawn_col += count_chars(label_txt)
+            if r.close_end > r.close_start && r.close_end <= term_w {
+                let close_style: tui.Style = if selected {
+                    tui.Style { foreground: pal.title.foreground, background: pal.selected, bold: true }
+                } else {
+                    tui.Style { foreground: tui.Color.hex(0xD75F5F) }
+                }
+                spans.push((" ×", close_style))
+                drawn_col += 2u64
+            }
+        }
+        let hint: str = if app.selected_image is .Some(_) {
+            "  ←→ choisir · suppr retirer · échap retour"
+        } else {
+            "  ↓ choisir · clic × retirer"
+        }
+        let hint_w: u64 = count_chars(hint.clone())
+        if drawn_col + hint_w <= term_w {
+            spans.push((hint, tui.Style { foreground: pal.faint.foreground }))
+        }
+        v.rich(.{ wrap: false, width: .Fill }) { v =>
+            if spans.is_empty() {
+                v.span("", tui.Style {})
+            }
+            for i in 0..spans.len() {
+                v.span(spans[i].0.clone(), spans[i].1)
+            }
+        }
     }
     v.text(rule, .{ foreground: pal.border, wrap: false, width: .Fill })
     if app.pending {
@@ -6149,6 +6326,9 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
     let py_total: u64 = pad_y.to_u64() * 2u64
     let term_w: u64 = if raw_w > px_total { raw_w - px_total } else { 1u64 }
     let term_h: u64 = if raw_h > py_total { raw_h - py_total } else { 1u64 }
+    app.attach_pad_x = pad_x.to_u64()
+    app.attach_max_w = term_w
+    app.attach_row = .None
 
     if app.help_open {
         let hlines = help_text().lines()
@@ -6209,6 +6389,9 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
 
     // Accueil : hero + composer ancrés en haut, le reste de l'écran vide.
     if home_fit {
+        if !app.images.is_empty() {
+            app.attach_row = .Some(pad_y.to_u64() + hero_n + 2u64 + input_h)
+        }
         v.col(width: .Fill, height: .Fill, background: pal.base, padding: pad, clip: true) { v =>
             draw_hero_header(mut v, app, term_w, term_h, pal)
             v.text("", .{ wrap: false, width: .Fill })
@@ -6219,6 +6402,9 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
 
     let reserved: u64 = 1u64 + input_h + attach_h + 1u64 + footer_h + spinner_h
     let conv_h: u64 = if term_h > reserved { term_h - reserved } else { 1u64 }
+    if !app.images.is_empty() {
+        app.attach_row = .Some(pad_y.to_u64() + conv_h + spinner_h + 1u64 + input_h)
+    }
 
     // 1. Transcript (cache incrémental + overlay live/pending léger)
     ensure_settled_cache(mut app, term_w)
@@ -8572,6 +8758,69 @@ test "tui: Msg.SubagentDone persiste SubagentFinished et met à jour statut/coû
     }
 }
 
+test "tui: /image rm, clear et remove all — retrait complet et sélection recalée" {
+    assert help_text().contains("/image clear")
+    let items = slash_menu_items()
+    let tail_ok: bool = false
+    for i in 0..items.len() {
+        if items[i].name == "/image" && items[i].tail == "<chemin>|remove <n>|clear" {
+            tail_ok = true
+        }
+    }
+    assert tail_ok
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let app = new_app(empty_session(), AppConfig { model: "vision/m", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+        let png = a1code.image_input.ImageAttachment { mime: "image/png", data_base64: "aGk=", size_bytes: 2u64 }
+        let jpg = a1code.image_input.ImageAttachment { mime: "image/jpeg", data_base64: "aGk=", size_bytes: 5u64 }
+        let gif = a1code.image_input.ImageAttachment { mime: "image/gif", data_base64: "aGk=", size_bytes: 7u64 }
+        let one: Vec<a1code.image_input.ImageAttachment> = [png.clone()]
+        assert a1code.image_input.format_line(one) == "[Image 1 · PNG · 2 o]"
+        let three: Vec<a1code.image_input.ImageAttachment> = [png, jpg, gif]
+        app.images = three.clone()
+        app.selected_image = Option.Some(2u64)
+        let act = process_image_command(mut app, "/image rm 2")
+        assert act == tui.Action.Redraw
+        assert app.images.len() == 2u64
+        assert app.notice == "image retirée"
+        assert app.selected_image == Option.Some(1u64)
+        assert a1code.image_input.format_label(1u64, app.images[0u64].mime.clone(), app.images[0u64].size_bytes) == "Image 1 · PNG · 2 o"
+        assert a1code.image_input.format_label(2u64, app.images[1u64].mime.clone(), app.images[1u64].size_bytes) == "Image 2 · GIF · 7 o"
+        let act2 = process_image_command(mut app, "/image remove all")
+        assert act2 == tui.Action.Redraw
+        assert app.images.is_empty()
+        assert app.notice == "images retirées"
+        assert app.selected_image is .None
+        let act3 = process_image_command(mut app, "/image clear")
+        assert act3 == tui.Action.Redraw
+        assert app.notice == "aucune image à retirer"
+        app.images = three.clone()
+        app.selected_image = Option.Some(0u64)
+        let act4 = process_image_command(mut app, "/image clear")
+        assert act4 == tui.Action.Redraw
+        assert app.images.is_empty()
+        assert app.notice == "images retirées"
+        assert app.selected_image is .None
+        app.images = three.clone()
+        let act5 = process_image_command(mut app, "/image rm all")
+        assert act5 == tui.Action.Redraw
+        assert app.images.is_empty()
+        assert app.notice == "images retirées"
+        let act6 = process_image_command(mut app, "/image")
+        assert act6 == tui.Action.Redraw
+        assert app.notice == "usage : /image <chemin> | remove <n> | clear | alt+v"
+        let act7 = process_image_command(mut app, "/image remove 1")
+        assert act7 == tui.Action.Redraw
+        assert app.notice.contains("inexistante")
+        // Ajout de fichier (même en échec) : la sélection revient au composer.
+        let add_app = new_app(empty_session(), AppConfig { model: "vision/m", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+        add_app.images = three.clone()
+        add_app.selected_image = Option.Some(1u64)
+        let _ = process_image_command(mut add_app, "/image inexistant.png")
+        assert add_app.selected_image is .None
+        assert add_app.notice.contains("introuvable")
+    }
+}
+
 test "tui: saut de ligne — is_newline_shortcut et normalisation LF brut" {
     assert is_newline_shortcut(terminal.KEY_ENTER, terminal.MOD_SHIFT)
     assert is_newline_shortcut(terminal.KEY_ENTER, terminal.MOD_ALT)
@@ -8771,5 +9020,214 @@ test "tui: saut de ligne — raccourcis, menu auto, file et soumission" {
     let _ = std.sync.Channel.into_vec(move clip_ch)
     std.sync.Shared.release_mutex<u64>(move clip_cancel)
     std.sync.Shared.release_mutex<u64>(move cancel_cell)
+    std.sync.Shared.release_mutex<Vec<(str, bool)>>(move ctl_reg)
+}
+test "tui: pièces jointes — clavier, souris et position exacte de la barre" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    let ans_ch: std.sync.Channel<ApprovalEvent> = std.sync.Channel.new<ApprovalEvent>(4u64)
+    let ans_sink = ans_ch.sink()
+    let prompt_ch: std.sync.Channel<TurnRequest> = std.sync.Channel.new<TurnRequest>(8u64)
+    let prompt_sink = prompt_ch.sink()
+    let credits_ch: std.sync.Channel<CreditsRequest> = std.sync.Channel.new<CreditsRequest>(4u64)
+    let credits_sink = credits_ch.sink()
+    let clip_ch: std.sync.Channel<ClipboardRequest> = std.sync.Channel.new<ClipboardRequest>(4u64)
+    let clip_sink = clip_ch.sink()
+    let clip_cancel: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let cancel_cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let question_cell: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>> = std.sync.Shared.new_mutex<Option<std.sync.Sink<str>>>(.None)
+    let ctl_reg: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>> = std.sync.Shared.new_mutex<Vec<(str, bool)>>([])
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Null, a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]), a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, TuiSubagentControl(ctl_reg) } {
+        let app = new_app(empty_session(), AppConfig { model: "vision/m", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+        let png = a1code.image_input.ImageAttachment { mime: "image/png", data_base64: "aGk=", size_bytes: 2u64 }
+        let jpg = a1code.image_input.ImageAttachment { mime: "image/jpeg", data_base64: "aGk=", size_bytes: 5u64 }
+        let two: Vec<a1code.image_input.ImageAttachment> = [png, jpg]
+        let key_press = terminal.KEY_PRESS
+        let down = terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0u8, kind: key_press }
+        let up = terminal.Event.Key { code: terminal.KEY_UP, mods: 0u8, kind: key_press }
+        let left = terminal.Event.Key { code: terminal.KEY_LEFT, mods: 0u8, kind: key_press }
+        let right = terminal.Event.Key { code: terminal.KEY_RIGHT, mods: 0u8, kind: key_press }
+        let del = terminal.Event.Key { code: terminal.KEY_DELETE, mods: 0u8, kind: key_press }
+        let bksp = terminal.Event.Key { code: terminal.KEY_BACKSPACE, mods: 0u8, kind: key_press }
+        let esc = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: key_press }
+        let x_key = terminal.Event.Key { code: 'x', mods: 0u8, kind: key_press }
+        let big_x = terminal.Event.Key { code: 'X', mods: 0u8, kind: key_press }
+        let ctrl_x = terminal.Event.Key { code: 'x', mods: terminal.MOD_CTRL, kind: key_press }
+        let a_key = terminal.Event.Key { code: 'a', mods: 0u8, kind: key_press }
+        let alt_v = terminal.Event.Key { code: 'v', mods: terminal.MOD_ALT, kind: key_press }
+        app.images = two.clone()
+        // ↓ (dernière ligne) -> focus ; ←→ cycliques ; Suppr retire la bonne image.
+        let act = handle_key_cancellable(mut app, down, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act == tui.Action.Redraw
+        assert app.selected_image == Option.Some(0u64)
+        let _ = handle_key_cancellable(mut app, right, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert app.selected_image == Option.Some(1u64)
+        let _ = handle_key_cancellable(mut app, right, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert app.selected_image == Option.Some(0u64)
+        let _ = handle_key_cancellable(mut app, left, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert app.selected_image == Option.Some(1u64)
+        let act_del = handle_key_cancellable(mut app, del, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_del == tui.Action.Redraw
+        assert app.images.len() == 1u64
+        assert app.notice == "image retirée"
+        assert app.selected_image == Option.Some(0u64)
+        assert a1code.image_input.format_label(1u64, app.images[0u64].mime.clone(), app.images[0u64].size_bytes) == "Image 1 · PNG · 2 o"
+        // x, X et Backspace retirent aussi la chip sélectionnée.
+        app.images = two.clone()
+        app.selected_image = Option.Some(0u64)
+        let _ = handle_key_cancellable(mut app, x_key, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert app.images.len() == 1u64
+        assert a1code.image_input.format_label(1u64, app.images[0u64].mime.clone(), app.images[0u64].size_bytes) == "Image 1 · JPEG · 5 o"
+        app.images = two.clone()
+        app.selected_image = Option.Some(1u64)
+        let _ = handle_key_cancellable(mut app, big_x, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert app.images.len() == 1u64
+        assert a1code.image_input.format_label(1u64, app.images[0u64].mime.clone(), app.images[0u64].size_bytes) == "Image 1 · PNG · 2 o"
+        app.images = two.clone()
+        app.selected_image = Option.Some(0u64)
+        let _ = handle_key_cancellable(mut app, bksp, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert app.images.len() == 1u64
+        assert a1code.image_input.format_label(1u64, app.images[0u64].mime.clone(), app.images[0u64].size_bytes) == "Image 1 · JPEG · 5 o"
+        // Ctrl+X n'est pas un retrait : sort du focus et laisse le traitement normal.
+        app.images = two.clone()
+        app.selected_image = Option.Some(0u64)
+        let act_ctrl_x = handle_key_cancellable(mut app, ctrl_x, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_ctrl_x == tui.Action.None
+        assert app.selected_image is .None
+        assert app.images.len() == 2u64
+        // ↑ et Échap quittent le focus ; Échap pendant un tour n'annule pas le tour.
+        app.selected_image = Option.Some(0u64)
+        let act_up = handle_key_cancellable(mut app, up, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_up == tui.Action.Redraw
+        assert app.selected_image is .None
+        app.selected_image = Option.Some(0u64)
+        app.busy = true
+        let act_esc = handle_key_cancellable(mut app, esc, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_esc == tui.Action.Redraw
+        assert app.selected_image is .None
+        assert app.busy
+        assert !app.notice.contains("annulation")
+        app.busy = false
+        app.notice = ""
+        // ↓ sur la barre reste sur la barre.
+        app.selected_image = Option.Some(0u64)
+        let act_stay = handle_key_cancellable(mut app, down, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_stay == tui.Action.Redraw
+        assert app.selected_image == Option.Some(0u64)
+        // Une touche de texte sort du focus et s'insère normalement.
+        let act_a = handle_key_cancellable(mut app, a_key, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_a == tui.Action.Redraw
+        assert app.selected_image is .None
+        assert a1code.tui_input.text(app.input) == "a"
+        app.input = a1code.tui_input.clear(move app.input)
+        // Alt+V sort du focus puis déclenche le collage.
+        app.selected_image = Option.Some(0u64)
+        let act_v = handle_key_cancellable(mut app, alt_v, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_v == tui.Action.Redraw
+        assert app.selected_image is .None
+        assert app.clipboard_pending
+        assert app.notice.contains("lecture du presse-papiers")
+        app.clipboard_pending = false
+        // Historique (hist_pos Some) : ↓ ne vole pas la navigation.
+        app.selected_image = Option.Some(0u64)
+        let _ = handle_key_cancellable(mut app, up, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        app.input = a1code.tui_input.with_history(move app.input, ["ancien"])
+        app.input = a1code.tui_input.apply_key(move app.input, .Up)
+        assert app.input.hist_pos == Option.Some(0u64)
+        let act_hist = handle_key_cancellable(mut app, down, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_hist == tui.Action.Redraw
+        assert app.selected_image is .None
+        // Multi-ligne : ↓ descend d'abord dans le composer, puis atteint la barre.
+        app.input = a1code.tui_input.set_text(move app.input, "a\nb")
+        app.input = a1code.tui_input.apply_key(move app.input, .Up)
+        assert app.input.row == 0u64
+        assert app.input.lines.len() == 2u64
+        let act_mid = handle_key_cancellable(mut app, down, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_mid == tui.Action.Redraw
+        assert app.selected_image is .None
+        assert app.input.row == 1u64
+        let act_last = handle_key_cancellable(mut app, down, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_last == tui.Action.Redraw
+        assert app.selected_image == Option.Some(0u64)
+        // Accueil (home_fit) avec ui_padding : ligne exacte de la barre.
+        app.input = a1code.tui_input.clear(move app.input)
+        app.images = two.clone()
+        app.selected_image = Option.None
+        let t = tui.TestApp.new<Msg>(80, 24)
+        t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert app.attach_row == Option.Some(9u64)
+        assert app.attach_pad_x == 2u64
+        assert app.attach_max_w == 76u64
+        assert t.row(9u64).contains("[Image 1 · PNG · 2 o] ×")
+        assert t.contains("[Image 2 · JPEG · 5 o] ×")
+        assert t.contains("↓ choisir · clic × retirer")
+        // Clic sur le corps de la 2e chip -> sélection ; clic sur × -> retrait.
+        let rects = a1code.image_input.chip_rects(two.clone(), 76u64)
+        assert rects.len() == 2u64
+        let click_body = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: (2u64 + rects[1u64].start_col + 1u64).to_u32(), row: 9u32, mods: 0u8 }
+        let act_click = handle_key_cancellable(mut app, click_body, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_click == tui.Action.Redraw
+        assert app.selected_image == Option.Some(1u64)
+        assert app.images.len() == 2u64
+        let t_wide = tui.TestApp.new<Msg>(100, 24)
+        t_wide.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert t_wide.contains("←→ choisir · suppr retirer · échap retour")
+        let click_x = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: (2u64 + rects[0u64].close_start + 1u64).to_u32(), row: 9u32, mods: 0u8 }
+        let act_rm = handle_key_cancellable(mut app, click_x, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_rm == tui.Action.Redraw
+        assert app.images.len() == 1u64
+        assert app.notice == "image retirée"
+        assert app.selected_image == Option.Some(0u64)
+        assert a1code.image_input.format_label(1u64, app.images[0u64].mime.clone(), app.images[0u64].size_bytes) == "Image 1 · JPEG · 5 o"
+        // Mode conversation avec ui_padding et spinner (busy) : ligne exacte.
+        let conv = new_app(sample_session(), AppConfig { model: "vision/m", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+        conv.images = two.clone()
+        conv.busy = true
+        let tc = tui.TestApp.new<Msg>(80, 24)
+        tc.draw { mut v => draw_app(mut conv, mut v, theme_palette()) }
+        assert conv.attach_row == Option.Some(20u64)
+        assert conv.attach_pad_x == 2u64
+        assert conv.attach_max_w == 76u64
+        assert tc.row(20u64).contains("[Image 1 · PNG · 2 o] ×")
+        // Aide ouverte / aucune image : aucune barre cliquable.
+        conv.help_open = true
+        tc.draw { mut v => draw_app(mut conv, mut v, theme_palette()) }
+        assert conv.attach_row is .None
+        conv.help_open = false
+        conv.images = []
+        tc.draw { mut v => draw_app(mut conv, mut v, theme_palette()) }
+        assert conv.attach_row is .None
+        // Les modales/menus bloquent le clic sur la barre.
+        let modal = new_app(sample_session(), AppConfig { model: "vision/m", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+        modal.images = two.clone()
+        let tm = tui.TestApp.new<Msg>(80, 24)
+        tm.draw { mut v => draw_app(mut modal, mut v, theme_palette()) }
+        modal.pending = true
+        let click_modal = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: (2u64 + rects[0u64].close_start + 1u64).to_u32(), row: 9u32, mods: 0u8 }
+        let act_modal = handle_key_cancellable(mut modal, click_modal, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_modal == tui.Action.None
+        assert modal.images.len() == 2u64
+        // open_slash_menu et switch_session_context réinitialisent la sélection.
+        modal.pending = false
+        modal.selected_image = Option.Some(0u64)
+        open_slash_menu(mut modal, false)
+        assert modal.selected_image is .None
+        modal.selected_image = Option.Some(0u64)
+        let _ = switch_session_context(mut modal, empty_session())
+        assert modal.selected_image is .None
+    }
+    std.sync.Sink.release(move ans_sink)
+    drain_approval_channel(move ans_ch)
+    std.sync.Sink.release(move prompt_sink)
+    prompt_ch.close()
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    std.sync.Sink.release(move credits_sink)
+    credits_ch.close()
+    let _ = std.sync.Channel.into_vec(move credits_ch)
+    std.sync.Sink.release(move clip_sink)
+    clip_ch.close()
+    let _ = std.sync.Channel.into_vec(move clip_ch)
+    std.sync.Shared.release_mutex<u64>(move clip_cancel)
+    std.sync.Shared.release_mutex<u64>(move cancel_cell)
+    release_question_cell(move question_cell)
     std.sync.Shared.release_mutex<Vec<(str, bool)>>(move ctl_reg)
 }
