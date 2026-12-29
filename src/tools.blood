@@ -1799,6 +1799,94 @@ pub fn lsp_end(move child: std.sys.IoChild) needs { std.sys.Process } {
     child.abort()
 }
 
+/// Identifiant sûr pour un worktree de sous-agent : `[A-Za-z0-9_-]` conservés,
+/// tout autre octet devient `_` ; vide si l'entrée est vide.
+priv fn sanitize_subagent_id(id: str) -> str {
+    if id.is_empty() {
+        return ""
+    }
+    let out: str = ""
+    for i in 0..id.len() {
+        let b: u8 = id.byte(i)
+        let okc: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if okc {
+            out.push(id[i..i + 1u64].clone())
+        } else {
+            out.push("_")
+        }
+    }
+    out
+}
+
+/// Crée un worktree git isolé pour un sous-agent sous
+/// `<workspace>/.a1code/worktrees/<id>` sur la branche `subagent/<id>` à partir
+/// de `HEAD`. L'identifiant est assaini (`[A-Za-z0-9_-]`) ; `git` est exécuté
+/// sans shell (argv direct) dans `workspace`. Retourne le chemin absolu du
+/// worktree, ou un message d'erreur explicite.
+pub fn create_subagent_worktree(workspace: str, id: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let sid: str = sanitize_subagent_id(id.clone())
+    if sid.is_empty() {
+        return .Err("worktree : identifiant de sous-agent vide ou invalide")
+    }
+    let ws: str = if workspace.is_empty() { "." } else { workspace.clone() }
+    let wt_root_rel: str = ".a1code/worktrees"
+    let wt_root: str = if ws == "." { wt_root_rel.clone() } else { std.path.join(ws.clone(), wt_root_rel) }
+    let prepared: Option<str> = try {
+        std.sys.Fs.make_dir_all(wt_root.clone())?
+        let abs_root: str = std.path.resolve(wt_root.clone())?
+        .Some(std.path.join(abs_root, sid.clone()))
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(wt_path) = prepared else {
+        return .Err("worktree : impossible de préparer .a1code/worktrees dans ${ws}")
+    }
+    let branch: str = "subagent/${sid}"
+    let argv: Vec<str> = ["git", "worktree", "add", "-b", branch, wt_path.clone(), "HEAD"]
+    let ran: Option<BashResult> = try { .Some(bash(argv, ws, 60u64)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(r) = ran else {
+        return .Err("worktree : git introuvable ou délai dépassé")
+    }
+    if r.ok {
+        return .Ok(wt_path)
+    }
+    let detail: str = r.stderr.trim().clone()
+    if detail.is_empty() {
+        .Err("worktree : git worktree add a échoué pour ${wt_path}")
+    } else {
+        .Err("worktree : git worktree add a échoué : ${detail}")
+    }
+}
+
+/// Supprime un worktree de sous-agent avec `git worktree remove --force`
+/// exécuté dans `workspace` (argv direct, sans shell). Refuse un chemin vide.
+/// Retourne `.Ok(())` si git réussit, sinon un message d'erreur explicite.
+pub fn remove_subagent_worktree(workspace: str, wt_path: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let target: str = wt_path.trim().clone()
+    if target.is_empty() {
+        return .Err("worktree : chemin vide")
+    }
+    let ws: str = if workspace.is_empty() { "." } else { workspace.clone() }
+    let argv: Vec<str> = ["git", "worktree", "remove", "--force", target.clone()]
+    let ran: Option<BashResult> = try { .Some(bash(argv, ws, 60u64)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(r) = ran else {
+        return .Err("worktree : git introuvable ou délai dépassé")
+    }
+    if r.ok {
+        return .Ok(())
+    }
+    let detail: str = r.stderr.trim().clone()
+    if detail.is_empty() {
+        .Err("worktree : git worktree remove a échoué pour ${target}")
+    } else {
+        .Err("worktree : git worktree remove a échoué : ${detail}")
+    }
+}
+
 /// Descripteur d'un outil exposé au modèle : nom, description, schéma JSON
 /// de ses paramètres et classe d'effet consommée par la policy.
 @derive(Eq, Show)
@@ -1820,7 +1908,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         ToolSpec { name: "grep", description: "Cherche une sous-chaîne fixe dans un fichier ou un dossier (récursif borné) et rend les lignes numérotées", parameters_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"fichier ou dossier à chercher (défaut: racine workspace)"},"needle":{"type":"string","description":"sous-chaîne fixe cherchée (pas une regex)"},"include":{"type":"string","description":"filtre glob des fichiers (ex: *.blood)"},"case_insensitive":{"type":"boolean"},"context":{"type":"integer","description":"lignes de contexte avant/après (0..3)"}},"required":["needle"],"additionalProperties":false}"#, effect: .Read },
         ToolSpec { name: "bash", description: "Exécute un programme sans shell : argv[0] est le programme, le reste ses arguments tels quels ; cwd et timeout_s optionnels ; background=true démarre un job détaché ; shell=true + command passe par /bin/sh -c (toujours soumis à approbation)", parameters_json: r#"{"type":"object","properties":{"argv":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"timeout_s":{"type":"integer"},"background":{"type":"boolean"},"shell":{"type":"boolean","description":"exécuter via /bin/sh -c (toujours Ask)"},"command":{"type":"string","description":"commande pour shell=true"}},"required":[],"additionalProperties":false}"#, effect: .Exec },
         ToolSpec { name: "todo_write", description: "Gère la liste de tâches de la session : action add (avec text), done (avec index 1-based) ou list", parameters_json: r#"{"type":"object","properties":{"action":{"type":"string","enum":["add","done","list"]},"text":{"type":"string"},"index":{"type":"integer"}},"required":["action"],"additionalProperties":false}"#, effect: .Write },
-        ToolSpec { name: "task", description: "Lance un sous-agent en lecture seule sur une sous-tâche bornée (prompt requis) et rend un résumé court de son résultat ; pas d'imbrication", parameters_json: r#"{"type":"object","properties":{"prompt":{"type":"string","description":"mission du sous-agent, autonome et bornée"},"description":{"type":"string"}},"required":["prompt"],"additionalProperties":false}"#, effect: .Read },
+        ToolSpec { name: "task", description: "Lance un sous-agent sur une sous-tâche bornée et rend un résumé court : agent general (lecture/écriture/bash) ou explore (lecture seule), modèle OpenRouter optionnel (voir list_models), effort optionnel, reprise via session_id, background et worktree (isolation git) optionnels ; pas d'imbrication", parameters_json: r#"{"type":"object","properties":{"prompt":{"type":"string","description":"mission du sous-agent, autonome et bornée"},"description":{"type":"string","description":"libellé court de la sous-tâche"},"agent":{"type":"string","enum":["general","explore"],"description":"general : lecture/écriture/bash ; explore : lecture seule"},"model":{"type":"string","description":"modèle OpenRouter (id vu dans list_models)"},"effort":{"type":"string","description":"niveau d'effort de raisonnement (ex: low, medium, high)"},"session_id":{"type":"string","description":"identifiant de session de sous-agent à reprendre"},"background":{"type":"boolean","description":"exécuter en arrière-plan"},"worktree":{"type":"boolean","description":"isoler le sous-agent dans un git worktree dédié"}},"required":["prompt"],"additionalProperties":false}"#, effect: .Read },
         ToolSpec { name: "ask_user_question", description: "Pose une question libre à l'utilisateur et attend sa réponse textuelle (à n'utiliser que pour une ambiguïté qui bloque)", parameters_json: r#"{"type":"object","properties":{"question":{"type":"string","description":"question claire posée à l'utilisateur"}},"required":["question"],"additionalProperties":false}"#, effect: .Read },
         ToolSpec { name: "search_tool", description: "Liste les outils MCP disponibles sur les serveurs configurés (config.toml mcp_servers), filtre optionnel par query", parameters_json: r#"{"type":"object","properties":{"query":{"type":"string"}},"required":[],"additionalProperties":false}"#, effect: .Read },
         ToolSpec { name: "use_tool", description: "Appelle un outil MCP d'un serveur configuré : name = outil seul (un seul serveur) ou serveur__outil, arguments = objet JSON", parameters_json: r#"{"type":"object","properties":{"name":{"type":"string"},"arguments":{"type":"object"}},"required":["name"],"additionalProperties":false}"#, effect: .Exec },
@@ -1829,6 +1917,8 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         ToolSpec { name: "job_list", description: "Liste les jobs détachés connus du transcript avec leur état pid", parameters_json: r#"{"type":"object","properties":{},"required":[],"additionalProperties":false}"#, effect: .Read },
         ToolSpec { name: "job_kill", description: "Tue un job détaché démarré par bash background (signal 9 sur son pid)", parameters_json: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#, effect: .Exec },
         ToolSpec { name: "glob", description: "Liste récursivement les fichiers dont le chemin correspond à un motif glob (**/*.blood, src/*.{ts,tsx})", parameters_json: r#"{"type":"object","properties":{"pattern":{"type":"string","description":"motif glob relatif au dossier"},"path":{"type":"string","description":"dossier racine (défaut: racine workspace)"},"hidden":{"type":"boolean","description":"inclure les fichiers/dossiers cachés"}},"required":["pattern"],"additionalProperties":false}"#, effect: .Read },
+        ToolSpec { name: "list_models", description: "Liste les modèles OpenRouter du catalogue /models (id, nom, contexte, tarifs) avec filtres optionnels query et provider et une limite", parameters_json: r#"{"type":"object","properties":{"query":{"type":"string","description":"filtre texte sur l'id ou le nom du modèle"},"provider":{"type":"string","description":"préfixe fournisseur (ex: anthropic)"},"limit":{"type":"integer","description":"nombre maximal de modèles rendus"}},"required":[],"additionalProperties":false}"#, effect: .Read },
+        ToolSpec { name: "subagent_cancel", description: "Annule un sous-agent en cours d'exécution à partir de son identifiant", parameters_json: r#"{"type":"object","properties":{"id":{"type":"string","description":"identifiant du sous-agent à annuler"}},"required":["id"],"additionalProperties":false}"#, effect: .Exec },
     ]
 }
 
@@ -1880,9 +1970,11 @@ test "read_file fenêtre partielle toujours correcte (offset+limit au milieu, li
 }
 
 test "les noms d'outils du harness" {
-    assert tool_names().len() == 16
+    assert tool_names().len() == 18
     assert tool_names()[0] == "read_file"
     assert tool_names().contains("glob")
+    assert tool_names().contains("list_models")
+    assert tool_names().contains("subagent_cancel")
 }
 
 test "write_file puis read_file retrouve le contenu" {
@@ -2007,7 +2099,7 @@ test "grep_text borne le résultat à 100 lignes" {
 
 test "tool_specs décrit read_file, write_file, edit, list_dir et grep" {
     let specs = tool_specs()
-    assert specs.len() == 16
+    assert specs.len() == 18
     assert specs[0].name == "read_file"
     assert specs[0].effect is .Read
     assert specs[0].parameters_json.contains("\"path\"")
@@ -2032,6 +2124,12 @@ test "tool_specs décrit read_file, write_file, edit, list_dir et grep" {
     assert specs[7].name == "task"
     assert specs[7].effect is .Read
     assert specs[7].parameters_json.contains("\"prompt\"")
+    assert specs[7].parameters_json.contains("\"agent\"")
+    assert specs[7].parameters_json.contains("\"model\"")
+    assert specs[7].parameters_json.contains("\"effort\"")
+    assert specs[7].parameters_json.contains("\"session_id\"")
+    assert specs[7].parameters_json.contains("\"background\"")
+    assert specs[7].parameters_json.contains("\"worktree\"")
     assert specs[8].name == "ask_user_question"
     assert specs[8].parameters_json.contains("\"question\"")
     assert specs[9].name == "search_tool"
@@ -2045,6 +2143,16 @@ test "tool_specs décrit read_file, write_file, edit, list_dir et grep" {
     assert specs[13].effect is .Read
     assert specs[14].name == "job_kill"
     assert specs[14].effect is .Exec
+    assert specs[15].name == "glob"
+    assert specs[15].effect is .Read
+    assert specs[16].name == "list_models"
+    assert specs[16].effect is .Read
+    assert specs[16].parameters_json.contains("\"query\"")
+    assert specs[16].parameters_json.contains("\"provider\"")
+    assert specs[16].parameters_json.contains("\"limit\"")
+    assert specs[17].name == "subagent_cancel"
+    assert specs[17].effect is .Exec
+    assert specs[17].parameters_json.contains("\"id\"")
     assert specs[5].parameters_json.contains("\"background\"")
 }
 
