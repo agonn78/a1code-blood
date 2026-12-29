@@ -1047,3 +1047,139 @@ test "bridge: fs.write frontière exacte 256 Kio et contournement casse/espace" 
         assert br2.records.is_empty()
     }
 }
+
+test "bridge: bridge_call_live diffuse SubTool* en direct avec parent_call_id exact, sans fuite brute" {
+    let recorded: std.sync.Mutex<Vec<a1code.events.Event>> = std.sync.Mutex.new<Vec<a1code.events.Event>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move recorded) }
+    provide { a1code.agent.RecordingEventSink(recorded), a1code.agent.AlwaysApprove, a1code.agent.NeverCancelled, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live } {
+        std.sys.write_text("live.txt", "contenu live\n")?
+        let br: BridgeState = make_bridge(move a1code.events.initial(), "outer-live", a1code.runtime.default_limits())
+        defer finish_bridge(move br)
+        let res: Result<str, a1code.runtime.JsError> = bridge_call_live(mut br, "parent-execute", "fs.read", "{\"path\":\"live.txt\"}")
+        match res {
+            .Ok(text) => assert text.contains("contenu live"),
+            .Err(_) => assert false,
+        }
+    }
+    let seen: Vec<a1code.events.Event> = recorded.with(|mut v: Vec<a1code.events.Event>| -> Vec<a1code.events.Event> { v.clone() })
+    assert seen.len() == 3u64
+    let cid: str = subcall_id("outer-live", 1u64)
+    match seen[0].clone() {
+        .SubToolRequested { parent_call_id, call_id, tool, args_json } => {
+            assert parent_call_id == "parent-execute"
+            assert call_id == cid.clone()
+            assert tool == "read_file"
+            assert args_json == "{\"path\":\"live.txt\"}"
+        }
+        _ => assert false,
+    }
+    match seen[1].clone() {
+        .SubToolApprovalDecided { parent_call_id, call_id, approved } => {
+            assert parent_call_id == "parent-execute"
+            assert call_id == cid.clone()
+            assert approved
+        }
+        _ => assert false,
+    }
+    match seen[2].clone() {
+        .SubToolCompleted { parent_call_id, call_id, ok, summary } => {
+            assert parent_call_id == "parent-execute"
+            assert call_id == cid.clone()
+            assert ok
+            assert summary.contains("contenu live")
+        }
+        _ => assert false,
+    }
+}
+
+test "bridge: BridgeJsHostLive diffuse SubTool* live (succès puis refus policy) sous RecordingEventSink" {
+    let recorded: std.sync.Mutex<Vec<a1code.events.Event>> = std.sync.Mutex.new<Vec<a1code.events.Event>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move recorded) }
+    let cell: std.sync.Shared<std.sync.Mutex<BridgeState>> = std.sync.Shared.new_mutex<BridgeState>(make_bridge(move a1code.events.initial(), "outer-host-live", a1code.runtime.default_limits()))
+    provide { BridgeJsHostLive(cell, "parent-host"), a1code.agent.RecordingEventSink(recorded), a1code.agent.AlwaysApprove, a1code.agent.NeverCancelled, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live } {
+        let wrote: bool = try {
+            std.sys.write_text("host-live.txt", "hote\n")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert wrote
+        let ok_res: Result<str, a1code.runtime.JsError> = a1code.runtime.JsHost.call("fs.read", "{\"path\":\"host-live.txt\"}")
+        assert ok_res.is_ok()
+        let deny_res: Result<str, a1code.runtime.JsError> = a1code.runtime.JsHost.call("fs.write", "{\"path\":\".env\",\"content\":\"x\"}")
+        match deny_res {
+            .Err(e) => assert e.kind == .PolicyDenied,
+            .Ok(_) => assert false,
+        }
+        match std.sync.Shared.try_unwrap_mutex<BridgeState>(move cell) {
+            .Ok(br) => {
+                assert br.records.len() == 2u64
+                finish_bridge(move br)
+            }
+            .Err(cell2) => {
+                std.sync.Shared.release_mutex_with<BridgeState>(move cell2) { move br2 => { finish_bridge(move br2) } }
+                assert false
+            }
+        }
+    }
+    let seen: Vec<a1code.events.Event> = recorded.with(|mut v: Vec<a1code.events.Event>| -> Vec<a1code.events.Event> { v.clone() })
+    assert seen.len() == 6u64
+    let cid1: str = subcall_id("outer-host-live", 1u64)
+    let cid2: str = subcall_id("outer-host-live", 2u64)
+    let all_subtool: bool = true
+    for i in 0..seen.len() {
+        let is_sub: bool = match seen[i].clone() {
+            .SubToolRequested { parent_call_id, .. } => parent_call_id == "parent-host",
+            .SubToolApprovalDecided { parent_call_id, .. } => parent_call_id == "parent-host",
+            .SubToolCompleted { parent_call_id, .. } => parent_call_id == "parent-host",
+            _ => false,
+        }
+        if !is_sub {
+            all_subtool = false
+        }
+    }
+    assert all_subtool
+    match seen[0].clone() {
+        .SubToolRequested { call_id, tool, .. } => {
+            assert call_id == cid1.clone()
+            assert tool == "read_file"
+        }
+        _ => assert false,
+    }
+    match seen[1].clone() {
+        .SubToolApprovalDecided { call_id, approved, .. } => {
+            assert call_id == cid1.clone()
+            assert approved
+        }
+        _ => assert false,
+    }
+    match seen[2].clone() {
+        .SubToolCompleted { call_id, ok, .. } => {
+            assert call_id == cid1.clone()
+            assert ok
+        }
+        _ => assert false,
+    }
+    match seen[3].clone() {
+        .SubToolRequested { call_id, tool, .. } => {
+            assert call_id == cid2.clone()
+            assert tool == "write_file"
+        }
+        _ => assert false,
+    }
+    match seen[4].clone() {
+        .SubToolApprovalDecided { call_id, approved, .. } => {
+            assert call_id == cid2.clone()
+            assert !approved
+        }
+        _ => assert false,
+    }
+    match seen[5].clone() {
+        .SubToolCompleted { call_id, ok, summary, .. } => {
+            assert call_id == cid2.clone()
+            assert !ok
+            assert summary.contains("sensible")
+        }
+        _ => assert false,
+    }
+}

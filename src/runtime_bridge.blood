@@ -422,13 +422,29 @@ pub fn bridge_log(mut br: BridgeState, line: str) {
     br.logs.push(kept)
 }
 
-/// Exécute un sous-appel JS via le chemin gaté unique du harness. Toute erreur
-/// d'allowlist/arguments/plan/approbation est rattrapable ; annulation, quotas
-/// et anti-boucle sont fatals (`catchable: false`). Un `SubToolRecord` et les
-/// événements bruts sont toujours enregistrés pour les appels réellement
-/// parvenus au dispatcher (succès ou refus). `search` est direct (jamais
-/// dispatcher), validé/borné avant la branche et compté dans les quotas.
-pub fn bridge_call(mut br: BridgeState, name: str, args_json: str) -> Result<str, a1code.runtime.JsError> needs { a1code.agent.Approvals, a1code.agent.CancelToken, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+/// Layer de diffusion live des sous-appels du pont : traduit chaque
+/// `ToolRequested`/`ApprovalDecided`/`ToolCompleted` émis par
+/// `dispatch_tool_gated` en `SubTool*` corrélé à `parent_call_id` et le
+/// transmet à l'`EventSink` parent. Tout autre événement est ignoré.
+pub layer SubToolEventSink(parent_call_id: str, max_result_bytes: u64): a1code.agent.EventSink needs { a1code.agent.EventSink } {
+    fn event(event: a1code.events.Event) {
+        match a1code.agent.sub_tool_event_of(parent_call_id, event.clone(), max_result_bytes) {
+            .Some(sub_ev) => a1code.agent.EventSink.event(sub_ev),
+            .None => {}
+        }
+    }
+}
+
+/// Implémentation commune de [[bridge_call]]/[[bridge_call_live]] : exécute
+/// un sous-appel JS via le chemin gaté unique du harness et relaie ses
+/// événements en `SubTool*` live sous `SubToolEventSink(parent_call_id)`.
+/// Toute erreur d'allowlist/arguments/plan/approbation est rattrapable ;
+/// annulation, quotas et anti-boucle sont fatals (`catchable: false`). Un
+/// `SubToolRecord` et les événements bruts sont toujours enregistrés pour
+/// les appels réellement parvenus au dispatcher (succès ou refus). `search`
+/// est direct (jamais dispatcher), validé/borné avant la branche et compté
+/// dans les quotas.
+priv fn bridge_call_with(parent_call_id: str, mut br: BridgeState, name: str, args_json: str) -> Result<str, a1code.runtime.JsError> needs { a1code.agent.EventSink, a1code.agent.Approvals, a1code.agent.CancelToken, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     if a1code.agent.CancelToken.cancelled() {
         return .Err(a1code.runtime.js_fatal(.Cancelled, "exécution annulée"))
     }
@@ -524,7 +540,8 @@ pub fn bridge_call(mut br: BridgeState, name: str, args_json: str) -> Result<str
     req_c.args_json = final_args.clone()
     let state_out: a1code.events.State = std.mem.replace(mut br.state, a1code.events.initial())
     let paused_cell: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0u64)
-    let out: a1code.agent.GatedToolOutcome = provide { TimedApprovals(paused_cell), a1code.agent.NullSubagentProgress, a1code.agent.NullEventSink } {
+    let max_result: u64 = br.limits.max_subcall_result_bytes
+    let out: a1code.agent.GatedToolOutcome = provide { TimedApprovals(paused_cell), a1code.agent.NullSubagentProgress, SubToolEventSink(parent_call_id.clone(), max_result) } {
         a1code.agent.dispatch_tool_gated(
             move state_out,
             req_c,
@@ -607,6 +624,22 @@ pub fn bridge_call(mut br: BridgeState, name: str, args_json: str) -> Result<str
     .Ok(truncated)
 }
 
+/// Exécute un sous-appel JS sans destinataire live (défaut historique : les
+/// événements `SubTool*` ne sont pas diffusés). Pour la diffusion live depuis
+/// une VM `execute`, voir [[bridge_call_live]].
+pub fn bridge_call(mut br: BridgeState, name: str, args_json: str) -> Result<str, a1code.runtime.JsError> needs { a1code.agent.Approvals, a1code.agent.CancelToken, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let parent_call_id: str = br.outer_call_id.clone()
+    provide { a1code.agent.NullEventSink } {
+        bridge_call_with(parent_call_id, mut br, name, args_json)
+    }
+}
+
+/// Exécute un sous-appel JS en diffusant en direct les `SubTool*` corrélés à
+/// `parent_call_id` vers l'`EventSink` ambiant (aucun événement brut ne fuit).
+pub fn bridge_call_live(mut br: BridgeState, parent_call_id: str, name: str, args_json: str) -> Result<str, a1code.runtime.JsError> needs { a1code.agent.EventSink, a1code.agent.Approvals, a1code.agent.CancelToken, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    bridge_call_with(parent_call_id, mut br, name, args_json)
+}
+
 /// Hôte `JsHost` adossé à un `Shared<Mutex<BridgeState>>` : Blood 0.0.22
 /// accepte `SessionProcs` dans `Shared<Mutex<...>>` (`?Discard + Portable`).
 ///
@@ -623,6 +656,33 @@ pub layer BridgeJsHost(cell: view std.sync.Shared<std.sync.Mutex<BridgeState>>):
     fn call(name: str, args_json: str) -> Result<str, a1code.runtime.JsError> {
         std.sync.Shared.with_mutex<BridgeState, Result<str, a1code.runtime.JsError>>(cell, |mut br: BridgeState| -> Result<str, a1code.runtime.JsError> {
             bridge_call(mut br, name, args_json)
+        })
+    }
+
+    fn log(line: str) {
+        std.sync.Shared.with_mutex<BridgeState, ()>(cell, |mut br: BridgeState| -> () {
+            bridge_log(mut br, line)
+        })
+    }
+
+    fn cancelled() -> bool {
+        a1code.agent.CancelToken.cancelled()
+    }
+}
+
+/// Variante live de [[BridgeJsHost]] : chaque sous-appel transporte
+/// `parent_call_id` (appel `execute` parent) et diffuse ses `SubTool*` en
+/// direct vers l'`EventSink` ambiant pendant l'exécution de la VM.
+pub layer BridgeJsHostLive(cell: view std.sync.Shared<std.sync.Mutex<BridgeState>>, parent_call_id: str): a1code.runtime.JsHost needs { a1code.agent.EventSink, a1code.agent.Approvals, a1code.agent.CancelToken, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    fn call(name: str, args_json: str) -> Result<str, a1code.runtime.JsError> {
+        std.sync.Shared.with_mutex<BridgeState, Result<str, a1code.runtime.JsError>>(cell, |mut br: BridgeState| -> Result<str, a1code.runtime.JsError> {
+            // `search` est direct et n'émet aucun événement SubTool* : le
+            // chemin sans sink suffit (et garde `bridge_call` câblé en prod).
+            if name == "search" {
+                bridge_call(mut br, name, args_json)
+            } else {
+                bridge_call_live(mut br, parent_call_id.clone(), name, args_json)
+            }
         })
     }
 
