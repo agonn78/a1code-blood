@@ -89,7 +89,7 @@ Ou, sans compiler, le binaire de la [dernière release](https://github.com/agonn
 dans `~/.cache/a1code`) :
 
 ```sh
-curl -fsSLO https://github.com/agonn78/a1code-blood/releases/download/v0.1.3/a1code
+curl -fsSLO https://github.com/agonn78/a1code-blood/releases/download/v0.1.3-patch1/a1code
 chmod +x a1code
 ./a1code --version
 ```

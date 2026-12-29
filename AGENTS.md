@@ -9,7 +9,7 @@ invariants et le workflow de développement.
 ## État du dépôt
 
 - GitHub : `agonn78/a1code-blood` (le dossier local peut porter un autre nom).
-- Version courante : **0.1.3** (OpenRouter unique, TUI markdown/footer, `/effort` selon le modèle, images/presse-papiers, `/web`, cartes de diff et coloration syntaxique, sous-agents multi-modèles, grants « toujours » par portée et padding global).
+- Version courante : **0.1.3-patch1** (OpenRouter unique, TUI markdown/footer, `/effort` selon le modèle, images/presse-papiers avec suppression interactive clavier/souris, `/web`, cartes de diff et coloration syntaxique, sous-agents multi-modèles, grants « toujours » par portée et padding global ; saut de ligne `Shift+Enter`/`Alt+Enter`/`Ctrl+J`/LF).
 - Compilateur épinglé : **Blood 0.0.22** (voir § Installation).
 - Docs locaux NON versionnés (présents seulement sur la machine d'origine, dans
   `.gitignore`) : `DESIGN.md` (conception du harness), `PLAN.md`, `FEATURES.md`
