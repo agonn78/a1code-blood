@@ -1245,6 +1245,45 @@ pub fn format_todos(items: Vec<a1code.events.TodoItem>) -> str {
     std.text.join(lines, "\n")
 }
 
+/// Borne du bloc d'état injecté/conservé par la compaction enrichie.
+priv const COMPACTION_STATE_MAX_BYTES: u64 = 2048u64
+
+/// Bloc d'état compact (tâches de fond actives, todos, plan) pour la
+/// compaction : vide sans état, ce qui laisse le résumé historique intact.
+priv fn compaction_state_block(state: a1code.events.State, max_bytes: u64) -> str {
+    let active_bg_tasks: Vec<str> = []
+    for i in 0..state.subagents.len() {
+        if state.subagents[i].status == "running" {
+            active_bg_tasks.push("${state.subagents[i].id} · ${state.subagents[i].description}")
+        }
+    }
+    let todos: Vec<str> = []
+    for i in 0..state.todos.len() {
+        if state.todos[i].done {
+            todos.push("[x] ${state.todos[i].text}")
+        } else {
+            todos.push("[ ] ${state.todos[i].text}")
+        }
+    }
+    let plan_summary: str = if state.plan_mode { "mode plan actif (lecture seule)" } else { "" }
+    let st = a1code.side_qa.CompactionState {
+        active_bg_tasks: active_bg_tasks,
+        todos: todos,
+        plan_summary: plan_summary,
+    }
+    a1code.side_qa.format_compaction_state(st, max_bytes)
+}
+
+/// Snapshot borné de l'historique pour une question parallèle `/side` :
+/// refuse tout outil hors allowlist lecture seule avant de copier au plus
+/// `max_messages` derniers messages (aucune mutation ni persistance).
+priv fn side_question_snapshot(history: Vec<a1code.chat.ApiMessage>, tool_name: str, max_messages: u64) -> Option<Vec<a1code.chat.ApiMessage>> {
+    if !a1code.side_qa.is_side_tool(tool_name) {
+        return .None
+    }
+    .Some(a1code.side_qa.snapshot_history(history, max_messages))
+}
+
 /// Dernier texte assistant non vide d'un état, tronqué à `max` (digest
 /// rendu par le sous-agent `task`). Pur.
 priv fn last_assistant_text(state: a1code.events.State, max: u64) -> str {
@@ -2060,14 +2099,16 @@ pub fn manual_compact(move state: a1code.events.State, focus: str) -> (a1code.ev
     if state.history.len() <= 2u64 {
         return (state, emitted)
     }
-    let todos_text: str = format_todos(state.todos.clone())
-    match summarize_with(state.history.clone(), focus.clone(), todos_text) {
+    let state_block: str = compaction_state_block(state, COMPACTION_STATE_MAX_BYTES)
+    match summarize_with(state.history.clone(), focus.clone(), state_block.clone()) {
         .Summarized { summary, tokens_in, tokens_out } => {
-            let next = emit(move state, .ContextCompacted { summary: summary.clone(), covered_up_to: 0u64, tokens_in, tokens_out }, mut emitted)
+            let enriched: str = if state_block.is_empty() { summary.clone() } else { "${summary}\n\nÉtat conservé :\n${state_block}" }
+            let next = emit(move state, .ContextCompacted { summary: enriched.clone(), covered_up_to: 0u64, tokens_in, tokens_out }, mut emitted)
             (next, emitted)
         }
         .Fallback { tokens_in, tokens_out } => {
-            let next = emit(move state, .ContextCompacted { summary: "contexte tronqué (compaction manuelle)", covered_up_to: 0u64, tokens_in, tokens_out }, mut emitted)
+            let enriched: str = if state_block.is_empty() { "contexte tronqué (compaction manuelle)" } else { "contexte tronqué (compaction manuelle)\n\nÉtat conservé :\n${state_block}" }
+            let next = emit(move state, .ContextCompacted { summary: enriched.clone(), covered_up_to: 0u64, tokens_in, tokens_out }, mut emitted)
             (next, emitted)
         }
         .UsesReply { .. } => (state, emitted),
@@ -4132,14 +4173,20 @@ priv fn append_stop_conclusion(move state: a1code.events.State, mut emitted: Vec
 /// et le résumé suivent, puis la queue sûre ; les images du tour sont
 /// réinjectées uniquement en mémoire si la queue compactée n'en porte plus.
 priv fn apply_compaction_outcome(move state: a1code.events.State, summary: str, tokens_in: u64, tokens_out: u64, system_prefix: Vec<a1code.chat.ApiMessage>, mut emitted: Vec<a1code.events.Event>, images: Vec<a1code.image_input.ImageAttachment>, expanded_prompt: str) -> (a1code.events.State, Vec<a1code.chat.ApiMessage>) needs { a1code.agent.EventSink } {
+    let state_block: str = compaction_state_block(state, COMPACTION_STATE_MAX_BYTES)
+    let final_summary: str = if state_block.is_empty() {
+        summary.clone()
+    } else {
+        "${summary}\n\nÉtat conservé :\n${state_block}"
+    }
     let covered: u64 = emitted.len()
-    state = emit_live(move state, .ContextCompacted { summary: summary.clone(), covered_up_to: covered, tokens_in, tokens_out }, mut emitted)
+    state = emit_live(move state, .ContextCompacted { summary: final_summary.clone(), covered_up_to: covered, tokens_in, tokens_out }, mut emitted)
     let head_msgs: Vec<a1code.chat.ApiMessage> = []
     for sm in system_prefix.clone() {
         head_msgs.push(sm.clone())
     }
     let safe_tail: Vec<a1code.chat.ApiMessage> = []
-    let summary_text: str = summary.clone()
+    let summary_text: str = final_summary.clone()
     if state.history.len() > 0u64 {
         head_msgs.push(state.history[0].clone())
     }
@@ -4180,7 +4227,13 @@ priv fn run_turn_core_outcome(move state: a1code.events.State, prompt: str, limi
             .None => {}
         }
     }
-    let messages: Vec<a1code.chat.ApiMessage> = state.history.clone()
+    // Snapshot indépendant de l'historique du tour (même copie bornée que
+    // pour une question parallèle `/side`, ici sur tout l'historique).
+    let history_len: u64 = state.history.len()
+    let messages: Vec<a1code.chat.ApiMessage> = match side_question_snapshot(state.history.clone(), "read_file", history_len) {
+        .Some(snapshot) => snapshot,
+        .None => state.history.clone(),
+    }
     let skills_text: str = if !state.cached_system_prompt.is_empty() && state.cached_system_prompt_code_mode == code_mode {
         state.cached_system_prompt.clone()
     } else {
@@ -4216,8 +4269,12 @@ priv fn run_turn_core_outcome(move state: a1code.events.State, prompt: str, limi
         .None => context_limits(state.model.clone()),
     }
     let (hook_pre, hook_post): (Vec<str>, Vec<str>) = a1code.config_file.load_hooks()
+    // Pas écoulés depuis la dernière compaction (garde anti-rafale) : le
+    // premier passage d'un tour est toujours éligible.
+    let steps_since_compact: u64 = a1code.side_qa.RAPID_STEPS
     while limits.max_turns == 0u64 || turn < limits.max_turns {
         turn += 1
+        steps_since_compact += 1u64
         // Annulation demandée entre deux itérations (Échap TUI) : le tour
         // s'arrête sans nouvel appel modèle.
         if a1code.agent.CancelToken.cancelled() {
@@ -4230,7 +4287,8 @@ priv fn run_turn_core_outcome(move state: a1code.events.State, prompt: str, limi
             messages = prune_tool_results(messages)
         }
         let pending_reply: Option<a1code.model.Reply> = .None
-        if (context_chars(messages) > char_limit || last_prompt_tokens > token_limit) && messages.len() > 3 {
+        let token_compact: bool = a1code.side_qa.should_compact_percent(last_prompt_tokens, token_limit, a1code.side_qa.FULL_AT, steps_since_compact, a1code.side_qa.RAPID_STEPS)
+        if (context_chars(messages) > char_limit || token_compact) && messages.len() > 3 {
             let seg_path: Option<str> = write_compaction_segment(messages, state.compactions + 1u64, workspace)
             let seg_note: str = match seg_path.clone() {
                 .Some(p_s) => "\n[Transcript complet conservé dans ${p_s} : le relire/grepper au besoin, ne pas le modifier]",
@@ -4242,13 +4300,15 @@ priv fn run_turn_core_outcome(move state: a1code.events.State, prompt: str, limi
                 system_prefix.push(messages[prefix_n].clone())
                 prefix_n += 1u64
             }
-            match summarize_with(messages.clone(), "", format_todos(state.todos.clone())) {
+            let compact_state_text: str = compaction_state_block(state, COMPACTION_STATE_MAX_BYTES)
+            match summarize_with(messages.clone(), "", compact_state_text) {
                 .Summarized { summary, tokens_in, tokens_out } => {
                     let full_summary: str = "${summary}${seg_note}"
                     let (next_state, next_messages) = apply_compaction_outcome(move state, full_summary, tokens_in, tokens_out, system_prefix, mut emitted, images, expanded_prompt)
                     state = next_state
                     messages = next_messages
                     last_prompt_tokens = 0u64
+                    steps_since_compact = 0u64
                 }
                 .Fallback { tokens_in, tokens_out } => {
                     let fallback_summary: str = "contexte tronqué (v1)${seg_note}"
@@ -4256,6 +4316,7 @@ priv fn run_turn_core_outcome(move state: a1code.events.State, prompt: str, limi
                     state = next_state
                     messages = next_messages
                     last_prompt_tokens = 0u64
+                    steps_since_compact = 0u64
                 }
                 .UsesReply { reply, tokens_in, tokens_out } => {
                     let fallback_summary: str = "contexte tronqué (v1)${seg_note}"
@@ -4263,6 +4324,7 @@ priv fn run_turn_core_outcome(move state: a1code.events.State, prompt: str, limi
                     state = next_state
                     messages = next_messages
                     last_prompt_tokens = 0u64
+                    steps_since_compact = 0u64
                     // Ne réutilise que les réponses texte (jamais des tool-calls générés contre le prompt de résumé).
                     if reply is .Text { .. } {
                         pending_reply = .Some(reply)
@@ -6503,6 +6565,107 @@ test "agent: compaction déclenchée par le budget tokens (usage du tour précé
         let (s2, _) = run_turn(move state0, "second prompt", default_limits())?
         assert transcript_has(s2, "compacté")
         assert transcript_has(s2, "assistant: réponse finale")
+    }
+}
+
+test "agent: compaction automatique dès 85 % du budget tokens" {
+    let st = a1code.events.initial()
+    st.history = [
+        a1code.chat.ApiMessage { role: "user", content: "q1" },
+        a1code.chat.ApiMessage { role: "assistant", content: "a1" },
+        a1code.chat.ApiMessage { role: "user", content: "q2" },
+        a1code.chat.ApiMessage { role: "assistant", content: "a2" },
+    ]
+    st.last_prompt_tokens = 20_400u64
+    provide { std.sys.Clock.Live, ChunkedPull([[], []], [.Text { text: "résumé 85" }, .Text { text: "final 85" }]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let (s, _) = run_turn(move st, "suite 85", default_limits())?
+        assert s.compactions == 1u64
+        assert transcript_has(s, "résumé 85")
+        assert transcript_has(s, "assistant: final 85")
+    }
+}
+
+test "agent: compaction_state_block vide sans fond/plan et enrichi sinon" {
+    let s0 = a1code.events.initial()
+    assert compaction_state_block(s0, COMPACTION_STATE_MAX_BYTES) == ""
+    s0.plan_mode = true
+    let plan_only: str = compaction_state_block(s0, COMPACTION_STATE_MAX_BYTES)
+    assert plan_only.contains("Plan : mode plan actif (lecture seule)")
+    let s1 = a1code.events.initial()
+    s1.todos = [
+        a1code.events.TodoItem { text: "faire", done: false },
+        a1code.events.TodoItem { text: "fait", done: true },
+    ]
+    s1.subagents.push(a1code.events.SubagentSummary { id: "sa-bg", call_id: "c1", agent: "general", model: "m", description: "audit fond", status: "running" })
+    s1.subagents.push(a1code.events.SubagentSummary { id: "sa-ok", call_id: "c2", agent: "general", model: "m", description: "terminé", status: "ok" })
+    let block: str = compaction_state_block(s1, COMPACTION_STATE_MAX_BYTES)
+    assert block.contains("Tâches de fond actives :")
+    assert block.contains("- sa-bg · audit fond")
+    assert !block.contains("sa-ok")
+    assert block.contains("- [ ] faire")
+    assert block.contains("- [x] fait")
+    assert compaction_state_block(s1, 12u64).len() <= 12u64
+}
+
+test "agent: helper /side expose is_side_tool et snapshot_history borné" {
+    let history: Vec<a1code.chat.ApiMessage> = [
+        a1code.chat.ApiMessage { role: "user", content: "m1" },
+        a1code.chat.ApiMessage { role: "assistant", content: "m2" },
+        a1code.chat.ApiMessage { role: "user", content: "m3" },
+    ]
+    match side_question_snapshot(history, "read_file", 2u64) {
+        .Some(snap) => {
+            assert snap.len() == 2u64
+            assert snap[0].content == "m2"
+            assert snap[1].content == "m3"
+            snap[0].content = "modifié"
+            assert history[1].content == "m2"
+        }
+        .None => assert false,
+    }
+    match side_question_snapshot(history, "edit", 2u64) {
+        .Some(_) => assert false,
+        .None => {}
+    }
+    match side_question_snapshot(history, "bash", 2u64) {
+        .Some(_) => assert false,
+        .None => {}
+    }
+    assert history.len() == 3u64
+}
+
+test "agent: manual_compact sans fond ni plan garde le résumé inchangé" {
+    let st = a1code.events.initial()
+    st.history = [
+        a1code.chat.ApiMessage { role: "user", content: "q1" },
+        a1code.chat.ApiMessage { role: "assistant", content: "a1" },
+        a1code.chat.ApiMessage { role: "user", content: "q2" },
+    ]
+    provide { ChunkedPull([[]], [.Text { text: "résumé simple" }]), a1code.agent.NeverCancelled } {
+        let (next, _) = manual_compact(move st, "")
+        assert transcript_has(next, "compacté jusqu'à 0: résumé simple")
+        assert !transcript_has(next, "État conservé")
+    }
+}
+
+test "agent: manual_compact enrichit le résumé avec l'état conservé" {
+    let st = a1code.events.initial()
+    st.history = [
+        a1code.chat.ApiMessage { role: "user", content: "q1" },
+        a1code.chat.ApiMessage { role: "assistant", content: "a1" },
+        a1code.chat.ApiMessage { role: "user", content: "q2" },
+    ]
+    st.plan_mode = true
+    st.todos = [a1code.events.TodoItem { text: "finir", done: false }]
+    st.subagents.push(a1code.events.SubagentSummary { id: "sa-bg", call_id: "c1", agent: "general", model: "m", description: "audit fond", status: "running" })
+    provide { ChunkedPull([[]], [.Text { text: "résumé modèle" }]), a1code.agent.NeverCancelled } {
+        let (next, emitted) = manual_compact(move st, "")
+        assert transcript_has(next, "résumé modèle")
+        assert transcript_has(next, "État conservé :")
+        assert transcript_has(next, "Plan : mode plan actif (lecture seule)")
+        assert transcript_has(next, "- sa-bg · audit fond")
+        assert transcript_has(next, "- [ ] finir")
+        let _ = emitted
     }
 }
 
