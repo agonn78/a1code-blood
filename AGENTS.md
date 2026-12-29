@@ -10,7 +10,7 @@ invariants et le workflow de développement.
 
 - GitHub : `agonn78/a1code-blood` (le dossier local peut porter un autre nom).
 - Version courante : **0.1.4** (OpenRouter unique, **A1 Runtime** Lots 0–8 & **Code Mode** opt-in `code_mode` / `ask --code-mode`, TUI markdown/footer mouse-friendly avec dividers HR `─` dont séparateur avant chaque nouveau message utilisateur et expiration des notices temporaires à 2,5 s, compaction illimitée en tokens et repliable `▸ Compacté (xxx tokens IN / xx tokens out)`, prompt de compaction en 8 sections, sous-agents illimités (`subagent_max_turns = 0`, y compris `explore`) multi-lignes cliquables avec contexte indépendant et notification compacte 1 ligne `✓/✗ <nom> · terminé/échec`, `/effort` selon le modèle, images/presse-papiers avec suppression interactive clavier/souris, `/web`, cartes de diff et coloration syntaxique éditoriale (lexeur stateful, `CodeLang.Diff`, cellules terminal, palette canonique WCAG), suivi live et vue session lecture seule, wildcard de session « toujours » (`*`), `/thinking [on|off]` en temps réel jamais journalisé, gestion `X-Should-Retry`/`X-RateLimit-*` sur HTTP 429 OpenRouter, et padding global ; saut de ligne `Shift+Enter`/`Alt+Enter`/`Ctrl+J`/LF).
-- Compilateur épinglé : **Blood 0.0.22** (voir § Installation).
+- Compilateur épinglé : **Blood 0.0.26** (voir § Installation).
 - Docs locaux NON versionnés (présents seulement sur la machine d'origine, dans
   `.gitignore`) : `DESIGN.md` (conception du harness), `PLAN.md`, `FEATURES.md`
   (triage des idées empruntées à d'autres agents de code). Ne pas les commiter.
@@ -20,7 +20,7 @@ invariants et le workflow de développement.
 ```sh
 sudo apt-get update && sudo apt-get install -y clang lld   # clang 16+, ld.lld requis
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-sh install.sh --version 0.0.22
+sh install.sh --version 0.0.26
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
@@ -248,7 +248,7 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, `Stub
   `/help`, pilules du footer (`/models`, `/effort`, `/thinking`, `/web`, `/subagents`,
   `/queue`, `/help`) et pièces jointes.
   `Env` n'est pas shareable à travers un `fork` : le worker reçoit un `Env.Snapshot`.
-- **Pré-alpha** : Blood 0.0.22 n'a pas de compat descendante ; épingler la version dans
+- **Pré-alpha** : Blood 0.0.26 n'a pas de compat descendante ; épingler la version dans
   la CI et `package.lock`. Zéro code mort : un helper public sans appelant production
   fait échouer le lint (`unwired_export` est un warning bloquant).
 
