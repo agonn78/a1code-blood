@@ -909,6 +909,24 @@ priv fn grep_text(haystack_path: str, needle: str) -> Vec<str> needs { std.sys.F
 /// Borne de sortie de l'outil `bash` : 32_000 caractères par flot (stdout, stderr).
 pub const MAX_BASH_OUTPUT: u64 = 32_000
 
+/// Durée d'exécution par défaut d'un appel `bash` quand `timeout_s == 0`.
+pub const DEFAULT_BASH_TIMEOUT_S: u64 = 60u64
+/// Plafond de durée d'exécution d'un appel `bash` (clamp avant conversion ns).
+pub const MAX_BASH_TIMEOUT_S: u64 = 300u64
+
+/// Normalise un timeout bash en secondes : `0` -> [[DEFAULT_BASH_TIMEOUT_S]],
+/// valeurs supérieures à [[MAX_BASH_TIMEOUT_S]] plafonnées (aucun débordement
+/// de la conversion en nanosecondes). Pur.
+pub fn effective_bash_timeout_s(timeout_s: u64) -> u64 {
+    if timeout_s == 0u64 {
+        DEFAULT_BASH_TIMEOUT_S
+    } else if timeout_s > MAX_BASH_TIMEOUT_S {
+        MAX_BASH_TIMEOUT_S
+    } else {
+        timeout_s
+    }
+}
+
 /// Résultat d'un appel `bash` : `ok` si le programme a exit 0, sorties capturées tronquées.
 /// `spill` ("" = aucun, voir [[bash_spilled]]) : chemin du fichier où la
 /// sortie complète (stdout+stderr) a été conservée quand un flot dépassait
@@ -968,7 +986,8 @@ priv fn sanitized_env_entries() -> Vec<str> needs { std.sys.Env } {
 
 /// Exécute `argv[0]` avec `argv[1..]` comme arguments, SANS shell : les arguments
 /// sont passés tels quels au programme. `cwd` vide = répertoire courant ;
-/// `timeout_s` converti en `timeout_ns` (`timeout_s * 1_000_000_000`, 0 = aucun budget).
+/// `timeout_s` normalisé par [[effective_bash_timeout_s]] (0 = 60 s,
+/// plafonné à 300 s) puis converti en `timeout_ns` sans débordement.
 /// `argv` vide => `ok: false`, `stderr: "argv vide"` (pas d'échec).
 /// Exit 0 => `ok: true` ; exit non-zéro => `ok: false`, via l'erreur `Nonzero` de
 /// `std.sys.Process.run` attrapée ici — la fonction ne propage que `std.sys.IoError`
@@ -994,7 +1013,8 @@ priv fn bash_raw(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResult needs {
     if !cwd.is_empty() {
         std.sys.in_dir(mut cmd, cwd)
     }
-    std.sys.timeout(mut cmd, timeout_s * 1_000_000_000)
+    let timeout_safe: u64 = effective_bash_timeout_s(timeout_s)
+    std.sys.timeout(mut cmd, timeout_safe * 1_000_000_000u64)
     cmd.env = .Some(sanitized_env_entries())
     try {
         let output = std.sys.Process.run(cmd)?
@@ -1024,36 +1044,57 @@ priv fn append_bounded(mut dst: std.bytes.Bytes, tmp: std.bytes.Bytes, max_bytes
 }
 
 /// Lit une tranche disponible de stdout/stderr (timeout court) et l'ajoute
-/// borné à `max_bytes` ; rend le nombre d'octets lus (0 = rien/timeout/EOF).
-priv fn drain_child_chunk(mut child: std.sys.IoChild, is_err: bool, timeout_ns: u64, mut dst: std.bytes.Bytes, max_bytes: u64) -> u64 needs { std.sys.Process } {
+/// borné à `max_bytes` ; rend `(octets lus, eof)` (0 + eof=false =
+/// rien/timeout/wouldblock).
+priv fn drain_child_chunk(mut child: std.sys.IoChild, is_err: bool, timeout_ns: u64, mut dst: std.bytes.Bytes, max_bytes: u64) -> (u64, bool) needs { std.sys.Process } {
     let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
     let res: Result<u64, std.sys.IoError> = if is_err {
         try { .Ok(child.read_stderr_within(mut tmp, timeout_ns)?) } catch { e => .Err(e) }
     } else {
         try { .Ok(child.read_stdout_within(mut tmp, timeout_ns)?) } catch { e => .Err(e) }
     }
-    let got: u64 = match res {
-        .Ok(n) => n,
-        .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) => 0u64,
-        .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => 0u64,
-        .Err(std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, .. }) => 0u64,
-        .Err(_) => 0u64,
+    let (got, eof): (u64, bool) = match res {
+        .Ok(0u64) => (0u64, true),
+        .Ok(n) => (n, false),
+        .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) => (0u64, false),
+        .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => (0u64, false),
+        .Err(std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, .. }) => (0u64, true),
+        .Err(_) => (0u64, false),
     }
     if got > 0u64 {
         append_bounded(mut dst, tmp, max_bytes)
     }
-    got
+    (got, eof)
 }
 
-/// Variante de [[bash]] interruptible via le service `a1code.wire.Cancel`
-/// (Échap TUI pour `!cmd`) : processus dans son propre groupe, lectures par
-/// tranches courtes des deux flots, sorties bornées à [[MAX_BASH_OUTPUT]],
-/// groupe tué sur annulation ou timeout (sorties partielles conservées).
-pub fn bash_interruptible(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResult needs { std.sys.Process, std.sys.Env, std.sys.Clock, a1code.wire.Cancel } fails { std.sys.IoError } {
+/// Sonde d'annulation optionnelle fournie par un runner de plus haut niveau
+/// (ex. `agent.CancelToken`) en plus de `wire.Cancel` ; service non-shareable
+/// pour pouvoir être implémenté par un layer qui consulte `CancelToken`.
+pub service CancelProbe {
+    fn cancelled() -> bool;
+}
+
+/// Sonde neutre par défaut : n'annule jamais.
+pub layer NoCancelProbe: CancelProbe {
+    fn cancelled() -> bool { false }
+}
+
+priv fn bash_cancelled() -> bool needs { a1code.wire.Cancel, a1code.tools.CancelProbe } {
+    if a1code.wire.Cancel.cancelled() {
+        return true
+    }
+    a1code.tools.CancelProbe.cancelled()
+}
+
+/// Cœur de [[bash_interruptible]] : processus dans son propre groupe, lectures
+/// par tranches courtes des deux flots, accumulation plafonnée à `capture_cap`
+/// par flot, groupe tué sur annulation ou timeout (sorties partielles
+/// conservées). Timeout normalisé (0 -> 60 s, plafonné à 300 s).
+priv fn bash_interruptible_capture(argv: Vec<str>, cwd: str, timeout_s: u64, capture_cap: u64) -> BashResult needs { std.sys.Process, std.sys.Env, std.sys.Clock, a1code.wire.Cancel, a1code.tools.CancelProbe } fails { std.sys.IoError } {
     if argv.is_empty() {
         return BashResult { ok: false, stdout: "", stderr: "argv vide" }
     }
-    if a1code.wire.Cancel.cancelled() {
+    if bash_cancelled() {
         return BashResult { ok: false, stdout: "", stderr: "", cancelled: true }
     }
     let cmd: std.sys.Command = std.sys.command(argv[0].clone())
@@ -1070,32 +1111,61 @@ pub fn bash_interruptible(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResul
     let out_b: std.bytes.Bytes = std.bytes.Bytes.new()
     let err_b: std.bytes.Bytes = std.bytes.Bytes.new()
     let start_ns: u64 = std.sys.Clock.now()
-    let deadline_ns: u64 = if timeout_s > 0u64 { start_ns + timeout_s * 1_000_000_000u64 } else { 0u64 }
+    let timeout_ns: u64 = effective_bash_timeout_s(timeout_s) * 1_000_000_000u64
+    let deadline_ns: u64 = if start_ns > std.u64.MAX - timeout_ns { std.u64.MAX } else { start_ns + timeout_ns }
     let cancelled: bool = false
     let timed_out: bool = false
     let exit_opt: Option<std.sys.Exit> = .None
     let done: bool = false
+    let stdout_eof: bool = false
+    let stderr_eof: bool = false
     while !done {
-        if a1code.wire.Cancel.cancelled() {
+        if bash_cancelled() {
             cancelled = true
             break
         }
-        let _g1: u64 = drain_child_chunk(mut child, false, 15_000_000u64, mut out_b, MAX_BASH_OUTPUT)
-        let _g2: u64 = drain_child_chunk(mut child, true, 15_000_000u64, mut err_b, MAX_BASH_OUTPUT)
-        let wait_res: Result<Option<std.sys.Exit>, std.sys.IoError> = try { .Ok(child.try_wait()?) } catch {
-            e => .Err(e),
+        if !stdout_eof {
+            let (g1, e1): (u64, bool) = drain_child_chunk(mut child, false, 15_000_000u64, mut out_b, capture_cap)
+            let _ = g1
+            stdout_eof = e1
         }
-        match wait_res {
-            .Ok(.Some(exit_v)) => {
-                exit_opt = .Some(exit_v)
-                done = true
+        if !stderr_eof {
+            let (g2, e2): (u64, bool) = drain_child_chunk(mut child, true, 15_000_000u64, mut err_b, capture_cap)
+            let _ = g2
+            stderr_eof = e2
+        }
+        if stdout_eof && stderr_eof {
+            // Les deux pipes sont clos : attendre le processus sans re-sonder
+            // les descripteurs (pas de spin à 100 % CPU jusqu'à la deadline).
+            let wait_eof: Result<Option<std.sys.Exit>, std.sys.IoError> = try { .Ok(child.wait_within(25_000_000u64)?) } catch {
+                e => .Err(e),
             }
-            .Ok(.None) => {}
-            .Err(_) => {
-                done = true
+            match wait_eof {
+                .Ok(.Some(exit_v)) => {
+                    exit_opt = .Some(exit_v)
+                    done = true
+                }
+                .Ok(.None) => {}
+                .Err(_) => {
+                    done = true
+                }
+            }
+        } else {
+            let wait_res: Result<Option<std.sys.Exit>, std.sys.IoError> = try { .Ok(child.try_wait()?) } catch {
+                e => .Err(e),
+            }
+            match wait_res {
+                .Ok(.Some(exit_v)) => {
+                    exit_opt = .Some(exit_v)
+                    done = true
+                }
+                .Ok(.None) => {}
+                .Err(_) => {
+                    done = true
+                }
             }
         }
-        if !done && deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
+        if !done && std.sys.Clock.now() >= deadline_ns {
             timed_out = true
             break
         }
@@ -1103,8 +1173,8 @@ pub fn bash_interruptible(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResul
     if done && !cancelled && !timed_out {
         let rounds: u64 = 0u64
         while rounds < 64u64 {
-            let g1: u64 = drain_child_chunk(mut child, false, 1_000_000u64, mut out_b, MAX_BASH_OUTPUT)
-            let g2: u64 = drain_child_chunk(mut child, true, 1_000_000u64, mut err_b, MAX_BASH_OUTPUT)
+            let (g1, _e1): (u64, bool) = drain_child_chunk(mut child, false, 1_000_000u64, mut out_b, capture_cap)
+            let (g2, _e2): (u64, bool) = drain_child_chunk(mut child, true, 1_000_000u64, mut err_b, capture_cap)
             if g1 == 0u64 && g2 == 0u64 {
                 break
             }
@@ -1123,22 +1193,60 @@ pub fn bash_interruptible(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResul
     BashResult { ok, stdout: std.text.from_utf8_lossy(out_b.view_of()), stderr: std.text.from_utf8_lossy(err_b.view_of()), code: code_out, timed_out, cancelled }
 }
 
+/// Variante de [[bash]] interruptible via le service `a1code.wire.Cancel`
+/// (Échap TUI pour `!cmd`) : processus dans son propre groupe, lectures par
+/// tranches courtes des deux flots, sorties bornées à [[MAX_BASH_OUTPUT]],
+/// groupe tué sur annulation ou timeout (sorties partielles conservées).
+pub fn bash_interruptible(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResult needs { std.sys.Process, std.sys.Env, std.sys.Clock, a1code.wire.Cancel } fails { std.sys.IoError } {
+    provide { a1code.tools.NoCancelProbe } {
+        bash_interruptible_capture(argv, cwd, timeout_s, MAX_BASH_OUTPUT)?
+    }
+}
+
 /// Dossier des sorties bash complètes conservées ([[bash_spilled]]).
 pub const TOOL_OUTPUT_DIR: str = ".a1code/tool-outputs"
 
-/// Rendu borné d'un flot spillée : inchangé si ≤ [[MAX_BASH_OUTPUT]], sinon
-/// tête (12 000) + marqueur nommant le total et le fichier de spill +
-/// queue (12 000), frontières UTF-8 respectées. Pur.
-priv fn render_spilled_stream(s: str, spill_path: str) -> str {
-    if s.len() <= MAX_BASH_OUTPUT {
+/// Plafond mémoire de capture par flot pour [[bash_spilled_interruptible]] :
+/// 16 Mio par flux (stdout/stderr), au-delà la sortie est tronquée dans le
+/// spill sans OOM avant le timeout.
+pub const MAX_BASH_CAPTURE_BYTES: u64 = 16_777_216u64
+
+/// Rendu borné d'un flot spillé selon `limit` : inchangé si ≤ `limit`, sinon
+/// tête + marqueur nommant le total et le fichier de spill + queue, frontières
+/// UTF-8 respectées (au plus 12 000 de tête et 12 000 de queue). Pur.
+priv fn render_spilled_stream(s: str, spill_path: str, limit: u64) -> str {
+    let eff_limit: u64 = if limit == 0u64 { MAX_BASH_OUTPUT } else { limit }
+    if s.len() <= eff_limit {
         return s.clone()
     }
-    let head: str = s[0..s.floor_char_boundary(12_000u64)].clone()
-    let tail_from: u64 = s.floor_char_boundary(s.len() - 12_000u64)
+    let half_cap: u64 = eff_limit / 2u64
+    let keep: u64 = if half_cap < 12_000u64 { half_cap } else { 12_000u64 }
+    let head: str = s[0..s.floor_char_boundary(keep)].clone()
+    let tail_from: u64 = s.floor_char_boundary(s.len() - keep)
     let tail: str = s[tail_from..s.len()].clone()
-    let rejected: u64 = if s.len() > 24_000u64 { s.len() - 24_000u64 } else { 0u64 }
+    let rejected: u64 = if s.len() > keep + keep { s.len() - keep - keep } else { 0u64 }
     let where_part: str = if spill_path.is_empty() { "perdue (copie impossible)" } else { spill_path }
     "${head}\n…[tronqué : ${rejected} caractères rejetés sur ${s.len()} au total, sortie complète : ${where_part}]…\n${tail}"
+}
+
+/// Spill commun : si un flot dépasse `max_bytes`, écrit stdout puis stderr dans
+/// `${TOOL_OUTPUT_DIR}/<call_id>.log` (best-effort) et rend chaque flot borné.
+priv fn spill_bash_output(move raw: BashResult, call_id: str, max_bytes: u64) -> BashResult needs { std.sys.Fs } {
+    let limit: u64 = if max_bytes == 0u64 { MAX_BASH_OUTPUT } else { max_bytes }
+    if raw.stdout.len() <= limit && raw.stderr.len() <= limit {
+        return raw
+    }
+    let safe_id: str = if call_id.is_empty() || call_id == "." || call_id == ".." || call_id.contains("/") || call_id.contains("\\") { "bash" } else { call_id }
+    let spill_path: str = "${TOOL_OUTPUT_DIR}/${safe_id}.log"
+    let written: bool = try {
+        std.sys.Fs.make_dir_all(TOOL_OUTPUT_DIR)?
+        std.sys.write_text(spill_path.clone(), "$ stdout\n${raw.stdout}\n$ stderr\n${raw.stderr}")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let effective_spill: str = if written { spill_path } else { "" }
+    BashResult { ok: raw.ok, stdout: render_spilled_stream(raw.stdout, effective_spill.clone(), limit), stderr: render_spilled_stream(raw.stderr, effective_spill.clone(), limit), spill: effective_spill, code: raw.code, timed_out: raw.timed_out, cancelled: raw.cancelled }
 }
 
 /// Comme [[bash]] mais pour le modèle : si un flot dépasse
@@ -1150,20 +1258,18 @@ priv fn render_spilled_stream(s: str, spill_path: str) -> str {
 /// `spill` du résultat porte le chemin écrit ("" si aucun spill).
 pub fn bash_spilled(argv: Vec<str>, cwd: str, timeout_s: u64, call_id: str) -> BashResult needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let raw = bash_raw(argv, cwd, timeout_s)?
-    if raw.stdout.len() <= MAX_BASH_OUTPUT && raw.stderr.len() <= MAX_BASH_OUTPUT {
-        return raw
-    }
-    let safe_id: str = if call_id.is_empty() || call_id.contains("/") || call_id.contains("\\") { "bash" } else { call_id }
-    let spill_path: str = "${TOOL_OUTPUT_DIR}/${safe_id}.log"
-    let written: bool = try {
-        std.sys.Fs.make_dir_all(TOOL_OUTPUT_DIR)?
-        std.sys.write_text(spill_path.clone(), "$ stdout\n${raw.stdout}\n$ stderr\n${raw.stderr}")?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    let effective_spill: str = if written { spill_path } else { "" }
-    BashResult { ok: raw.ok, stdout: render_spilled_stream(raw.stdout, effective_spill.clone()), stderr: render_spilled_stream(raw.stderr, effective_spill.clone()), spill: effective_spill, code: raw.code, timed_out: raw.timed_out, cancelled: raw.cancelled }
+    spill_bash_output(move raw, call_id, MAX_BASH_OUTPUT)
+}
+
+/// Variante interruptible de [[bash_spilled]] (Lot 6 runtime) : même spill
+/// complet dans `${TOOL_OUTPUT_DIR}/<call_id>.log` et rendu tête+queue dès
+/// qu'un flot dépasse `max_bytes` (`0` = [[MAX_BASH_OUTPUT]]), mais processus
+/// dans son propre groupe, consultations de `a1code.wire.Cancel` à chaque
+/// tranche courte, timeout normalisé (`0` -> [[DEFAULT_BASH_TIMEOUT_S]],
+/// plafonné à [[MAX_BASH_TIMEOUT_S]]) et groupe tué sur annulation/timeout.
+pub fn bash_spilled_interruptible(argv: Vec<str>, cwd: str, timeout_s: u64, call_id: str, max_bytes: u64) -> BashResult needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, a1code.wire.Cancel, a1code.tools.CancelProbe } fails { std.sys.IoError } {
+    let raw = bash_interruptible_capture(argv, cwd, timeout_s, MAX_BASH_CAPTURE_BYTES)?
+    spill_bash_output(move raw, call_id, max_bytes)
 }
 
 /// Backend de sandbox disponible pour `bash` (Linux/WSL2).
@@ -1908,6 +2014,9 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         ToolSpec { name: "grep", description: "Cherche une sous-chaîne fixe dans un fichier ou un dossier (récursif borné) et rend les lignes numérotées", parameters_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"fichier ou dossier à chercher (défaut: racine workspace)"},"needle":{"type":"string","description":"sous-chaîne fixe cherchée (pas une regex)"},"include":{"type":"string","description":"filtre glob des fichiers (ex: *.blood)"},"case_insensitive":{"type":"boolean"},"context":{"type":"integer","description":"lignes de contexte avant/après (0..3)"}},"required":["needle"],"additionalProperties":false}"#, effect: .Read },
         ToolSpec { name: "bash", description: "Exécute un programme sans shell : argv[0] est le programme, le reste ses arguments tels quels ; cwd et timeout_s optionnels ; background=true démarre un job détaché ; shell=true + command passe par /bin/sh -c (toujours soumis à approbation)", parameters_json: r#"{"type":"object","properties":{"argv":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"timeout_s":{"type":"integer"},"background":{"type":"boolean"},"shell":{"type":"boolean","description":"exécuter via /bin/sh -c (toujours Ask)"},"command":{"type":"string","description":"commande pour shell=true"}},"required":[],"additionalProperties":false}"#, effect: .Exec },
         ToolSpec { name: "todo_write", description: "Gère la liste de tâches de la session : action add (avec text), done (avec index 1-based) ou list", parameters_json: r#"{"type":"object","properties":{"action":{"type":"string","enum":["add","done","list"]},"text":{"type":"string"},"index":{"type":"integer"}},"required":["action"],"additionalProperties":false}"#, effect: .Write },
+        // task : l'effet déclaré reste .Read (outil spécial, policy laisse passer) ;
+        // l'écriture/exécution est gardée dans l'enfant par l'héritage plan_mode
+        // du parent général (parent_plan_mode) ou par explore (lecture seule).
         ToolSpec { name: "task", description: "Lance un sous-agent sur une sous-tâche bornée et rend un résumé court : agent general (lecture/écriture/bash) ou explore (lecture seule), modèle OpenRouter optionnel (voir list_models), effort optionnel, reprise via session_id, background et worktree (isolation git) optionnels ; pas d'imbrication", parameters_json: r#"{"type":"object","properties":{"prompt":{"type":"string","description":"mission du sous-agent, autonome et bornée"},"description":{"type":"string","description":"libellé court de la sous-tâche"},"agent":{"type":"string","enum":["general","explore"],"description":"general : lecture/écriture/bash ; explore : lecture seule"},"model":{"type":"string","description":"modèle OpenRouter (id vu dans list_models)"},"effort":{"type":"string","description":"niveau d'effort de raisonnement (ex: low, medium, high)"},"session_id":{"type":"string","description":"identifiant de session de sous-agent à reprendre"},"background":{"type":"boolean","description":"exécuter en arrière-plan"},"worktree":{"type":"boolean","description":"isoler le sous-agent dans un git worktree dédié"}},"required":["prompt"],"additionalProperties":false}"#, effect: .Read },
         ToolSpec { name: "ask_user_question", description: "Pose une question libre à l'utilisateur et attend sa réponse textuelle (à n'utiliser que pour une ambiguïté qui bloque)", parameters_json: r#"{"type":"object","properties":{"question":{"type":"string","description":"question claire posée à l'utilisateur"}},"required":["question"],"additionalProperties":false}"#, effect: .Read },
         ToolSpec { name: "search_tool", description: "Liste les outils MCP disponibles sur les serveurs configurés (config.toml mcp_servers), filtre optionnel par query", parameters_json: r#"{"type":"object","properties":{"query":{"type":"string"}},"required":[],"additionalProperties":false}"#, effect: .Read },
@@ -2334,6 +2443,111 @@ test "bash_spilled conserve la sortie complète et rend tête+queue bornées" {
         assert small.ok
         assert small.spill == ""
         assert small.stdout.contains("bonjour")
+    }
+}
+
+priv fn cancel_after_polls_release(move count: std.sync.Shared<std.sync.Mutex<u64>>) {
+    std.sync.Shared.release_mutex<u64>(move count)
+}
+
+/// Service `wire.Cancel` de test : annule après `after` consultations de
+/// `cancelled()` (prouve l'interruption d'un sous-processus en cours).
+priv layer CancelAfterPolls(after: u64, move count: std.sync.Shared<std.sync.Mutex<u64>>): a1code.wire.Cancel {
+    defer cancel_after_polls_release(move count)
+    fn cancelled() -> bool {
+        let n: u64 = std.sync.Shared.with_mutex<u64, u64>(count, |mut v: u64| -> u64 {
+            v += 1u64
+            v
+        })
+        n >= after
+    }
+    fn cancel() -> () {}
+    fn reset() -> () {}
+}
+
+test "bash_spilled_interruptible : timeout 0 -> défaut, clamp max, aucun débordement ns" {
+    assert effective_bash_timeout_s(0u64) == DEFAULT_BASH_TIMEOUT_S
+    assert effective_bash_timeout_s(1u64) == 1u64
+    assert effective_bash_timeout_s(DEFAULT_BASH_TIMEOUT_S) == DEFAULT_BASH_TIMEOUT_S
+    assert effective_bash_timeout_s(MAX_BASH_TIMEOUT_S + 1u64) == MAX_BASH_TIMEOUT_S
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.SystemProcess, std.sys.Clock.Live, a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), a1code.tools.NoCancelProbe } {
+        let r = bash_spilled_interruptible(["echo", "ok"], "", std.u64.MAX, "c-huge", MAX_BASH_OUTPUT)?
+        assert r.ok
+        assert !r.timed_out
+        assert !r.cancelled
+        assert r.stdout.contains("ok")
+    }
+}
+
+test "bash_spilled_interruptible : annulation wire.Cancel stoppe un sleep" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.SystemProcess, std.sys.Clock.Live, CancelAfterPolls(3u64, std.sync.Shared.new_mutex<u64>(0u64)), a1code.tools.NoCancelProbe } {
+        let start_ns: u64 = std.sys.Clock.now()
+        let r = bash_spilled_interruptible(["sleep", "5"], "", 30u64, "c-cancel", MAX_BASH_OUTPUT)?
+        let elapsed_ns: u64 = std.sys.Clock.now() - start_ns
+        assert r.cancelled
+        assert !r.ok
+        assert !r.timed_out
+        assert elapsed_ns < 3_000_000_000u64
+    }
+}
+
+test "bash_spilled_interruptible : annulation préalable ne lance rien" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.SystemProcess, std.sys.Clock.Live, a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), a1code.tools.NoCancelProbe } {
+        a1code.wire.Cancel.cancel()
+        let r = bash_spilled_interruptible(["echo", "jamais"], "", 5u64, "c-pre", MAX_BASH_OUTPUT)?
+        assert r.cancelled
+        assert !r.ok
+        assert r.stdout.is_empty()
+        assert r.stderr.is_empty()
+    }
+}
+
+test "bash_spilled_interruptible : spill complet au-delà de max_bytes" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.SystemProcess, std.sys.Clock.Live, a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), a1code.tools.NoCancelProbe } {
+        let r = bash_spilled_interruptible(["seq", "1", "1000"], "", 0u64, "c200", 200u64)?
+        assert r.ok
+        assert r.spill == ".a1code/tool-outputs/c200.log"
+        assert r.stdout.len() < 500u64
+        assert r.stdout.contains("tronqué")
+        assert r.stdout.contains("sortie complète : .a1code/tool-outputs/c200.log")
+        let full = std.sys.Fs.read_text(".a1code/tool-outputs/c200.log")?
+        assert full.contains("1000")
+        assert full.len() > 2000u64
+        let small = bash_spilled_interruptible(["echo", "bonjour"], "", 0u64, "c201", MAX_BASH_OUTPUT)?
+        assert small.ok
+        assert small.spill == ""
+        assert small.stdout.contains("bonjour")
+    }
+}
+
+test "bash_spilled_interruptible : timeout réel sleep 5 avec timeout_s=1" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.SystemProcess, std.sys.Clock.Live, a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), a1code.tools.NoCancelProbe } {
+        let start_ns: u64 = std.sys.Clock.now()
+        let r = bash_spilled_interruptible(["sleep", "5"], "", 1u64, "c-timeout", MAX_BASH_OUTPUT)?
+        let elapsed_ns: u64 = std.sys.Clock.now() - start_ns
+        assert !r.ok
+        assert r.timed_out
+        assert !r.cancelled
+        assert elapsed_ns < 3_000_000_000u64
+    }
+}
+
+test "bash_spilled_interruptible : call_id assaini dans le spill (../evil, a/b, vide)" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.SystemProcess, std.sys.Clock.Live, a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), a1code.tools.NoCancelProbe } {
+        let r1 = bash_spilled_interruptible(["seq", "1", "500"], "", 0u64, "../evil", 100u64)?
+        assert r1.spill == ".a1code/tool-outputs/bash.log"
+        let r2 = bash_spilled_interruptible(["seq", "1", "500"], "", 0u64, "a/b", 100u64)?
+        assert r2.spill == ".a1code/tool-outputs/bash.log"
+        let r3 = bash_spilled_interruptible(["seq", "1", "500"], "", 0u64, "", 100u64)?
+        assert r3.spill == ".a1code/tool-outputs/bash.log"
+        assert std.sys.Fs.exists(".a1code/tool-outputs/bash.log")?
+        assert !std.sys.Fs.exists(".a1code/tool-outputs/../evil.log")?
     }
 }
 

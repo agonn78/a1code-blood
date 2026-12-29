@@ -389,6 +389,9 @@ pub struct SubagentRequest {
     background: bool = false
     worktree: bool = false
     max_turns: u64 = 20u64
+    /// Mode plan du parent au moment du lancement : un sous-agent `general`
+    /// hérite du plan (lecture seule) ; `explore` est déjà en plan.
+    parent_plan_mode: bool = false
 }
 
 /// Résultat normalisé d'un sous-agent : digest court, fichiers modifiés,
@@ -1348,6 +1351,41 @@ priv fn job_alive(pid: u64) -> bool needs { std.sys.Process } {
     ok
 }
 
+/// Exécuteur `bash` de l'outil : par défaut [[SpilledBashRunner]] (sans
+/// annulation) aux entrées historiques ; la TUI et les sous-agents fournissent
+/// [[InterruptibleBashRunner]] pour interrompre le sous-processus via
+/// `wire.Cancel` et/ou [[CancelToken]] à chaque tranche courte.
+pub service BashRunner {
+    fn run(argv: Vec<str>, cwd: str, timeout_s: u64, call_id: str) -> a1code.tools.BashResult fails { std.sys.IoError };
+}
+
+/// Runner `bash` par défaut : [[a1code.tools.bash_spilled]] (spill complet,
+/// timeout normalisé).
+pub layer SpilledBashRunner: BashRunner needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    fn run(argv: Vec<str>, cwd: str, timeout_s: u64, call_id: str) -> a1code.tools.BashResult fails { std.sys.IoError } {
+        a1code.tools.bash_spilled(argv, cwd, timeout_s, call_id)?
+    }
+}
+
+/// Adaptateur `a1code.tools.CancelProbe` -> [[CancelToken]] : permet au runner
+/// `bash` de consulter à la fois `wire.Cancel` et `CancelToken`.
+priv layer CancelTokenProbe: a1code.tools.CancelProbe needs { a1code.agent.CancelToken } {
+    fn cancelled() -> bool {
+        a1code.agent.CancelToken.cancelled()
+    }
+}
+
+/// Runner `bash` interruptible (TUI, sous-agents) : [[a1code.tools.bash_spilled_interruptible]]
+/// consulté à chaque tranche, groupe tué sur annulation (`wire.Cancel` ou
+/// [[CancelToken]]) ou timeout.
+pub layer InterruptibleBashRunner: BashRunner needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, a1code.wire.Cancel, a1code.agent.CancelToken } {
+    fn run(argv: Vec<str>, cwd: str, timeout_s: u64, call_id: str) -> a1code.tools.BashResult fails { std.sys.IoError } {
+        provide { a1code.agent.CancelTokenProbe } {
+            a1code.tools.bash_spilled_interruptible(argv, cwd, timeout_s, call_id, a1code.tools.MAX_BASH_OUTPUT)?
+        }
+    }
+}
+
 /// Exécute un outil approuvé et rend `(ok, résumé)`.
 /// Tout échec (arguments invalides, I/O, UTF-8, outil inconnu) devient un texte d'erreur :
 /// un échec d'outil ne fait jamais échouer le tour.
@@ -1366,7 +1404,7 @@ priv struct ReadFileArgs {
     limit: Option<u64> = .None
 }
 
-priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: Option<Option<str>>, workspace: str, mut procs: SessionProcs, transcript: Vec<str>) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: Option<Option<str>>, workspace: str, mut procs: SessionProcs, transcript: Vec<str>) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, a1code.agent.BashRunner } {
     if name != "read_file" && name != "write_file" && name != "edit" && name != "list_dir" && name != "grep" && name != "glob" && name != "bash" && name != "use_tool" && name != "lsp" && name != "job_poll" && name != "job_list" && name != "job_kill" {
         return (false, "outil inconnu: ${name}")
     }
@@ -1722,9 +1760,11 @@ priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: 
                     .Err(msg_bg) => Result<str, str>.Err(msg_bg),
                 }
             } else {
-                let r = a1code.tools.bash_spilled(run_argv, run_cwd, args.timeout_s ?? 0, call_id)?
+                let r = a1code.agent.BashRunner.run(run_argv, run_cwd, args.timeout_s ?? 0, call_id)?
                 let spill_note: str = if r.spill.is_empty() { "" } else { "\n[sortie complète conservée dans ${r.spill}]" }
-                let status_note: str = if r.timed_out {
+                let status_note: str = if r.cancelled {
+                    "commande annulée\n"
+                } else if r.timed_out {
                     "[timed out]\n"
                 } else {
                     match r.code {
@@ -1760,15 +1800,15 @@ priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: 
     }
 }
 
-/// Classe d'effet d'un outil nommé, pour la policy (bash inconnu ici => Exec par prudence).
+/// Classe d'effet d'un outil nommé, lue dans `ToolSpec.effect` (source unique
+/// `a1code.tools.tool_specs`) ; repli `.Exec` (fail-closed) pour un nom inconnu.
 priv fn tool_effect(name: str) -> a1code.policy.Effect {
-    if name == "write_file" || name == "edit" || name == "todo_write" {
-        return .Write
+    for spec in a1code.tools.tool_specs() {
+        if spec.name == name {
+            return spec.effect
+        }
     }
-    if name == "bash" || name == "use_tool" || name == "job_kill" {
-        return .Exec
-    }
-    .Read
+    .Exec
 }
 
 /// Un `argv` bash prouvé lecture-seule (`policy.bash_readonly_proof`,
@@ -2243,42 +2283,50 @@ pub fn simulate_turn(move state: a1code.events.State) -> (a1code.events.State, V
 /// Retourne `(state, emitted)` : `emitted` est la liste des événements produits
 /// par CE tour, dans l'ordre d'émission (leurs `seq` restent à assigner par le store).
 @inline(never)
+/// Pre-hook d'UN appel d'outil : aller-retour `hook_pre_tool_use` éventuel
+/// (arguments finaux réécrits, `deny`/`ask`), réutilisé tel quel par
+/// [[run_pre_hooks]] et exposé pour le futur runtime (`runtime_bridge`).
+pub fn run_pre_hook_for_call(call: a1code.model.ToolCallReq, hook_pre: Vec<str>) -> (a1code.chat.ToolCall, a1code.model.ToolCallReq, Option<str>, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let req_c = call.clone()
+    let deny_c: Option<str> = .None
+    let force_c: bool = false
+    if !hook_pre.is_empty() {
+        match hook_roundtrip(hook_pre, "pre", req_c.id.clone(), req_c.name.clone(), req_c.args_json.clone(), true, "") {
+            .Some(reply_h) => {
+                match reply_h.decision.clone() {
+                    .Some(d_h) => {
+                        if d_h == "deny" {
+                            deny_c = .Some(reply_h.reason.clone() ?? "hook pre-tool : appel refusé")
+                        } else if d_h == "ask" {
+                            force_c = true
+                        }
+                    }
+                    .None => {}
+                }
+                match move reply_h.args {
+                    .Some(v_h) => {
+                        req_c.args_json = std.json.encode(v_h)
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    (a1code.chat.tool_call(req_c.id.clone(), req_c.name.clone(), req_c.args_json.clone()), req_c, deny_c, force_c)
+}
+
 priv fn run_pre_hooks(calls: Vec<a1code.model.ToolCallReq>, hook_pre: Vec<str>) -> (Vec<a1code.chat.ToolCall>, Vec<a1code.model.ToolCallReq>, Vec<Option<str>>, Vec<bool>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let pending_calls: Vec<a1code.chat.ToolCall> = []
     let exec_calls: Vec<a1code.model.ToolCallReq> = []
     let hook_denies: Vec<Option<str>> = []
     let hook_forces: Vec<bool> = []
     for i in 0..calls.len() {
-        let req_c = calls[i].clone()
-        let deny_c: Option<str> = .None
-        let force_c: bool = false
-        if !hook_pre.is_empty() {
-            match hook_roundtrip(hook_pre, "pre", req_c.id.clone(), req_c.name.clone(), req_c.args_json.clone(), true, "") {
-                .Some(reply_h) => {
-                    match reply_h.decision.clone() {
-                        .Some(d_h) => {
-                            if d_h == "deny" {
-                                deny_c = .Some(reply_h.reason.clone() ?? "hook pre-tool : appel refusé")
-                            } else if d_h == "ask" {
-                                force_c = true
-                            }
-                        }
-                        .None => {}
-                    }
-                    match move reply_h.args {
-                        .Some(v_h) => {
-                            req_c.args_json = std.json.encode(v_h)
-                        }
-                        .None => {}
-                    }
-                }
-                .None => {}
-            }
-        }
-        pending_calls.push(a1code.chat.tool_call(req_c.id.clone(), req_c.name.clone(), req_c.args_json.clone()))
-        exec_calls.push(req_c)
-        hook_denies.push(deny_c)
-        hook_forces.push(force_c)
+        let (p_c, e_c, d_c, f_c) = run_pre_hook_for_call(calls[i].clone(), hook_pre)
+        pending_calls.push(p_c)
+        exec_calls.push(e_c)
+        hook_denies.push(d_c)
+        hook_forces.push(f_c)
     }
     (pending_calls, exec_calls, hook_denies, hook_forces)
 }
@@ -2728,6 +2776,7 @@ priv fn prepare_subagent_request(state: a1code.events.State, call_id: str, args:
         background,
         worktree,
         max_turns,
+        parent_plan_mode: state.plan_mode,
     })
 }
 
@@ -2897,7 +2946,7 @@ priv layer RecordingScriptedSubagents(recorded: view std.sync.Mutex<Vec<str>>, m
 /// propres `SessionProcs` refermés par defer et sans sous-agents imbriqués
 /// ([[NoSubagents]]). Réutilisé par [[InlineSubagentRunner]] et, côté hôte,
 /// par `HttpSubagentRunner`.
-pub fn run_subagent_turn(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
+pub fn run_subagent_turn(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let procs = new_session_procs()
     defer close_session_procs(move procs)
     provide { a1code.agent.NoSubagents, a1code.agent.SequentialReadBatch } {
@@ -2906,10 +2955,11 @@ pub fn run_subagent_turn(move state: a1code.events.State, prompt: str, limits: L
 }
 
 /// Exécute un sous-agent sur la pile de services du parent (repli historique
-/// et tests) : workspace/worktree, mode plan pour `explore`, profondeur 1,
-/// prompt parent+mission fusionné en un seul message `user`, digest court,
-/// fichiers modifiés, tokens et coût estimé.
-priv fn run_subagent_inline(req: SubagentRequest) -> SubagentOutcome needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
+/// et tests) : workspace/worktree, mode plan pour `explore` ET hérité du
+/// parent (`parent_plan_mode`, y compris `general`), profondeur 1, prompt
+/// parent+mission fusionné en un seul message `user`, digest court, fichiers
+/// modifiés, tokens et coût estimé.
+priv fn run_subagent_inline(req: SubagentRequest) -> SubagentOutcome needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let effective_model: str = if !req.model.is_empty() { req.model.clone() } else { req.parent_model.clone() }
     let dot_ws: str = "."
     let base_ws: str = if req.workspace.is_empty() { dot_ws } else { req.workspace.clone() }
@@ -2945,7 +2995,7 @@ priv fn run_subagent_inline(req: SubagentRequest) -> SubagentOutcome needs { a1c
     child.model = effective_model.clone()
     let default_sid: str = "subagent"
     child.session_id = if req.session_id.is_empty() { default_sid } else { req.session_id.clone() }
-    child.plan_mode = req.agent == "explore"
+    child.plan_mode = req.parent_plan_mode || req.agent == "explore"
     child.subagent_depth = 1u64
     let combined_prompt: str = subagent_prompt_with_context(req.parent_context.clone(), req.prompt.clone())
     let max_turns: u64 = if req.max_turns == 0u64 { 1u64 } else { req.max_turns }
@@ -2983,7 +3033,7 @@ priv fn run_subagent_inline(req: SubagentRequest) -> SubagentOutcome needs { a1c
 /// implicitement par les entrées historiques [[run_turn]],
 /// [[run_turn_parallel]], [[run_turn_parallel_with_procs]] et
 /// [[run_turn_parallel_with_procs_images]].
-pub layer InlineSubagentRunner: SubagentRunner needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+pub layer InlineSubagentRunner: SubagentRunner needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
     fn run_one(req: SubagentRequest) -> SubagentOutcome fails { a1code.model.ModelError } {
         run_subagent_inline(req)?
     }
@@ -3026,14 +3076,14 @@ priv fn strip_history_images(move state: a1code.events.State) -> a1code.events.S
 /// `state.history` avant de rendre la main. Signature historique inchangée :
 /// [[InlineSubagentRunner]] est fourni en interne pour les appels `task`.
 pub fn run_turn_parallel_with_procs_images(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
-    let (next, emitted) = provide { a1code.agent.InlineSubagentRunner, a1code.agent.ParallelReadBatch } {
+    let (next, emitted) = provide { a1code.agent.InlineSubagentRunner, a1code.agent.ParallelReadBatch, a1code.agent.SpilledBashRunner } {
         run_turn_core(move state, prompt, limits, move images, mut procs)?
     }
     (strip_history_images(move next), emitted)
 }
 
 pub fn run_turn_parallel_with_procs(move state: a1code.events.State, prompt: str, limits: Limits, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
-    provide { a1code.agent.InlineSubagentRunner, a1code.agent.ParallelReadBatch } {
+    provide { a1code.agent.InlineSubagentRunner, a1code.agent.ParallelReadBatch, a1code.agent.SpilledBashRunner } {
         run_turn_core(move state, prompt, limits, [], mut procs)?
     }
 }
@@ -3041,7 +3091,7 @@ pub fn run_turn_parallel_with_procs(move state: a1code.events.State, prompt: str
 pub fn run_turn_parallel(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let procs = new_session_procs()
     defer close_session_procs(move procs)
-    provide { a1code.agent.InlineSubagentRunner, a1code.agent.ParallelReadBatch } {
+    provide { a1code.agent.InlineSubagentRunner, a1code.agent.ParallelReadBatch, a1code.agent.SpilledBashRunner } {
         run_turn_core(move state, prompt, limits, [], mut procs)?
     }
 }
@@ -3050,10 +3100,23 @@ pub fn run_turn_parallel(move state: a1code.events.State, prompt: str, limits: L
 /// les sous-agents `task` sont délégués au runner (HTTP en production), le pool
 /// de tâches restant celui de l'hôte.
 pub fn run_turn_parallel_with_procs_images_subagents(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.SubagentRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
-    let (next, emitted) = provide { a1code.agent.ParallelReadBatch } {
+    let (next, emitted) = provide { a1code.agent.ParallelReadBatch, a1code.agent.SpilledBashRunner } {
         run_turn_core(move state, prompt, limits, move images, mut procs)?
     }
     (strip_history_images(move next), emitted)
+}
+
+/// Variante de [[run_turn_parallel_with_procs_images_subagents]] qui ne perd
+/// pas les événements déjà émis quand le modèle échoue (`TurnRunOutcome.Failed`)
+/// : la TUI journalise l'émis partiel et affiche l'erreur (`TurnFailed`).
+pub fn run_turn_parallel_with_procs_images_subagents_outcome(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> TurnRunOutcome needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.SubagentRunner, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    let outcome = provide { a1code.agent.ParallelReadBatch } {
+        run_turn_core_outcome(move state, prompt, limits, move images, mut procs)
+    }
+    match move outcome {
+        .Done { state, emitted } => .Done { state: strip_history_images(move state), emitted },
+        .Failed { state, emitted, error } => .Failed { state: strip_history_images(move state), emitted, error },
+    }
 }
 
 /// Entrée avec `SubagentRunner` explicite (tests ScriptedSubagents et hôte) :
@@ -3071,16 +3134,152 @@ pub fn run_turn_with_subagents(move state: a1code.events.State, prompt: str, lim
 /// les mêmes services. La production (TUI, REPL) appelle [[run_turn_parallel]]
 /// ou [[run_turn_parallel_with_procs]] avec le pool de tâches de l'hôte.
 pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env } fails { a1code.model.ModelError } {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, a1code.agent.SpilledBashRunner } {
         run_turn_inner(move state, prompt, limits)?
     }
 }
 
-priv fn run_turn_inner(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
+priv fn run_turn_inner(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let procs = new_session_procs()
     defer close_session_procs(move procs)
     provide { a1code.agent.InlineSubagentRunner, a1code.agent.ParallelReadBatch } {
         run_turn_core(move state, prompt, limits, [], mut procs)?
+    }
+}
+
+/// Issue d'un tour : conserve les événements déjà émis même sur `ModelError`
+/// (la TUI journalise l'émis partiel sur `TurnFailed`).
+pub enum TurnRunOutcome {
+    Done { state: a1code.events.State, emitted: Vec<a1code.events.Event> }
+    Failed { state: a1code.events.State, emitted: Vec<a1code.events.Event>, error: a1code.model.ModelError }
+}
+
+/// Issue du chemin générique séquentiel d'un appel d'outil (pré-hook éventuel,
+/// policy, approbation, exécution, hook post, anti-boucle et stationnarité).
+pub struct GatedToolOutcome {
+    state: a1code.events.State
+    call_id: str
+    tool: str
+    args_json: str
+    ok: bool
+    summary: str
+    approved: bool
+    denied: bool
+    fail_key: str
+    fail_count: u64
+    stat_key: str
+    stat_count: u64
+    loop_hit: bool
+    stat_nudge: bool
+    stat_stop: bool
+    emitted: Vec<a1code.events.Event>
+}
+
+/// Exécute le chemin générique séquentiel d'un appel d'outil (tout sauf les
+/// outils spéciaux `ask_user_question`, `search_tool`, `todo_write`,
+/// `list_models`, `subagent_cancel`, `task`) : `ToolRequested`, pre-hook
+/// (`hook_deny`/`hook_force`), policy (`decide_with_config` + plan mode +
+/// `shell=true` -> Ask), approbation, exécution, hook post, puis mise à jour
+/// `fail_streak`/stationnarité. Primitive réutilisable par le futur runtime.
+pub fn dispatch_tool_gated(move state: a1code.events.State, call: a1code.model.ToolCallReq, hook_deny: Option<str>, hook_force: bool, hook_post: Vec<str>, workspace: str, policy_cfg: a1code.policy.PolicyConfig, fail_key_in: str, fail_count_in: u64, stat_key_in: str, stat_count_in: u64, mut procs: SessionProcs) -> GatedToolOutcome needs { a1code.agent.Approvals, std.sys.Fs, std.sys.Process, std.sys.Env, a1code.agent.BashRunner } {
+    let emitted: Vec<a1code.events.Event> = []
+    let call_id: str = call.id.clone()
+    let tool_name: str = call.name.clone()
+    let args_json: str = call.args_json.clone()
+    state = emit(move state, .ToolRequested { call_id: call_id.clone(), tool: tool_name.clone(), args_json: args_json.clone() }, mut emitted)
+    let fail_key: str = fail_key_in.clone()
+    let fail_count: u64 = fail_count_in
+    let stat_key: str = stat_key_in.clone()
+    let stat_count: u64 = stat_count_in
+    let call_ro: bool = tool_effect(tool_name.clone()) == a1code.policy.Effect.Read || bash_readonly(tool_name.clone(), args_json.clone(), workspace.clone())
+    if hook_deny is .Some(reason_h) {
+        let reason_owned: str = reason_h.clone()
+        state = emit(move state, .ApprovalDecided { call_id: call_id.clone(), approved: false }, mut emitted)
+        state = emit(move state, .ToolCompleted { call_id: call_id.clone(), ok: false, summary: reason_owned.clone() }, mut emitted)
+        let (next_key, next_count) = fail_streak(fail_key_in.clone(), fail_count_in, false, "${tool_name.clone()}\n${args_json.clone()}\n${reason_owned}")
+        fail_key = next_key
+        fail_count = next_count
+        let loop_hit: bool = fail_count >= 3u64
+        let stat_nudge: bool = false
+        let stat_stop: bool = false
+        if !loop_hit {
+            let (sk, sc, nudge, stop) = stationarity_update(stat_key_in.clone(), stat_count_in, "${tool_name.clone()}\n${args_json.clone()}", call_ro)
+            stat_key = sk
+            stat_count = sc
+            stat_nudge = nudge
+            stat_stop = stop
+        }
+        return GatedToolOutcome { state, call_id, tool: tool_name, args_json, ok: false, summary: reason_owned, approved: false, denied: true, fail_key, fail_count, stat_key, stat_count, loop_hit, stat_nudge, stat_stop, emitted }
+    }
+    let tpath: str = resolve_tool_path(workspace.clone(), tool_path(args_json.clone()))
+    let effect_c = tool_effect(tool_name.clone())
+    let subject_c: str = if tool_name == "bash" { bash_command_text(args_json.clone()) } else { tpath.clone() }
+    let plan_block: bool = state.plan_mode && (effect_c == a1code.policy.Effect.Write || (effect_c == a1code.policy.Effect.Exec && !bash_readonly(tool_name.clone(), args_json.clone(), workspace.clone())))
+    let bash_shell_call: bool = tool_name == "bash" && bash_shell_requested(args_json.clone())
+    let decision = if plan_block { a1code.policy.Decision.Deny { reason: "mode plan : écriture/exécution désactivée — /plan pour désactiver" } } else {
+        let base_decision = a1code.policy.decide_with_config(effect_c, tool_name.clone(), tpath.clone(), subject_c.clone(), workspace.clone(), policy_cfg.clone())
+        if bash_shell_call {
+            match base_decision {
+                .Allow => a1code.policy.Decision.Ask,
+                other => other,
+            }
+        } else {
+            base_decision
+        }
+    }
+    let policy_explicit: bool = !plan_block && !bash_shell_call && a1code.policy.explicit_allow(effect_c, tool_name.clone(), tpath.clone(), subject_c.clone(), workspace.clone(), policy_cfg.clone())
+    match decision {
+        .Deny { reason } => {
+            state = emit(move state, .ApprovalDecided { call_id: call_id.clone(), approved: false }, mut emitted)
+            state = emit(move state, .ToolCompleted { call_id: call_id.clone(), ok: false, summary: reason.clone() }, mut emitted)
+            let (next_key, next_count) = fail_streak(fail_key_in.clone(), fail_count_in, false, "${tool_name.clone()}\n${args_json.clone()}\n${reason}")
+            fail_key = next_key
+            fail_count = next_count
+            let loop_hit: bool = fail_count >= 3u64
+            let stat_nudge: bool = false
+            let stat_stop: bool = false
+            if !loop_hit {
+                let (sk, sc, nudge, stop) = stationarity_update(stat_key_in.clone(), stat_count_in, "${tool_name.clone()}\n${args_json.clone()}", call_ro)
+                stat_key = sk
+                stat_count = sc
+                stat_nudge = nudge
+                stat_stop = stop
+            }
+            return GatedToolOutcome { state, call_id, tool: tool_name, args_json, ok: false, summary: reason, approved: false, denied: true, fail_key, fail_count, stat_key, stat_count, loop_hit, stat_nudge, stat_stop, emitted }
+        }
+        _ => {
+            let (diff_preview, before_hint) = approval_diff_preview(tool_name.clone(), args_json.clone(), workspace.clone())
+            let grant_path: str = if tool_name == "bash" || tpath == "." { "" } else { tpath.clone() }
+            let approved: bool = if hook_force { a1code.agent.Approvals.approve(call_id.clone(), tool_name.clone(), grant_path.clone(), args_json.clone(), diff_preview.clone()) } else if bash_readonly(tool_name.clone(), args_json.clone(), workspace.clone()) || policy_explicit { true } else { a1code.agent.Approvals.approve(call_id.clone(), tool_name.clone(), grant_path.clone(), args_json.clone(), diff_preview.clone()) }
+            state = emit(move state, .ApprovalDecided { call_id: call_id.clone(), approved }, mut emitted)
+            let (ok_raw, result_raw): (bool, str) = if approved { execute_tool(tool_name.clone(), args_json.clone(), call_id.clone(), before_hint, workspace.clone(), mut procs, state.transcript.clone()) } else { (false, "approbation refusée") }
+            let result: str = if approved && !hook_post.is_empty() {
+                match hook_roundtrip(hook_post.clone(), "post", call_id.clone(), tool_name.clone(), args_json.clone(), ok_raw, result_raw.clone()) {
+                    .Some(reply_p) => match move reply_p.output {
+                        .Some(o_p) => o_p,
+                        .None => result_raw.clone(),
+                    },
+                    .None => result_raw.clone(),
+                }
+            } else {
+                result_raw.clone()
+            }
+            state = emit(move state, .ToolCompleted { call_id: call_id.clone(), ok: ok_raw, summary: result.clone() }, mut emitted)
+            let (next_key, next_count) = fail_streak(fail_key_in.clone(), fail_count_in, ok_raw, "${tool_name.clone()}\n${args_json.clone()}\n${result}")
+            fail_key = next_key
+            fail_count = next_count
+            let loop_hit: bool = fail_count >= 3u64
+            let stat_nudge: bool = false
+            let stat_stop: bool = false
+            if !loop_hit {
+                let (sk, sc, nudge, stop) = stationarity_update(stat_key_in.clone(), stat_count_in, "${tool_name.clone()}\n${args_json.clone()}", call_ro)
+                stat_key = sk
+                stat_count = sc
+                stat_nudge = nudge
+                stat_stop = stop
+            }
+            return GatedToolOutcome { state, call_id, tool: tool_name, args_json, ok: ok_raw, summary: result, approved, denied: !approved, fail_key, fail_count, stat_key, stat_count, loop_hit, stat_nudge, stat_stop, emitted }
+        }
     }
 }
 
@@ -3102,7 +3301,7 @@ priv fn compacted_with_turn_images(head_msg: a1code.chat.ApiMessage, summary: st
     compacted
 }
 
-priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.SubagentRunner, a1code.agent.ReadBatchRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
+priv fn run_turn_core_outcome(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> TurnRunOutcome needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.SubagentRunner, a1code.agent.ReadBatchRunner, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
     let emitted: Vec<a1code.events.Event> = []
     // Répertoire de travail de la session (`/cd`, projeté dans l'état) :
     // policy, résolution des chemins d'outils, cwd bash par défaut et
@@ -3166,7 +3365,7 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
         // s'arrête sans nouvel appel modèle.
         if a1code.agent.CancelToken.cancelled() {
             state = emit(move state, .TurnFinished { reason: "annulé" }, mut emitted)
-            return (state, emitted)
+            return .Done { state, emitted }
         }
         // Pruning d'abord (>50 % du budget caractères) : il peut suffire à
         // repasser sous le seuil et éviter un résumé complet du modèle.
@@ -3207,7 +3406,7 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
                 }
                 .Cancelled => {
                     state = emit(move state, .TurnFinished { reason: "annulé" }, mut emitted)
-                    return (state, emitted)
+                    return .Done { state, emitted }
                 }
             }
         }
@@ -3232,11 +3431,11 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
                         .Unavailable { detail } => {
                             if detail == a1code.model.CANCELLED_DETAIL {
                                 state = emit(move state, .TurnFinished { reason: "annulé" }, mut emitted)
-                                return (state, emitted)
+                                return .Done { state, emitted }
                             }
-                            fail a1code.model.ModelError.Unavailable { detail }
+                            return .Failed { state, emitted, error: a1code.model.ModelError.Unavailable { detail } }
                         }
-                        .BadResponse { detail } => fail a1code.model.ModelError.BadResponse { detail },
+                        .BadResponse { detail } => return .Failed { state, emitted, error: a1code.model.ModelError.BadResponse { detail } },
                     },
                 }
                 let chunks: Vec<str> = []
@@ -3250,9 +3449,16 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
                     if a1code.agent.CancelToken.cancelled() {
                         let _closed: Result<(), a1code.model.ModelError> = try { a1code.model.StreamingPull.close(stream_id)?; .Ok(()) } catch { e => .Err(e) }
                         state = emit(move state, .TurnFinished { reason: "annulé" }, mut emitted)
-                        return (state, emitted)
+                        return .Done { state, emitted }
                     }
-                    match a1code.model.StreamingPull.next_chunk(stream_id)? {
+                    let chunk_res: Result<a1code.model.PullChunk, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.next_chunk(stream_id)?) } catch {
+                        e => .Err(e),
+                    }
+                    let chunk: a1code.model.PullChunk = match move chunk_res {
+                        .Ok(c) => c,
+                        .Err(err) => return .Failed { state, emitted, error: err },
+                    }
+                    match move chunk {
                         .Usage { prompt_tokens, completion_tokens, cached_tokens } => {
                             usage_prompt = prompt_tokens
                             usage_completion = completion_tokens
@@ -3267,9 +3473,9 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
                             let _closed: Result<(), a1code.model.ModelError> = try { a1code.model.StreamingPull.close(stream_id)?; .Ok(()) } catch { e => .Err(e) }
                             if a1code.agent.CancelToken.cancelled() {
                                 state = emit(move state, .TurnFinished { reason: "annulé" }, mut emitted)
-                                return (state, emitted)
+                                return .Done { state, emitted }
                             }
-                            fail a1code.model.ModelError.Unavailable { detail: "flux interrompu : délai d'inactivité du transport dépassé" }
+                            return .Failed { state, emitted, error: a1code.model.ModelError.Unavailable { detail: "flux interrompu : délai d'inactivité du transport dépassé" } }
                         }
                         .Text { text } => {
                             a1code.agent.DeltaSink.delta(text)
@@ -3284,7 +3490,14 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
                         .Done => break,
                     }
                 }
-                (a1code.model.StreamingPull.finish(stream_id)?, chunks)
+                let finish_res: Result<a1code.model.Reply, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.finish(stream_id)?) } catch {
+                    e => .Err(e),
+                }
+                let reply_done: a1code.model.Reply = match move finish_res {
+                    .Ok(r) => r,
+                    .Err(err) => return .Failed { state, emitted, error: err },
+                }
+                (reply_done, chunks)
             }
         }
         if usage_seen_turn {
@@ -3306,7 +3519,7 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
                     }
                 }
                 state = emit(move state, .TurnFinished { reason: "stop" }, mut emitted)
-                return (state, emitted)
+                return .Done { state, emitted }
             }
             .ToolCalls { calls } => {
                 // Encadrement complet : avant toute exécution, un seul message
@@ -3320,7 +3533,7 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
                 if batch_read_eligible(exec_calls.clone(), hook_denies.clone(), hook_forces.clone(), workspace, policy_cfg) {
                     if a1code.agent.CancelToken.cancelled() {
                         state = emit(move state, .TurnFinished { reason: "annulé" }, mut emitted)
-                        return (state, emitted)
+                        return .Done { state, emitted }
                     }
                     let approved_flags: Vec<bool> = []
                     for i in 0..exec_calls.len() {
@@ -3415,11 +3628,11 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
                     }
                     if cancelled_batch {
                         state = emit(move state, .TurnFinished { reason: "annulé" }, mut emitted)
-                        return (state, emitted)
+                        return .Done { state, emitted }
                     }
                     if stop_batch {
                         state = emit(move state, .TurnFinished { reason: "boucle" }, mut emitted)
-                        return (state, emitted)
+                        return .Done { state, emitted }
                     }
                     if pending_nudge {
                         messages.push(a1code.chat.text("user", "[anti-boucle] Tu répètes le même appel d'outil plusieurs fois de suite. Varie les paramètres (offset, chemin, requête) ou réponds si tu as l'information."))
@@ -3429,7 +3642,7 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
                 if batch_task_eligible(exec_calls.clone(), hook_denies.clone(), hook_forces.clone(), state.subagent_depth) {
                     if a1code.agent.CancelToken.cancelled() {
                         state = emit(move state, .TurnFinished { reason: "annulé" }, mut emitted)
-                        return (state, emitted)
+                        return .Done { state, emitted }
                     }
                     let n_calls: u64 = exec_calls.len()
                     let reqs: Vec<Option<SubagentRequest>> = []
@@ -3561,7 +3774,30 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
                     call_idx += 1u64
                     if a1code.agent.CancelToken.cancelled() {
                         state = emit(move state, .TurnFinished { reason: "annulé" }, mut emitted)
-                        return (state, emitted)
+                        return .Done { state, emitted }
+                    }
+                    let special_call: bool = call.name == "ask_user_question" || call.name == "search_tool" || call.name == "todo_write" || call.name == "list_models" || call.name == "subagent_cancel" || call.name == "task"
+                    if !special_call {
+                        let outcome = dispatch_tool_gated(move state, call, hook_deny, hook_force, hook_post, workspace, policy_cfg, fail_key, fail_count, step_key, step_count, mut procs)
+                        state = outcome.state
+                        messages.push(a1code.chat.tool_result(outcome.call_id.clone(), outcome.summary.clone()))
+                        fail_key = outcome.fail_key.clone()
+                        fail_count = outcome.fail_count
+                        step_key = outcome.stat_key.clone()
+                        step_count = outcome.stat_count
+                        let loop_hit_g: bool = outcome.loop_hit
+                        let stat_stop_g: bool = outcome.stat_stop
+                        if outcome.stat_nudge {
+                            pending_nudge = true
+                        }
+                        for ev in move outcome.emitted {
+                            emitted.push(ev)
+                        }
+                        if loop_hit_g || stat_stop_g {
+                            state = emit(move state, .TurnFinished { reason: "boucle" }, mut emitted)
+                            return .Done { state, emitted }
+                        }
+                        continue
                     }
                     state = emit(move state, .ToolRequested { call_id: call.id.clone(), tool: call.name.clone(), args_json: call.args_json.clone() }, mut emitted)
                     if hook_deny is .Some(reason_h) {
@@ -3573,7 +3809,7 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
                         fail_count = hc
                         if fail_count >= 3u64 {
                             state = emit(move state, .TurnFinished { reason: "boucle" }, mut emitted)
-                            return (state, emitted)
+                            return .Done { state, emitted }
                         }
                         let hook_ro: bool = tool_effect(call.name) == a1code.policy.Effect.Read || bash_readonly(call.name, call.args_json, workspace)
                         let (hsk, hsc, hnudge, hstop) = stationarity_update(step_key, step_count, "${call.name}\n${call.args_json}", hook_ro)
@@ -3584,7 +3820,7 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
                         }
                         if hstop {
                             state = emit(move state, .TurnFinished { reason: "boucle" }, mut emitted)
-                            return (state, emitted)
+                            return .Done { state, emitted }
                         }
                         continue
                     }
@@ -3853,92 +4089,6 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
                         }
                         continue
                     }
-                    let tpath: str = resolve_tool_path(workspace, tool_path(call.args_json.clone()))
-                    let effect_c = tool_effect(call.name)
-                    let subject_c: str = if call.name == "bash" { bash_command_text(call.args_json.clone()) } else { tpath.clone() }
-                    let plan_block: bool = state.plan_mode && (effect_c == a1code.policy.Effect.Write || (effect_c == a1code.policy.Effect.Exec && !bash_readonly(call.name, call.args_json, workspace)))
-                    let bash_shell_call: bool = call.name == "bash" && bash_shell_requested(call.args_json.clone())
-                    let decision = if hook_deny.is_some() { a1code.policy.Decision.Deny { reason: hook_deny.clone() ?? "hook pre-tool : appel refusé" } } else if plan_block { a1code.policy.Decision.Deny { reason: "mode plan : écriture/exécution désactivée — /plan pour désactiver" } } else {
-                        let base_decision = a1code.policy.decide_with_config(effect_c, call.name.clone(), tpath, subject_c, workspace, policy_cfg)
-                        if bash_shell_call {
-                            match base_decision {
-                                .Allow => a1code.policy.Decision.Ask,
-                                other => other,
-                            }
-                        } else {
-                            base_decision
-                        }
-                    }
-                    let policy_explicit: bool = !plan_block && !bash_shell_call && hook_deny.is_none() && a1code.policy.explicit_allow(effect_c, call.name.clone(), tpath, subject_c, workspace, policy_cfg)
-                    match decision {
-                        .Deny { reason } => {
-                            state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved: false }, mut emitted)
-                            state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok: false, summary: reason.clone() }, mut emitted)
-                            messages.push(a1code.chat.tool_result(call.id, reason))
-                            let (next_key, next_count) = fail_streak(fail_key, fail_count, false, "${call.name}\n${call.args_json}\n${reason}")
-                            fail_key = next_key
-                            fail_count = next_count
-                            if fail_count >= 3u64 {
-                                state = emit(move state, .TurnFinished { reason: "boucle" }, mut emitted)
-                                return (state, emitted)
-                            }
-                            let call_ro: bool = tool_effect(call.name) == a1code.policy.Effect.Read || bash_readonly(call.name, call.args_json, workspace)
-                            let (sk_d, sc_d, nudge_d, stop_d) = stationarity_update(step_key, step_count, "${call.name}\n${call.args_json}", call_ro)
-                            step_key = sk_d
-                            step_count = sc_d
-                            if nudge_d {
-                                pending_nudge = true
-                            }
-                            if stop_d {
-                                state = emit(move state, .TurnFinished { reason: "boucle" }, mut emitted)
-                                return (state, emitted)
-                            }
-                        }
-                        _ => {
-                            let (diff_preview, before_hint) = approval_diff_preview(call.name, call.args_json, workspace)
-                            // Path du grant : celui de la policy, "" si aucun
-                            // ("." = illisible ou racine : le grant retombe
-                            // alors sur l'`args_json` exact, jamais plus large).
-                            // `bash` n'a pas de path cible : un champ `path`
-                            // parasite dans ses arguments est ignoré ici (la
-                            // commande elle-même passe par `bash_grant_scope`).
-                            let grant_path: str = if call.name == "bash" || tpath == "." { "" } else { tpath }
-                            let approved: bool = if hook_force { a1code.agent.Approvals.approve(call.id, call.name, grant_path, call.args_json, diff_preview) } else if bash_readonly(call.name, call.args_json, workspace) || policy_explicit { true } else { a1code.agent.Approvals.approve(call.id, call.name, grant_path, call.args_json, diff_preview) }
-                            state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved }, mut emitted)
-                            let (ok, result_raw): (bool, str) = if approved { execute_tool(call.name, call.args_json, call.id, before_hint, workspace, mut procs, state.transcript.clone()) } else { (false, "approbation refusée") }
-                            let result: str = if approved && !hook_post.is_empty() {
-                                match hook_roundtrip(hook_post, "post", call.id.clone(), call.name.clone(), call.args_json.clone(), ok, result_raw.clone()) {
-                                    .Some(reply_p) => match move reply_p.output {
-                                        .Some(o_p) => o_p,
-                                        .None => result_raw.clone(),
-                                    },
-                                    .None => result_raw.clone(),
-                                }
-                            } else {
-                                result_raw.clone()
-                            }
-                            state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok, summary: result.clone() }, mut emitted)
-                            messages.push(a1code.chat.tool_result(call.id, result))
-                            let (next_key, next_count) = fail_streak(fail_key, fail_count, ok, "${call.name}\n${call.args_json}\n${result}")
-                            fail_key = next_key
-                            fail_count = next_count
-                            if fail_count >= 3u64 {
-                                state = emit(move state, .TurnFinished { reason: "boucle" }, mut emitted)
-                                return (state, emitted)
-                            }
-                            let call_ro: bool = tool_effect(call.name) == a1code.policy.Effect.Read || bash_readonly(call.name, call.args_json, workspace)
-                            let (sk_a, sc_a, nudge_a, stop_a) = stationarity_update(step_key, step_count, "${call.name}\n${call.args_json}", call_ro)
-                            step_key = sk_a
-                            step_count = sc_a
-                            if nudge_a {
-                                pending_nudge = true
-                            }
-                            if stop_a {
-                                state = emit(move state, .TurnFinished { reason: "boucle" }, mut emitted)
-                                return (state, emitted)
-                            }
-                        }
-                    }
                 }
                 if pending_nudge {
                     messages.push(a1code.chat.text("user", "[anti-boucle] Tu répètes le même appel d'outil plusieurs fois de suite. Varie les paramètres (offset, chemin, requête) ou réponds si tu as l'information."))
@@ -3947,7 +4097,16 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
         }
     }
     state = emit(move state, .TurnFinished { reason: "budget" }, mut emitted)
-    (state, emitted)
+    .Done { state, emitted }
+}
+
+
+priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.SubagentRunner, a1code.agent.ReadBatchRunner, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
+    let outcome = run_turn_core_outcome(move state, prompt, limits, move images, mut procs)
+    match move outcome {
+        .Done { state, emitted } => (state, emitted),
+        .Failed { error, .. } => fail error,
+    }
 }
 
 /// Le transcript projeté contient-il une ligne mentionnant `needle` ?
@@ -5837,4 +5996,237 @@ test "agent: task inline remonte fichiers, tokens et coût et fusionne contexte+
     }
     assert has_child_user
     assert !consecutive_users
+}
+
+test "agent: tool_effect lit ToolSpec.effect et replie sur Exec pour un nom inconnu" {
+    assert tool_effect("read_file") == .Read
+    assert tool_effect("write_file") == .Write
+    assert tool_effect("edit") == .Write
+    assert tool_effect("bash") == .Exec
+    assert tool_effect("subagent_cancel") == .Exec
+    assert tool_effect("outil_inconnu_xyz") == .Exec
+}
+
+test "agent: task general hérite du mode plan du parent" {
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "k1", name: "task", args_json: "{\"prompt\":\"écris a.txt\",\"agent\":\"general\"}" }] },
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "cw1", name: "write_file", args_json: "{\"path\":\"a.txt\",\"content\":\"interdit\"}" }] },
+        .Text { text: "enfant bloqué" },
+        .Text { text: "parent terminé" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let s0 = a1code.events.initial()
+        s0.plan_mode = true
+        let (s, _) = run_turn(move s0, "délègue en plan", default_limits())?
+        assert transcript_has(s, "enfant bloqué")
+        assert transcript_has(s, "parent terminé")
+        assert !std.sys.Fs.exists("a.txt")?
+    }
+}
+
+test "agent: dispatch_tool_gated refuse .env en Deny sans exécuter" {
+    provide { a1code.agent.AlwaysApprove, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let policy_cfg = a1code.config_file.load_policy_config(".")
+        let procs = new_session_procs()
+        defer close_session_procs(move procs)
+        let call = a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\".env\",\"content\":\"SECRET=1\"}" }
+        let out = dispatch_tool_gated(move a1code.events.initial(), call, .None, false, [], ".", policy_cfg, "", 0u64, "", 0u64, mut procs)
+        assert out.denied
+        assert !out.approved
+        assert !out.ok
+        assert out.summary.contains("sensible")
+        assert !std.sys.Fs.exists(".env")?
+    }
+}
+
+test "agent: dispatch_tool_gated bloque Write en mode plan" {
+    provide { a1code.agent.AlwaysApprove, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let policy_cfg = a1code.config_file.load_policy_config(".")
+        let procs = new_session_procs()
+        defer close_session_procs(move procs)
+        let s0 = a1code.events.initial()
+        s0.plan_mode = true
+        let call = a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"a.txt\",\"content\":\"plan\"}" }
+        let out = dispatch_tool_gated(move s0, call, .None, false, [], ".", policy_cfg, "", 0u64, "", 0u64, mut procs)
+        assert out.denied
+        assert out.summary.contains("mode plan")
+        assert !std.sys.Fs.exists("a.txt")?
+    }
+}
+
+test "agent: dispatch_tool_gated force Ask pour bash shell=true" {
+    provide { a1code.agent.AlwaysDeny, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let policy_cfg = a1code.config_file.load_policy_config(".")
+        let procs = new_session_procs()
+        defer close_session_procs(move procs)
+        let call = a1code.model.ToolCallReq { id: "b1", name: "bash", args_json: "{\"argv\":[\"echo\",\"x\"],\"shell\":true,\"command\":\"echo x\"}" }
+        let out = dispatch_tool_gated(move a1code.events.initial(), call, .None, false, [], ".", policy_cfg, "", 0u64, "", 0u64, mut procs)
+        assert out.denied
+        assert !out.approved
+        assert out.summary == "approbation refusée"
+    }
+}
+
+test "agent: dispatch_tool_gated détecte la boucle après 3 échecs identiques" {
+    provide { a1code.agent.AlwaysApprove, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let policy_cfg = a1code.config_file.load_policy_config(".")
+        let procs = new_session_procs()
+        defer close_session_procs(move procs)
+        let state = a1code.events.initial()
+        let fail_key: str = ""
+        let fail_count: u64 = 0u64
+        let stat_key: str = ""
+        let stat_count: u64 = 0u64
+        let loop_hit_final: bool = false
+        for i in 0..3u64 {
+            let call = a1code.model.ToolCallReq { id: "c${i}", name: "read_file", args_json: "{\"path\":\"absent.txt\"}" }
+            let out = dispatch_tool_gated(move state, call, .None, false, [], ".", policy_cfg, fail_key, fail_count, stat_key, stat_count, mut procs)
+            state = out.state
+            fail_key = out.fail_key.clone()
+            fail_count = out.fail_count
+            stat_key = out.stat_key.clone()
+            stat_count = out.stat_count
+            if i == 2u64 {
+                loop_hit_final = out.loop_hit
+            } else {
+                assert !out.loop_hit
+            }
+        }
+        assert fail_count == 3u64
+        assert loop_hit_final
+    }
+}
+
+test "agent: run_turn_core_outcome conserve les événements émis sur ModelError" {
+    provide { a1code.model.Scripted([]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        let procs = new_session_procs()
+        defer close_session_procs(move procs)
+        let outcome = provide { a1code.agent.InlineSubagentRunner, a1code.agent.ParallelReadBatch } {
+            run_turn_core_outcome(move a1code.events.initial(), "salut", default_limits(), [], mut procs)
+        }
+        match move outcome {
+            .Done { .. } => assert false,
+            .Failed { emitted, error, .. } => {
+                assert !emitted.is_empty()
+                let first_ok: bool = match emitted[0].clone() {
+                    .UserPrompt { .. } => true,
+                    _ => false,
+                }
+                assert first_ok
+                let _ = error
+            }
+        }
+    }
+}
+
+/// Jeton d'annulation de test : vrai après `after` consultations.
+priv layer CancelTokenAfterPolls(count: view std.sync.Mutex<u64>, after: u64): CancelToken {
+    fn cancelled() -> bool {
+        let n: u64 = count.with(|mut v: u64| -> u64 {
+            v += 1u64
+            v
+        })
+        n >= after
+    }
+}
+
+/// Approbations de test qui enregistrent `tool|path` (preuve du `grant_path`).
+priv layer RecordingGrantApprovals(recorded: view std.sync.Mutex<Vec<str>>): Approvals {
+    fn approve(_call_id: str, tool: str, path: str, _args_json: str, _diff_preview: str) -> bool {
+        recorded.with(|mut v: Vec<str>| -> () { v.push("${tool}|${path}") })
+        true
+    }
+}
+
+test "agent: dispatch_tool_gated hook_deny refuse sans exécuter" {
+    provide { a1code.agent.AlwaysApprove, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let policy_cfg = a1code.config_file.load_policy_config(".")
+        let procs = new_session_procs()
+        defer close_session_procs(move procs)
+        let call = a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"x.txt\",\"content\":\"non\"}" }
+        let out = dispatch_tool_gated(move a1code.events.initial(), call, .Some("bloqué par hook"), false, [], ".", policy_cfg, "", 0u64, "", 0u64, mut procs)
+        assert out.denied
+        assert !out.approved
+        assert !out.ok
+        assert out.summary == "bloqué par hook"
+        assert !std.sys.Fs.exists("x.txt")?
+        let denied_n: u64 = 0u64
+        for ev in move out.emitted {
+            match move ev {
+                .ApprovalDecided { approved, .. } => {
+                    if !approved {
+                        denied_n += 1u64
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert denied_n == 1u64
+    }
+}
+
+test "agent: dispatch_tool_gated hook_post remplace le résultat" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { a1code.agent.AlwaysApprove, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Fixed(env_map) } {
+        std.sys.write_text("a.txt", "original")?
+        let policy_cfg = a1code.config_file.load_policy_config(".")
+        let procs = new_session_procs()
+        defer close_session_procs(move procs)
+        let call = a1code.model.ToolCallReq { id: "r1", name: "read_file", args_json: "{\"path\":\"a.txt\"}" }
+        let hook_post: Vec<str> = ["echo", "{\"output\":\"remplacé par hook\"}"]
+        let out = dispatch_tool_gated(move a1code.events.initial(), call, .None, false, hook_post, ".", policy_cfg, "", 0u64, "", 0u64, mut procs)
+        assert out.ok
+        assert out.summary == "remplacé par hook"
+        assert !out.summary.contains("original")
+    }
+}
+
+test "agent: dispatch_tool_gated grant_path vide pour bash" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    provide { RecordingGrantApprovals(recorded), a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Fixed(env_map) } {
+        let policy_cfg = a1code.config_file.load_policy_config(".")
+        let procs = new_session_procs()
+        defer close_session_procs(move procs)
+        let call = a1code.model.ToolCallReq { id: "b1", name: "bash", args_json: "{\"argv\":[\"echo\",\"ok\"],\"shell\":true,\"command\":\"echo ok\"}" }
+        let out = dispatch_tool_gated(move a1code.events.initial(), call, .None, false, [], ".", policy_cfg, "", 0u64, "", 0u64, mut procs)
+        assert out.approved
+        assert out.ok
+        assert out.summary.contains("ok")
+    }
+    let reqs: Vec<str> = std.sync.Mutex.into_inner(move recorded)
+    assert reqs.len() == 1u64
+    assert reqs[0] == "bash|"
+}
+
+test "agent: InterruptibleBashRunner + CancelToken stoppe un bash long dans un sous-agent" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    let polls: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0u64)
+    defer { let _polls: u64 = std.sync.Mutex.into_inner(move polls) }
+    provide {
+        a1code.model.Scripted([
+            .ToolCalls { calls: [a1code.model.ToolCallReq { id: "b1", name: "bash", args_json: "{\"argv\":[\"sleep\",\"5\"]}" }] },
+            .Text { text: "jamais" },
+        ]),
+        a1code.agent.AlwaysApprove,
+        a1code.agent.NoQuestions,
+        a1code.agent.NullDeltaSink,
+        CancelTokenAfterPolls(polls, 10u64),
+        a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)),
+        a1code.agent.InterruptibleBashRunner,
+        std.sys.MemFs,
+        std.sys.SystemProcess,
+        std.sys.Env.Fixed(env_map),
+        std.sys.Clock.Live,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let s0 = a1code.events.initial()
+        s0.subagent_depth = 1u64
+        s0.workspace = "."
+        s0.session_id = "sa-test"
+        let start_ns: u64 = std.sys.Clock.now()
+        let (s, _emitted) = run_subagent_turn(move s0, "lance sleep", Limits { max_turns: 3u64 })?
+        let elapsed_ns: u64 = std.sys.Clock.now() - start_ns
+        assert elapsed_ns < 3_000_000_000u64
+        assert transcript_has(s, "commande annulée")
+    }
 }
