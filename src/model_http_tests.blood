@@ -1850,3 +1850,163 @@ test "extracteur texte : une prose qui cite un bloc d'appel n'est pas exécutée
     assert extract_text_tool_calls("<tool_call>{\"name\": \"read_file\", \"arguments\": {\"path\": \"package.blood\"}}</tool_call>").len() == 1u64
     assert extract_text_tool_calls("{\"name\": \"read_file\", \"arguments\": {\"path\": \"package.blood\"}}").len() == 1u64
 }
+
+test "retry_decision_429 : Retry-After-ms valide, plafonné 60 s, invalide -> Retry-After, priorités" {
+    let valid: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    valid.add("retry-after-ms", "1500")
+    assert retry_decision_429(valid, 0u64, .None) == RetryDecision429.Retry { delay_ms: 1_500u64 }
+    let capped: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    capped.add("Retry-After-ms", "90000")
+    assert retry_decision_429(capped, 0u64, .None) == RetryDecision429.Retry { delay_ms: 60_000u64 }
+    let invalid: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    invalid.add("Retry-After-ms", "abc")
+    invalid.add("Retry-After", "2")
+    assert retry_decision_429(invalid, 0u64, .None) == RetryDecision429.Retry { delay_ms: 2_000u64 }
+    let zero: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    zero.add("Retry-After-ms", "0")
+    zero.add("Retry-After", "3")
+    assert retry_decision_429(zero, 0u64, .None) == RetryDecision429.Retry { delay_ms: 3_000u64 }
+    let priority: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    priority.add("Retry-After-ms", "700")
+    priority.add("Retry-After", "5")
+    assert retry_decision_429(priority, 0u64, .None) == RetryDecision429.Retry { delay_ms: 700u64 }
+    let no_retry: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    no_retry.add("X-Should-Retry", "false")
+    no_retry.add("Retry-After-ms", "700")
+    match retry_decision_429(no_retry, 0u64, .None) {
+        .Stop { reason, .. } => assert reason == RetryStopReason.ShouldNotRetry,
+        .Retry { .. } => assert false,
+    }
+    let exhausted: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    exhausted.add("Retry-After-ms", "700")
+    match retry_decision_429(exhausted, 3u64, .None) {
+        .Stop { reason, .. } => assert reason == RetryStopReason.AttemptsExhausted,
+        .Retry { .. } => assert false,
+    }
+}
+
+test "extract_error_detail : raw/message/code JSON enrichis puis repli texte brut" {
+    let rich: Vec<u8> = std.bytes.of_str("{\"error\":{\"message\":\"Upstream failure\",\"metadata\":{\"raw\":\"provider overloaded\"},\"code\":\"provider_error\"}}")
+    let detail: str = extract_error_detail(rich)
+    assert detail.contains("provider overloaded")
+    assert detail.contains("Upstream failure")
+    assert detail.contains("provider_error")
+    let msg_only: Vec<u8> = std.bytes.of_str("{\"error\":{\"message\":\"rate limit\"}}")
+    assert extract_error_detail(msg_only) == "rate limit"
+    let code_only: Vec<u8> = std.bytes.of_str("{\"error\":{\"code\":\"usage_limit\"}}")
+    assert extract_error_detail(code_only) == "usage_limit"
+    let raw_text: Vec<u8> = std.bytes.of_str("pas du JSON")
+    assert extract_error_detail(raw_text) == "pas du JSON"
+    let err_string: Vec<u8> = std.bytes.of_str("{\"error\":\"boom\"}")
+    assert extract_error_detail(err_string) == "boom"
+}
+
+test "is_quota_error_body : détecte usage_limit, insufficient_quota et variantes" {
+    assert is_quota_error_body(std.bytes.of_str("{\"error\":{\"code\":\"usage_limit\"}}"))
+    assert is_quota_error_body(std.bytes.of_str("Insufficient_Quota"))
+    assert is_quota_error_body(std.bytes.of_str("quota_exceeded"))
+    assert is_quota_error_body(std.bytes.of_str("CREDIT_LIMIT"))
+    assert !is_quota_error_body(std.bytes.of_str("{\"error\":{\"message\":\"rate limit\"}}"))
+}
+
+test "HttpModel : 429/503 quota fatal stoppe immédiatement les retentatives" {
+    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, std.sys.Clock.Test, a1code.agent.NeverCancelled, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
+        a1code.wire.StubCtrl.on_post("/v1/chat/completions", 429, "{\"error\":{\"message\":\"quota exhausted\",\"metadata\":{\"raw\":\"usage_limit\"},\"code\":\"usage_limit\"}}")
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
+        let res: Result<a1code.model.Reply, a1code.model.ModelError> = try { .Ok(a1code.model.Model.reply(messages)?) } catch { e => .Err(e) }
+        match res {
+            .Err(a1code.model.ModelError.Unavailable { detail }) => {
+                assert detail.contains("429")
+                assert detail.contains("usage_limit")
+                assert !detail.contains("test-key")
+            }
+            _ => assert false,
+        }
+        assert a1code.wire.StubCtrl.request_count() == 1u64
+        assert std.sys.Clock.Test.reading() == 0u64
+    }
+    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, std.sys.Clock.Test, a1code.agent.NeverCancelled, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
+        a1code.wire.StubCtrl.on_post("/v1/chat/completions", 503, "{\"error\":{\"message\":\"credit exhausted\",\"code\":\"insufficient_quota\"}}")
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
+        let res: Result<u64, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.open(messages)?) } catch { e => .Err(e) }
+        match res {
+            .Err(a1code.model.ModelError.Unavailable { detail }) => {
+                assert detail.contains("503")
+                assert detail.contains("insufficient_quota")
+                assert !detail.contains("test-key")
+            }
+            _ => assert false,
+        }
+        assert a1code.wire.StubCtrl.request_count() == 1u64
+        assert a1code.wire.StubCtrl.open_body_count() == 0u64
+        assert std.sys.Clock.Test.reading() == 0u64
+    }
+}
+
+test "is_reasoning_rejection et strip_reasoning_field : rejet, champs entre/dernier, absence" {
+    assert is_reasoning_rejection(std.bytes.of_str("{\"error\":{\"message\":\"Unrecognized request argument: reasoning\"}}"))
+    assert is_reasoning_rejection(std.bytes.of_str("Parameter thinking is not supported by this model"))
+    assert is_reasoning_rejection(std.bytes.of_str("invalid signature field"))
+    assert !is_reasoning_rejection(std.bytes.of_str("invalid model id"))
+    assert !is_reasoning_rejection(std.bytes.of_str("reasoning parameter accepted"))
+    let middle: str = "{\"model\":\"m\",\"reasoning\":{\"effort\":\"high\"},\"tools\":[]}"
+    match strip_reasoning_field(middle) {
+        .Some(stripped) => assert stripped == "{\"model\":\"m\",\"tools\":[]}",
+        .None => assert false,
+    }
+    let last: str = "{\"model\":\"m\",\"messages\":[{\"content\":\"x\"}],\"reasoning\":{\"effort\":{\"nested\":1}}}"
+    match strip_reasoning_field(last) {
+        .Some(stripped) => assert stripped == "{\"model\":\"m\",\"messages\":[{\"content\":\"x\"}]}",
+        .None => assert false,
+    }
+    let only: str = "{\"reasoning\":{\"effort\":\"low\"}}"
+    match strip_reasoning_field(only) {
+        .Some(stripped) => assert stripped == "{}",
+        .None => assert false,
+    }
+    assert strip_reasoning_field("{\"model\":\"m\",\"messages\":[]}") is .None
+    assert strip_reasoning_field("{\"model\":\"m\",\"content\":\"reasoning\"}") is .None
+}
+
+test "HttpModel : HTTP 400 rejet reasoning -> un seul repli sans reasoning (execute_with_retry)" {
+    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, std.sys.Clock.Test, a1code.agent.NeverCancelled, a1code.model_http.HttpModel(a1code.config.Config { model: "m", api_base: "http://localhost:11434/v1", effort: "high" }, "test-key") } {
+        a1code.wire.StubCtrl.on_post("/v1/chat/completions", 400, "{\"error\":{\"message\":\"Unsupported parameter: reasoning\",\"code\":\"unsupported_parameter\"}}")
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
+        let res: Result<a1code.model.Reply, a1code.model.ModelError> = try { .Ok(a1code.model.Model.reply(messages)?) } catch { e => .Err(e) }
+        match res {
+            .Err(a1code.model.ModelError.Unavailable { detail }) => {
+                assert detail.contains("400")
+                assert !detail.contains("test-key")
+            }
+            _ => assert false,
+        }
+        assert a1code.wire.StubCtrl.request_count() == 2u64
+        let reqs = a1code.wire.StubCtrl.requests()
+        assert reqs[0u64].body.contains("\"reasoning\":{\"effort\":\"high\"}")
+        assert !reqs[1u64].body.contains("\"reasoning\"")
+        assert reqs[1u64].body.contains("\"model\":\"m\"")
+        assert std.sys.Clock.Test.reading() == 0u64
+    }
+}
+
+test "HttpModel : HTTP 400 rejet reasoning -> un seul repli sans reasoning (open_stream_with_retry)" {
+    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, std.sys.Clock.Test, a1code.agent.NeverCancelled, a1code.model_http.HttpModel(a1code.config.Config { model: "m", api_base: "http://localhost:11434/v1", effort: "high" }, "test-key") } {
+        a1code.wire.StubCtrl.on_post("/v1/chat/completions", 400, "{\"error\":{\"message\":\"thinking is not supported\",\"code\":\"invalid_request\"}}")
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
+        let res: Result<u64, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.open(messages)?) } catch { e => .Err(e) }
+        match res {
+            .Err(a1code.model.ModelError.Unavailable { detail }) => {
+                assert detail.contains("400")
+                assert !detail.contains("test-key")
+            }
+            _ => assert false,
+        }
+        assert a1code.wire.StubCtrl.request_count() == 2u64
+        let reqs = a1code.wire.StubCtrl.requests()
+        assert reqs[0u64].body.contains("\"reasoning\":{\"effort\":\"high\"}")
+        assert !reqs[1u64].body.contains("\"reasoning\"")
+        assert reqs[1u64].body.contains("\"model\":\"m\"")
+        assert a1code.wire.StubCtrl.open_body_count() == 0u64
+        assert std.sys.Clock.Test.reading() == 0u64
+    }
+}

@@ -49,13 +49,75 @@ pub fn body_excerpt(body: Vec<u8>) -> str {
     truncate(text, 200)
 }
 
+/// Détail enrichi d'un corps d'erreur : si le corps est un JSON d'erreur
+/// valide, lit `error.metadata.raw`, `error.message` et `error.code` (ou une
+/// erreur textuelle `error`), joints dans cet ordre puis tronqués à 200
+/// caractères. Repli propre sur [[body_excerpt]] si le corps n'est pas du JSON
+/// valide ou ne porte aucun champ exploitable. Pur, jamais la clé API.
+priv fn extract_error_detail(body: Vec<u8>) -> str {
+    let text: str = try { std.text.from_utf8(body.clone())? } catch {
+        std.Malformed { .. } => return body_excerpt(body),
+    }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(root) = parsed else { return body_excerpt(body) }
+    let detail: str = ""
+    match root.get_view("error") {
+        .Some(err) => {
+            if err.is_object() {
+                let raw_detail: str = match err.get_view("metadata") {
+                    .Some(meta) if meta.is_object() => opt_str(meta, "raw") ?? "",
+                    _ => "",
+                }
+                let message: str = opt_str(err.clone(), "message") ?? ""
+                let code: str = match err.get_view("code") {
+                    .Some(raw) => match raw.as_str_view() {
+                        .Some(s) => s.to_owned(),
+                        .None => if raw.is_number() { raw.encode() } else { "" },
+                    },
+                    .None => "",
+                }
+                if !raw_detail.is_empty() {
+                    detail.push(raw_detail)
+                }
+                if !message.is_empty() {
+                    if !detail.is_empty() {
+                        detail.push(" : ")
+                    }
+                    detail.push(message)
+                }
+                if !code.is_empty() {
+                    if !detail.is_empty() {
+                        detail.push(" : ")
+                    }
+                    detail.push(code)
+                }
+            } else {
+                match err.as_str_view() {
+                    .Some(s) => if !s.is_empty() {
+                        detail.push(s.to_owned())
+                    },
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    if detail.is_empty() {
+        body_excerpt(body)
+    } else {
+        truncate(detail, 200)
+    }
+}
+
 /// Détail sûr d'un `a1code.wire.ClientError` : statut + extrait du corps pour les réponses,
 /// kind sous forme texte pour les échecs de requête. Jamais la clé API.
 pub fn client_error_detail(move e: a1code.wire.ClientError) -> str {
     match move e {
         .Request { url, kind, .. } => "échec de requête (${url}) : ${std.text.show(kind)}",
-        .Response { status, body, .. } if status == 429u16 => "HTTP 429 : ${body_excerpt(body)} (limite du fournisseur — attends la fenêtre suivante ou allège la session avec /new)",
-        .Response { status, body, .. } => "HTTP ${status} : ${body_excerpt(body)}",
+        .Response { status, body, .. } if status == 429u16 => "HTTP 429 : ${extract_error_detail(body)} (limite du fournisseur — attends la fenêtre suivante ou allège la session avec /new)",
+        .Response { status, body, .. } => "HTTP ${status} : ${extract_error_detail(body)}",
     }
 }
 
@@ -1446,14 +1508,240 @@ priv fn with_rate_limit_hint(base: str, info: a1code.wire.RateLimitInfo, now_uni
     }
 }
 
+/// Parse l'en-tête `Retry-After-ms` (insensible à la casse via `Headers.get`) :
+/// entier positif en millisecondes, borné à 60 000 ms. Vide, nul, négatif ou
+/// non numérique => `None` (repli sur `Retry-After` en secondes).
+priv fn retry_after_ms_from_headers(headers: a1code.wire.Headers) -> Option<u64> {
+    match headers.get("Retry-After-ms") {
+        .Some(raw) => {
+            let s: str = raw.trim().clone()
+            if s.is_empty() {
+                return .None
+            }
+            let value: u64 = 0u64
+            for i in 0..s.len() {
+                let b: u8 = s.byte(i)
+                if b < '0' || b > '9' {
+                    return .None
+                }
+                if value < 60_000u64 {
+                    value = value * 10u64 + (b - '0').to_u64()
+                    if value > 60_000u64 {
+                        value = 60_000u64
+                    }
+                }
+            }
+            if value == 0u64 {
+                .None
+            } else {
+                .Some(value)
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Vrai si le corps d'erreur porte un motif fatal de quota/limite (insensible
+/// à la casse) : `usage_limit`, `insufficient_quota`, `quota_exceeded`,
+/// `credit_limit`. Pur.
+priv fn is_quota_error_body(body: Vec<u8>) -> bool {
+    let text: str = try { std.text.from_utf8(body)? } catch {
+        std.Malformed { .. } => return false,
+    }
+    let low: str = std.text.lower(text)
+    low.contains("usage_limit") || low.contains("insufficient_quota") || low.contains("quota_exceeded") || low.contains("credit_limit")
+}
+
+/// Détail d'arrêt immédiat sur erreur de quota/limite (HTTP 402/429/503).
+priv fn quota_error_detail(status: u16, body: Vec<u8>) -> str {
+    "HTTP ${status} : quota/limite atteinte — ${extract_error_detail(body)}"
+}
+
+/// Vrai si un corps d'erreur HTTP 400 signale un rejet du paramètre
+/// `reasoning` / `thinking` / `signature` (sujet combiné à un mot de rejet,
+/// insensible à la casse). Pur.
+priv fn is_reasoning_rejection(body: Vec<u8>) -> bool {
+    let text: str = try { std.text.from_utf8(body)? } catch {
+        std.Malformed { .. } => return false,
+    }
+    let low: str = std.text.lower(text)
+    let has_subject: bool = low.contains("reasoning") || low.contains("thinking") || low.contains("signature")
+    if !has_subject {
+        return false
+    }
+    low.contains("unsupported") || low.contains("invalid") || low.contains("unknown") || low.contains("not supported") || low.contains("extra_forbidden") || low.contains("unrecognized") || low.contains("does not support")
+}
+
+/// Espace JSON (blanc, tabulation, CR/LF).
+priv fn json_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Fin (exclusive) d'une chaîne JSON commençant à `start` (guillemet ouvrant),
+/// en respectant les échappements `\`. `None` si non terminée.
+priv fn json_string_end(text: str, start: u64) -> Option<u64> {
+    if start >= text.len() || text.byte(start) != 34u8 {
+        return .None
+    }
+    let i: u64 = start + 1u64
+    let escaped: bool = false
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if escaped {
+            escaped = false
+        } else if b == 92u8 {
+            escaped = true
+        } else if b == 34u8 {
+            return .Some(i + 1u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Fin (exclusive) d'une valeur JSON commençant à `start` : chaîne, objet,
+/// tableau (imbrication et chaînes internes gérées) ou scalaire nu. Pur.
+priv fn json_value_end(text: str, start: u64) -> Option<u64> {
+    if start >= text.len() {
+        return .None
+    }
+    let b: u8 = text.byte(start)
+    if b == 34u8 {
+        return json_string_end(text, start)
+    }
+    if b == 123u8 || b == 91u8 {
+        let close: u8 = if b == 123u8 { 125u8 } else { 93u8 }
+        let depth: u64 = 0u64
+        let in_string: bool = false
+        let escaped: bool = false
+        let i: u64 = start
+        while i < text.len() {
+            let c: u8 = text.byte(i)
+            if in_string {
+                if escaped {
+                    escaped = false
+                } else if c == 92u8 {
+                    escaped = true
+                } else if c == 34u8 {
+                    in_string = false
+                }
+            } else if c == 34u8 {
+                in_string = true
+            } else if c == 123u8 || c == 91u8 {
+                depth += 1u64
+            } else if c == 125u8 || c == 93u8 {
+                if depth == 0u64 {
+                    return .None
+                }
+                depth -= 1u64
+                if depth == 0u64 {
+                    if c != close {
+                        return .None
+                    }
+                    return .Some(i + 1u64)
+                }
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    let i: u64 = start
+    while i < text.len() {
+        let c: u8 = text.byte(i)
+        if c == 44u8 || c == 125u8 || c == 93u8 || json_ws_byte(c) {
+            break
+        }
+        i += 1u64
+    }
+    if i == start {
+        .None
+    } else {
+        .Some(i)
+    }
+}
+
+/// Retire proprement le membre JSON top-level `"reasoning":{...}` d'un corps
+/// Chat Completions (accolade imbriquée, virgule avant/après gérée sans
+/// regex). `None` si le membre est absent ou le corps inexploitable. Pur.
+priv fn strip_reasoning_field(body: str) -> Option<str> {
+    let .Some(open_pos) = find_from_opt(body, "{", 0u64) else {
+        return .None
+    }
+    let i: u64 = open_pos + 1u64
+    loop {
+        while i < body.len() && json_ws_byte(body.byte(i)) {
+            i += 1u64
+        }
+        if i >= body.len() || body.byte(i) == '}' {
+            return .None
+        }
+        let key_start: u64 = i
+        if body.byte(i) != 34u8 {
+            return .None
+        }
+        let .Some(key_end) = json_string_end(body, i) else {
+            return .None
+        }
+        let key: str = body[key_start + 1u64..key_end - 1u64].clone()
+        i = key_end
+        while i < body.len() && json_ws_byte(body.byte(i)) {
+            i += 1u64
+        }
+        if i >= body.len() || body.byte(i) != ':' {
+            return .None
+        }
+        i += 1u64
+        while i < body.len() && json_ws_byte(body.byte(i)) {
+            i += 1u64
+        }
+        let .Some(value_end) = json_value_end(body, i) else {
+            return .None
+        }
+        let after: u64 = value_end
+        while after < body.len() && json_ws_byte(body.byte(after)) {
+            after += 1u64
+        }
+        let has_comma: bool = after < body.len() && body.byte(after) == ','
+        if key == "reasoning" {
+            let removal_start: u64 = if has_comma {
+                key_start
+            } else {
+                let p: u64 = key_start
+                while p > open_pos && json_ws_byte(body.byte(p - 1u64)) {
+                    p -= 1u64
+                }
+                if p > open_pos && body.byte(p - 1u64) == ',' {
+                    p - 1u64
+                } else {
+                    key_start
+                }
+            }
+            let removal_end: u64 = if has_comma { after + 1u64 } else { value_end }
+            let out: str = ""
+            if removal_start > 0u64 {
+                out.push(body[0u64..removal_start].clone())
+            }
+            if removal_end < body.len() {
+                out.push(body[removal_end..body.len()].clone())
+            }
+            return .Some(out)
+        }
+        if !has_comma {
+            return .None
+        }
+        i = after + 1u64
+    }
+}
+
 /// Décision pure face à un HTTP 429 (OpenRouter) :
 /// 1. `X-Should-Retry: false` => arrêt immédiat, zéro retentative ;
 /// 2. plafond `attempt >= 3` (4 tentatives max) => arrêt ;
-/// 3. `Retry-After` présent => délai existant honoré jusqu'à 60 s ;
-/// 4. `X-RateLimit-Reset` (epoch ms) exploitable avec horloge murale :
+/// 3. `Retry-After-ms` présent et valide => délai exact honoré jusqu'à 60 s ;
+/// 4. `Retry-After` présent => délai existant honoré jusqu'à 60 s ;
+/// 5. `X-RateLimit-Reset` (epoch ms) exploitable avec horloge murale :
 ///    reset passé => 1 s ; reset dans <= 60 s => attente exacte ; au-delà
 ///    (quota journalier `:free`) => arrêt immédiat ;
-/// 5. sinon backoff exponentiel existant (1 s, 2 s, 4 s, plafonné 30 s).
+/// 6. sinon backoff exponentiel existant (1 s, 2 s, 4 s, plafonné 30 s).
 pub fn retry_decision_429(headers: a1code.wire.Headers, attempt: u64, now_unix_ms: Option<u64>) -> RetryDecision429 {
     let info: a1code.wire.RateLimitInfo = a1code.wire.rate_limit_from_headers(headers)
     let should: Option<bool> = a1code.wire.should_retry_from_headers(headers)
@@ -1464,6 +1752,10 @@ pub fn retry_decision_429(headers: a1code.wire.Headers, attempt: u64, now_unix_m
     if attempt >= 3u64 {
         let base: str = "HTTP 429 : tentatives épuisées (4 requêtes), limite du fournisseur maintenue"
         return RetryDecision429.Stop { reason: RetryStopReason.AttemptsExhausted, detail: with_rate_limit_hint(base, info, now_unix_ms) }
+    }
+    match retry_after_ms_from_headers(headers.clone()) {
+        .Some(ms) => return RetryDecision429.Retry { delay_ms: ms },
+        .None => {}
     }
     match a1code.wire.retry_after_from_headers(headers) {
         .Some(secs) => return RetryDecision429.Retry { delay_ms: retry_delay_ms(.Some(secs), attempt) },
@@ -1490,7 +1782,7 @@ pub fn retry_decision_429(headers: a1code.wire.Headers, attempt: u64, now_unix_m
 }
 
 priv fn http_429_detail(base: str, body: Vec<u8>) -> str {
-    let excerpt: str = body_excerpt(body)
+    let excerpt: str = extract_error_detail(body)
     if excerpt.is_empty() {
         base.clone()
     } else {
@@ -1535,15 +1827,20 @@ pub fn sleep_cancellable(ms_total: u64) -> bool needs { std.sys.Clock, a1code.ag
 }
 
 /// POST bufferisé avec retentatives bornées sur statut/erreur retryable
-/// (429/503, `Retry-After` honoré via [[retry_delay_ms]]) ; l'abandon par
-/// jeton échoue en `Unavailable` au détail [[a1code.model.CANCELLED_DETAIL]].
-/// La réponse finale (même non-2xx après épuisement) est rendue telle
-/// quelle : l'appelant applique son mapping d'erreur habituel.
+/// (408/425/429/503, `Retry-After-ms`/`Retry-After` honorés via
+/// [[retry_delay_ms]]) ; l'abandon par jeton échoue en `Unavailable` au
+/// détail [[a1code.model.CANCELLED_DETAIL]]. Arrêt immédiat sur erreur de
+/// quota/limite (402/429/503) ; sur HTTP 400 rejetant `reasoning`, un seul
+/// repli sans le champ `reasoning`. La réponse finale (même non-2xx après
+/// épuisement) est rendue telle quelle : l'appelant applique son mapping
+/// d'erreur habituel.
 pub fn execute_with_retry(url: str, body: str, api_key: str) -> a1code.wire.ClientResponse needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let attempt: u64 = 0u64
+    let current_body: str = body.clone()
+    let reasoning_fallback_used: bool = false
     while true {
         let req: a1code.wire.ClientRequest = try {
-            authed_post(url, api_key)?.with_json_body(body)
+            authed_post(url, api_key)?.with_json_body(current_body.clone())
         } catch {
             e => fail a1code.model.ModelError.Unavailable { detail: invalid_header_detail(e) },
         }
@@ -1563,8 +1860,22 @@ pub fn execute_with_retry(url: str, body: str, api_key: str) -> a1code.wire.Clie
                 }
             }
             .Ok(resp) => {
-                if resp.status == 429u16 {
-                    match retry_decision_429(resp.headers, attempt, wall_unix_ms()) {
+                let status: u16 = resp.status
+                if (status == 429u16 || status == 402u16 || status == 503u16) && is_quota_error_body(resp.body.clone()) {
+                    fail a1code.model.ModelError.Unavailable { detail: quota_error_detail(status, resp.body.clone()) }
+                }
+                if status == 400u16 && !reasoning_fallback_used && current_body.contains("\"reasoning\"") && is_reasoning_rejection(resp.body.clone()) {
+                    match strip_reasoning_field(current_body.clone()) {
+                        .Some(stripped) => {
+                            current_body = stripped
+                            reasoning_fallback_used = true
+                            continue
+                        }
+                        .None => {}
+                    }
+                }
+                if status == 429u16 {
+                    match retry_decision_429(resp.headers.clone(), attempt, wall_unix_ms()) {
                         .Retry { delay_ms } => {
                             if sleep_cancellable(delay_ms) {
                                 fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
@@ -1575,8 +1886,12 @@ pub fn execute_with_retry(url: str, body: str, api_key: str) -> a1code.wire.Clie
                             fail a1code.model.ModelError.Unavailable { detail: http_429_detail(detail, resp.body) }
                         }
                     }
-                } else if attempt < 3u64 && a1code.wire.is_retryable_status(resp.status) {
-                    let delay: u64 = retry_delay_ms(a1code.wire.ClientResponse.retry_after_secs(resp), attempt)
+                } else if attempt < 3u64 && a1code.wire.is_retryable_status(status) {
+                    let retry_after_secs: Option<u64> = a1code.wire.ClientResponse.retry_after_secs(resp)
+                    let delay: u64 = match retry_after_ms_from_headers(resp.headers.clone()) {
+                        .Some(ms) => ms,
+                        .None => retry_delay_ms(retry_after_secs, attempt),
+                    }
                     if sleep_cancellable(delay) {
                         fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
                     }
@@ -1595,12 +1910,16 @@ pub fn execute_with_retry(url: str, body: str, api_key: str) -> a1code.wire.Clie
 /// [[execute_with_retry]] : rend `(statut, en-têtes, handle)` sur 2xx ;
 /// sinon échoue `Unavailable` (extrait borné du corps, jamais la clé), ou
 /// au détail [[a1code.model.CANCELLED_DETAIL]] si le jeton se lève pendant
-/// l'attente entre tentatives.
+/// l'attente entre tentatives. Les mêmes arrêts immédiats (quota, repli
+/// unique HTTP 400 sans `reasoning`) s'appliquent avant tout début de flux,
+/// donc jamais après qu'un octet SSE a été livré au consommateur.
 pub fn open_stream_with_retry(url: str, body: str, api_key: str) -> (u16, a1code.wire.Headers, a1code.wire.BodyHandle) needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let attempt: u64 = 0u64
+    let current_body: str = body.clone()
+    let reasoning_fallback_used: bool = false
     while true {
         let req: a1code.wire.ClientRequest = try {
-            authed_post(url, api_key)?.with_header("Accept", "text/event-stream")?.with_json_body(body).with_timeout(streaming_timeout())
+            authed_post(url, api_key)?.with_header("Accept", "text/event-stream")?.with_json_body(current_body.clone()).with_timeout(streaming_timeout())
         } catch {
             e => fail a1code.model.ModelError.Unavailable { detail: invalid_header_detail(e) },
         }
@@ -1620,63 +1939,67 @@ pub fn open_stream_with_retry(url: str, body: str, api_key: str) -> (u16, a1code
                 }
             }
             .Ok(opened) => {
-                let retry_after: Option<u64> = a1code.wire.OpenedResponse.retry_after_secs(opened)
                 let (status, headers, handle): (u16, a1code.wire.Headers, a1code.wire.BodyHandle) = a1code.wire.OpenedResponse.into_parts(move opened)
-                let retry_delay: Option<u64> = .None
-                let fail_detail: Option<str> = .None
-                if status == 429u16 {
-                    match retry_decision_429(headers, attempt, wall_unix_ms()) {
-                        .Retry { delay_ms } => retry_delay = .Some(delay_ms),
-                        .Stop { reason: _, detail } => fail_detail = .Some(detail),
-                    }
-                } else if attempt < 3u64 && a1code.wire.is_retryable_status(status) {
-                    retry_delay = .Some(retry_delay_ms(retry_after, attempt))
-                } else if status < 200u16 || status >= 300u16 {
-                    fail_detail = .Some("HTTP ${status}")
-                } else {
+                if status >= 200u16 && status < 300u16 {
                     return (status, headers, handle)
                 }
-                match retry_delay {
-                    .Some(delay) => {
-                        a1code.wire.Client.close_body_quiet(move handle)
-                        if sleep_cancellable(delay) {
-                            fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
-                        }
-                        attempt += 1u64
-                    }
-                    .None => {
-                        let base_detail: str = match fail_detail {
-                            .Some(d) => d,
-                            .None => "HTTP ${status}",
-                        }
-                        let excerpt: Vec<u8> = []
-                        let handle: a1code.wire.BodyHandle = handle
-                        loop {
-                            let read_res: Result<a1code.wire.ClientBodyChunk, a1code.wire.ClientError> = read_body_cancellable(mut handle, 4096u64)
-                            let err_chunk: a1code.wire.ClientBodyChunk = match read_res {
-                                .Ok(value) => value,
-                                .Err(error) => {
-                                    a1code.wire.Client.close_body_quiet(move handle)
-                                    if a1code.agent.CancelToken.cancelled() || is_cancelled_error(error.clone()) {
-                                        fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
-                                    }
-                                    fail a1code.model.ModelError.Unavailable { detail: client_error_detail(error) }
-                                }
+                let excerpt: Vec<u8> = []
+                let excerpt_handle: a1code.wire.BodyHandle = handle
+                loop {
+                    let read_res: Result<a1code.wire.ClientBodyChunk, a1code.wire.ClientError> = read_body_cancellable(mut excerpt_handle, 4096u64)
+                    let err_chunk: a1code.wire.ClientBodyChunk = match read_res {
+                        .Ok(value) => value,
+                        .Err(error) => {
+                            a1code.wire.Client.close_body_quiet(move excerpt_handle)
+                            if a1code.agent.CancelToken.cancelled() || is_cancelled_error(error.clone()) {
+                                fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
                             }
-                            let err_done: bool = err_chunk.done
-                            excerpt.push_bytes(err_chunk.data.view_of())
-                            if err_done || excerpt.len() >= 4096u64 {
-                                break
-                            }
+                            fail a1code.model.ModelError.Unavailable { detail: client_error_detail(error) }
                         }
-                        a1code.wire.Client.close_body_quiet(move handle)
-                        let msg: str = if status == 429u16 {
-                            http_429_detail(base_detail, excerpt)
-                        } else {
-                            "HTTP ${status} : ${body_excerpt(excerpt)}"
-                        }
-                        fail a1code.model.ModelError.Unavailable { detail: msg }
                     }
+                    let err_done: bool = err_chunk.done
+                    excerpt.push_bytes(err_chunk.data.view_of())
+                    if err_done || excerpt.len() >= 4096u64 {
+                        break
+                    }
+                }
+                a1code.wire.Client.close_body_quiet(move excerpt_handle)
+                if (status == 429u16 || status == 402u16 || status == 503u16) && is_quota_error_body(excerpt.clone()) {
+                    fail a1code.model.ModelError.Unavailable { detail: quota_error_detail(status, excerpt) }
+                }
+                if status == 400u16 && !reasoning_fallback_used && current_body.contains("\"reasoning\"") && is_reasoning_rejection(excerpt.clone()) {
+                    match strip_reasoning_field(current_body.clone()) {
+                        .Some(stripped) => {
+                            current_body = stripped
+                            reasoning_fallback_used = true
+                            continue
+                        }
+                        .None => {}
+                    }
+                }
+                if status == 429u16 {
+                    match retry_decision_429(headers.clone(), attempt, wall_unix_ms()) {
+                        .Retry { delay_ms } => {
+                            if sleep_cancellable(delay_ms) {
+                                fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
+                            }
+                            attempt += 1u64
+                        }
+                        .Stop { reason: _, detail } => {
+                            fail a1code.model.ModelError.Unavailable { detail: http_429_detail(detail, excerpt) }
+                        }
+                    }
+                } else if attempt < 3u64 && a1code.wire.is_retryable_status(status) {
+                    let delay: u64 = match retry_after_ms_from_headers(headers.clone()) {
+                        .Some(ms) => ms,
+                        .None => retry_delay_ms(a1code.wire.retry_after_from_headers(headers.clone()), attempt),
+                    }
+                    if sleep_cancellable(delay) {
+                        fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
+                    }
+                    attempt += 1u64
+                } else {
+                    fail a1code.model.ModelError.Unavailable { detail: "HTTP ${status} : ${extract_error_detail(excerpt)}" }
                 }
             }
         }
