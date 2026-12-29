@@ -1,0 +1,831 @@
+// Lexeur JavaScript pragmatique pour le runtime A1 (namespace a1code.runtime).
+// Iteratif, sans recursion ; les templates utilisent une pile de profondeur
+// d'accolades (`template_braces`) pour gerer les substitutions imbriquees.
+namespace a1code.runtime
+
+priv const MAX_TEMPLATE_DEPTH: u64 = 256
+
+priv fn peek(src: str, pos: u64) -> u8 {
+    if pos < src.len() { src.byte(pos) } else { 0 }
+}
+
+priv fn is_dec_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$' || b >= 128
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || is_dec_digit(b)
+}
+
+// U+2028 LINE SEPARATOR (E2 80 A8) et U+2029 PARAGRAPH SEPARATOR (E2 80 A9).
+priv fn is_line_sep_at(src: str, pos: u64) -> bool {
+    peek(src, pos) == 0xE2 && peek(src, pos + 1) == 0x80 && (peek(src, pos + 2) == 0xA8 || peek(src, pos + 2) == 0xA9)
+}
+
+priv fn is_ident_char_at(src: str, pos: u64) -> bool {
+    pos < src.len() && is_ident_cont(src.byte(pos)) && !is_line_sep_at(src, pos)
+}
+
+priv fn hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        b - '0'
+    } else if b >= 'a' && b <= 'f' {
+        b - 'a' + 10
+    } else if b >= 'A' && b <= 'F' {
+        b - 'A' + 10
+    } else {
+        255
+    }
+}
+
+priv fn base_digit(b: u8, base: u8) -> u8 {
+    let d: u8 = hex_val(b)
+    if d != 255 && d < base { d } else { 255 }
+}
+
+priv fn describe_byte(b: u8) -> str {
+    if b >= 32 && b < 127 {
+        let v: Vec<u8> = []
+        v.push(b)
+        std.text.from_utf8(v) ?? "?"
+    } else {
+        "byte ${b}"
+    }
+}
+
+priv fn read_hex(src: str, pos: u64, count: u64) -> Option<u32> {
+    if pos + count > src.len() {
+        return .None
+    }
+    let value: u32 = 0
+    let j: u64 = 0
+    while j < count {
+        let d: u8 = hex_val(src.byte(pos + j))
+        if d == 255 {
+            return .None
+        }
+        value = value * 16 + d.to_u32()
+        j += 1
+    }
+    .Some(value)
+}
+
+priv fn push_utf8(mut out: Vec<u8>, cp: u32) {
+    if cp <= 0x7F {
+        out.push(cp.to_u8())
+    } else if cp <= 0x7FF {
+        let b1: u8 = 0xC0 | (cp >> 6).to_u8()
+        let b2: u8 = 0x80 | (cp & 0x3F).to_u8()
+        out.push(b1)
+        out.push(b2)
+    } else if cp <= 0xFFFF {
+        let b1: u8 = 0xE0 | (cp >> 12).to_u8()
+        let b2: u8 = 0x80 | ((cp >> 6) & 0x3F).to_u8()
+        let b3: u8 = 0x80 | (cp & 0x3F).to_u8()
+        out.push(b1)
+        out.push(b2)
+        out.push(b3)
+    } else {
+        let b1: u8 = 0xF0 | (cp >> 18).to_u8()
+        let b2: u8 = 0x80 | ((cp >> 12) & 0x3F).to_u8()
+        let b3: u8 = 0x80 | ((cp >> 6) & 0x3F).to_u8()
+        let b4: u8 = 0x80 | (cp & 0x3F).to_u8()
+        out.push(b1)
+        out.push(b2)
+        out.push(b3)
+        out.push(b4)
+    }
+}
+
+priv fn parse_base_f64(src: str, from: u64, to: u64, base: u8) -> f64 {
+    let value: f64 = 0.0
+    let base_f: f64 = base.to_f64()
+    let j: u64 = from
+    while j < to {
+        let b: u8 = src.byte(j)
+        if b != '_' {
+            let d: u8 = base_digit(b, base)
+            value = value * base_f + d.to_f64()
+        }
+        j += 1
+    }
+    value
+}
+
+priv struct LexPos {
+    pos: u64,
+    line: u64,
+    col: u64,
+    newline: bool,
+    template_braces: Vec<u64>,
+    template_lines: Vec<u64>,
+    template_cols: Vec<u64>,
+}
+
+priv fn LexPos.new() -> LexPos {
+    LexPos {
+        pos: 0,
+        line: 1,
+        col: 1,
+        newline: false,
+        template_braces: [],
+        template_lines: [],
+        template_cols: [],
+    }
+}
+
+priv fn LexPos.take(mut l: LexPos, src: str) -> u8 {
+    let b: u8 = src.byte(l.pos)
+    l.pos += 1
+    if (b & 0xC0) != 0x80 {
+        l.col += 1
+    }
+    b
+}
+
+priv fn LexPos.skip_ascii(mut l: LexPos, count: u64) {
+    l.pos += count
+    l.col += count
+}
+
+priv fn LexPos.consume_newline(mut l: LexPos, src: str) {
+    let b: u8 = src.byte(l.pos)
+    if b == '\r' {
+        l.pos += 1
+        if l.pos < src.len() && src.byte(l.pos) == '\n' {
+            l.pos += 1
+        }
+    } else {
+        l.pos += 1
+    }
+    l.line += 1
+    l.col = 1
+    l.newline = true
+}
+
+priv fn LexPos.consume_line_sep(mut l: LexPos) {
+    l.pos += 3
+    l.line += 1
+    l.col = 1
+    l.newline = true
+}
+
+priv fn LexPos.skip_trivia(mut l: LexPos, src: str) fails { SyntaxErr } {
+    let n: u64 = src.len()
+    let running: bool = true
+    while running && l.pos < n {
+        let b: u8 = src.byte(l.pos)
+        if is_line_sep_at(src, l.pos) {
+            l.consume_line_sep()
+        } else if b == ' ' || b == '\t' || b == 11 || b == 12 {
+            let _ = l.take(src)
+        } else if b == '\n' || b == '\r' {
+            l.consume_newline(src)
+        } else if b == '/' && peek(src, l.pos + 1) == '/' {
+            l.skip_ascii(2)
+            while l.pos < n && src.byte(l.pos) != '\n' && src.byte(l.pos) != '\r' && !is_line_sep_at(src, l.pos) {
+                let _ = l.take(src)
+            }
+        } else if b == '/' && peek(src, l.pos + 1) == '*' {
+            let start_line: u64 = l.line
+            let start_col: u64 = l.col
+            l.skip_ascii(2)
+            let closed: bool = false
+            while l.pos < n && !closed {
+                let c: u8 = src.byte(l.pos)
+                if c == '*' && peek(src, l.pos + 1) == '/' {
+                    l.skip_ascii(2)
+                    closed = true
+                } else if is_line_sep_at(src, l.pos) {
+                    l.consume_line_sep()
+                } else if c == '\n' || c == '\r' {
+                    l.consume_newline(src)
+                } else {
+                    let _ = l.take(src)
+                }
+            }
+            if !closed {
+                fail SyntaxErr { message: "unterminated block comment", line: start_line, col: start_col }
+            }
+        } else {
+            running = false
+        }
+    }
+}
+
+priv fn LexPos.scan_digits(mut l: LexPos, src: str, base: u8) -> u64 {
+    let count: u64 = 0
+    let prev_digit: bool = false
+    let running: bool = true
+    while running && l.pos < src.len() {
+        let b: u8 = src.byte(l.pos)
+        if base_digit(b, base) != 255 {
+            let _ = l.take(src)
+            count += 1
+            prev_digit = true
+        } else if b == '_' && prev_digit && base_digit(peek(src, l.pos + 1), base) != 255 {
+            let _ = l.take(src)
+            prev_digit = false
+        } else {
+            running = false
+        }
+    }
+    count
+}
+
+priv fn decode_escape(src: str, mut l: LexPos, mut out: Vec<u8>, tl: u64, tc: u64) fails { SyntaxErr } {
+    if l.pos >= src.len() {
+        fail SyntaxErr { message: "unterminated string literal", line: tl, col: tc }
+    }
+    let e: u8 = src.byte(l.pos)
+    if is_line_sep_at(src, l.pos) {
+        l.consume_line_sep()
+        return
+    }
+    if e == '\n' || e == '\r' {
+        l.consume_newline(src)
+        return
+    }
+    if e == 'n' {
+        let _ = l.take(src)
+        out.push(10)
+    } else if e == 'r' {
+        let _ = l.take(src)
+        out.push(13)
+    } else if e == 't' {
+        let _ = l.take(src)
+        out.push(9)
+    } else if e == 'b' {
+        let _ = l.take(src)
+        out.push(8)
+    } else if e == 'f' {
+        let _ = l.take(src)
+        out.push(12)
+    } else if e == 'v' {
+        let _ = l.take(src)
+        out.push(11)
+    } else if e == '0' {
+        let _ = l.take(src)
+        out.push(0)
+    } else if e == '\\' {
+        let _ = l.take(src)
+        out.push(92)
+    } else if e == '\'' {
+        let _ = l.take(src)
+        out.push(39)
+    } else if e == '"' {
+        let _ = l.take(src)
+        out.push(34)
+    } else if e == 'x' {
+        let _ = l.take(src)
+        match read_hex(src, l.pos, 2) {
+            .Some(v) => {
+                l.skip_ascii(2)
+                push_utf8(mut out, v)
+            },
+            .None => fail SyntaxErr { message: "invalid hexadecimal escape", line: tl, col: tc },
+        }
+    } else if e == 'u' {
+        let _ = l.take(src)
+        if peek(src, l.pos) == '{' {
+            let _ = l.take(src)
+            let cp: u32 = 0
+            let digits: u64 = 0
+            let bad: bool = false
+            let closed: bool = false
+            while l.pos < src.len() && !bad && !closed {
+                let c: u8 = src.byte(l.pos)
+                if c == '}' {
+                    let _ = l.take(src)
+                    closed = true
+                } else {
+                    let d: u8 = hex_val(c)
+                    if d == 255 {
+                        bad = true
+                    } else {
+                        let next_cp: u32 = cp * 16 + d.to_u32()
+                        if next_cp > 0x10FFFF {
+                            bad = true
+                        } else {
+                            cp = next_cp
+                            digits += 1
+                            let _ = l.take(src)
+                        }
+                    }
+                }
+            }
+            if bad || !closed || digits == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+                fail SyntaxErr { message: "invalid unicode escape", line: tl, col: tc }
+            }
+            push_utf8(mut out, cp)
+        } else {
+            match read_hex(src, l.pos, 4) {
+                .Some(v) => {
+                    l.skip_ascii(4)
+                    if v >= 0xD800 && v <= 0xDBFF {
+                        if peek(src, l.pos) == '\\' && peek(src, l.pos + 1) == 'u' {
+                            match read_hex(src, l.pos + 2, 4) {
+                                .Some(lo) => {
+                                    if lo >= 0xDC00 && lo <= 0xDFFF {
+                                        l.skip_ascii(6)
+                                        let cp: u32 = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00)
+                                        push_utf8(mut out, cp)
+                                    } else {
+                                        fail SyntaxErr { message: "invalid unicode escape", line: tl, col: tc }
+                                    }
+                                },
+                                .None => fail SyntaxErr { message: "invalid unicode escape", line: tl, col: tc },
+                            }
+                        } else {
+                            fail SyntaxErr { message: "invalid unicode escape", line: tl, col: tc }
+                        }
+                    } else if v >= 0xDC00 && v <= 0xDFFF {
+                        fail SyntaxErr { message: "invalid unicode escape", line: tl, col: tc }
+                    } else {
+                        push_utf8(mut out, v)
+                    }
+                },
+                .None => fail SyntaxErr { message: "invalid unicode escape", line: tl, col: tc },
+            }
+        }
+    } else {
+        let c: u8 = l.take(src)
+        out.push(c)
+    }
+}
+
+priv fn lex_string(src: str, mut l: LexPos, tl: u64, tc: u64, nl: bool, quote: u8) -> Token fails { SyntaxErr } {
+    let _ = l.take(src)
+    let bytes: Vec<u8> = []
+    let closed: bool = false
+    while l.pos < src.len() && !closed {
+        let b: u8 = src.byte(l.pos)
+        if b == quote {
+            let _ = l.take(src)
+            closed = true
+        } else if b == '\\' {
+            let _ = l.take(src)
+            decode_escape(src, mut l, mut bytes, tl, tc)?
+        } else if is_line_sep_at(src, l.pos) {
+            bytes.push(0xE2)
+            bytes.push(0x80)
+            bytes.push(peek(src, l.pos + 2))
+            l.consume_line_sep()
+        } else if b == '\n' || b == '\r' {
+            fail SyntaxErr { message: "unterminated string literal", line: tl, col: tc }
+        } else {
+            let c: u8 = l.take(src)
+            bytes.push(c)
+        }
+    }
+    if !closed {
+        fail SyntaxErr { message: "unterminated string literal", line: tl, col: tc }
+    }
+    let text: str = std.text.from_utf8(bytes) ?? ""
+    Token { kind: .Str, text: text, num: 0.0, line: tl, col: tc, newline_before: nl }
+}
+
+priv fn scan_template_chunk(
+    src: str,
+    mut l: LexPos,
+    is_start: bool,
+    tl: u64,
+    tc: u64,
+    nl: bool,
+    open_line: u64,
+    open_col: u64,
+) -> Token fails { SyntaxErr } {
+    let bytes: Vec<u8> = []
+    let made: bool = false
+    let kind: TokenKind = .TemplateTail
+    while l.pos < src.len() && !made {
+        let b: u8 = src.byte(l.pos)
+        if b == '`' {
+            let _ = l.take(src)
+            if is_start {
+                kind = .TemplateNoSub
+            } else {
+                kind = .TemplateTail
+            }
+            made = true
+        } else if b == '$' && peek(src, l.pos + 1) == '{' {
+            let _ = l.take(src)
+            let _ = l.take(src)
+            if is_start {
+                kind = .TemplateHead
+            } else {
+                kind = .TemplateMiddle
+            }
+            made = true
+        } else if b == '\\' {
+            let _ = l.take(src)
+            if l.pos >= src.len() {
+                fail SyntaxErr { message: "unterminated template literal", line: open_line, col: open_col }
+            }
+            decode_escape(src, mut l, mut bytes, open_line, open_col)?
+        } else if is_line_sep_at(src, l.pos) {
+            bytes.push(0xE2)
+            bytes.push(0x80)
+            bytes.push(peek(src, l.pos + 2))
+            l.consume_line_sep()
+        } else if b == '\n' || b == '\r' {
+            l.consume_newline(src)
+            bytes.push(10)
+        } else {
+            let c: u8 = l.take(src)
+            bytes.push(c)
+        }
+    }
+    if !made {
+        fail SyntaxErr { message: "unterminated template literal", line: open_line, col: open_col }
+    }
+    let text: str = std.text.from_utf8(bytes) ?? ""
+    Token { kind: kind, text: text, num: 0.0, line: tl, col: tc, newline_before: nl }
+}
+
+priv fn keyword_kind(s: str) -> Option<TokenKind> {
+    if s == "let" {
+        .Some(.KwLet)
+    } else if s == "const" {
+        .Some(.KwConst)
+    } else if s == "var" {
+        .Some(.KwVar)
+    } else if s == "function" {
+        .Some(.KwFunction)
+    } else if s == "async" {
+        .Some(.KwAsync)
+    } else if s == "await" {
+        .Some(.KwAwait)
+    } else if s == "return" {
+        .Some(.KwReturn)
+    } else if s == "if" {
+        .Some(.KwIf)
+    } else if s == "else" {
+        .Some(.KwElse)
+    } else if s == "while" {
+        .Some(.KwWhile)
+    } else if s == "do" {
+        .Some(.KwDo)
+    } else if s == "for" {
+        .Some(.KwFor)
+    } else if s == "of" {
+        .Some(.KwOf)
+    } else if s == "in" {
+        .Some(.KwIn)
+    } else if s == "break" {
+        .Some(.KwBreak)
+    } else if s == "continue" {
+        .Some(.KwContinue)
+    } else if s == "try" {
+        .Some(.KwTry)
+    } else if s == "catch" {
+        .Some(.KwCatch)
+    } else if s == "finally" {
+        .Some(.KwFinally)
+    } else if s == "throw" {
+        .Some(.KwThrow)
+    } else if s == "true" {
+        .Some(.KwTrue)
+    } else if s == "false" {
+        .Some(.KwFalse)
+    } else if s == "null" {
+        .Some(.KwNull)
+    } else if s == "undefined" {
+        .Some(.KwUndefined)
+    } else if s == "typeof" {
+        .Some(.KwTypeof)
+    } else if s == "void" {
+        .Some(.KwVoid)
+    } else if s == "new" {
+        .Some(.KwNew)
+    } else if s == "delete" {
+        .Some(.KwDelete)
+    } else if s == "this" {
+        .Some(.KwThis)
+    } else {
+        .None
+    }
+}
+
+priv fn lex_ident(src: str, mut l: LexPos, tl: u64, tc: u64, nl: bool) -> Token {
+    let start: u64 = l.pos
+    while is_ident_char_at(src, l.pos) {
+        let _ = l.take(src)
+    }
+    let text: str = src[start..l.pos].clone()
+    let kind: TokenKind = keyword_kind(text) ?? .Ident
+    Token { kind: kind, text: text, num: 0.0, line: tl, col: tc, newline_before: nl }
+}
+
+priv fn lex_number(src: str, mut l: LexPos, tl: u64, tc: u64, nl: bool) -> Token fails { SyntaxErr } {
+    let start: u64 = l.pos
+    let b0: u8 = src.byte(l.pos)
+    let b1: u8 = peek(src, l.pos + 1)
+    if b0 == '0' && (b1 == 'x' || b1 == 'X' || b1 == 'b' || b1 == 'B' || b1 == 'o' || b1 == 'O') {
+        let base: u8 = if b1 == 'x' || b1 == 'X' {
+            16
+        } else if b1 == 'b' || b1 == 'B' {
+            2
+        } else {
+            8
+        }
+        l.skip_ascii(2)
+        if base_digit(peek(src, l.pos), base) == 255 {
+            fail SyntaxErr { message: "malformed number literal", line: tl, col: tc }
+        }
+        let _ = l.scan_digits(src, base)
+        if is_ident_char_at(src, l.pos) {
+            fail SyntaxErr { message: "malformed number literal", line: tl, col: tc }
+        }
+        let value: f64 = parse_base_f64(src, start + 2, l.pos, base)
+        let text: str = src[start..l.pos].clone()
+        return Token { kind: .Number, text: text, num: value, line: tl, col: tc, newline_before: nl }
+    }
+    if b0 == '.' {
+        let _ = l.take(src)
+        let _ = l.scan_digits(src, 10)
+    } else {
+        let _ = l.scan_digits(src, 10)
+        if peek(src, l.pos) == '.' {
+            let _ = l.take(src)
+            if is_dec_digit(peek(src, l.pos)) {
+                let _ = l.scan_digits(src, 10)
+            } else if peek(src, l.pos) == '_' {
+                fail SyntaxErr { message: "malformed number literal", line: tl, col: tc }
+            }
+        }
+    }
+    let e: u8 = peek(src, l.pos)
+    if e == 'e' || e == 'E' {
+        let _ = l.take(src)
+        let sign: u8 = peek(src, l.pos)
+        if sign == '+' || sign == '-' {
+            let _ = l.take(src)
+        }
+        if !is_dec_digit(peek(src, l.pos)) {
+            fail SyntaxErr { message: "malformed number literal", line: tl, col: tc }
+        }
+        let _ = l.scan_digits(src, 10)
+    }
+    if is_ident_char_at(src, l.pos) {
+        fail SyntaxErr { message: "malformed number literal", line: tl, col: tc }
+    }
+    let raw: str = src[start..l.pos].clone()
+    let clean: str = raw.replace("_", "")
+    let eff0: str = clean.replace(".e", ".0e").replace(".E", ".0E")
+    let eff1: str = if eff0.starts_with(".") { "0${eff0}" } else { eff0 }
+    let eff2: str = if eff1.ends_with(".") { "${eff1}0" } else { eff1 }
+    let value: f64 = try {
+        std.num.parse_f64(eff2)?
+    } catch {
+        _ => {
+            fail SyntaxErr { message: "malformed number literal", line: tl, col: tc }
+        }
+    }
+    Token { kind: .Number, text: raw, num: value, line: tl, col: tc, newline_before: nl }
+}
+
+priv fn make_punct(src: str, mut l: LexPos, kind: TokenKind, len: u64, tl: u64, tc: u64, nl: bool) -> Token {
+    let start: u64 = l.pos
+    l.skip_ascii(len)
+    let text: str = src[start..l.pos].clone()
+    Token { kind: kind, text: text, num: 0.0, line: tl, col: tc, newline_before: nl }
+}
+
+pub fn tokenize(src: str, max_bytes: u64) -> Result<Vec<Token>, SyntaxErr> {
+    try {
+        Result<Vec<Token>, SyntaxErr>.Ok(lex_all(src, max_bytes)?)
+    } catch {
+        e => Result<Vec<Token>, SyntaxErr>.Err(e)
+    }
+}
+
+priv fn lex_all(src: str, max_bytes: u64) -> Vec<Token> fails { SyntaxErr } {
+    if src.len() > max_bytes {
+        fail SyntaxErr { message: "source exceeds max_bytes", line: 1, col: 1 }
+    }
+    let l: LexPos = LexPos.new()
+    let tokens: Vec<Token> = []
+    let done: bool = false
+    while !done {
+        l.skip_trivia(src)?
+        let tl: u64 = l.line
+        let tc: u64 = l.col
+        let nl: bool = l.newline
+        if l.pos >= src.len() {
+            if l.template_braces.len() > 0 {
+                let open_idx: u64 = l.template_lines.len() - 1
+                let open_line: u64 = l.template_lines[open_idx]
+                let open_col: u64 = l.template_cols[open_idx]
+                fail SyntaxErr { message: "unterminated template literal", line: open_line, col: open_col }
+            }
+            tokens.push(Token { kind: .Eof, text: "", num: 0.0, line: tl, col: tc, newline_before: nl })
+            done = true
+        } else {
+            l.newline = false
+            let b: u8 = src.byte(l.pos)
+            let b1: u8 = peek(src, l.pos + 1)
+            let b2: u8 = peek(src, l.pos + 2)
+            let b3: u8 = peek(src, l.pos + 3)
+            if b == '`' {
+                let _ = l.take(src)
+                let tok: Token = scan_template_chunk(src, mut l, true, tl, tc, nl, tl, tc)?
+                let is_head: bool = tok.kind == .TemplateHead
+                if is_head {
+                    if l.template_braces.len() >= MAX_TEMPLATE_DEPTH {
+                        fail SyntaxErr { message: "template nesting too deep", line: tl, col: tc }
+                    }
+                    l.template_braces.push(0)
+                    l.template_lines.push(tl)
+                    l.template_cols.push(tc)
+                }
+                tokens.push(tok)
+            } else if b == '"' || b == '\'' {
+                let tok: Token = lex_string(src, mut l, tl, tc, nl, b)?
+                tokens.push(tok)
+            } else if b == '{' {
+                if l.template_braces.len() > 0 {
+                    let d: u64 = l.template_braces.pop() ?? 0
+                    l.template_braces.push(d + 1)
+                }
+                tokens.push(make_punct(src, mut l, .LBrace, 1, tl, tc, nl))
+            } else if b == '}' {
+                if l.template_braces.len() > 0 {
+                    let d: u64 = l.template_braces.pop() ?? 0
+                    if d == 0 {
+                        let open_line: u64 = l.template_lines.pop() ?? 1
+                        let open_col: u64 = l.template_cols.pop() ?? 1
+                        tokens.push(make_punct(src, mut l, .RBrace, 1, tl, tc, nl))
+                        let cont_line: u64 = l.line
+                        let cont_col: u64 = l.col
+                        let cont: Token = scan_template_chunk(src, mut l, false, cont_line, cont_col, false, open_line, open_col)?
+                        let is_mid: bool = cont.kind == .TemplateMiddle
+                        if is_mid {
+                            l.template_braces.push(0)
+                            l.template_lines.push(open_line)
+                            l.template_cols.push(open_col)
+                        }
+                        tokens.push(cont)
+                    } else {
+                        l.template_braces.push(d - 1)
+                        tokens.push(make_punct(src, mut l, .RBrace, 1, tl, tc, nl))
+                    }
+                } else {
+                    tokens.push(make_punct(src, mut l, .RBrace, 1, tl, tc, nl))
+                }
+            } else if is_dec_digit(b) || (b == '.' && is_dec_digit(b1)) {
+                let tok: Token = lex_number(src, mut l, tl, tc, nl)?
+                tokens.push(tok)
+            } else if is_ident_start(b) {
+                let tok: Token = lex_ident(src, mut l, tl, tc, nl)
+                tokens.push(tok)
+            } else if b == '(' {
+                tokens.push(make_punct(src, mut l, .LParen, 1, tl, tc, nl))
+            } else if b == ')' {
+                tokens.push(make_punct(src, mut l, .RParen, 1, tl, tc, nl))
+            } else if b == '[' {
+                tokens.push(make_punct(src, mut l, .LBracket, 1, tl, tc, nl))
+            } else if b == ']' {
+                tokens.push(make_punct(src, mut l, .RBracket, 1, tl, tc, nl))
+            } else if b == ',' {
+                tokens.push(make_punct(src, mut l, .Comma, 1, tl, tc, nl))
+            } else if b == ';' {
+                tokens.push(make_punct(src, mut l, .Semicolon, 1, tl, tc, nl))
+            } else if b == ':' {
+                tokens.push(make_punct(src, mut l, .Colon, 1, tl, tc, nl))
+            } else if b == '~' {
+                tokens.push(make_punct(src, mut l, .Tilde, 1, tl, tc, nl))
+            } else if b == '.' {
+                if b1 == '.' && b2 == '.' {
+                    tokens.push(make_punct(src, mut l, .DotDotDot, 3, tl, tc, nl))
+                } else {
+                    tokens.push(make_punct(src, mut l, .Dot, 1, tl, tc, nl))
+                }
+            } else if b == '?' {
+                if b1 == '?' && b2 == '=' {
+                    tokens.push(make_punct(src, mut l, .NullishEq, 3, tl, tc, nl))
+                } else if b1 == '?' {
+                    tokens.push(make_punct(src, mut l, .QuestionQuestion, 2, tl, tc, nl))
+                } else if b1 == '.' && !is_dec_digit(b2) {
+                    tokens.push(make_punct(src, mut l, .OptionalDot, 2, tl, tc, nl))
+                } else {
+                    tokens.push(make_punct(src, mut l, .Question, 1, tl, tc, nl))
+                }
+            } else if b == '=' {
+                if b1 == '=' && b2 == '=' {
+                    tokens.push(make_punct(src, mut l, .EqEqEq, 3, tl, tc, nl))
+                } else if b1 == '=' {
+                    tokens.push(make_punct(src, mut l, .EqEq, 2, tl, tc, nl))
+                } else if b1 == '>' {
+                    tokens.push(make_punct(src, mut l, .Arrow, 2, tl, tc, nl))
+                } else {
+                    tokens.push(make_punct(src, mut l, .Eq, 1, tl, tc, nl))
+                }
+            } else if b == '!' {
+                if b1 == '=' && b2 == '=' {
+                    tokens.push(make_punct(src, mut l, .BangEqEq, 3, tl, tc, nl))
+                } else if b1 == '=' {
+                    tokens.push(make_punct(src, mut l, .BangEq, 2, tl, tc, nl))
+                } else {
+                    tokens.push(make_punct(src, mut l, .Bang, 1, tl, tc, nl))
+                }
+            } else if b == '<' {
+                if b1 == '<' && b2 == '=' {
+                    tokens.push(make_punct(src, mut l, .LtLtEq, 3, tl, tc, nl))
+                } else if b1 == '<' {
+                    tokens.push(make_punct(src, mut l, .LtLt, 2, tl, tc, nl))
+                } else if b1 == '=' {
+                    tokens.push(make_punct(src, mut l, .LtEq, 2, tl, tc, nl))
+                } else {
+                    tokens.push(make_punct(src, mut l, .Lt, 1, tl, tc, nl))
+                }
+            } else if b == '>' {
+                if b1 == '>' && b2 == '>' && b3 == '=' {
+                    tokens.push(make_punct(src, mut l, .GtGtGtEq, 4, tl, tc, nl))
+                } else if b1 == '>' && b2 == '>' {
+                    tokens.push(make_punct(src, mut l, .GtGtGt, 3, tl, tc, nl))
+                } else if b1 == '>' && b2 == '=' {
+                    tokens.push(make_punct(src, mut l, .GtGtEq, 3, tl, tc, nl))
+                } else if b1 == '>' {
+                    tokens.push(make_punct(src, mut l, .GtGt, 2, tl, tc, nl))
+                } else if b1 == '=' {
+                    tokens.push(make_punct(src, mut l, .GtEq, 2, tl, tc, nl))
+                } else {
+                    tokens.push(make_punct(src, mut l, .Gt, 1, tl, tc, nl))
+                }
+            } else if b == '*' {
+                if b1 == '*' && b2 == '=' {
+                    tokens.push(make_punct(src, mut l, .StarStarEq, 3, tl, tc, nl))
+                } else if b1 == '*' {
+                    tokens.push(make_punct(src, mut l, .StarStar, 2, tl, tc, nl))
+                } else if b1 == '=' {
+                    tokens.push(make_punct(src, mut l, .StarEq, 2, tl, tc, nl))
+                } else {
+                    tokens.push(make_punct(src, mut l, .Star, 1, tl, tc, nl))
+                }
+            } else if b == '/' {
+                if b1 == '=' {
+                    tokens.push(make_punct(src, mut l, .SlashEq, 2, tl, tc, nl))
+                } else {
+                    tokens.push(make_punct(src, mut l, .Slash, 1, tl, tc, nl))
+                }
+            } else if b == '%' {
+                if b1 == '=' {
+                    tokens.push(make_punct(src, mut l, .PercentEq, 2, tl, tc, nl))
+                } else {
+                    tokens.push(make_punct(src, mut l, .Percent, 1, tl, tc, nl))
+                }
+            } else if b == '+' {
+                if b1 == '+' {
+                    tokens.push(make_punct(src, mut l, .PlusPlus, 2, tl, tc, nl))
+                } else if b1 == '=' {
+                    tokens.push(make_punct(src, mut l, .PlusEq, 2, tl, tc, nl))
+                } else {
+                    tokens.push(make_punct(src, mut l, .Plus, 1, tl, tc, nl))
+                }
+            } else if b == '-' {
+                if b1 == '-' {
+                    tokens.push(make_punct(src, mut l, .MinusMinus, 2, tl, tc, nl))
+                } else if b1 == '=' {
+                    tokens.push(make_punct(src, mut l, .MinusEq, 2, tl, tc, nl))
+                } else {
+                    tokens.push(make_punct(src, mut l, .Minus, 1, tl, tc, nl))
+                }
+            } else if b == '&' {
+                if b1 == '&' && b2 == '=' {
+                    tokens.push(make_punct(src, mut l, .AndEq, 3, tl, tc, nl))
+                } else if b1 == '&' {
+                    tokens.push(make_punct(src, mut l, .AmpAmp, 2, tl, tc, nl))
+                } else if b1 == '=' {
+                    tokens.push(make_punct(src, mut l, .AmpEq, 2, tl, tc, nl))
+                } else {
+                    tokens.push(make_punct(src, mut l, .Amp, 1, tl, tc, nl))
+                }
+            } else if b == '|' {
+                if b1 == '|' && b2 == '=' {
+                    tokens.push(make_punct(src, mut l, .OrEq, 3, tl, tc, nl))
+                } else if b1 == '|' {
+                    tokens.push(make_punct(src, mut l, .PipePipe, 2, tl, tc, nl))
+                } else if b1 == '=' {
+                    tokens.push(make_punct(src, mut l, .PipeEq, 2, tl, tc, nl))
+                } else {
+                    tokens.push(make_punct(src, mut l, .Pipe, 1, tl, tc, nl))
+                }
+            } else if b == '^' {
+                if b1 == '=' {
+                    tokens.push(make_punct(src, mut l, .CaretEq, 2, tl, tc, nl))
+                } else {
+                    tokens.push(make_punct(src, mut l, .Caret, 1, tl, tc, nl))
+                }
+            } else {
+                fail SyntaxErr { message: "unexpected character: ${describe_byte(b)}", line: tl, col: tc }
+            }
+            l.newline = false
+        }
+    }
+    tokens
+}

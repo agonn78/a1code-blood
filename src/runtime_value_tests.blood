@@ -1,0 +1,1057 @@
+namespace a1code.runtime
+
+test "limites par défaut et helpers d'erreur" {
+    let l = default_limits()
+    assert l.max_script_bytes == 65_536u64
+    assert l.max_ticks == 2_000_000u64
+    assert l.max_active_ms == 10_000u64
+    assert l.max_heap_bytes == 16_777_216u64
+    assert l.max_string_bytes == 1_048_576u64
+    assert l.max_collection_len == 100_000u64
+    assert l.max_call_depth == 256u64
+    assert l.max_microtasks == 10_000u64
+    assert l.max_subcalls_per_exec == 32u64
+    assert l.max_subcalls_per_turn == 64u64
+    assert l.max_subcall_args_bytes == 65_536u64
+    assert l.max_subcall_result_bytes == 65_536u64
+    assert l.max_output_bytes == 24_576u64
+    assert l.max_json_depth == 64u64
+    assert l.gc_threshold_objects == 4_096u64
+
+    let e = js_err(.TypeError, "boum")
+    assert e.kind == .TypeError
+    assert e.message == "boum"
+    assert e.catchable
+
+    let f = js_fatal(.LimitExceeded, "trop")
+    assert f.kind == .LimitExceeded
+    assert f.message == "trop"
+    assert !f.catchable
+}
+
+test "helpers de chaînes UTF-8 isolés" {
+    assert js_str_len("abc") == 3u64
+    assert js_str_chars("abc") == 3u64
+    assert js_str_len("é") == 2u64
+    assert js_str_chars("é") == 1u64
+}
+
+test "arène : alloc, recyclage free-list et invalidation par génération" {
+    let heap = heap_new(default_limits())
+    let h1 = alloc_obj(mut heap, .NativeFn { name: "a" }, 32u64)?
+    assert h1.idx == 0u32
+    assert h1.gen == 1u32
+    let h2 = alloc_obj(mut heap, .NativeFn { name: "b" }, 32u64)?
+    assert h2.idx == 1u32
+    assert heap.live_objects == 2u64
+    assert heap.live_bytes == 64u64
+    assert heap.peak_bytes == 64u64
+    assert get_obj(heap, h1) is .Some(_)
+    assert get_obj(heap, h2) is .Some(_)
+
+    let roots: Vec<Handle> = [h1]
+    let freed = gc_collect(mut heap, roots)
+    assert freed == 1u64
+    assert get_obj(heap, h2) is .None
+    assert heap.live_objects == 1u64
+    assert heap.live_bytes == 32u64
+    assert heap.free.len() == 1u64
+
+    let h3 = alloc_obj(mut heap, .NativeFn { name: "c" }, 16u64)?
+    assert h3.idx == h2.idx
+    assert h3.gen > h2.gen
+    assert get_obj(heap, h2) is .None
+    assert get_obj_cloned(heap, h2) is .None
+    assert get_obj(heap, h3) is .Some(_)
+    assert heap.free.is_empty()
+    assert heap.live_objects == 2u64
+    assert heap.live_bytes == 48u64
+
+    let stale = replace_obj(mut heap, h2, .NativeFn { name: "x" })
+    match stale {
+        .Err(e) => {
+            assert e.kind == .RuntimeError
+            assert e.catchable
+        }
+        .Ok(_) => assert false,
+    }
+
+    let bad = Handle { idx: 99u32, gen: 1u32 }
+    assert get_obj(heap, bad) is .None
+
+    let charged = charge_bytes(mut heap, 10u64)?
+    assert charged == ()
+    assert heap.live_bytes == 58u64
+    assert heap.peak_bytes == 64u64
+}
+
+test "gc : cycles d'objets" {
+    let heap = heap_new(default_limits())
+    let a = obj_new(mut heap)?
+    let b = obj_new(mut heap)?
+    obj_set(mut heap, a, "b", .Obj { h: b })?
+    obj_set(mut heap, b, "a", .Obj { h: a })?
+
+    let roots: Vec<Handle> = [a]
+    assert gc_collect(mut heap, roots) == 0u64
+    assert heap.live_objects == 2u64
+    assert heap.live_bytes > 0u64
+    assert heap.gc_runs == 1u64
+
+    let empty: Vec<Handle> = []
+    assert gc_collect(mut heap, empty) == 2u64
+    assert heap.live_objects == 0u64
+    assert heap.live_bytes == 0u64
+    assert heap.gc_runs == 2u64
+    assert get_obj(heap, a) is .None
+    assert get_obj(heap, b) is .None
+}
+
+test "gc : cycles promise, closure et environnement" {
+    let heap = heap_new(default_limits())
+    let p = promise_new(mut heap)?
+    let r = PromiseReaction { target: .Some(p), is_finally: true }
+    promise_add_reaction(mut heap, p, move r)?
+    let empty: Vec<Handle> = []
+    assert gc_collect(mut heap, empty) == 1u64
+    assert heap.live_objects == 0u64
+    assert heap.live_bytes == 0u64
+    assert promise_state(heap, p).is_err()
+
+    let heap2 = heap_new(default_limits())
+    let e = env_new(mut heap2, .None)?
+    let c = closure_new(mut heap2, 7u32, e)?
+    env_define(mut heap2, e, "fn", .Obj { h: c }, false)?
+
+    let roots: Vec<Handle> = [e]
+    assert gc_collect(mut heap2, roots) == 0u64
+    assert heap2.live_objects == 2u64
+    let empty2: Vec<Handle> = []
+    assert gc_collect(mut heap2, empty2) == 2u64
+    assert heap2.live_objects == 0u64
+    assert heap2.live_bytes == 0u64
+    assert get_obj(heap2, e) is .None
+    assert get_obj(heap2, c) is .None
+}
+
+test "gc : stabilité live_objects et live_bytes sur 500 cycles" {
+    let heap = heap_new(default_limits())
+    let root = obj_new(mut heap)?
+    let base_objects: u64 = heap.live_objects
+    let base_bytes: u64 = heap.live_bytes
+    assert base_objects == 1u64
+    assert base_bytes > 0u64
+
+    let cycles: u64 = 500u64
+    for i in 0..cycles {
+        let tmp = arr_new(mut heap)?
+        arr_push(mut heap, tmp, .Num { v: i.to_f64() })?
+        let roots: Vec<Handle> = [root]
+        let freed = gc_collect(mut heap, roots)
+        assert freed == 1u64
+        assert heap.live_objects == base_objects
+        assert heap.live_bytes == base_bytes
+    }
+    assert heap.gc_runs == cycles
+    assert get_obj(heap, root) is .Some(_)
+    assert heap.peak_bytes > base_bytes
+}
+
+test "objets : ordre d'insertion, SecureMap > 8, delete et frozen" {
+    let heap = heap_new(default_limits())
+    let h = obj_new(mut heap)?
+    let small: Vec<str> = ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"]
+    for i in 0..small.len() {
+        obj_set(mut heap, h, small[i], .Num { v: i.to_f64() })?
+    }
+    match get_obj_cloned(heap, h) {
+        .Some(.Object { data }) => assert data.index.is_none(),
+        _ => assert false,
+    }
+    let keys_small = obj_keys(heap, h)?
+    assert keys_small == small
+    assert (obj_get(heap, h, "k0")?) == .Num { v: 0.0 }
+    assert (obj_has(heap, h, "k7")?) == true
+    assert (obj_has(heap, h, "absent")?) == false
+    assert (obj_get(heap, h, "absent")?) == .Undefined
+
+    let h2 = obj_new(mut heap)?
+    let big: Vec<str> = [
+        "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9",
+    ]
+    for i in 0..big.len() {
+        obj_set(mut heap, h2, big[i], .Num { v: i.to_f64() })?
+    }
+    match get_obj_cloned(heap, h2) {
+        .Some(.Object { data }) => assert data.index.is_some(),
+        _ => assert false,
+    }
+    assert (obj_keys(heap, h2)?) == big
+    assert (obj_values(heap, h2)?).len() == 10u64
+    assert (obj_entries(heap, h2)?).len() == 10u64
+    assert (obj_get(heap, h2, "k9")?) == .Num { v: 9.0 }
+
+    // Mise à jour d'une clé existante : place et ordre conservés.
+    obj_set(mut heap, h2, "k2", .Str { v: "deux" })?
+    assert (obj_keys(heap, h2)?) == big
+    assert (obj_get(heap, h2, "k2")?) == .Str { v: "deux" }
+
+    // Suppression au milieu : ordre conservé et index maintenu (> 8 clés).
+    assert (obj_delete(mut heap, h2, "k5")?) == true
+    let after_del: Vec<str> = [
+        "k0", "k1", "k2", "k3", "k4", "k6", "k7", "k8", "k9",
+    ]
+    assert (obj_keys(heap, h2)?) == after_del
+    match get_obj_cloned(heap, h2) {
+        .Some(.Object { data }) => assert data.index.is_some(),
+        _ => assert false,
+    }
+    assert (obj_delete(mut heap, h2, "k5")?) == false
+    assert (obj_has(heap, h2, "k5")?) == false
+    assert (obj_get(heap, h2, "k5")?) == .Undefined
+
+    // Retour sous le seuil : index abandonné, ordre toujours conservé.
+    assert (obj_delete(mut heap, h2, "k0")?) == true
+    let after_del2: Vec<str> = ["k1", "k2", "k3", "k4", "k6", "k7", "k8", "k9"]
+    assert (obj_keys(heap, h2)?) == after_del2
+    match get_obj_cloned(heap, h2) {
+        .Some(.Object { data }) => assert data.index.is_none(),
+        _ => assert false,
+    }
+
+    // Objet gelé : écriture et suppression refusées, lecture permise.
+    let frozen_h = obj_new(mut heap)?
+    let data_frozen: JsObjectData = match get_obj_cloned(heap, frozen_h) {
+        .Some(.Object { data }) => data,
+        _ => {
+            assert false
+            return
+        }
+    }
+    data_frozen.frozen = true
+    replace_obj(mut heap, frozen_h, .Object { data: data_frozen })?
+    let rset = obj_set(mut heap, frozen_h, "x", .Num { v: 1.0 })
+    match rset {
+        .Err(e) => {
+            assert e.kind == .TypeError
+            assert e.catchable
+        }
+        .Ok(_) => assert false,
+    }
+    let rdel = obj_delete(mut heap, frozen_h, "x")
+    match rdel {
+        .Err(e) => assert e.kind == .TypeError,
+        .Ok(_) => assert false,
+    }
+    let rget = obj_has(heap, frozen_h, "x")
+    match rget {
+        .Ok(v) => assert !v,
+        .Err(_) => assert false,
+    }
+}
+
+test "tableaux : bornes, push/pop, arr_from et plafond" {
+    let heap = heap_new(default_limits())
+    let a = arr_new(mut heap)?
+    assert (arr_len(heap, a)?) == 0u64
+    assert (arr_pop(mut heap, a)?) == .Undefined
+    arr_push(mut heap, a, .Num { v: 1.0 })?
+    arr_push(mut heap, a, .Num { v: 2.0 })?
+    assert (arr_len(heap, a)?) == 2u64
+    assert (arr_get(heap, a, 0u64)?) == .Num { v: 1.0 }
+    arr_set(mut heap, a, 1u64, .Str { v: "deux" })?
+    assert (arr_get(heap, a, 1u64)?) == .Str { v: "deux" }
+    assert (arr_pop(mut heap, a)?) == .Str { v: "deux" }
+    assert (arr_len(heap, a)?) == 1u64
+    assert (arr_pop(mut heap, a)?) == .Num { v: 1.0 }
+    assert (arr_len(heap, a)?) == 0u64
+
+    let oob_get = arr_get(heap, a, 5u64)
+    match oob_get {
+        .Err(e) => {
+            assert e.kind == .RangeError
+            assert e.catchable
+        }
+        .Ok(_) => assert false,
+    }
+    let oob_set = arr_set(mut heap, a, 5u64, .Num { v: 1.0 })
+    match oob_set {
+        .Err(e) => assert e.kind == .RangeError,
+        .Ok(_) => assert false,
+    }
+
+    let init: Vec<JsVal> = [.Num { v: 1.0 }, .Bool { v: true }]
+    let b = arr_from(mut heap, move init)?
+    assert (arr_len(heap, b)?) == 2u64
+    assert (arr_get(heap, b, 1u64)?) == .Bool { v: true }
+
+    let lim = Limits { max_collection_len: 2u64, ..default_limits() }
+    let heap2 = heap_new(lim)
+    let c = arr_new(mut heap2)?
+    arr_push(mut heap2, c, .Num { v: 1.0 })?
+    arr_push(mut heap2, c, .Num { v: 2.0 })?
+    let third = arr_push(mut heap2, c, .Num { v: 3.0 })
+    match third {
+        .Err(e) => {
+            assert e.kind == .LimitExceeded
+            assert !e.catchable
+        }
+        .Ok(_) => assert false,
+    }
+    let many: Vec<JsVal> = [.Num { v: 1.0 }, .Num { v: 2.0 }, .Num { v: 3.0 }]
+    let rf = arr_from(mut heap2, move many)
+    match rf {
+        .Err(e) => {
+            assert e.kind == .LimitExceeded
+            assert !e.catchable
+        }
+        .Ok(_) => assert false,
+    }
+}
+
+test "environnements, closures, natives et objets d'erreur" {
+    let heap = heap_new(default_limits())
+    let parent = env_new(mut heap, .None)?
+    env_define(mut heap, parent, "x", .Num { v: 10.0 }, true)?
+    let child = env_new(mut heap, .Some(parent))?
+    assert (env_get(heap, child, "x")?) == .Num { v: 10.0 }
+    env_define(mut heap, child, "x", .Num { v: 20.0 }, false)?
+    assert (env_get(heap, child, "x")?) == .Num { v: 20.0 }
+    assert (env_get(heap, parent, "x")?) == .Num { v: 10.0 }
+
+    env_set(mut heap, child, "x", .Num { v: 30.0 })?
+    assert (env_get(heap, child, "x")?) == .Num { v: 30.0 }
+    assert (env_get(heap, parent, "x")?) == .Num { v: 10.0 }
+
+    let rconst = env_set(mut heap, parent, "x", .Num { v: 99.0 })
+    match rconst {
+        .Err(e) => {
+            assert e.kind == .TypeError
+            assert e.catchable
+        }
+        .Ok(_) => assert false,
+    }
+    let rmiss = env_get(heap, parent, "absent")
+    match rmiss {
+        .Err(e) => {
+            assert e.kind == .ReferenceError
+            assert e.catchable
+        }
+        .Ok(_) => assert false,
+    }
+    let rsetmiss = env_set(mut heap, child, "absent", .Num { v: 0.0 })
+    match rsetmiss {
+        .Err(e) => assert e.kind == .ReferenceError,
+        .Ok(_) => assert false,
+    }
+
+    let grand = env_new(mut heap, .Some(child))?
+    env_define(mut heap, grand, "z", .Num { v: 1.0 }, false)?
+    env_set(mut heap, grand, "z", .Num { v: 2.0 })?
+    assert (env_get(heap, grand, "z")?) == .Num { v: 2.0 }
+
+    let c = closure_new(mut heap, 42u32, parent)?
+    let n = native_new(mut heap, "print")?
+    let er = error_obj_new(mut heap, "TypeError", "oups")?
+    match get_obj_cloned(heap, c) {
+        .Some(.Closure { func_id, env }) => {
+            assert func_id == 42u32
+            assert env == parent
+        }
+        _ => assert false,
+    }
+    match get_obj_cloned(heap, n) {
+        .Some(.NativeFn { name }) => assert name == "print",
+        _ => assert false,
+    }
+    match get_obj_cloned(heap, er) {
+        .Some(.ErrorObj { name, message }) => {
+            assert name == "TypeError"
+            assert message == "oups"
+        }
+        _ => assert false,
+    }
+}
+
+test "promises : settle idempotent et réactions" {
+    let heap = heap_new(default_limits())
+    let p = promise_new(mut heap)?
+    assert (promise_state(heap, p)?) == .Pending
+    assert (promise_value(heap, p)?) == .Undefined
+
+    let r1 = PromiseReaction { on_fulfilled: .Some(.Str { v: "ok" }), resume_frame: .Some(3u64) }
+    promise_add_reaction(mut heap, p, move r1)?
+    let r2 = PromiseReaction { on_rejected: .Some(.Num { v: 2.0 }), is_finally: true }
+    promise_add_reaction(mut heap, p, move r2)?
+    let taken = promise_take_reactions(mut heap, p)?
+    assert taken.len() == 2u64
+    assert !taken[0].is_finally
+    assert taken[0].resume_frame == .Some(3u64)
+    assert taken[0].on_fulfilled is .Some(_)
+    assert taken[1].is_finally
+    assert taken[1].on_rejected is .Some(_)
+    assert (promise_take_reactions(mut heap, p)?).is_empty()
+
+    let settled1 = promise_settle(mut heap, p, .Fulfilled, .Num { v: 5.0 })?
+    assert settled1
+    assert (promise_state(heap, p)?) == .Fulfilled
+    assert (promise_value(heap, p)?) == .Num { v: 5.0 }
+    let settled2 = promise_settle(mut heap, p, .Rejected, .Str { v: "non" })?
+    assert !settled2
+    assert (promise_state(heap, p)?) == .Fulfilled
+    assert (promise_value(heap, p)?) == .Num { v: 5.0 }
+
+    let p2 = promise_new(mut heap)?
+    let rbad = promise_settle(mut heap, p2, .Pending, .Undefined)
+    match rbad {
+        .Err(e) => assert e.kind == .TypeError,
+        .Ok(_) => assert false,
+    }
+    let rstate = promise_state(heap, p2)
+    match rstate {
+        .Ok(s) => assert s == .Pending,
+        .Err(_) => assert false,
+    }
+}
+
+test "coercitions : ToInt32/ToUint32, strict_eq, loose_eq, typeof" {
+    assert to_uint32(4294967297.0) == 1u32
+    assert to_uint32(-1.0) == 4294967295u32
+    assert to_int32(-1.0) == -1i32
+    assert to_int32(4294967295.0) == -1i32
+    assert to_int32(2147483648.0) == -2147483648i32
+    assert to_int32(4294967297.0) == 1i32
+    assert to_uint32(std.f64.NAN) == 0u32
+    assert to_int32(std.f64.NAN) == 0i32
+    assert to_uint32(std.f64.INFINITY) == 0u32
+    assert to_int32(std.f64.INFINITY) == 0i32
+    assert to_uint32(std.f64.NEG_INFINITY) == 0u32
+    assert to_int32(std.f64.NEG_INFINITY) == 0i32
+    // Grands flottants > 2^53 : modulo 2^32 exact, pas de saturation.
+    let big: f64 = 9007199254740992.0 + 6.0
+    assert to_uint32(big) == 6u32
+    assert to_int32(big) == 6i32
+    assert to_uint32(-big) == 4294967290u32
+    assert to_int32(-big) == -6i32
+
+    assert !strict_eq(.Num { v: std.f64.NAN }, .Num { v: std.f64.NAN })
+    assert strict_eq(.Num { v: -0.0 }, .Num { v: 0.0 })
+    assert strict_eq(.Str { v: "a" }, .Str { v: "a" })
+    assert !strict_eq(.Undefined, .Null)
+    assert strict_eq(.Undefined, .Undefined)
+    assert strict_eq(.Null, .Null)
+    assert strict_eq(.Bool { v: true }, .Bool { v: true })
+    assert !strict_eq(.Bool { v: true }, .Num { v: 1.0 })
+
+    let heap = heap_new(default_limits())
+    let h = obj_new(mut heap)?
+    let h2 = obj_new(mut heap)?
+    assert strict_eq(.Obj { h: h }, .Obj { h: h })
+    assert !strict_eq(.Obj { h: h }, .Obj { h: h2 })
+
+    assert loose_eq(.Null, .Undefined)
+    assert loose_eq(.Undefined, .Null)
+    assert loose_eq(.Num { v: 1.0 }, .Str { v: "1" })
+    assert loose_eq(.Str { v: "1" }, .Num { v: 1.0 })
+    assert loose_eq(.Str { v: "0" }, .Bool { v: false })
+    assert loose_eq(.Bool { v: false }, .Num { v: 0.0 })
+    assert loose_eq(.Str { v: "" }, .Num { v: 0.0 })
+    assert !loose_eq(.Num { v: std.f64.NAN }, .Num { v: std.f64.NAN })
+    assert !loose_eq(.Obj { h: h }, .Num { v: 1.0 })
+
+    assert typeof_str(.Undefined) == "undefined"
+    assert typeof_str(.Null) == "object"
+    assert typeof_str(.Bool { v: true }) == "boolean"
+    assert typeof_str(.Num { v: 1.0 }) == "number"
+    assert typeof_str(.Str { v: "x" }) == "string"
+    assert typeof_str(.Obj { h: h }) == "object"
+
+    let tenv = env_new(mut heap, .None)?
+    let tclosure = closure_new(mut heap, 1u32, tenv)?
+    let tnative = native_new(mut heap, "fn")?
+    assert typeof_val(heap, .Obj { h: tclosure }) == "function"
+    assert typeof_val(heap, .Obj { h: tnative }) == "function"
+    assert typeof_val(heap, .Obj { h: h }) == "object"
+    assert typeof_val(heap, .Obj { h: tenv }) == "object"
+    assert typeof_val(heap, .Obj { h: Handle { idx: 99u32, gen: 1u32 } }) == "undefined"
+    assert typeof_val(heap, .Num { v: 1.0 }) == "number"
+    assert typeof_val(heap, .Undefined) == "undefined"
+
+    assert !is_truthy(.Undefined)
+    assert !is_truthy(.Null)
+    assert !is_truthy(.Num { v: 0.0 })
+    assert !is_truthy(.Num { v: std.f64.NAN })
+    assert !is_truthy(.Str { v: "" })
+    assert !is_truthy(.Bool { v: false })
+    assert is_truthy(.Num { v: 1.0 })
+    assert is_truthy(.Str { v: "0" })
+    assert is_truthy(.Obj { h: h })
+    assert is_truthy(.Bool { v: true })
+
+    assert to_number(.Null) == 0.0
+    assert std.f64.is_nan(to_number(.Undefined))
+    assert to_number(.Bool { v: true }) == 1.0
+    assert to_number(.Bool { v: false }) == 0.0
+    assert to_number(.Num { v: 3.5 }) == 3.5
+    assert to_number(.Str { v: "" }) == 0.0
+    assert to_number(.Str { v: " 42 " }) == 42.0
+    assert to_number(.Str { v: "0x10" }) == 16.0
+    assert to_number(.Str { v: "0b1010" }) == 10.0
+    assert to_number(.Str { v: "0B11" }) == 3.0
+    assert to_number(.Str { v: "0o17" }) == 15.0
+    assert to_number(.Str { v: "0O10" }) == 8.0
+    assert std.f64.is_nan(to_number(.Str { v: "0b2" }))
+    assert to_number(.Str { v: "Infinity" }) == std.f64.INFINITY
+    assert to_number(.Str { v: "-Infinity" }) == std.f64.NEG_INFINITY
+    assert std.f64.is_nan(to_number(.Str { v: "abc" }))
+    assert std.f64.is_nan(to_number(.Obj { h: h }))
+
+    assert to_string(.Undefined) == "undefined"
+    assert to_string(.Null) == "null"
+    assert to_string(.Bool { v: true }) == "true"
+    assert to_string(.Bool { v: false }) == "false"
+    assert to_string(.Num { v: 42.0 }) == "42"
+    assert to_string(.Num { v: 3.5 }) == "3.5"
+    assert to_string(.Num { v: -0.0 }) == "0"
+    assert to_string(.Num { v: std.f64.NAN }) == "NaN"
+    assert to_string(.Num { v: std.f64.INFINITY }) == "Infinity"
+    assert to_string(.Num { v: std.f64.NEG_INFINITY }) == "-Infinity"
+    assert to_string(.Str { v: "ok" }) == "ok"
+    assert to_string(.Obj { h: h }) == "[object Object]"
+}
+
+test "budgets : chaînes refusées avant allocation et plafond tas" {
+    let heap = heap_new(default_limits())
+    let before: u64 = heap.live_bytes
+    let rr = checked_str_repeat(heap, "a", 1_000_000_000u64)
+    match rr {
+        .Err(e) => {
+            assert e.kind == .LimitExceeded
+            assert !e.catchable
+        }
+        .Ok(_) => assert false,
+    }
+    assert heap.live_bytes == before
+
+    assert (checked_str_concat(heap, "ab", "cd")?) == "abcd"
+    assert (checked_str_repeat(heap, "ab", 3u64)?) == "ababab"
+    assert (checked_str_repeat(heap, "a", 0u64)?) == ""
+
+    let lim = Limits { max_string_bytes: 4u64, ..default_limits() }
+    let small = heap_new(lim)
+    let rc = checked_str_concat(small, "abc", "de")
+    match rc {
+        .Err(e) => {
+            assert e.kind == .LimitExceeded
+            assert !e.catchable
+        }
+        .Ok(_) => assert false,
+    }
+    let rp = checked_str_repeat(small, "ab", 3u64)
+    match rp {
+        .Err(e) => {
+            assert e.kind == .LimitExceeded
+            assert !e.catchable
+        }
+        .Ok(_) => assert false,
+    }
+
+    let hlim = Limits { max_heap_bytes: 100u64, ..default_limits() }
+    let hh = heap_new(hlim)
+    let o1 = alloc_obj(mut hh, .NativeFn { name: "a" }, 60u64)?
+    assert o1.idx == 0u32
+    assert hh.live_objects == 1u64
+    assert hh.live_bytes == 60u64
+    assert hh.peak_bytes == 60u64
+
+    let over = alloc_obj(mut hh, .NativeFn { name: "b" }, 41u64)
+    match over {
+        .Err(e) => {
+            assert e.kind == .LimitExceeded
+            assert !e.catchable
+        }
+        .Ok(_) => assert false,
+    }
+    assert hh.live_objects == 1u64
+    assert hh.live_bytes == 60u64
+
+    let cb = charge_bytes(mut hh, 41u64)
+    match cb {
+        .Err(e) => assert e.kind == .LimitExceeded && !e.catchable,
+        .Ok(_) => assert false,
+    }
+    charge_bytes(mut hh, 40u64)?
+    assert hh.live_bytes == 100u64
+    assert hh.peak_bytes == 100u64
+    let over2 = alloc_obj(mut hh, .NativeFn { name: "c" }, 1u64)
+    assert over2.is_err()
+
+    let slim_out = Limits { max_output_bytes: 4u64, ..default_limits() }
+    let ho = heap_new(slim_out)
+    let ro = js_to_json_str(ho, .Str { v: "0123456789" })
+    match ro {
+        .Err(e) => assert e.kind == .LimitExceeded && !e.catchable,
+        .Ok(_) => assert false,
+    }
+}
+
+test "JSON : aller-retour, undefined, cycles et profondeur" {
+    let heap = heap_new(default_limits())
+    let text = "{\"a\":[1,2.5,true,null,\"x\"],\"b\":{\"c\":-3}}"
+    let parsed: std.json.Value = std.json.Value.parse(text)?
+    let jv = js_from_json(mut heap, parsed, 0u64)?
+    let back = js_to_json(heap, jv, 0u64, [])?
+    assert back == parsed
+    let out = js_to_json_str(heap, jv)?
+    assert out == text
+
+    let jv2 = js_from_json_str(mut heap, "[1,2]")?
+    let out2 = js_to_json_str(heap, jv2)?
+    assert out2 == "[1,2]"
+
+    let bad = js_from_json_str(mut heap, "{")
+    match bad {
+        .Err(e) => {
+            assert e.kind == .SyntaxError
+            assert e.catchable
+        }
+        .Ok(_) => assert false,
+    }
+
+    let o = obj_new(mut heap)?
+    obj_set(mut heap, o, "a", .Undefined)?
+    obj_set(mut heap, o, "b", .Num { v: 1.0 })?
+    let o_out = js_to_json_str(heap, .Obj { h: o })?
+    assert o_out == "{\"b\":1}"
+
+    let init: Vec<JsVal> = [.Undefined, .Num { v: 2.0 }]
+    let arr = arr_from(mut heap, move init)?
+    let arr_out = js_to_json_str(heap, .Obj { h: arr })?
+    assert arr_out == "[null,2]"
+
+    assert (js_to_json_str(heap, .Num { v: std.f64.NAN })?) == "null"
+    assert (js_to_json_str(heap, .Num { v: std.f64.INFINITY })?) == "null"
+    assert (js_to_json_str(heap, .Undefined)?) == "null"
+
+    let cobj = obj_new(mut heap)?
+    obj_set(mut heap, cobj, "self", .Obj { h: cobj })?
+    let rc = js_to_json(heap, .Obj { h: cobj }, 0u64, [])
+    match rc {
+        .Err(e) => {
+            assert e.kind == .TypeError
+            assert e.catchable
+        }
+        .Ok(_) => assert false,
+    }
+    assert js_to_json_str(heap, .Obj { h: cobj }).is_err()
+
+    let carr = arr_new(mut heap)?
+    arr_push(mut heap, carr, .Obj { h: carr })?
+    let rca = js_to_json_str(heap, .Obj { h: carr })
+    match rca {
+        .Err(e) => assert e.kind == .TypeError,
+        .Ok(_) => assert false,
+    }
+
+    let slim = Limits { max_json_depth: 2u64, ..default_limits() }
+    let dh = heap_new(slim)
+    let okv = js_from_json_str(mut dh, "[[1]]")?
+    let okout = js_to_json_str(dh, okv)?
+    assert okout == "[[1]]"
+    let deep = js_from_json_str(mut dh, "[[[1]]]")
+    match deep {
+        .Err(e) => {
+            assert e.kind == .LimitExceeded
+            assert !e.catchable
+        }
+        .Ok(_) => assert false,
+    }
+
+    let a1 = arr_new(mut dh)?
+    let a2 = arr_new(mut dh)?
+    let a3 = arr_new(mut dh)?
+    arr_push(mut dh, a2, .Obj { h: a3 })?
+    arr_push(mut dh, a1, .Obj { h: a2 })?
+    let nested_ok = js_to_json_str(dh, .Obj { h: a1 })?
+    assert nested_ok == "[[[]]]"
+    let a4 = arr_new(mut dh)?
+    arr_push(mut dh, a3, .Obj { h: a4 })?
+    let nested_bad = js_to_json(dh, .Obj { h: a1 }, 0u64, [])
+    match nested_bad {
+        .Err(e) => assert e.kind == .LimitExceeded && !e.catchable,
+        .Ok(_) => assert false,
+    }
+
+    let huge = "1"
+    for i in 0..66u64 {
+        huge = "[${huge}]"
+    }
+    let rdeep = js_from_json_str(mut heap, huge)
+    match rdeep {
+        .Err(e) => {
+            assert e.kind == .LimitExceeded
+            assert !e.catchable
+        }
+        .Ok(_) => assert false,
+    }
+}
+
+test "comptabilité exacte : remboursements, shrink et replace_obj" {
+    // Objets : charge, shrink d'une valeur existante, remboursement au delete.
+    let heap = heap_new(default_limits())
+    let o = obj_new(mut heap)?
+    assert heap.live_bytes == 24u64
+    let long_key: str = std.text.repeat("k", 100u64)
+    obj_set(mut heap, o, "k", .Str { v: long_key })?
+    assert heap.live_bytes == 157u64
+    assert heap.peak_bytes == 157u64
+    let short_val: str = std.text.repeat("v", 10u64)
+    obj_set(mut heap, o, "k", .Str { v: short_val })?
+    assert heap.live_bytes == 67u64
+    assert heap.peak_bytes == 157u64
+    assert (obj_delete(mut heap, o, "k")?) == true
+    assert heap.live_bytes == 24u64
+    assert heap.peak_bytes == 157u64
+
+    // Tableaux : pop et set remboursent ; arr_from == arr_new + arr_push.
+    let ha = heap_new(default_limits())
+    let a = arr_new(mut ha)?
+    assert ha.live_bytes == 16u64
+    let big_val: str = std.text.repeat("z", 50u64)
+    arr_push(mut ha, a, .Str { v: big_val })?
+    assert ha.live_bytes == 82u64
+    let popped = arr_pop(mut ha, a)?
+    assert popped == .Str { v: std.text.repeat("z", 50u64) }
+    assert ha.live_bytes == 16u64
+    assert ha.peak_bytes == 82u64
+
+    let big_set: str = std.text.repeat("w", 100u64)
+    arr_push(mut ha, a, .Str { v: big_set })?
+    assert ha.live_bytes == 132u64
+    let small_set: str = std.text.repeat("q", 10u64)
+    arr_set(mut ha, a, 0u64, .Str { v: small_set })?
+    assert ha.live_bytes == 42u64
+    assert ha.peak_bytes == 132u64
+
+    let hb = heap_new(default_limits())
+    let hc = heap_new(default_limits())
+    let init_b: Vec<JsVal> = [.Str { v: std.text.repeat("r", 20u64) }, .Num { v: 1.0 }]
+    let _b = arr_from(mut hb, move init_b)?
+    let c = arr_new(mut hc)?
+    let r_val: str = std.text.repeat("r", 20u64)
+    arr_push(mut hc, c, .Str { v: r_val })?
+    arr_push(mut hc, c, .Num { v: 1.0 })?
+    assert hb.live_bytes == hc.live_bytes
+    assert hb.live_bytes == 68u64
+
+    // Promises : réactions facturées aux handlers réels, remboursées par take.
+    let hp = heap_new(default_limits())
+    let p = promise_new(mut hp)?
+    assert hp.live_bytes == 48u64
+    let rh: str = std.text.repeat("h", 100u64)
+    let r1 = PromiseReaction { on_fulfilled: .Some(.Str { v: rh }) }
+    promise_add_reaction(mut hp, p, move r1)?
+    assert hp.live_bytes == 212u64
+    let rr_str: str = std.text.repeat("r", 50u64)
+    let r2 = PromiseReaction { on_rejected: .Some(.Str { v: rr_str }) }
+    promise_add_reaction(mut hp, p, move r2)?
+    assert hp.live_bytes == 326u64
+    let taken = promise_take_reactions(mut hp, p)?
+    assert taken.len() == 2u64
+    assert hp.live_bytes == 48u64
+    assert hp.peak_bytes == 326u64
+
+    let settle_str: str = std.text.repeat("s", 200u64)
+    assert (promise_settle(mut hp, p, .Fulfilled, .Str { v: settle_str })?) == true
+    assert hp.live_bytes == 248u64
+    assert hp.peak_bytes == 326u64
+    let ignored_str: str = std.text.repeat("i", 500u64)
+    assert (promise_settle(mut hp, p, .Rejected, .Str { v: ignored_str })?) == false
+    assert hp.live_bytes == 248u64
+    assert hp.peak_bytes == 326u64
+
+    // settle rembourse l'ancienne valeur quand la nouvelle est plus petite.
+    let hp2 = heap_new(default_limits())
+    let p2 = promise_new(mut hp2)?
+    let old_val: str = std.text.repeat("o", 100u64)
+    replace_obj(
+        mut hp2,
+        p2,
+        .Promise { state: .Pending, value: .Str { v: old_val }, reactions: [] },
+    )?
+    assert hp2.live_bytes == 148u64
+    assert (promise_settle(mut hp2, p2, .Fulfilled, .Str { v: "x" })?) == true
+    assert hp2.live_bytes == 49u64
+    assert hp2.peak_bytes == 148u64
+
+    // Envs : define existant et set remboursent la baisse.
+    let he = heap_new(default_limits())
+    let e = env_new(mut he, .None)?
+    assert he.live_bytes == 24u64
+    let e_big: str = std.text.repeat("e", 100u64)
+    env_define(mut he, e, "x", .Str { v: e_big }, false)?
+    assert he.live_bytes == 157u64
+    let e_short: str = std.text.repeat("e", 10u64)
+    env_define(mut he, e, "x", .Str { v: e_short }, false)?
+    assert he.live_bytes == 67u64
+    let e_mid: str = std.text.repeat("e", 30u64)
+    env_set(mut he, e, "x", .Str { v: e_mid })?
+    assert he.live_bytes == 87u64
+    env_set(mut he, e, "x", .Num { v: 1.0 })?
+    assert he.live_bytes == 57u64
+    assert he.peak_bytes == 157u64
+
+    // replace_obj recalcule les octets, refuse le dépassement sans muter.
+    let hr = heap_new(Limits { max_heap_bytes: 100u64, ..default_limits() })
+    let ar = arr_new(mut hr)?
+    let items_r: Vec<JsVal> = match get_obj_cloned(hr, ar) {
+        .Some(.Array { items }) => items,
+        _ => {
+            assert false
+            return
+        }
+    }
+    let r_big: str = std.text.repeat("a", 60u64)
+    items_r.push(.Str { v: r_big })
+    replace_obj(mut hr, ar, .Array { items: items_r })?
+    assert hr.live_bytes == 92u64
+    assert hr.peak_bytes == 92u64
+    let items_r2: Vec<JsVal> = match get_obj_cloned(hr, ar) {
+        .Some(.Array { items }) => items,
+        _ => {
+            assert false
+            return
+        }
+    }
+    let r_big2: str = std.text.repeat("b", 60u64)
+    items_r2.push(.Str { v: r_big2 })
+    let r_over = replace_obj(mut hr, ar, .Array { items: items_r2 })
+    match r_over {
+        .Err(e) => {
+            assert e.kind == .LimitExceeded
+            assert !e.catchable
+        }
+        .Ok(_) => assert false,
+    }
+    assert hr.live_bytes == 92u64
+    assert (arr_len(hr, ar)?) == 1u64
+    replace_obj(mut hr, ar, .Array { items: [] })?
+    assert hr.live_bytes == 16u64
+    assert hr.peak_bytes == 92u64
+
+    // set_slot_bytes : charge, rembourse, refuse la hausse hors budget.
+    let hs = heap_new(Limits { max_heap_bytes: 100u64, ..default_limits() })
+    let raw = alloc_obj(mut hs, .NativeFn { name: "x" }, 20u64)?
+    set_slot_bytes(mut hs, raw, 60u64)?
+    assert hs.live_bytes == 60u64
+    assert hs.peak_bytes == 60u64
+    set_slot_bytes(mut hs, raw, 10u64)?
+    assert hs.live_bytes == 10u64
+    assert hs.peak_bytes == 60u64
+    let sb_over = set_slot_bytes(mut hs, raw, 101u64)
+    match sb_over {
+        .Err(e) => assert e.kind == .LimitExceeded && !e.catchable,
+        .Ok(_) => assert false,
+    }
+    assert hs.live_bytes == 10u64
+    assert hs.peak_bytes == 60u64
+}
+
+test "budgets : max_heap_bytes sur concat/repeat et cas vides" {
+    let hmax = heap_new(Limits { max_string_bytes: 100u64, max_heap_bytes: 8u64, ..default_limits() })
+    let rc = checked_str_concat(hmax, "abcdefgh", "ij")
+    match rc {
+        .Err(e) => {
+            assert e.kind == .LimitExceeded
+            assert !e.catchable
+        }
+        .Ok(_) => assert false,
+    }
+    let rr = checked_str_repeat(hmax, "abcd", 3u64)
+    match rr {
+        .Err(e) => {
+            assert e.kind == .LimitExceeded
+            assert !e.catchable
+        }
+        .Ok(_) => assert false,
+    }
+    assert hmax.live_bytes == 0u64
+
+    let hzero = heap_new(Limits { max_heap_bytes: 0u64, ..default_limits() })
+    assert (checked_str_repeat(hzero, "abc", 0u64)?) == ""
+    assert (checked_str_repeat(hzero, "", 1_000_000u64)?) == ""
+    assert (checked_str_repeat(hzero, "", 0u64)?) == ""
+
+    let hfit = heap_new(Limits { max_string_bytes: 100u64, max_heap_bytes: 6u64, ..default_limits() })
+    assert (checked_str_concat(hfit, "abc", "def")?) == "abcdef"
+    assert (checked_str_repeat(hfit, "ab", 3u64)?) == "ababab"
+}
+
+test "budgets : grosses chaînes dans promise_add_reaction et promise_settle" {
+    let heap = heap_new(Limits { max_heap_bytes: 100u64, ..default_limits() })
+    let p = promise_new(mut heap)?
+    assert heap.live_bytes == 48u64
+    let big_handler: str = std.text.repeat("a", 60u64)
+    let rbig = PromiseReaction { on_fulfilled: .Some(.Str { v: big_handler }) }
+    let radd = promise_add_reaction(mut heap, p, move rbig)
+    match radd {
+        .Err(e) => {
+            assert e.kind == .LimitExceeded
+            assert !e.catchable
+        }
+        .Ok(_) => assert false,
+    }
+    assert heap.live_bytes == 48u64
+    assert (promise_take_reactions(mut heap, p)?).is_empty()
+
+    let big_value: str = std.text.repeat("b", 60u64)
+    let rset = promise_settle(mut heap, p, .Fulfilled, .Str { v: big_value })
+    match rset {
+        .Err(e) => {
+            assert e.kind == .LimitExceeded
+            assert !e.catchable
+        }
+        .Ok(_) => assert false,
+    }
+    assert (promise_state(heap, p)?) == .Pending
+    assert (promise_value(heap, p)?) == .Undefined
+    assert heap.live_bytes == 48u64
+    assert heap.peak_bytes == 48u64
+
+    // Un handler qui tient dans le budget est facturé à ses octets réels.
+    let hp_ok = heap_new(Limits { max_heap_bytes: 200u64, ..default_limits() })
+    let p_ok = promise_new(mut hp_ok)?
+    let ok_handler: str = std.text.repeat("c", 30u64)
+    let rok = PromiseReaction { on_fulfilled: .Some(.Str { v: ok_handler }) }
+    promise_add_reaction(mut hp_ok, p_ok, move rok)?
+    assert hp_ok.live_bytes == 48u64 + 48u64 + 16u64 + 30u64
+    let settle_ok: str = std.text.repeat("d", 20u64)
+    assert (promise_settle(mut hp_ok, p_ok, .Fulfilled, .Str { v: settle_ok })?) == true
+    assert hp_ok.live_bytes == (48u64 + 48u64 + 16u64 + 30u64) + 20u64
+}
+
+test "promises : réactions vides facturées 48 o et remboursées" {
+    let heap = heap_new(default_limits())
+    let p = promise_new(mut heap)?
+    assert heap.live_bytes == 48u64
+    let r0 = PromiseReaction {}
+    promise_add_reaction(mut heap, p, move r0)?
+    assert heap.live_bytes == 96u64
+    assert heap.peak_bytes == 96u64
+    let r1 = PromiseReaction {}
+    promise_add_reaction(mut heap, p, move r1)?
+    assert heap.live_bytes == 144u64
+    assert heap.peak_bytes == 144u64
+    let taken = promise_take_reactions(mut heap, p)?
+    assert taken.len() == 2u64
+    assert heap.live_bytes == 48u64
+    assert heap.peak_bytes == 144u64
+
+    let lim = Limits { max_heap_bytes: 140u64, ..default_limits() }
+    let h2 = heap_new(lim)
+    let p2 = promise_new(mut h2)?
+    let a = PromiseReaction {}
+    promise_add_reaction(mut h2, p2, move a)?
+    assert h2.live_bytes == 96u64
+    let b = PromiseReaction {}
+    let radd = promise_add_reaction(mut h2, p2, move b)
+    match radd {
+        .Err(e) => {
+            assert e.kind == .LimitExceeded
+            assert !e.catchable
+        }
+        .Ok(_) => assert false,
+    }
+    assert h2.live_bytes == 96u64
+    let kept = promise_take_reactions(mut h2, p2)?
+    assert kept.len() == 1u64
+    assert h2.live_bytes == 48u64
+    assert h2.peak_bytes == 96u64
+}
+
+test "env : cycle parent borné sans boucle infinie" {
+    let heap = heap_new(default_limits())
+    let e1 = env_new(mut heap, .None)?
+    let e2 = env_new(mut heap, .Some(e1))?
+    env_define(mut heap, e2, "v", .Num { v: 42.0 }, false)?
+    // e1.parent = e2 -> cycle e1 <-> e2.
+    let bindings1: Vec<EnvBinding> = match get_obj_cloned(heap, e1) {
+        .Some(.Env { parent: _, bindings }) => bindings,
+        _ => {
+            assert false
+            return
+        }
+    }
+    replace_obj(mut heap, e1, .Env { parent: .Some(e2), bindings: bindings1 })?
+
+    assert (env_get(heap, e1, "v")?) == .Num { v: 42.0 }
+    let rget = env_get(heap, e1, "absent")
+    match rget {
+        .Err(e) => {
+            assert e.kind == .ReferenceError
+            assert e.catchable
+        }
+        .Ok(_) => assert false,
+    }
+    let rset = env_set(mut heap, e2, "absent", .Num { v: 1.0 })
+    match rset {
+        .Err(e) => {
+            assert e.kind == .ReferenceError
+            assert e.catchable
+        }
+        .Ok(_) => assert false,
+    }
+}
+
+test "JSON : DAG partagé, clés dupliquées et bornes d'entrée" {
+    let heap = heap_new(default_limits())
+    let x = obj_new(mut heap)?
+    obj_set(mut heap, x, "v", .Num { v: 1.0 })?
+    let items: Vec<JsVal> = [.Obj { h: x }, .Obj { h: x }]
+    let arr = arr_from(mut heap, move items)?
+    let dag = js_to_json_str(heap, .Obj { h: arr })?
+    assert dag == "[{\"v\":1},{\"v\":1}]"
+
+    let dup = js_from_json_str(mut heap, "{\"a\":1,\"a\":2}")?
+    let dup_out = js_to_json_str(heap, dup)?
+    assert dup_out == "{\"a\":2}"
+    match dup {
+        .Obj { h } => assert (obj_keys(heap, h)?).len() == 1u64,
+        _ => assert false,
+    }
+
+    let hstr = heap_new(Limits { max_string_bytes: 4u64, ..default_limits() })
+    let over_str = js_from_json_str(mut hstr, "{\"a\":1}")
+    match over_str {
+        .Err(e) => {
+            assert e.kind == .LimitExceeded
+            assert !e.catchable
+        }
+        .Ok(_) => assert false,
+    }
+    let hheap = heap_new(Limits { max_heap_bytes: 4u64, ..default_limits() })
+    let over_heap = js_from_json_str(mut hheap, "{\"a\":1}")
+    match over_heap {
+        .Err(e) => {
+            assert e.kind == .LimitExceeded
+            assert !e.catchable
+        }
+        .Ok(_) => assert false,
+    }
+}
+
+test "JsHost.Null via provide" {
+    provide { a1code.runtime.JsHost.Null } {
+        let res: Result<str, JsError> = a1code.runtime.JsHost.call("foo", "{}")
+        match res {
+            .Err(e) => {
+                assert e.kind == .RuntimeError
+                assert e.message == "aucun hôte configuré"
+                assert e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+        a1code.runtime.JsHost.log("ligne")
+        assert !a1code.runtime.JsHost.cancelled()
+    }
+}

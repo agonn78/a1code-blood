@@ -1,0 +1,668 @@
+namespace a1code.runtime
+
+// ============================================================================
+// Lot 3a — Représentation bytecode IR & désassembleur (A1 Runtime)
+// ============================================================================
+//
+// Cette IR décrit le code d'une machine virtuelle à pile pour le sous-ensemble
+// JavaScript d'A1. Toutes les cibles de saut et de gestion d'exceptions sont des
+// indices d'instruction `u32` dans `FuncProto.code`.
+//
+// Convention de pile : la pile de valeurs est notée de gauche (bas) à droite
+// (sommet). `s` désigne le reste de la pile, inchangé. `a`, `b`, `v` sont des
+// valeurs de pile (le sommet est toujours l'opérande le plus à droite).
+//
+// Constantes et pile :
+//   PushConst { idx }      : s -> s, consts[idx]
+//   PushUndefined/Null/True/False : s -> s, valeur
+//   PushThis               : s -> s, this courant ; dans une fonction flèche
+//       (`is_arrow`), `this` est lexical : il est capturé dans un binding
+//       caché de l'Env à la création de la closure (MakeClosure) et relu ici,
+//       jamais remplacé par le `this` dynamique d'un appel.
+//   Pop                    : s, a -> s
+//   Dup                    : s, a -> s, a, a
+//   Swap                   : s, a, b -> s, b, a
+//
+// Variables lexicales (environnements `Env` chaînés) :
+//   EnterEnv               : s -> s ; crée un nouvel Env enfant de l'Env courant
+//   LeaveEnv               : s -> s ; quitte l'Env courant (retour à son parent)
+//   DefVar { name_idx, is_const } : s, v -> s ; définit names[name_idx] dans
+//       l'Env courant avec la valeur v (TDZ/const gérés par la VM)
+//   LoadVar { name_idx }   : s -> s, v ; lit names[name_idx] dans la chaîne
+//       d'Envs (lève ReferenceError si absent, sauf résolution globale)
+//   StoreVar { name_idx }  : s, v -> s ; affecte la liaison existante la plus
+//       proche dans la chaîne d'Envs (lève si liaison const). L'expression
+//       d'affectation est rechargée explicitement par le compilateur s'il en a
+//       besoin (cet opcode ne pousse rien).
+//   TypeofVar { name_idx } : s -> s, str ; comme `typeof x` : pousse "undefined"
+//       sans lever ReferenceError si la variable n'est pas déclarée.
+//
+// Objets, tableaux, itérateurs :
+//   NewObj                 : s -> s, {}
+//   NewArr                 : s -> s, []
+//   ArrPush                : s, arr, v -> s, arr ; mute arr en place, ajoute v
+//   ArrSpread              : s, arr, iterable -> s, arr ; itère iterable et
+//       ajoute chaque élément à arr en place, puis dépile iterable. arr reste
+//       au sommet (même convention que ArrPush pour [...a, ...b]).
+//   ObjSet { key_idx }     : s, obj, v -> s, obj ; obj[names[key_idx]] = v
+//   ObjSetDyn              : s, obj, key, v -> s, obj ; obj[key] = v
+//   ObjSpread              : s, obj, source -> s, obj ; copie les propriétés
+//       énumérables propres de source sur obj en place, puis dépile source.
+//       obj reste au sommet (même convention que ObjSet pour { ...a, ...b }).
+//   GetProp { key_idx }    : s, obj -> s, obj[names[key_idx]]
+//   GetPropOpt { key_idx } : s, obj -> s, (obj == null ? undefined : obj[key])
+//   GetIndex               : s, obj, key -> s, obj[key]
+//   GetIndexOpt            : s, obj, key -> s, (obj == null ? undefined : obj[key])
+//   Note GetPropOpt/GetIndexOpt : ces opcodes ne protègent QUE leur propre
+//       maillon (accès sur un receveur nullish => undefined). Dans une chaîne
+//       `a?.b.c`, le compilateur émet un test `Dup`/`JumpIfNullish` sur `a`
+//       qui court-circuite TOUT le reste de la chaîne vers undefined ;
+//       `GetPropOpt` ne propage pas ce court-circuit aux maillons suivants.
+//       Chaque `?.` supplémentaire (`a.b?.c`) ajoute son propre maillon/test.
+//   SetProp { key_idx }    : s, obj, v -> s, v ; obj[names[key_idx]] = v,
+//       laisse la valeur affectée comme résultat d'expression
+//   SetIndex               : s, obj, key, v -> s, v ; obj[key] = v
+//   DeleteProp { key_idx } : s, obj -> s, bool ; `delete obj[name]`
+//   DeleteIndex            : s, obj, key -> s, bool ; `delete obj[key]`
+//   KeysIter               : s, obj -> s, iter ; itérateur `for..in`
+//       (clés énumérables propres et héritées, type string)
+//   IterValues             : s, iterable -> s, iter ; itérateur `for..of`
+//       (valeurs, respecte le protocole itérable)
+//   IterNext               : s, iter -> s, iter, value, done (done = bool au
+//       sommet). Si l'itérateur a encore une valeur, pousse `value` puis
+//       `false` ; s'il est épuisé, pousse `undefined` puis `true`.
+//       L'itérateur reste sous `(value, done)` pour permettre l'itération
+//       suivante. Motif du compilateur :
+//         boucle: IterNext ; JumpIfTrue sortie ; <corps consomme value> ;
+//                 Jump boucle ; sortie: Pop (undefined) ; Pop (iter)
+//       (JumpIfTrue dépile `done` ; `iter` et `undefined` restent à nettoyer).
+//
+// Opérations : toutes les binaires sont `s, a, b -> s, resultat` (b au sommet),
+// toutes les unaires `s, a -> s, resultat`.
+//   Add Sub Mul Div Mod Pow           : a op b (sémantique JS)
+//   Neg Pos Not BitNot                : -a, +a, !a, ~a
+//   BitAnd BitOr BitXor Shl Shr UShr  : opérations binaires JS
+//   Eq StrictEq Ne StrictNe           : ==, ===, !=, !==
+//   Lt Le Gt Ge                       : comparaisons
+//   In                                : s, key, obj -> s, bool ; `key in obj`
+//   Typeof                            : s, v -> s, str ; `typeof v`
+//   Void                              : s, v -> s, undefined ; `void v`
+//   ToString                          : s, v -> s, str ; conversion JS ToString
+//   BuildStr { parts }                : s, v0, ..., v(parts-1) -> s, str ;
+//       concatène les `parts` valeurs du sommet (v0 le plus bas, v(parts-1)
+//       au sommet) après ToString, dans l'ordre. `parts == 0` donne "".
+//       Budget mémoire vérifié : la VM trace si la taille totale dépasse le
+//       plafond (trap OutOfMemory) ; aucune valeur n'est laissée en cas d'échec.
+//
+// Contrôle de flux (`target` = indice d'instruction dans code) :
+//   Jump { target }        : s -> s ; saut inconditionnel
+//   JumpIfFalse { target } : s, cond -> s ; saute si !ToBoolean(cond)
+//   JumpIfTrue { target }  : s, cond -> s ; saute si ToBoolean(cond)
+//   JumpIfNullish { target }: s, v -> s ; saute si v == null || v == undefined
+//       (test seul, sans pousser de résultat ; pour `??`/`?.` le compilateur
+//       pousse explicitement undefined sur le chemin sauté).
+//
+// Fonctions, appels, async :
+//   MakeClosure { func_id } : s -> s, closure ; capture l'Env courant. Pour
+//       une fonction flèche (`funcs[func_id].is_arrow`), capture aussi le
+//       `this` lexical courant dans un binding caché de l'Env (relu par
+//       PushThis) ; une fonction ordinaire reçoit `this` dynamiquement de
+//       l'appel (Call/CallMethod/NewCall).
+//   Call { argc }          : s, callee, a0, ..., a(argc-1) -> s, res ; `this`
+//       vaut undefined (mode strict)
+//   CallSpread             : s, callee, args -> s, res ; `args` est un
+//       itérable/tableau dont les éléments sont étalés en arguments
+//   CallMethod { key_idx, argc } : s, receveur, a0, ..., a(argc-1) -> s, res ;
+//       lit `methode = receveur[names[key_idx]]` puis l'appelle avec
+//       `this = receveur` et `argc` arguments ; dépile receveur et arguments.
+//       `argc == 0` : s, receveur -> s, res.
+//   CallMethodSpread { key_idx } : s, receveur, args -> s, res ; idem avec les
+//       arguments étalés depuis l'itérable/tableau `args` (`this = receveur`)
+//   CallMethodDyn { argc } : s, obj, key, a0, ..., a(argc-1) -> s, res ;
+//       clé dynamique : lit `methode = obj[key]` puis l'appelle avec
+//       `this = obj` et `argc` arguments ; dépile obj, key et les arguments.
+//       `argc == 0` : s, obj, key -> s, res.
+//   CallMethodDynSpread    : s, obj, key, args -> s, res ; même chose avec les
+//       arguments étalés depuis l'itérable/tableau `args` (`this = obj`).
+//   Appels optionnels `obj.m?.(args)` / `obj[k]?.(args)` : le compilateur
+//   duplique le receveur (et la clé) pour tester la méthode sans perdre
+//   `this` ; JumpIfNullish ne consomme que la valeur testée :
+//     obj.m?.(args) :
+//       <obj> ; Dup ; GetProp { "m" } ; JumpIfNullish L_null ; <args> ;
+//       CallMethod { "m", argc } ; Jump L_end ;
+//       L_null: Pop (obj) ; PushUndefined ; L_end:
+//       (pile après Dup: obj, obj ; GetProp: obj, fn ; JumpIfNullish dépile
+//       fn et laisse obj ; s'il est nullish, Pop enlève obj et pousse
+//       undefined ; sinon CallMethod relit obj["m"] et fixe this = obj.)
+//     obj[k]?.(args) :
+//       <obj> ; Dup ; <key> ; Dup ; GetIndex ; JumpIfNullish L_null ; <args> ;
+//       CallMethodDyn { argc } ; Jump L_end ;
+//       L_null: Pop (key) ; Pop (obj) ; PushUndefined ; L_end:
+//       (pile après Dup/Dup: obj, obj, key, key ; GetIndex: obj, key, fn ;
+//       JumpIfNullish dépile fn et laisse obj, key pour CallMethodDyn.)
+//   Pour un getter à évaluation unique (ou `obj?.m?.(args)` avec test du
+//   receveur avant l'accès), le compilateur peut stocker la méthode dans une
+//   variable temporaire (DefVar/LoadVar) puis utiliser Call avec `this` lié.
+//   NewCall { argc }       : s, ctor, a0, ..., a(argc-1) -> s, instance ;
+//       appelle `ctor` avec `new` (crée l'objet, lie `this`, renvoie l'objet
+//       construit sauf retour explicite d'un objet par le constructeur)
+//   NewCallSpread          : s, ctor, args -> s, instance ; même chose avec
+//       arguments étalés
+//   Return                 : s, v -> (dépile la frame, rend v à l'appelant)
+//   ReturnAsync            : s, v -> (dépile la frame async, résout la promesse
+//       de la fonction avec v, assimilation des thenables ; l'appelant de la
+//       fonction async a reçu une promesse via Call/CallMethod/NewCall).
+//       Comme Return, ReturnAsync est intercepté par un finally actif : la
+//       VM restaure pile/Envs, dépile le handler, empile la complétion
+//       `ReturnAsync(v)` et saute à finally_pc ; EndFinally termine alors le
+//       retour async et résout la Promise.
+//   Await                  : s, promesse -> s, valeur_resolue ; suspend la
+//       frame async jusqu'au règlement de la promesse puis remplace le sommet
+//       par la valeur de résolution ; un rejet est levé (Throw) sur place
+//       (donc rattrapable par un catch/finally de la frame). La profondeur de
+//       pile est conservée pendant la suspension.
+//
+// Exceptions et finally :
+//   EnterTry { catch_pc, finally_pc, has_catch, has_finally } : s -> s ;
+//       enregistre un handler { catch_pc, finally_pc, has_catch, has_finally,
+//       stack_depth = profondeur actuelle de la pile de valeurs, env_depth =
+//       profondeur actuelle des Envs } et continue à pc+1. Au Throw (ou à
+//       toute erreur runtime) dans la région : la pile et les Envs sont
+//       restaurés à stack_depth/env_depth. Si has_catch et que le handler est
+//       en phase `try`, son état passe à `catch`, la valeur levée est poussée
+//       (`s, thrown`) et l'exécution saute à catch_pc (le handler reste actif
+//       pour finally et pour les erreurs du catch). Sinon, si has_finally, le
+//       handler est dépilé, la complétion `Throw(thrown)` est empilée sur la
+//       pile de complétions de la VM et l'exécution saute à finally_pc ; sinon
+//       l'exception se propage au handler englobant (ou trap si aucun).
+//   LeaveTry               : s -> s ; termine normalement la région/catch
+//       courante : restaure la pile et les Envs à stack_depth/env_depth,
+//       dépile le handler. S'il a un finally, empile la complétion
+//       `Normal(pc + 1)` et saute à finally_pc ; sinon continue à pc+1.
+//   Throw                  : s, v -> (ne revient pas) ; lève v, traité par le
+//       handler actif selon la règle ci-dessus. Si aucun handler de la frame
+//       ne rattrape v et que la frame a `is_async == true` (rejet d'Await
+//       compris), la Promise de la frame est rejetée avec v ; sinon v remonte
+//       à l'appelant (ou trap au sommet).
+//   EndFinally             : s -> s ; fin du bloc finally. Dépile la complétion
+//       en attente : `Normal(pc)` saute à pc ; `Throw(v)` reprend la
+//       propagation de v vers le handler englobant (ou trap) ; `Return(v)` /
+//       `ReturnAsync(v)` (interceptés dans une région avec finally) terminent
+//       le retour (la Promise est résolue pour ReturnAsync). Si aucune
+//       complétion n'est en attente, continue simplement à pc+1. Le code du
+//       finally ne laisse aucune valeur sur la pile de valeurs.
+//   Note : un `Return` (ou `ReturnAsync`) exécuté dans une région protégée par
+//   un finally actif est intercepté par la VM exactement de la même manière :
+//   pile/Envs restaurés, handler dépilé, complétion `Return(v)` (ou
+//   `ReturnAsync(v)`) empilée puis saut vers finally_pc ; EndFinally termine
+//   le retour. De même, un `Throw` non rattrapé dans une frame async rejette
+//   la Promise de la frame après exécution des finally actifs.
+//   Règle compilateur break/continue et Jump dans finally :
+//   - Sortir par `break`/`continue` d'une ou plusieurs régions try (try/catch
+//     ou try/finally) : émettre un `LeaveTry` par région quittée (de la plus
+//     interne à la plus externe), puis `Jump { target }` vers la cible de la
+//     boucle. Chaque `LeaveTry` exécute son finally puis `EndFinally` reprend
+//     à l'instruction suivante (`Normal(pc + 1)`), c'est-à-dire au `LeaveTry`
+//     suivant ou au `Jump` final qui transfère vers la cible.
+//   - Un `Jump` inconditionnel exécuté dans un finally (complétion en attente)
+//     abandonne la complétion entrante et saute directement à sa cible :
+//     c'est l'override utilisé pour un `break`/`continue` écrit dans le corps
+//     d'un finally. Les branchements locaux du finally utilisent uniquement
+//     `JumpIfFalse`/`JumpIfTrue` (qui ne touchent pas la complétion) et la
+//     sortie normale passe toujours par `EndFinally`. Un `Return`/`ReturnAsync`
+//     ou `Throw` écrit dans un finally applique le même override (abandonne la
+//     complétion entrante et s'exécute directement).
+//
+// Méta :
+//   Nop                    : s -> s ; aucun effet (resynchronisation/patches)
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum ConstVal {
+    Undefined
+    Null
+    Bool { v: bool }
+    Num { v: f64 }
+    Str { v: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Op {
+    // Constantes / pile
+    PushConst { idx: u32 }
+    PushUndefined
+    PushNull
+    PushTrue
+    PushFalse
+    Pop
+    Dup
+    Swap
+    PushThis
+    // Variables lexicales (Env chaînés)
+    EnterEnv
+    LeaveEnv
+    DefVar { name_idx: u32, is_const: bool }
+    LoadVar { name_idx: u32 }
+    StoreVar { name_idx: u32 }
+    // Propriétés / tableaux / objets / itérateurs
+    NewObj
+    NewArr
+    ArrPush
+    ArrSpread
+    ObjSet { key_idx: u32 }
+    ObjSetDyn
+    ObjSpread
+    GetProp { key_idx: u32 }
+    GetPropOpt { key_idx: u32 }
+    GetIndex
+    GetIndexOpt
+    SetProp { key_idx: u32 }
+    SetIndex
+    DeleteProp { key_idx: u32 }
+    DeleteIndex
+    KeysIter
+    IterValues
+    IterNext
+    // Opérations
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Pow
+    Neg
+    Pos
+    Not
+    BitNot
+    BitAnd
+    BitOr
+    BitXor
+    Shl
+    Shr
+    UShr
+    Eq
+    StrictEq
+    Ne
+    StrictNe
+    Lt
+    Le
+    Gt
+    Ge
+    In
+    Typeof
+    Void
+    TypeofVar { name_idx: u32 }
+    // Contrôle de flux (cibles = indices d'instruction)
+    Jump { target: u32 }
+    JumpIfFalse { target: u32 }
+    JumpIfTrue { target: u32 }
+    JumpIfNullish { target: u32 }
+    // Fonctions / appels / new / async / await
+    MakeClosure { func_id: u32 }
+    Call { argc: u32 }
+    CallSpread
+    CallMethod { key_idx: u32, argc: u32 }
+    CallMethodSpread { key_idx: u32 }
+    CallMethodDyn { argc: u32 }
+    CallMethodDynSpread
+    NewCall { argc: u32 }
+    NewCallSpread
+    Return
+    ReturnAsync
+    Await
+    // Exceptions
+    EnterTry { catch_pc: u32, finally_pc: u32, has_catch: bool, has_finally: bool }
+    LeaveTry
+    Throw
+    EndFinally
+    // Chaînes / templates
+    BuildStr { parts: u32 }
+    ToString
+    // Méta
+    Nop
+}
+
+@derive(Copy, Eq, Show)
+pub struct SrcLoc {
+    pub line: u32
+    pub col: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct HandlerEntry {
+    pub start_pc: u32
+    pub end_pc: u32
+    pub catch_pc: u32
+    pub finally_pc: u32
+    pub has_catch: bool
+    pub has_finally: bool
+    pub stack_depth: u32
+    pub env_depth: u32
+}
+
+pub struct FuncProto {
+    pub name: str
+    pub params: Vec<str>
+    pub has_rest: bool
+    pub is_async: bool
+    pub is_arrow: bool
+    pub code: Vec<Op>
+    pub locs: Vec<SrcLoc>
+    pub consts: Vec<ConstVal>
+    pub names: Vec<str>
+    pub handlers: Vec<HandlerEntry>
+}
+
+pub struct BytecodeProgram {
+    pub funcs: Vec<FuncProto>
+    pub entry_func: u32
+}
+
+/// Nouvelle fonction vide (sans paramètre, sans code, non async, non arrow).
+/// `name` est pris par `move` (aucune copie ; les litéraux s'appellent sans
+/// `move`).
+pub fn func_proto_new(move name: str, is_async: bool, is_arrow: bool) -> FuncProto {
+    FuncProto {
+        name: name,
+        params: [],
+        has_rest: false,
+        is_async: is_async,
+        is_arrow: is_arrow,
+        code: [],
+        locs: [],
+        consts: [],
+        names: [],
+        handlers: [],
+    }
+}
+
+/// Ajoute `c` à la table des constantes et retourne son index. Déduplique
+/// `Undefined`, `Null`, `Bool` et `Str` ; les `Num` sont ajoutés tels quels
+/// (NaN et -0 rendent l'égalité numérique ambiguë pour la déduplication).
+pub fn add_const(mut f: FuncProto, move c: ConstVal) -> u32 {
+    let simple: bool = !(c is .Num { .. })
+    if simple {
+        for i in 0..f.consts.len() {
+            if f.consts[i] == c {
+                return i.to_u32()
+            }
+        }
+    }
+    f.consts.push(move c)
+    (f.consts.len() - 1u64).to_u32()
+}
+
+/// Ajoute `name` à la table des noms (dédupliqué) et retourne son index.
+/// `name` est pris par `move` (aucune copie ; les litéraux s'appellent sans
+/// `move`).
+pub fn add_name(mut f: FuncProto, move name: str) -> u32 {
+    for i in 0..f.names.len() {
+        if f.names[i] == name {
+            return i.to_u32()
+        }
+    }
+    f.names.push(name)
+    (f.names.len() - 1u64).to_u32()
+}
+
+/// Émet `op` avec sa localisation et retourne son PC (index d'instruction).
+pub fn emit_op(mut f: FuncProto, op: Op, loc: SrcLoc) -> u32 {
+    let pc: u32 = f.code.len().to_u32()
+    f.code.push(op)
+    f.locs.push(loc)
+    pc
+}
+
+/// Met à jour la cible de l'instruction de saut à `pc` avec `target`.
+/// Gère uniquement `Jump`, `JumpIfFalse`, `JumpIfTrue` et `JumpIfNullish`.
+/// Retourne `false` si `pc` est hors bornes, si l'opcode n'est pas un saut
+/// patchable, ou pour tout `EnterTry` (ambigu : utiliser
+/// `patch_enter_try_catch`, `patch_enter_try_finally` ou `patch_enter_try`).
+/// La validité de `target` est contrôlée par `verify_bytecode`.
+pub fn patch_jump(mut f: FuncProto, pc: u32, target: u32) -> bool {
+    let idx: u64 = pc.to_u64()
+    if idx >= f.code.len() {
+        return false
+    }
+    let op: Op = f.code[idx]
+    match op {
+        .Jump { .. } => {
+            f.code[idx] = Op.Jump { target: target }
+            true
+        }
+        .JumpIfFalse { .. } => {
+            f.code[idx] = Op.JumpIfFalse { target: target }
+            true
+        }
+        .JumpIfTrue { .. } => {
+            f.code[idx] = Op.JumpIfTrue { target: target }
+            true
+        }
+        .JumpIfNullish { .. } => {
+            f.code[idx] = Op.JumpIfNullish { target: target }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Met à jour uniquement `catch_pc` de l'`EnterTry` à `pc`. Retourne `false`
+/// si `pc` est hors bornes, si l'opcode n'est pas `EnterTry`, ou si
+/// `has_catch == false`.
+pub fn patch_enter_try_catch(mut f: FuncProto, pc: u32, target: u32) -> bool {
+    let idx: u64 = pc.to_u64()
+    if idx >= f.code.len() {
+        return false
+    }
+    let op: Op = f.code[idx]
+    match op {
+        .EnterTry { finally_pc, has_catch, has_finally, .. } => {
+            if has_catch {
+                f.code[idx] = Op.EnterTry { catch_pc: target, finally_pc: finally_pc, has_catch: has_catch, has_finally: has_finally }
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Met à jour uniquement `finally_pc` de l'`EnterTry` à `pc`. Retourne
+/// `false` si `pc` est hors bornes, si l'opcode n'est pas `EnterTry`, ou si
+/// `has_finally == false`.
+pub fn patch_enter_try_finally(mut f: FuncProto, pc: u32, target: u32) -> bool {
+    let idx: u64 = pc.to_u64()
+    if idx >= f.code.len() {
+        return false
+    }
+    let op: Op = f.code[idx]
+    match op {
+        .EnterTry { catch_pc, has_catch, has_finally, .. } => {
+            if has_finally {
+                f.code[idx] = Op.EnterTry { catch_pc: catch_pc, finally_pc: target, has_catch: has_catch, has_finally: has_finally }
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Met à jour `catch_pc` (si `has_catch`) et `finally_pc` (si `has_finally`)
+/// de l'`EnterTry` à `pc`. Retourne `false` si `pc` est hors bornes, si
+/// l'opcode n'est pas `EnterTry`, ou si `EnterTry` n'a ni catch ni finally.
+pub fn patch_enter_try(mut f: FuncProto, pc: u32, catch_pc: u32, finally_pc: u32) -> bool {
+    let idx: u64 = pc.to_u64()
+    if idx >= f.code.len() {
+        return false
+    }
+    let op: Op = f.code[idx]
+    match op {
+        .EnterTry { catch_pc: old_c, finally_pc: old_f, has_catch, has_finally } => {
+            if !has_catch && !has_finally {
+                false
+            } else {
+                let new_c: u32 = if has_catch { catch_pc } else { old_c }
+                let new_f: u32 = if has_finally { finally_pc } else { old_f }
+                f.code[idx] = Op.EnterTry { catch_pc: new_c, finally_pc: new_f, has_catch: has_catch, has_finally: has_finally }
+                true
+            }
+        }
+        _ => false,
+    }
+}
+
+priv fn check_target(target: u32, code_len: u64) -> Option<str> {
+    if target.to_u64() >= code_len {
+        .Some("cible hors bornes")
+    } else {
+        .None
+    }
+}
+
+priv fn check_name_idx(idx: u32, names_len: u64) -> Option<str> {
+    if idx.to_u64() >= names_len {
+        .Some("name_idx/key_idx hors bornes")
+    } else {
+        .None
+    }
+}
+
+/// Vérifie les invariants structurels d'un opcode (bornes des constantes,
+/// noms, cibles, fonctions). Retourne `.None` si tout est valide.
+priv fn verify_op(op: Op, code_len: u64, consts_len: u64, names_len: u64, funcs_len: u64) -> Option<str> {
+    match op {
+        .PushConst { idx } => {
+            if idx.to_u64() >= consts_len { .Some("const idx hors bornes") } else { .None }
+        }
+        .DefVar { name_idx, .. } => check_name_idx(name_idx, names_len),
+        .LoadVar { name_idx } => check_name_idx(name_idx, names_len),
+        .StoreVar { name_idx } => check_name_idx(name_idx, names_len),
+        .TypeofVar { name_idx } => check_name_idx(name_idx, names_len),
+        .ObjSet { key_idx } => check_name_idx(key_idx, names_len),
+        .GetProp { key_idx } => check_name_idx(key_idx, names_len),
+        .GetPropOpt { key_idx } => check_name_idx(key_idx, names_len),
+        .SetProp { key_idx } => check_name_idx(key_idx, names_len),
+        .DeleteProp { key_idx } => check_name_idx(key_idx, names_len),
+        .CallMethod { key_idx, .. } => check_name_idx(key_idx, names_len),
+        .CallMethodSpread { key_idx } => check_name_idx(key_idx, names_len),
+        .MakeClosure { func_id } => {
+            if func_id.to_u64() >= funcs_len { .Some("func_id hors bornes") } else { .None }
+        }
+        .Jump { target } => check_target(target, code_len),
+        .JumpIfFalse { target } => check_target(target, code_len),
+        .JumpIfTrue { target } => check_target(target, code_len),
+        .JumpIfNullish { target } => check_target(target, code_len),
+        .EnterTry { catch_pc, finally_pc, has_catch, has_finally } => {
+            if !has_catch && !has_finally {
+                .Some("EnterTry sans catch ni finally")
+            } else if has_catch && catch_pc.to_u64() >= code_len {
+                .Some("EnterTry catch_pc hors bornes")
+            } else if has_finally && finally_pc.to_u64() >= code_len {
+                .Some("EnterTry finally_pc hors bornes")
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn check_handler(h: HandlerEntry, code_len: u64) -> Option<str> {
+    if h.start_pc >= h.end_pc || h.end_pc.to_u64() > code_len {
+        return .Some("handler start_pc/end_pc hors bornes ou région vide")
+    }
+    if h.has_catch && h.catch_pc.to_u64() >= code_len {
+        return .Some("handler catch_pc hors bornes")
+    }
+    if h.has_finally && h.finally_pc.to_u64() >= code_len {
+        return .Some("handler finally_pc hors bornes")
+    }
+    if !h.has_catch && !h.has_finally {
+        return .Some("handler sans catch ni finally")
+    }
+    .None
+}
+
+/// Vérifie l'intégrité complète d'un programme bytecode : `entry_func`,
+/// cibles de saut et de handlers, indices de constantes, noms/clés, `func_id`,
+/// synchronisation `locs`/`code`, bornes des handlers. Retourne le premier
+/// problème rencontré dans un message lisible.
+pub fn verify_bytecode(prog: BytecodeProgram) -> Result<(), str> {
+    if prog.entry_func.to_u64() >= prog.funcs.len() {
+        return .Err("entry_func hors bornes (${prog.entry_func})")
+    }
+    for fi in 0..prog.funcs.len() {
+        let code_len: u64 = prog.funcs[fi].code.len()
+        if prog.funcs[fi].locs.len() != code_len {
+            return .Err("locs désynchronisés de code dans func ${fi}: ${prog.funcs[fi].locs.len()} localisations pour ${code_len} instructions")
+        }
+        for pc in 0..code_len {
+            let op: Op = prog.funcs[fi].code[pc]
+            let err: Option<str> = verify_op(
+                op,
+                code_len,
+                prog.funcs[fi].consts.len(),
+                prog.funcs[fi].names.len(),
+                prog.funcs.len(),
+            )
+            match err {
+                .Some(msg) => return .Err("instruction ${pc} invalide dans func ${fi}: ${msg}"),
+                .None => (),
+            }
+        }
+        for hi in 0..prog.funcs[fi].handlers.len() {
+            let h: HandlerEntry = prog.funcs[fi].handlers[hi]
+            match check_handler(h, code_len) {
+                .Some(msg) => return .Err("handler ${hi} invalide dans func ${fi}: ${msg}"),
+                .None => (),
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Désassemble un programme en texte lisible et déterministe (fonctions,
+/// paramètres, constantes, noms, handlers, puis instructions avec PC, opcode
+/// rendu par `Show`, localisation source). Utilisé pour le debug et les tests.
+pub fn disassemble(prog: BytecodeProgram) -> str {
+    let out: str = ""
+    out.push("=== a1code bytecode ===\n")
+    out.push("entry_func: ${prog.entry_func}\n")
+    out.push("funcs: ${prog.funcs.len()}\n")
+    for fi in 0..prog.funcs.len() {
+        out.push("\n")
+        out.push("func ${fi}: ${prog.funcs[fi].name}\n")
+        out.push("  async=${prog.funcs[fi].is_async} arrow=${prog.funcs[fi].is_arrow} rest=${prog.funcs[fi].has_rest}\n")
+        out.push("  params:")
+        for pi in 0..prog.funcs[fi].params.len() {
+            out.push(" ${prog.funcs[fi].params[pi]}")
+        }
+        out.push("\n")
+        out.push("  consts (${prog.funcs[fi].consts.len()}):\n")
+        for ci in 0..prog.funcs[fi].consts.len() {
+            out.push("    [${ci}] ${std.text.show(prog.funcs[fi].consts[ci])}\n")
+        }
+        out.push("  names (${prog.funcs[fi].names.len()}):\n")
+        for ni in 0..prog.funcs[fi].names.len() {
+            out.push("    [${ni}] ${prog.funcs[fi].names[ni]}\n")
+        }
+        out.push("  handlers (${prog.funcs[fi].handlers.len()}):\n")
+        for hi in 0..prog.funcs[fi].handlers.len() {
+            let h: HandlerEntry = prog.funcs[fi].handlers[hi]
+            out.push("    [${hi}] start_pc=${h.start_pc} end_pc=${h.end_pc} catch_pc=${h.catch_pc} finally_pc=${h.finally_pc} has_catch=${h.has_catch} has_finally=${h.has_finally} stack_depth=${h.stack_depth} env_depth=${h.env_depth}\n")
+        }
+        out.push("  code (${prog.funcs[fi].code.len()}):\n")
+        for pc in 0..prog.funcs[fi].code.len() {
+            let loc: SrcLoc = if pc < prog.funcs[fi].locs.len() {
+                prog.funcs[fi].locs[pc]
+            } else {
+                SrcLoc { line: 0, col: 0 }
+            }
+            out.push("    ${pc}: ${std.text.show(prog.funcs[fi].code[pc])} ; ${loc.line}:${loc.col}\n")
+        }
+    }
+    out
+}

@@ -1,0 +1,1580 @@
+namespace a1code.runtime
+
+// Noyau du runtime A1 : valeurs JS, arène générationnelle, GC mark-and-sweep
+// itératif, budgets, coercitions, pont JSON borné et service d'hôte. Ce module
+// est pur (aucune I/O directe) ; toute interaction avec le monde extérieur
+// passe par le service `JsHost`.
+
+/// Catégories d'erreur JS/fatalité du runtime.
+@derive(Copy, Eq, Show)
+pub enum JsErrorKind {
+    TypeError
+    ReferenceError
+    SyntaxError
+    RangeError
+    RuntimeError
+    LimitExceeded
+    Cancelled
+    PolicyDenied
+    LoopDetected
+}
+
+@derive(Eq, Show)
+pub struct JsError {
+    pub kind: JsErrorKind
+    pub message: str
+    pub catchable: bool
+}
+
+/// Erreur JS ordinaire (rattrapable par un catch JS).
+pub fn js_err(kind: JsErrorKind, msg: str) -> JsError {
+    JsError { kind: kind, message: msg.clone(), catchable: true }
+}
+
+/// Erreur non rattrapable (budget, annulation, boucle infinie).
+pub fn js_fatal(kind: JsErrorKind, msg: str) -> JsError {
+    JsError { kind: kind, message: msg.clone(), catchable: false }
+}
+
+/// Plafonds par défaut d'une exécution de script A1.
+@derive(Eq, Show)
+pub struct Limits {
+    pub max_script_bytes: u64 = 65_536u64
+    pub max_ticks: u64 = 2_000_000u64
+    pub max_active_ms: u64 = 10_000u64
+    pub max_heap_bytes: u64 = 16_777_216u64
+    pub max_string_bytes: u64 = 1_048_576u64
+    pub max_collection_len: u64 = 100_000u64
+    pub max_call_depth: u64 = 256u64
+    pub max_microtasks: u64 = 10_000u64
+    pub max_subcalls_per_exec: u64 = 32u64
+    pub max_subcalls_per_turn: u64 = 64u64
+    pub max_subcall_args_bytes: u64 = 65_536u64
+    pub max_subcall_result_bytes: u64 = 65_536u64
+    pub max_output_bytes: u64 = 24_576u64
+    pub max_json_depth: u64 = 64u64
+    pub gc_threshold_objects: u64 = 4_096u64
+}
+
+pub fn default_limits() -> Limits {
+    Limits {
+        max_script_bytes: 65_536u64,
+        max_ticks: 2_000_000u64,
+        max_active_ms: 10_000u64,
+        max_heap_bytes: 16_777_216u64,
+        max_string_bytes: 1_048_576u64,
+        max_collection_len: 100_000u64,
+        max_call_depth: 256u64,
+        max_microtasks: 10_000u64,
+        max_subcalls_per_exec: 32u64,
+        max_subcalls_per_turn: 64u64,
+        max_subcall_args_bytes: 65_536u64,
+        max_subcall_result_bytes: 65_536u64,
+        max_output_bytes: 24_576u64,
+        max_json_depth: 64u64,
+        gc_threshold_objects: 4_096u64,
+    }
+}
+
+/// Service d'hôte du runtime : appels natifs, journalisation, annulation.
+/// Le runtime n'appelle jamais directement le système ; les tests fournissent
+/// `JsHost.Null` ou un double de leur choix.
+pub service JsHost {
+    fn call(name: str, args_json: str) -> Result<str, JsError>;
+    fn log(line: str);
+    fn cancelled() -> bool;
+}
+
+/// Hôte absent : aucun appel natif possible, journal muet, jamais annulé.
+pub layer JsHost.Null: JsHost {
+    fn call(_name: str, _args_json: str) -> Result<str, JsError> {
+        .Err(js_err(.RuntimeError, "aucun hôte configuré"))
+    }
+
+    fn log(_line: str) {}
+
+    fn cancelled() -> bool {
+        false
+    }
+}
+
+/// Handle générationnel vers un emplacement d'arène.
+@derive(Copy, Eq, Show)
+pub struct Handle {
+    pub idx: u32
+    pub gen: u32
+}
+
+@derive(Eq, Show)
+pub enum JsVal {
+    Undefined
+    Null
+    Bool { v: bool }
+    Num { v: f64 }
+    Str { v: str }
+    Obj { h: Handle }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PromiseState {
+    Pending
+    Fulfilled
+    Rejected
+}
+
+pub struct PromiseReaction {
+    pub target: Option<Handle> = Option.None
+    pub on_fulfilled: Option<JsVal> = Option.None
+    pub on_rejected: Option<JsVal> = Option.None
+    pub is_finally: bool = false
+    pub resume_frame: Option<u64> = Option.None
+}
+
+pub struct EnvBinding {
+    pub name: str
+    pub value: JsVal
+    pub is_const: bool
+}
+
+pub struct JsObjectData {
+    pub entries: Vec<(str, JsVal)>
+    pub index: Option<std.SecureMap<str, u64>>
+    pub frozen: bool
+}
+
+pub enum JsObjKind {
+    Object { data: JsObjectData }
+    Array { items: Vec<JsVal> }
+    Closure { func_id: u32, env: Handle }
+    Env { parent: Option<Handle>, bindings: Vec<EnvBinding> }
+    Promise { state: PromiseState, value: JsVal, reactions: Vec<PromiseReaction> }
+    NativeFn { name: str }
+    ErrorObj { name: str, message: str }
+}
+
+pub struct Slot {
+    pub gen: u32
+    pub alive: bool
+    pub marked: bool
+    pub bytes: u64
+    pub obj: Option<JsObjKind>
+}
+
+pub struct Heap {
+    pub slots: Vec<Slot>
+    pub free: Vec<u32>
+    pub live_objects: u64
+    pub live_bytes: u64
+    pub peak_bytes: u64
+    pub limits: Limits
+    pub gc_runs: u64
+}
+
+// Petits objets (<= 8 clés) : scan linéaire des entrées. Au-delà, un index
+// `std.SecureMap` à clé SipHash déterministe accélère les recherches sans
+// jamais réordonner les entrées (l'ordre d'insertion reste dans `entries`).
+priv const OBJ_INDEX_THRESHOLD: u64 = 8u64
+priv const OBJ_INDEX_KEY: [u8; 16] = b"a1rt-obj-index!!"
+
+// ---------------------------------------------------------------------------
+// Helpers de chaînes (isole une future migration UTF-16)
+// ---------------------------------------------------------------------------
+
+pub fn js_str_len(s: str) -> u64 {
+    s.len()
+}
+
+pub fn js_str_chars(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _c in s.chars() {
+        n += 1u64
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Clones et estimations
+// ---------------------------------------------------------------------------
+
+priv fn clone_val(v: view JsVal) -> JsVal {
+    match v {
+        .Undefined => .Undefined,
+        .Null => .Null,
+        .Bool { v: b } => .Bool { v: b },
+        .Num { v: n } => .Num { v: n },
+        .Str { v: s } => .Str { v: s.clone() },
+        .Obj { h } => .Obj { h: h },
+    }
+}
+
+priv fn clone_jsobj(k: view JsObjKind) -> JsObjKind {
+    match k {
+        .Object { data } => .Object {
+            data: JsObjectData {
+                entries: data.entries.clone(),
+                index: data.index.clone(),
+                frozen: data.frozen,
+            },
+        },
+        .Array { items } => .Array { items: items.clone() },
+        .Closure { func_id, env } => .Closure { func_id: func_id, env: env },
+        .Env { parent, bindings } => .Env { parent: parent, bindings: bindings.clone() },
+        .Promise { state, value, reactions } => .Promise {
+            state: state,
+            value: clone_val(value),
+            reactions: reactions.clone(),
+        },
+        .NativeFn { name } => .NativeFn { name: name.clone() },
+        .ErrorObj { name, message } => .ErrorObj { name: name.clone(), message: message.clone() },
+    }
+}
+
+priv fn val_est_bytes(v: view JsVal) -> u64 {
+    match v {
+        .Str { v: s } => 16u64 + js_str_len(s),
+        _ => 16u64,
+    }
+}
+
+priv fn opt_val_est_bytes(v: view Option<JsVal>) -> u64 {
+    match v {
+        .Some(inner) => val_est_bytes(inner),
+        .None => 0u64,
+    }
+}
+
+// Forfait structurel de 48 o par réaction + octets réels des handlers.
+priv fn reaction_est_bytes(r: view PromiseReaction) -> u64 {
+    let bytes: u64 = 48u64
+    bytes + opt_val_est_bytes(r.on_fulfilled) + opt_val_est_bytes(r.on_rejected)
+}
+
+priv fn jsobj_est_bytes(k: view JsObjKind) -> u64 {
+    match k {
+        .Object { data } => {
+            let total: u64 = 24u64
+            for i in 0..data.entries.len() {
+                total += js_str_len(data.entries[i].0) + 16u64 + val_est_bytes(data.entries[i].1)
+            }
+            total
+        }
+        .Array { items } => {
+            let total: u64 = 16u64
+            for i in 0..items.len() {
+                total += val_est_bytes(items[i])
+            }
+            total
+        }
+        .Closure { .. } => 32u64,
+        .Env { bindings, .. } => {
+            let total: u64 = 24u64
+            for i in 0..bindings.len() {
+                total += js_str_len(bindings[i].name) + 16u64 + val_est_bytes(bindings[i].value)
+            }
+            total
+        }
+        .Promise { value, reactions, .. } => {
+            let total: u64 = 32u64 + val_est_bytes(value)
+            for i in 0..reactions.len() {
+                total += reaction_est_bytes(reactions[i])
+            }
+            total
+        }
+        .NativeFn { name } => 16u64 + js_str_len(name),
+        .ErrorObj { name, message } => 32u64 + js_str_len(name) + js_str_len(message),
+    }
+}
+
+priv fn next_gen(g: u32) -> u32 {
+    if g == std.u32.MAX {
+        1u32
+    } else {
+        g + 1u32
+    }
+}
+
+priv fn invalid_handle() -> JsError {
+    js_err(.RuntimeError, "handle invalide ou périmé")
+}
+
+// ---------------------------------------------------------------------------
+// Arène générationnelle et budgets
+// ---------------------------------------------------------------------------
+
+pub fn heap_new(limits: Limits) -> Heap {
+    Heap {
+        slots: [],
+        free: [],
+        live_objects: 0u64,
+        live_bytes: 0u64,
+        peak_bytes: 0u64,
+        limits: limits.clone(),
+        gc_runs: 0u64,
+    }
+}
+
+priv fn handle_alive(heap: Heap, h: Handle) -> bool {
+    let i: u64 = h.idx.to_u64()
+    if i >= heap.slots.len() {
+        return false
+    }
+    heap.slots[i].alive && heap.slots[i].gen == h.gen
+}
+
+pub fn charge_bytes(mut heap: Heap, delta: u64) -> Result<(), JsError> {
+    if heap.live_bytes > heap.limits.max_heap_bytes {
+        return .Err(js_fatal(.LimitExceeded, "plafond mémoire dépassé"))
+    }
+    if delta > heap.limits.max_heap_bytes - heap.live_bytes {
+        return .Err(js_fatal(.LimitExceeded, "plafond mémoire dépassé"))
+    }
+    heap.live_bytes += delta
+    if heap.live_bytes > heap.peak_bytes {
+        heap.peak_bytes = heap.live_bytes
+    }
+    .Ok(())
+}
+
+/// Ajuste les octets comptabilisés d'un slot : charge la hausse (refuse si
+/// `live_bytes + delta > max_heap_bytes`) et rembourse la baisse sans underflow.
+pub fn set_slot_bytes(mut heap: Heap, h: Handle, new_bytes: u64) -> Result<(), JsError> {
+    if !handle_alive(heap, h) {
+        return .Err(invalid_handle())
+    }
+    let idx: u64 = h.idx.to_u64()
+    let old_bytes: u64 = heap.slots[idx].bytes
+    if new_bytes > old_bytes {
+        let delta: u64 = new_bytes - old_bytes
+        if heap.live_bytes > heap.limits.max_heap_bytes
+            || delta > heap.limits.max_heap_bytes - heap.live_bytes
+        {
+            return .Err(js_fatal(.LimitExceeded, "plafond mémoire dépassé"))
+        }
+        heap.slots[idx].bytes = new_bytes
+        heap.live_bytes += delta
+        if heap.live_bytes > heap.peak_bytes {
+            heap.peak_bytes = heap.live_bytes
+        }
+    } else if new_bytes < old_bytes {
+        let delta: u64 = old_bytes - new_bytes
+        heap.slots[idx].bytes = new_bytes
+        if delta <= heap.live_bytes {
+            heap.live_bytes -= delta
+        } else {
+            heap.live_bytes = 0u64
+        }
+    } else {
+        ()
+    }
+    .Ok(())
+}
+
+pub fn alloc_obj(mut heap: Heap, move obj: JsObjKind, est_bytes: u64) -> Result<Handle, JsError> {
+    if heap.live_bytes > heap.limits.max_heap_bytes {
+        return .Err(js_fatal(.LimitExceeded, "plafond mémoire dépassé"))
+    }
+    if est_bytes > heap.limits.max_heap_bytes - heap.live_bytes {
+        return .Err(js_fatal(.LimitExceeded, "plafond mémoire dépassé"))
+    }
+    if !heap.free.is_empty() {
+        let idx: u32 = heap.free.pop() ?? 0u32
+        let new_gen: u32 = next_gen(heap.slots[idx.to_u64()].gen)
+        let _old: Slot = std.mem.replace(
+            mut heap.slots[idx.to_u64()],
+            Slot {
+                gen: new_gen,
+                alive: true,
+                marked: false,
+                bytes: est_bytes,
+                obj: .Some(obj),
+            },
+        )
+        heap.live_objects += 1u64
+        heap.live_bytes += est_bytes
+        if heap.live_bytes > heap.peak_bytes {
+            heap.peak_bytes = heap.live_bytes
+        }
+        return .Ok(Handle { idx: idx, gen: new_gen })
+    }
+    if heap.slots.len() >= std.u32.MAX.to_u64() {
+        return .Err(js_fatal(.LimitExceeded, "arène saturée"))
+    }
+    let idx: u32 = heap.slots.len().to_u32()
+    let new_gen: u32 = 1u32
+    heap.slots.push(Slot {
+        gen: new_gen,
+        alive: true,
+        marked: false,
+        bytes: est_bytes,
+        obj: .Some(obj),
+    })
+    heap.live_objects += 1u64
+    heap.live_bytes += est_bytes
+    if heap.live_bytes > heap.peak_bytes {
+        heap.peak_bytes = heap.live_bytes
+    }
+    .Ok(Handle { idx: idx, gen: new_gen })
+}
+
+pub fn get_obj(heap: Heap, h: Handle) -> Option<view JsObjKind> {
+    let i: u64 = h.idx.to_u64()
+    if i >= heap.slots.len() {
+        return .None
+    }
+    if !heap.slots[i].alive || heap.slots[i].gen != h.gen {
+        return .None
+    }
+    match heap.slots[i].obj {
+        .Some(o) => .Some(o),
+        .None => .None,
+    }
+}
+
+pub fn get_obj_cloned(heap: Heap, h: Handle) -> Option<JsObjKind> {
+    match get_obj(heap, h) {
+        .Some(o) => .Some(clone_jsobj(o)),
+        .None => .None,
+    }
+}
+
+pub fn replace_obj(mut heap: Heap, h: Handle, move obj: JsObjKind) -> Result<(), JsError> {
+    if !handle_alive(heap, h) {
+        return .Err(invalid_handle())
+    }
+    let new_bytes: u64 = jsobj_est_bytes(obj)
+    set_slot_bytes(mut heap, h, new_bytes)?
+    let _old: Option<JsObjKind> = std.mem.replace(mut heap.slots[h.idx.to_u64()].obj, .Some(obj))
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// GC mark-and-sweep itératif (worklist, aucune récursion)
+// ---------------------------------------------------------------------------
+
+priv fn gc_push_val(mut work: Vec<Handle>, v: view JsVal) {
+    match v {
+        .Obj { h } => work.push(h),
+        _ => (),
+    }
+}
+
+priv fn gc_push_opt_val(mut work: Vec<Handle>, v: view Option<JsVal>) {
+    match v {
+        .Some(inner) => gc_push_val(mut work, inner),
+        .None => (),
+    }
+}
+
+pub fn gc_collect(mut heap: Heap, roots: Vec<Handle>) -> u64 {
+    for slot in mut heap.slots {
+        slot.marked = false
+    }
+    let work: Vec<Handle> = []
+    for i in 0..roots.len() {
+        work.push(roots[i])
+    }
+    while !work.is_empty() {
+        let h: Handle = work.pop() ?? Handle { idx: 0u32, gen: 0u32 }
+        let i: u64 = h.idx.to_u64()
+        if i >= heap.slots.len() {
+            continue
+        }
+        if !heap.slots[i].alive || heap.slots[i].gen != h.gen || heap.slots[i].marked {
+            continue
+        }
+        heap.slots[i].marked = true
+        match get_obj(heap, h) {
+            .Some(o) => match o {
+                .Object { data } => {
+                    for j in 0..data.entries.len() {
+                        gc_push_val(mut work, data.entries[j].1)
+                    }
+                }
+                .Array { items } => {
+                    for j in 0..items.len() {
+                        gc_push_val(mut work, items[j])
+                    }
+                }
+                .Closure { func_id: _, env } => {
+                    work.push(env)
+                }
+                .Env { parent, bindings } => {
+                    match parent {
+                        .Some(p) => work.push(p),
+                        .None => (),
+                    }
+                    for j in 0..bindings.len() {
+                        gc_push_val(mut work, bindings[j].value)
+                    }
+                }
+                .Promise { state: _, value, reactions } => {
+                    gc_push_val(mut work, value)
+                    for j in 0..reactions.len() {
+                        match reactions[j].target {
+                            .Some(t) => work.push(t),
+                            .None => (),
+                        }
+                        gc_push_opt_val(mut work, reactions[j].on_fulfilled)
+                        gc_push_opt_val(mut work, reactions[j].on_rejected)
+                    }
+                }
+                .NativeFn { .. } => (),
+                .ErrorObj { .. } => (),
+            },
+            .None => (),
+        }
+    }
+
+    let freed: u64 = 0u64
+    for i in 0..heap.slots.len() {
+        let alive: bool = heap.slots[i].alive
+        let marked: bool = heap.slots[i].marked
+        if alive && !marked {
+            let bytes: u64 = heap.slots[i].bytes
+            if heap.live_objects > 0u64 {
+                heap.live_objects -= 1u64
+            }
+            if bytes <= heap.live_bytes {
+                heap.live_bytes -= bytes
+            } else {
+                heap.live_bytes = 0u64
+            }
+            heap.slots[i].alive = false
+            heap.slots[i].marked = false
+            heap.slots[i].bytes = 0u64
+            heap.slots[i].gen = next_gen(heap.slots[i].gen)
+            let _old: Option<JsObjKind> = std.mem.replace(mut heap.slots[i].obj, .None)
+            heap.free.push(i.to_u32())
+            freed += 1u64
+        } else {
+            heap.slots[i].marked = false
+        }
+    }
+    heap.gc_runs += 1u64
+    freed
+}
+
+// ---------------------------------------------------------------------------
+// Objets
+// ---------------------------------------------------------------------------
+
+priv fn obj_find(data: view JsObjectData, key: str) -> Option<u64> {
+    if data.index is .Some(m) {
+        return std.SecureMap.index_of_str_opt(m, key)
+    }
+    for i in 0..data.entries.len() {
+        if data.entries[i].0 == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn obj_rebuild_index(mut data: JsObjectData) {
+    let k: std.crypto.SipKey = std.crypto.SipKey.from_bytes(OBJ_INDEX_KEY)
+    let m: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(k)
+    for i in 0..data.entries.len() {
+        m.insert(data.entries[i].0.clone(), i)
+    }
+    data.index = .Some(m)
+}
+
+priv fn obj_index_put(mut data: JsObjectData, key: str, pos: u64) {
+    let old: Option<std.SecureMap<str, u64>> = std.mem.replace(mut data.index, .None)
+    match old {
+        .Some(m) => {
+            m.insert(key.clone(), pos)
+            data.index = .Some(m)
+        }
+        .None => (),
+    }
+}
+
+pub fn obj_new(mut heap: Heap) -> Result<Handle, JsError> {
+    let obj: JsObjKind = .Object {
+        data: JsObjectData { entries: [], index: .None, frozen: false },
+    }
+    alloc_obj(mut heap, move obj, 24u64)
+}
+
+pub fn obj_get(heap: Heap, h: Handle, key: str) -> Result<JsVal, JsError> {
+    match get_obj(heap, h) {
+        .Some(o) => match o {
+            .Object { data } => match obj_find(data, key) {
+                .Some(i) => .Ok(clone_val(data.entries[i].1)),
+                .None => .Ok(.Undefined),
+            },
+            _ => .Err(js_err(.TypeError, "objet attendu")),
+        },
+        .None => .Err(invalid_handle()),
+    }
+}
+
+pub fn obj_set(mut heap: Heap, h: Handle, key: str, move value: JsVal) -> Result<(), JsError> {
+    if js_str_len(key) > heap.limits.max_string_bytes {
+        return .Err(js_fatal(.LimitExceeded, "clé trop longue"))
+    }
+    let cloned: JsObjKind = match get_obj_cloned(heap, h) {
+        .Some(o) => o,
+        .None => return .Err(invalid_handle()),
+    }
+    match cloned {
+        .Object { data: payload } => {
+            let data: JsObjectData = payload
+            if data.frozen {
+                return .Err(js_err(.TypeError, "objet gelé"))
+            }
+            let existing: Option<u64> = obj_find(data, key)
+            match existing {
+                .Some(i) => {
+                    let _old: JsVal = std.mem.replace(mut data.entries[i].1, move value)
+                    // replace_obj -> set_slot_bytes : charge/rembourse l'écart exact.
+                    replace_obj(mut heap, h, .Object { data: data })
+                }
+                .None => {
+                    if data.entries.len() >= heap.limits.max_collection_len {
+                        return .Err(js_fatal(.LimitExceeded, "plafond de collection atteint"))
+                    }
+                    data.entries.push((key.clone(), move value))
+                    let pos: u64 = data.entries.len() - 1u64
+                    if data.index is .Some(_) {
+                        obj_index_put(mut data, key, pos)
+                    } else if data.entries.len() > OBJ_INDEX_THRESHOLD {
+                        obj_rebuild_index(mut data)
+                    }
+                    replace_obj(mut heap, h, .Object { data: data })
+                }
+            }
+        }
+        _ => .Err(js_err(.TypeError, "objet attendu")),
+    }
+}
+
+pub fn obj_delete(mut heap: Heap, h: Handle, key: str) -> Result<bool, JsError> {
+    let cloned: JsObjKind = match get_obj_cloned(heap, h) {
+        .Some(o) => o,
+        .None => return .Err(invalid_handle()),
+    }
+    match cloned {
+        .Object { data: payload } => {
+            let data: JsObjectData = payload
+            if data.frozen {
+                return .Err(js_err(.TypeError, "objet gelé"))
+            }
+            let existing: Option<u64> = obj_find(data, key)
+            let .Some(i) = existing else {
+                return .Ok(false)
+            }
+            let _removed: (str, JsVal) = data.entries.remove(i) ?? ("", .Undefined)
+            if data.entries.len() > OBJ_INDEX_THRESHOLD {
+                obj_rebuild_index(mut data)
+            } else {
+                data.index = .None
+            }
+            replace_obj(mut heap, h, .Object { data: data })?
+            .Ok(true)
+        }
+        _ => .Err(js_err(.TypeError, "objet attendu")),
+    }
+}
+
+pub fn obj_has(heap: Heap, h: Handle, key: str) -> Result<bool, JsError> {
+    match get_obj(heap, h) {
+        .Some(o) => match o {
+            .Object { data } => .Ok(obj_find(data, key) is .Some(_)),
+            _ => .Err(js_err(.TypeError, "objet attendu")),
+        },
+        .None => .Err(invalid_handle()),
+    }
+}
+
+pub fn obj_keys(heap: Heap, h: Handle) -> Result<Vec<str>, JsError> {
+    match get_obj(heap, h) {
+        .Some(o) => match o {
+            .Object { data } => {
+                let out: Vec<str> = []
+                for i in 0..data.entries.len() {
+                    out.push(data.entries[i].0.clone())
+                }
+                .Ok(out)
+            }
+            _ => .Err(js_err(.TypeError, "objet attendu")),
+        },
+        .None => .Err(invalid_handle()),
+    }
+}
+
+pub fn obj_entries(heap: Heap, h: Handle) -> Result<Vec<(str, JsVal)>, JsError> {
+    match get_obj(heap, h) {
+        .Some(o) => match o {
+            .Object { data } => {
+                let out: Vec<(str, JsVal)> = []
+                for i in 0..data.entries.len() {
+                    out.push((data.entries[i].0.clone(), clone_val(data.entries[i].1)))
+                }
+                .Ok(out)
+            }
+            _ => .Err(js_err(.TypeError, "objet attendu")),
+        },
+        .None => .Err(invalid_handle()),
+    }
+}
+
+pub fn obj_values(heap: Heap, h: Handle) -> Result<Vec<JsVal>, JsError> {
+    match get_obj(heap, h) {
+        .Some(o) => match o {
+            .Object { data } => {
+                let out: Vec<JsVal> = []
+                for i in 0..data.entries.len() {
+                    out.push(clone_val(data.entries[i].1))
+                }
+                .Ok(out)
+            }
+            _ => .Err(js_err(.TypeError, "objet attendu")),
+        },
+        .None => .Err(invalid_handle()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tableaux
+// ---------------------------------------------------------------------------
+
+pub fn arr_new(mut heap: Heap) -> Result<Handle, JsError> {
+    let obj: JsObjKind = .Array { items: [] }
+    alloc_obj(mut heap, move obj, 16u64)
+}
+
+pub fn arr_from(mut heap: Heap, move items: Vec<JsVal>) -> Result<Handle, JsError> {
+    if items.len() > heap.limits.max_collection_len {
+        return .Err(js_fatal(.LimitExceeded, "plafond de collection atteint"))
+    }
+    let est: u64 = 16u64
+    for i in 0..items.len() {
+        est += val_est_bytes(items[i])
+    }
+    let obj: JsObjKind = .Array { items: items }
+    alloc_obj(mut heap, move obj, est)
+}
+
+pub fn arr_len(heap: Heap, h: Handle) -> Result<u64, JsError> {
+    match get_obj(heap, h) {
+        .Some(o) => match o {
+            .Array { items } => .Ok(items.len()),
+            _ => .Err(js_err(.TypeError, "tableau attendu")),
+        },
+        .None => .Err(invalid_handle()),
+    }
+}
+
+pub fn arr_get(heap: Heap, h: Handle, i: u64) -> Result<JsVal, JsError> {
+    match get_obj(heap, h) {
+        .Some(o) => match o {
+            .Array { items } => {
+                if i >= items.len() {
+                    return .Err(js_err(.RangeError, "index hors bornes"))
+                }
+                .Ok(clone_val(items[i]))
+            }
+            _ => .Err(js_err(.TypeError, "tableau attendu")),
+        },
+        .None => .Err(invalid_handle()),
+    }
+}
+
+pub fn arr_set(mut heap: Heap, h: Handle, i: u64, move value: JsVal) -> Result<(), JsError> {
+    let cloned: JsObjKind = match get_obj_cloned(heap, h) {
+        .Some(o) => o,
+        .None => return .Err(invalid_handle()),
+    }
+    match cloned {
+        .Array { items: payload } => {
+            let items: Vec<JsVal> = payload
+            if i >= items.len() {
+                return .Err(js_err(.RangeError, "index hors bornes"))
+            }
+            let _old: JsVal = std.mem.replace(mut items[i], move value)
+            // replace_obj -> set_slot_bytes : charge/rembourse l'écart exact.
+            replace_obj(mut heap, h, .Array { items: items })
+        }
+        _ => .Err(js_err(.TypeError, "tableau attendu")),
+    }
+}
+
+pub fn arr_push(mut heap: Heap, h: Handle, move value: JsVal) -> Result<(), JsError> {
+    let cloned: JsObjKind = match get_obj_cloned(heap, h) {
+        .Some(o) => o,
+        .None => return .Err(invalid_handle()),
+    }
+    match cloned {
+        .Array { items: payload } => {
+            let items: Vec<JsVal> = payload
+            if items.len() >= heap.limits.max_collection_len {
+                return .Err(js_fatal(.LimitExceeded, "plafond de collection atteint"))
+            }
+            items.push(move value)
+            // replace_obj -> set_slot_bytes : facture val_est_bytes(value).
+            replace_obj(mut heap, h, .Array { items: items })
+        }
+        _ => .Err(js_err(.TypeError, "tableau attendu")),
+    }
+}
+
+pub fn arr_pop(mut heap: Heap, h: Handle) -> Result<JsVal, JsError> {
+    let cloned: JsObjKind = match get_obj_cloned(heap, h) {
+        .Some(o) => o,
+        .None => return .Err(invalid_handle()),
+    }
+    match cloned {
+        .Array { items: payload } => {
+            let items: Vec<JsVal> = payload
+            if items.is_empty() {
+                return .Ok(.Undefined)
+            }
+            let popped: JsVal = items.pop() ?? .Undefined
+            replace_obj(mut heap, h, .Array { items: items })?
+            .Ok(popped)
+        }
+        _ => .Err(js_err(.TypeError, "tableau attendu")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Environnements lexicaux
+// ---------------------------------------------------------------------------
+
+priv fn binding_find(bindings: Vec<EnvBinding>, name: str) -> Option<u64> {
+    for i in 0..bindings.len() {
+        if bindings[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn env_new(mut heap: Heap, parent: Option<Handle>) -> Result<Handle, JsError> {
+    match parent {
+        .Some(ph) => match get_obj(heap, ph) {
+            .Some(o) => match o {
+                .Env { .. } => (),
+                _ => return .Err(js_err(.TypeError, "environnement parent attendu")),
+            },
+            .None => return .Err(invalid_handle()),
+        },
+        .None => (),
+    }
+    let obj: JsObjKind = .Env { parent: parent, bindings: [] }
+    alloc_obj(mut heap, move obj, 24u64)
+}
+
+pub fn env_define(
+    mut heap: Heap,
+    env: Handle,
+    name: str,
+    move value: JsVal,
+    is_const: bool,
+) -> Result<(), JsError> {
+    if js_str_len(name) > heap.limits.max_string_bytes {
+        return .Err(js_fatal(.LimitExceeded, "nom de liaison trop long"))
+    }
+    let cloned: JsObjKind = match get_obj_cloned(heap, env) {
+        .Some(o) => o,
+        .None => return .Err(invalid_handle()),
+    }
+    match cloned {
+        .Env { parent: parent, bindings: payload } => {
+            let bindings: Vec<EnvBinding> = payload
+            let existing: Option<u64> = binding_find(bindings, name)
+            match existing {
+                .Some(i) => {
+                    let _old: JsVal = std.mem.replace(mut bindings[i].value, move value)
+                    bindings[i].is_const = is_const
+                    // replace_obj -> set_slot_bytes : charge/rembourse l'écart exact.
+                    replace_obj(mut heap, env, .Env { parent: parent, bindings: bindings })
+                }
+                .None => {
+                    if bindings.len() >= heap.limits.max_collection_len {
+                        return .Err(js_fatal(.LimitExceeded, "plafond de collection atteint"))
+                    }
+                    bindings.push(EnvBinding { name: name.clone(), value: move value, is_const: is_const })
+                    replace_obj(mut heap, env, .Env { parent: parent, bindings: bindings })
+                }
+            }
+        }
+        _ => .Err(js_err(.TypeError, "environnement attendu")),
+    }
+}
+
+priv fn env_depth_limit(heap: Heap) -> u64 {
+    if heap.limits.max_call_depth > 1000u64 {
+        1024u64
+    } else {
+        heap.limits.max_call_depth + 24u64
+    }
+}
+
+pub fn env_get(heap: Heap, env: Handle, name: str) -> Result<JsVal, JsError> {
+    let current: Option<Handle> = .Some(env)
+    let depth: u64 = 0u64
+    let max_depth: u64 = env_depth_limit(heap)
+    while current is .Some(h) {
+        if depth >= max_depth {
+            return .Err(js_err(.ReferenceError, "chaîne d'environnements cyclique ou trop profonde"))
+        }
+        depth += 1u64
+        let next: Option<Handle> = .None
+        match get_obj(heap, h) {
+            .Some(o) => match o {
+                .Env { parent, bindings } => {
+                    let found: Option<u64> = .None
+                    for i in 0..bindings.len() {
+                        if bindings[i].name == name {
+                            found = .Some(i)
+                            break
+                        }
+                    }
+                    match found {
+                        .Some(i) => return .Ok(clone_val(bindings[i].value)),
+                        .None => match parent {
+                            .Some(p) => next = .Some(p),
+                            .None => next = .None,
+                        },
+                    }
+                }
+                _ => return .Err(js_err(.TypeError, "environnement attendu")),
+            },
+            .None => return .Err(invalid_handle()),
+        }
+        current = next
+    }
+    .Err(js_err(.ReferenceError, "variable non définie"))
+}
+
+priv fn env_find_owner(heap: Heap, env: Handle, name: str) -> Result<Option<Handle>, JsError> {
+    let current: Option<Handle> = .Some(env)
+    let depth: u64 = 0u64
+    let max_depth: u64 = env_depth_limit(heap)
+    while current is .Some(h) {
+        if depth >= max_depth {
+            return .Err(js_err(.ReferenceError, "chaîne d'environnements cyclique ou trop profonde"))
+        }
+        depth += 1u64
+        let next: Option<Handle> = .None
+        match get_obj(heap, h) {
+            .Some(o) => match o {
+                .Env { parent, bindings } => {
+                    let hit: bool = false
+                    for i in 0..bindings.len() {
+                        if bindings[i].name == name {
+                            hit = true
+                            break
+                        }
+                    }
+                    if hit {
+                        return .Ok(.Some(h))
+                    }
+                    match parent {
+                        .Some(p) => next = .Some(p),
+                        .None => next = .None,
+                    }
+                }
+                _ => return .Err(js_err(.TypeError, "environnement attendu")),
+            },
+            .None => return .Err(invalid_handle()),
+        }
+        current = next
+    }
+    .Ok(.None)
+}
+
+pub fn env_set(mut heap: Heap, env: Handle, name: str, move value: JsVal) -> Result<(), JsError> {
+    let owner_opt: Option<Handle> = env_find_owner(heap, env, name)?
+    let .Some(owner) = owner_opt else {
+        return .Err(js_err(.ReferenceError, "variable non définie"))
+    }
+    let cloned: JsObjKind = match get_obj_cloned(heap, owner) {
+        .Some(o) => o,
+        .None => return .Err(invalid_handle()),
+    }
+    match cloned {
+        .Env { parent: parent, bindings: payload } => {
+            let bindings: Vec<EnvBinding> = payload
+            let existing: Option<u64> = binding_find(bindings, name)
+            let .Some(i) = existing else {
+                return .Err(js_err(.ReferenceError, "variable non définie"))
+            }
+            if bindings[i].is_const {
+                return .Err(js_err(.TypeError, "affectation à une constante"))
+            }
+            let _old: JsVal = std.mem.replace(mut bindings[i].value, move value)
+            // replace_obj -> set_slot_bytes : charge/rembourse l'écart exact.
+            replace_obj(mut heap, owner, .Env { parent: parent, bindings: bindings })
+        }
+        _ => .Err(js_err(.TypeError, "environnement attendu")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Closures, fonctions natives, erreurs
+// ---------------------------------------------------------------------------
+
+pub fn closure_new(mut heap: Heap, func_id: u32, env: Handle) -> Result<Handle, JsError> {
+    match get_obj(heap, env) {
+        .Some(o) => match o {
+            .Env { .. } => (),
+            _ => return .Err(js_err(.TypeError, "environnement attendu")),
+        },
+        .None => return .Err(invalid_handle()),
+    }
+    let obj: JsObjKind = .Closure { func_id: func_id, env: env }
+    alloc_obj(mut heap, move obj, 32u64)
+}
+
+pub fn native_new(mut heap: Heap, name: str) -> Result<Handle, JsError> {
+    if js_str_len(name) > heap.limits.max_string_bytes {
+        return .Err(js_fatal(.LimitExceeded, "nom natif trop long"))
+    }
+    let est: u64 = 16u64 + js_str_len(name)
+    let obj: JsObjKind = .NativeFn { name: name.clone() }
+    alloc_obj(mut heap, move obj, est)
+}
+
+pub fn error_obj_new(mut heap: Heap, name: str, message: str) -> Result<Handle, JsError> {
+    if js_str_len(name) > heap.limits.max_string_bytes || js_str_len(message) > heap.limits.max_string_bytes {
+        return .Err(js_fatal(.LimitExceeded, "message d'erreur trop long"))
+    }
+    let est: u64 = 32u64 + js_str_len(name) + js_str_len(message)
+    let obj: JsObjKind = .ErrorObj { name: name.clone(), message: message.clone() }
+    alloc_obj(mut heap, move obj, est)
+}
+
+// ---------------------------------------------------------------------------
+// Promises
+// ---------------------------------------------------------------------------
+
+pub fn promise_new(mut heap: Heap) -> Result<Handle, JsError> {
+    let obj: JsObjKind = .Promise { state: .Pending, value: .Undefined, reactions: [] }
+    alloc_obj(mut heap, move obj, 48u64)
+}
+
+pub fn promise_state(heap: Heap, h: Handle) -> Result<PromiseState, JsError> {
+    match get_obj(heap, h) {
+        .Some(o) => match o {
+            .Promise { state, .. } => .Ok(state),
+            _ => .Err(js_err(.TypeError, "promise attendue")),
+        },
+        .None => .Err(invalid_handle()),
+    }
+}
+
+pub fn promise_value(heap: Heap, h: Handle) -> Result<JsVal, JsError> {
+    match get_obj(heap, h) {
+        .Some(o) => match o {
+            .Promise { value, .. } => .Ok(clone_val(value)),
+            _ => .Err(js_err(.TypeError, "promise attendue")),
+        },
+        .None => .Err(invalid_handle()),
+    }
+}
+
+pub fn promise_settle(
+    mut heap: Heap,
+    h: Handle,
+    state: PromiseState,
+    move value: JsVal,
+) -> Result<bool, JsError> {
+    let cloned: JsObjKind = match get_obj_cloned(heap, h) {
+        .Some(o) => o,
+        .None => return .Err(invalid_handle()),
+    }
+    match cloned {
+        .Promise { state: cur_state, value: _cur_value, reactions: reactions } => {
+            if cur_state != .Pending {
+                return .Ok(false)
+            }
+            if state == .Pending {
+                return .Err(js_err(.TypeError, "état de promise invalide"))
+            }
+            replace_obj(
+                mut heap,
+                h,
+                .Promise { state: state, value: move value, reactions: reactions },
+            )?
+            .Ok(true)
+        }
+        _ => .Err(js_err(.TypeError, "promise attendue")),
+    }
+}
+
+pub fn promise_take_reactions(mut heap: Heap, h: Handle) -> Result<Vec<PromiseReaction>, JsError> {
+    let cloned: JsObjKind = match get_obj_cloned(heap, h) {
+        .Some(o) => o,
+        .None => return .Err(invalid_handle()),
+    }
+    match cloned {
+        .Promise { state, value, reactions: payload } => {
+            let taken: Vec<PromiseReaction> = payload
+            replace_obj(mut heap, h, .Promise { state: state, value: move value, reactions: [] })?
+            .Ok(taken)
+        }
+        _ => .Err(js_err(.TypeError, "promise attendue")),
+    }
+}
+
+pub fn promise_add_reaction(
+    mut heap: Heap,
+    h: Handle,
+    move reaction: PromiseReaction,
+) -> Result<(), JsError> {
+    let cloned: JsObjKind = match get_obj_cloned(heap, h) {
+        .Some(o) => o,
+        .None => return .Err(invalid_handle()),
+    }
+    match cloned {
+        .Promise { state, value, reactions: payload } => {
+            let reactions: Vec<PromiseReaction> = payload
+            if reactions.len() >= heap.limits.max_collection_len {
+                return .Err(js_fatal(.LimitExceeded, "plafond de collection atteint"))
+            }
+            reactions.push(move reaction)
+            // replace_obj -> set_slot_bytes : facture les handlers réels via val_est_bytes.
+            replace_obj(mut heap, h, .Promise { state: state, value: move value, reactions: reactions })
+        }
+        _ => .Err(js_err(.TypeError, "promise attendue")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Coercitions et sémantique JS
+// ---------------------------------------------------------------------------
+
+/// `typeof` pur (sans tas) : tout `Obj` vaut "object". La VM utilise
+/// `typeof_val(heap, v)` pour distinguer "function" sans perdre ce helper.
+pub fn typeof_str(v: JsVal) -> str {
+    match v {
+        .Undefined => "undefined",
+        .Null => "object",
+        .Bool { .. } => "boolean",
+        .Num { .. } => "number",
+        .Str { .. } => "string",
+        .Obj { .. } => "object",
+    }
+}
+
+/// `typeof` avec accès au tas : `Closure`/`NativeFn` rendent "function".
+pub fn typeof_val(heap: Heap, v: JsVal) -> str {
+    match v {
+        .Obj { h } => match get_obj(heap, h) {
+            .Some(o) => match o {
+                .Closure { .. } => "function",
+                .NativeFn { .. } => "function",
+                _ => "object",
+            },
+            .None => "undefined",
+        },
+        _ => typeof_str(v),
+    }
+}
+
+pub fn is_truthy(v: JsVal) -> bool {
+    match v {
+        .Undefined => false,
+        .Null => false,
+        .Bool { v: b } => b,
+        .Num { v: n } => !std.f64.is_nan(n) && n != 0.0,
+        .Str { v: s } => !s.is_empty(),
+        .Obj { .. } => true,
+    }
+}
+
+priv fn prefixed_radix_number(t: str, radix: u8) -> f64 {
+    if t.len() <= 2u64 {
+        return std.f64.NAN
+    }
+    let digits: str = t[2..].clone()
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64_radix(digits, radix)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+    match parsed {
+        .Some(n) => n.to_f64(),
+        .None => std.f64.NAN,
+    }
+}
+
+priv fn str_to_number(s: str) -> f64 {
+    let t: str = std.text.trim(s)
+    if t.is_empty() {
+        return 0.0
+    }
+    if t == "Infinity" || t == "+Infinity" {
+        return std.f64.INFINITY
+    }
+    if t == "-Infinity" {
+        return std.f64.NEG_INFINITY
+    }
+    let lower: str = std.text.lower(t)
+    if lower == "nan" || lower == "+nan" || lower == "-nan" {
+        return std.f64.NAN
+    }
+    if t.starts_with("0x") || t.starts_with("0X") {
+        return prefixed_radix_number(t, 16u8)
+    }
+    if t.starts_with("0b") || t.starts_with("0B") {
+        return prefixed_radix_number(t, 2u8)
+    }
+    if t.starts_with("0o") || t.starts_with("0O") {
+        return prefixed_radix_number(t, 8u8)
+    }
+    std.num.parse_f64(t) ?? std.f64.NAN
+}
+
+pub fn to_number(v: JsVal) -> f64 {
+    match v {
+        .Undefined => std.f64.NAN,
+        .Null => 0.0,
+        .Bool { v: b } => if b { 1.0 } else { 0.0 },
+        .Num { v: n } => n,
+        .Str { v: s } => str_to_number(s),
+        .Obj { .. } => std.f64.NAN,
+    }
+}
+
+priv fn num_to_str(x: f64) -> str {
+    if std.f64.is_nan(x) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(x) {
+        if x < 0.0 {
+            return "-Infinity"
+        }
+        return "Infinity"
+    }
+    if x == 0.0 {
+        return "0"
+    }
+    let raw: str = "${x}"
+    if raw.ends_with(".0") {
+        let cut: u64 = raw.len() - 2u64
+        let head: view str = raw[0..cut]
+        return head.to_owned()
+    }
+    raw
+}
+
+pub fn to_string(v: JsVal) -> str {
+    match v {
+        .Undefined => "undefined",
+        .Null => "null",
+        .Bool { v: b } => if b { "true" } else { "false" },
+        .Num { v: n } => num_to_str(n),
+        .Str { v: s } => s.clone(),
+        .Obj { .. } => "[object Object]",
+    }
+}
+
+pub fn to_uint32(x: f64) -> u32 {
+    if std.f64.is_nan(x) || std.f64.is_infinite(x) {
+        return 0u32
+    }
+    let t: f64 = std.f64.trunc(x)
+    let m: f64 = t % 4294967296.0
+    let p: f64 = if m < 0.0 { m + 4294967296.0 } else { m }
+    p.to_u32()
+}
+
+pub fn to_int32(x: f64) -> i32 {
+    std.u32.cast_signed(to_uint32(x))
+}
+
+pub fn strict_eq(a: JsVal, b: JsVal) -> bool {
+    match a {
+        .Undefined => match b {
+            .Undefined => true,
+            _ => false,
+        },
+        .Null => match b {
+            .Null => true,
+            _ => false,
+        },
+        .Bool { v: x } => match b {
+            .Bool { v: y } => x == y,
+            _ => false,
+        },
+        .Num { v: x } => match b {
+            .Num { v: y } => !std.f64.is_nan(x) && !std.f64.is_nan(y) && x == y,
+            _ => false,
+        },
+        .Str { v: x } => match b {
+            .Str { v: y } => x == y,
+            _ => false,
+        },
+        .Obj { h: x } => match b {
+            .Obj { h: y } => x == y,
+            _ => false,
+        },
+    }
+}
+
+priv fn num_loose_eq(x: f64, y: f64) -> bool {
+    !std.f64.is_nan(x) && !std.f64.is_nan(y) && x == y
+}
+
+pub fn loose_eq(a: JsVal, b: JsVal) -> bool {
+    if strict_eq(a, b) {
+        return true
+    }
+    match a {
+        .Undefined => match b {
+            .Null => true,
+            _ => false,
+        },
+        .Null => match b {
+            .Undefined => true,
+            _ => false,
+        },
+        .Bool { v: x } => {
+            let n: f64 = if x { 1.0 } else { 0.0 }
+            match b {
+                .Num { v: y } => num_loose_eq(n, y),
+                .Str { v: s } => num_loose_eq(n, str_to_number(s)),
+                _ => false,
+            }
+        }
+        .Num { v: x } => match b {
+            .Str { v: s } => num_loose_eq(x, str_to_number(s)),
+            .Bool { v: y } => num_loose_eq(x, if y { 1.0 } else { 0.0 }),
+            _ => false,
+        },
+        .Str { v: s } => match b {
+            .Num { v: y } => num_loose_eq(str_to_number(s), y),
+            .Bool { v: y } => num_loose_eq(str_to_number(s), if y { 1.0 } else { 0.0 }),
+            _ => false,
+        },
+        .Obj { .. } => false,
+    }
+}
+
+pub fn checked_str_concat(heap: Heap, a: str, b: str) -> Result<str, JsError> {
+    let la: u64 = js_str_len(a)
+    let lb: u64 = js_str_len(b)
+    if la > heap.limits.max_string_bytes || lb > heap.limits.max_string_bytes {
+        return .Err(js_fatal(.LimitExceeded, "chaîne trop longue"))
+    }
+    if lb > heap.limits.max_string_bytes - la {
+        return .Err(js_fatal(.LimitExceeded, "chaîne trop longue"))
+    }
+    let total: u64 = la + lb
+    if heap.live_bytes > heap.limits.max_heap_bytes
+        || total > heap.limits.max_heap_bytes - heap.live_bytes
+    {
+        return .Err(js_fatal(.LimitExceeded, "plafond mémoire dépassé"))
+    }
+    .Ok(std.text.concat(a, b))
+}
+
+pub fn checked_str_repeat(heap: Heap, s: str, n: u64) -> Result<str, JsError> {
+    let ls: u64 = js_str_len(s)
+    if ls == 0u64 || n == 0u64 {
+        return .Ok("")
+    }
+    if n > heap.limits.max_string_bytes / ls {
+        return .Err(js_fatal(.LimitExceeded, "chaîne répétée trop longue"))
+    }
+    let total: u64 = ls * n
+    if total > heap.limits.max_string_bytes {
+        return .Err(js_fatal(.LimitExceeded, "chaîne répétée trop longue"))
+    }
+    if heap.live_bytes > heap.limits.max_heap_bytes
+        || total > heap.limits.max_heap_bytes - heap.live_bytes
+    {
+        return .Err(js_fatal(.LimitExceeded, "plafond mémoire dépassé"))
+    }
+    .Ok(std.text.repeat(s, n))
+}
+
+// ---------------------------------------------------------------------------
+// Pont JSON borné
+// ---------------------------------------------------------------------------
+
+priv fn json_depth_exceeded(heap: Heap, depth: u64) -> bool {
+    depth > heap.limits.max_json_depth
+}
+
+pub fn js_from_json(mut heap: Heap, val: std.json.Value, depth: u64) -> Result<JsVal, JsError> {
+    if json_depth_exceeded(heap, depth) {
+        return .Err(js_fatal(.LimitExceeded, "profondeur JSON dépassée"))
+    }
+    match val {
+        .Null => .Ok(.Null),
+        .Bool { value } => .Ok(.Bool { v: value }),
+        .Number { value } => {
+            let n: f64 = std.num.parse_f64(value.text) ?? std.f64.NAN
+            if std.f64.is_nan(n) {
+                return .Err(js_err(.SyntaxError, "nombre JSON invalide"))
+            }
+            .Ok(.Num { v: n })
+        }
+        .Str { value } => {
+            let s: str = value.clone()
+            if js_str_len(s) > heap.limits.max_string_bytes {
+                return .Err(js_fatal(.LimitExceeded, "chaîne trop longue"))
+            }
+            .Ok(.Str { v: s })
+        }
+        .List { items } => {
+            if items.len() > heap.limits.max_collection_len {
+                return .Err(js_fatal(.LimitExceeded, "plafond de collection atteint"))
+            }
+            let out: Vec<JsVal> = []
+            for i in 0..items.len() {
+                let child: std.json.Value = items.get(i).clone()
+                let jv: JsVal = js_from_json(mut heap, child, depth + 1u64)?
+                out.push(move jv)
+            }
+            let h: Handle = arr_from(mut heap, move out)?
+            .Ok(.Obj { h: h })
+        }
+        .Object { keys, values } => {
+            if keys.len() > heap.limits.max_collection_len {
+                return .Err(js_fatal(.LimitExceeded, "plafond de collection atteint"))
+            }
+            let h: Handle = obj_new(mut heap)?
+            for i in 0..keys.len() {
+                if i >= values.len() {
+                    break
+                }
+                let key: str = keys.get(i).clone()
+                let child: std.json.Value = values.get(i).clone()
+                let jv: JsVal = js_from_json(mut heap, child, depth + 1u64)?
+                obj_set(mut heap, h, key, move jv)?
+            }
+            .Ok(.Obj { h: h })
+        }
+    }
+}
+
+pub fn js_from_json_str(mut heap: Heap, text: str) -> Result<JsVal, JsError> {
+    let text_len: u64 = js_str_len(text)
+    if text_len > heap.limits.max_string_bytes {
+        return .Err(js_fatal(.LimitExceeded, "entrée JSON trop longue"))
+    }
+    if heap.live_bytes > heap.limits.max_heap_bytes
+        || text_len > heap.limits.max_heap_bytes - heap.live_bytes
+    {
+        return .Err(js_fatal(.LimitExceeded, "plafond mémoire dépassé"))
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let depth_hit: bool = false
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.decode_value_bytes(bytes, heap.limits.max_json_depth)?)
+    } catch {
+        std.json.Bad { expected, .. } => {
+            if expected.contains("levels of nesting") || expected.contains("depth") {
+                depth_hit = true
+            }
+            .None
+        }
+    }
+    if depth_hit {
+        return .Err(js_fatal(.LimitExceeded, "profondeur JSON dépassée"))
+    }
+    let .Some(root) = parsed else {
+        return .Err(js_err(.SyntaxError, "JSON invalide"))
+    }
+    js_from_json(mut heap, root, 0u64)
+}
+
+priv fn active_has(active: Vec<Handle>, h: Handle) -> bool {
+    for i in 0..active.len() {
+        if active[i].idx == h.idx && active[i].gen == h.gen {
+            return true
+        }
+    }
+    false
+}
+
+priv fn json_walk(
+    heap: Heap,
+    val: JsVal,
+    depth: u64,
+    active: Vec<Handle>,
+) -> Result<std.json.Value, JsError> {
+    if json_depth_exceeded(heap, depth) {
+        return .Err(js_fatal(.LimitExceeded, "profondeur JSON dépassée"))
+    }
+    match val {
+        .Undefined => .Ok(.Null),
+        .Null => .Ok(.Null),
+        .Bool { v: b } => .Ok(.Bool { value: b }),
+        .Num { v: n } => {
+            if std.f64.is_nan(n) || std.f64.is_infinite(n) {
+                return .Ok(.Null)
+            }
+            .Ok(.Number { value: std.json.Number { text: num_to_str(n) } })
+        }
+        .Str { v: s } => .Ok(.Str { value: s.clone() }),
+        .Obj { h: handle } => {
+            if active_has(active, handle) {
+                return .Err(js_err(.TypeError, "cycle JSON"))
+            }
+            let cloned: JsObjKind = match get_obj_cloned(heap, handle) {
+                .Some(o) => o,
+                .None => return .Err(invalid_handle()),
+            }
+            match cloned {
+                .Object { data } => {
+                    let keys_buf: buf<str> = std.buf.new()
+                    let values_buf: buf<std.json.Value> = std.buf.new()
+                    let next_active: Vec<Handle> = active.clone()
+                    next_active.push(handle)
+                    for i in 0..data.entries.len() {
+                        let entry_val: JsVal = data.entries[i].1.clone()
+                        if entry_val is .Undefined {
+                            continue
+                        }
+                        let key: str = data.entries[i].0.clone()
+                        let converted: std.json.Value =
+                            json_walk(heap, entry_val, depth + 1u64, next_active)?
+                        keys_buf.push(key)
+                        values_buf.push(move converted)
+                    }
+                    .Ok(.Object { keys: keys_buf, values: values_buf })
+                }
+                .Array { items } => {
+                    let out: buf<std.json.Value> = std.buf.new()
+                    let next_active: Vec<Handle> = active.clone()
+                    next_active.push(handle)
+                    for i in 0..items.len() {
+                        let item_val: JsVal = items[i].clone()
+                        let converted: std.json.Value =
+                            json_walk(heap, item_val, depth + 1u64, next_active)?
+                        out.push(move converted)
+                    }
+                    .Ok(.List { items: out })
+                }
+                _ => .Err(js_err(.TypeError, "valeur non sérialisable en JSON")),
+            }
+        }
+    }
+}
+
+pub fn js_to_json(
+    heap: Heap,
+    val: JsVal,
+    depth: u64,
+    active: Vec<Handle>,
+) -> Result<std.json.Value, JsError> {
+    json_walk(heap, val, depth, active)
+}
+
+pub fn js_to_json_str(heap: Heap, val: JsVal) -> Result<str, JsError> {
+    let active: Vec<Handle> = []
+    let converted: std.json.Value = js_to_json(heap, val, 0u64, active)?
+    let out: str = converted.encode()
+    if js_str_len(out) > heap.limits.max_output_bytes {
+        return .Err(js_fatal(.LimitExceeded, "sortie JSON trop longue"))
+    }
+    .Ok(out)
+}
