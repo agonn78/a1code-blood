@@ -1,0 +1,2663 @@
+﻿namespace a1code.runtime
+
+// ============================================================================
+// Lot 3b â€” Compilateur AST -> Bytecode (A1 Runtime)
+// ============================================================================
+//
+// Compile un AstProgram (runtime_ast) en BytecodeProgram (runtime_bytecode),
+// avec verification systematique par verify_bytecode avant retour de Ok.
+//
+// Conventions de pile / Env suivies (voir runtime_bytecode.blood) :
+// - Chaque fonction s'execute dans son Env de frame (profondeur 0) ; `EnterEnv`
+//   cree un Env enfant lexical. Les blocs `{ ... }` ouvrent un Env, les corps
+//   de fonction non (leurs declarations let/const/var vivent dans l'Env de frame).
+// - `__this` est defini dans l'Env de frame de chaque fonction par
+//   `PushThis ; DefVar { "__this" }`. Les fleches (is_arrow) capturent l'Env
+//   englobant via MakeClosure et `PushThis` dans une fleche lit ce binding cache.
+// - Les temporaires du compilateur sont nommes "@tmpN" et "@pN" (impossibles a
+//   ecrire en JS) et definis par DefVar dans l'Env courant. CONTRAT VM :
+//   `DefVar { is_const:false }` sur un binding non-const deja present dans
+//   l'Env courant doit ecraser la valeur (idempotent), pas lever ReferenceError
+//   ni redeclaration ; c'est requis pour @tmpN/@pN reexecute dans une boucle
+//   (et utilise aussi par le hissage var).
+// - `for (let i = 0; ...)` n'ouvre PAS d'Env frais par iteration : un unique
+//   EnterEnv englobe init/test/update/corps, donc `i` est un binding partage
+//   entre les iterations (les closures du corps capturent le meme `i`, pas one
+//   per-iteration). En revanche `for..of`/`for..in` avec let/const ouvrent un
+//   EnterEnv par iteration (binding frais par iteration).
+// - `break`/`continue` sortent des handlers try actifs (au-dessus de la boucle)
+//   par un `LeaveTry` par handler, de l'interieur vers l'exterieur, puis
+//   `LeaveEnv`/`Pop` residuels et `Jump` vers la cible. Dans un `finally` (dont
+//   le handler est deja depile par la VM), le `Jump` direct abandonne la
+//   completion en attente (override documente).
+// - `try/catch/finally` : handler enregistre avec start_pc = PC de EnterTry,
+//   end_pc = catch_pc si catch sinon finally_pc, stack_depth/env_depth mesures
+//   a l'execution de EnterTry. Le corps `finally` s'execute avec la pile/Envs
+//   restaures au handler et termine par `EndFinally`.
+// - Chaines optionnelles : un maillon `?.` intermediaire emet un test
+//   `Dup ; JumpIfNullish` qui court-circuite la fin de la chaine ; le maillon
+//   optionnel terminal `a?.b` utilise GetPropOpt. Les appels de methode
+//   conservent `this` via CallMethod/CallMethodDyn (pattern documente dans
+//   runtime_bytecode.blood pour `obj.m?.(args)` / `obj[k]?.(args)`).
+// - L'AST ne porte pas de `for await` ; les fonctions async utilisent
+//   ReturnAsync (retour explicite et retour implicite en fin de corps).
+// - L'entree de programme est une fonction `main` (entry_func = 0) compilee
+//   synchrone, puis passee en is_async + Return -> ReturnAsync si un `await`
+//   top-level a ete rencontre pendant la compilation (hors fonctions imbriquees).
+//   La valeur de la derniere ExprStmt top-level est retournee si aucune valeur
+//   de retour explicite n'est produite.
+// ============================================================================
+
+pub const MAX_COMPILE_DEPTH: u64 = 64u64
+
+// ---------------------------------------------------------------------------
+// Etat de compilation interne
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+struct TryState {
+    stack_depth: i64,
+    env_depth: i64,
+}
+
+struct LoopState {
+    break_env: i64,
+    continue_env: i64,
+    break_stack: i64,
+    continue_stack: i64,
+    try_depth: u64,
+    break_patches: Vec<u32>,
+    continue_patches: Vec<u32>,
+}
+
+struct FnState {
+    stack: i64,
+    env: i64,
+    tries: Vec<TryState>,
+    loops: Vec<LoopState>,
+    next_tmp: u64,
+    is_async: bool,
+    saw_await: bool,
+}
+
+priv fn new_fn_state(is_async: bool) -> FnState {
+    FnState {
+        stack: 0,
+        env: 0,
+        tries: [],
+        loops: [],
+        next_tmp: 0,
+        is_async: is_async,
+        saw_await: false,
+    }
+}
+
+priv fn empty_loop_state() -> LoopState {
+    LoopState {
+        break_env: 0,
+        continue_env: 0,
+        break_stack: 0,
+        continue_stack: 0,
+        try_depth: 0,
+        break_patches: [],
+        continue_patches: [],
+    }
+}
+
+priv fn syntax_err(message: str, line: u64, col: u64) -> SyntaxErr {
+    SyntaxErr {
+        message: message.clone(),
+        line: line,
+        col: col,
+    }
+}
+
+priv fn loc_of(line: u64, col: u64) -> SrcLoc {
+    SrcLoc { line: line.to_u32(), col: col.to_u32() }
+}
+
+priv fn node_line(ast: AstProgram, id: AstId) -> u64 {
+    ast.nodes[id.id.to_u64()].line
+}
+
+priv fn node_col(ast: AstProgram, id: AstId) -> u64 {
+    ast.nodes[id.id.to_u64()].col
+}
+
+// ---------------------------------------------------------------------------
+// Emission avec suivi de profondeur de pile et d'Envs
+// ---------------------------------------------------------------------------
+
+priv fn op_stack_delta(op: Op) -> i64 {
+    match op {
+        .PushConst { .. } => 1,
+        .PushUndefined => 1,
+        .PushNull => 1,
+        .PushTrue => 1,
+        .PushFalse => 1,
+        .PushThis => 1,
+        .Pop => -1,
+        .Dup => 1,
+        .Swap => 0,
+        .LoadVar { .. } => 1,
+        .StoreVar { .. } => -1,
+        .DefVar { .. } => -1,
+        .TypeofVar { .. } => 1,
+        .NewObj => 1,
+        .NewArr => 1,
+        .ArrPush => -1,
+        .ArrSpread => -1,
+        .ObjSet { .. } => -1,
+        .ObjSetDyn => -2,
+        .ObjSpread => -1,
+        .GetProp { .. } => 0,
+        .GetPropOpt { .. } => 0,
+        .GetIndex => -1,
+        .GetIndexOpt => -1,
+        .SetProp { .. } => -1,
+        .SetIndex => -2,
+        .DeleteProp { .. } => 0,
+        .DeleteIndex => -1,
+        .KeysIter => 0,
+        .IterValues => 0,
+        .IterNext => 2,
+        .Add => -1,
+        .Sub => -1,
+        .Mul => -1,
+        .Div => -1,
+        .Mod => -1,
+        .Pow => -1,
+        .Neg => 0,
+        .Pos => 0,
+        .Not => 0,
+        .BitNot => 0,
+        .BitAnd => -1,
+        .BitOr => -1,
+        .BitXor => -1,
+        .Shl => -1,
+        .Shr => -1,
+        .UShr => -1,
+        .Eq => -1,
+        .StrictEq => -1,
+        .Ne => -1,
+        .StrictNe => -1,
+        .Lt => -1,
+        .Le => -1,
+        .Gt => -1,
+        .Ge => -1,
+        .In => -1,
+        .Typeof => 0,
+        .Void => 0,
+        .Jump { .. } => 0,
+        .JumpIfFalse { .. } => -1,
+        .JumpIfTrue { .. } => -1,
+        .JumpIfNullish { .. } => -1,
+        .MakeClosure { .. } => 1,
+        .Call { argc } => -(argc.to_i64()),
+        .CallSpread => -1,
+        .CallMethod { argc, .. } => -(argc.to_i64()),
+        .CallMethodSpread { .. } => -1,
+        .CallMethodDyn { argc } => -(argc.to_i64()) - 1,
+        .CallMethodDynSpread => -2,
+        .NewCall { argc } => -(argc.to_i64()),
+        .NewCallSpread => -1,
+        .Return => 0,
+        .ReturnAsync => 0,
+        .Await => 0,
+        .EnterTry { .. } => 0,
+        .LeaveTry => 0,
+        .Throw => 0,
+        .EndFinally => 0,
+        .BuildStr { parts } => 1 - (parts.to_i64()),
+        .ToString => 0,
+        .Nop => 0,
+        .EnterEnv => 0,
+        .LeaveEnv => 0,
+    }
+}
+
+priv fn emit(mut f: FuncProto, mut st: FnState, op: Op, line: u64, col: u64) -> u32 {
+    let pc: u32 = emit_op(mut f, op, loc_of(line, col))
+    st.stack += op_stack_delta(op)
+    match op {
+        .EnterEnv => { st.env += 1 }
+        .LeaveEnv => { st.env -= 1 }
+        _ => ()
+    }
+    pc
+}
+
+priv fn emit_raw(mut f: FuncProto, op: Op, line: u64, col: u64) -> u32 {
+    emit_op(mut f, op, loc_of(line, col))
+}
+
+priv fn patch(mut f: FuncProto, pc: u32, target: u32) {
+    let _ok: bool = patch_jump(mut f, pc, target)
+}
+
+priv fn patch_catch(mut f: FuncProto, pc: u32, target: u32) {
+    let _ok: bool = patch_enter_try_catch(mut f, pc, target)
+}
+
+priv fn patch_finally(mut f: FuncProto, pc: u32, target: u32) {
+    let _ok: bool = patch_enter_try_finally(mut f, pc, target)
+}
+
+priv fn alloc_tmp(mut st: FnState) -> str {
+    let n: u64 = st.next_tmp
+    st.next_tmp += 1
+    "@tmp${n}"
+}
+
+priv fn tmp_idx(mut f: FuncProto, mut st: FnState) -> u32 {
+    let name: str = alloc_tmp(mut st)
+    add_name(mut f, move name)
+}
+
+priv fn emit_const(mut f: FuncProto, mut st: FnState, move c: ConstVal, line: u64, col: u64) {
+    let idx: u32 = add_const(mut f, move c)
+    let _pc: u32 = emit(mut f, mut st, Op.PushConst { idx: idx }, line, col)
+}
+
+priv fn push_num(mut f: FuncProto, mut st: FnState, v: f64, line: u64, col: u64) {
+    let c: ConstVal = .Num { v: v }
+    emit_const(mut f, mut st, move c, line, col)
+}
+
+priv fn push_str(mut f: FuncProto, mut st: FnState, v: str, line: u64, col: u64) {
+    let c: ConstVal = .Str { v: v.clone() }
+    emit_const(mut f, mut st, move c, line, col)
+}
+
+priv fn push_undefined(mut f: FuncProto, mut st: FnState, line: u64, col: u64) {
+    let _pc: u32 = emit(mut f, mut st, Op.PushUndefined, line, col)
+}
+
+priv fn emit_jump(mut f: FuncProto, mut st: FnState, line: u64, col: u64) -> u32 {
+    emit(mut f, mut st, Op.Jump { target: 0 }, line, col)
+}
+
+priv fn emit_jump_if_false(mut f: FuncProto, mut st: FnState, line: u64, col: u64) -> u32 {
+    emit(mut f, mut st, Op.JumpIfFalse { target: 0 }, line, col)
+}
+
+priv fn emit_jump_if_true(mut f: FuncProto, mut st: FnState, line: u64, col: u64) -> u32 {
+    emit(mut f, mut st, Op.JumpIfTrue { target: 0 }, line, col)
+}
+
+priv fn emit_jump_if_nullish(mut f: FuncProto, mut st: FnState, line: u64, col: u64) -> u32 {
+    emit(mut f, mut st, Op.JumpIfNullish { target: 0 }, line, col)
+}
+
+// ---------------------------------------------------------------------------
+// Aides AST / motifs / noms
+// ---------------------------------------------------------------------------
+
+priv fn pattern_simple_ident(ast: AstProgram, pat: PatternId) -> Option<str> {
+    match ast.patterns[pat.id.to_u64()] {
+        .Ident { name } => .Some(name.clone()),
+        _ => .None,
+    }
+}
+
+priv fn collect_pattern_names(
+    ast: AstProgram,
+    pat: PatternId,
+    mut out: Vec<str>,
+    depth: u64,
+) -> Result<(), SyntaxErr> {
+    if depth > MAX_COMPILE_DEPTH {
+        return .Err(syntax_err("profondeur de compilation depassee", 0, 0))
+    }
+    match ast.patterns[pat.id.to_u64()] {
+        .Ident { name } => out.push(name.clone()),
+        .Array { elems, rest } => {
+            for i in 0..elems.len() {
+                match elems[i] {
+                    .Some(p) => collect_pattern_names(ast, p, mut out, depth + 1)?,
+                    .None => ()
+                }
+            }
+            match rest {
+                .Some(p) => collect_pattern_names(ast, p, mut out, depth + 1)?,
+                .None => ()
+            }
+        }
+        .Object { props, rest } => {
+            for i in 0..props.len() {
+                let vp: PatternId = props[i].value
+                collect_pattern_names(ast, vp, mut out, depth + 1)?
+            }
+            match rest {
+                .Some(rname) => out.push(rname.clone()),
+                .None => ()
+            }
+        }
+        .Default { inner, .. } => collect_pattern_names(ast, inner, mut out, depth + 1)?,
+    }
+    .Ok(())
+}
+
+priv fn collect_params_names(
+    ast: AstProgram,
+    params: Vec<Param>,
+    mut out: Vec<str>,
+    depth: u64,
+) -> Result<(), SyntaxErr> {
+    if depth > MAX_COMPILE_DEPTH {
+        return .Err(syntax_err("profondeur de compilation depassee", 0, 0))
+    }
+    for i in 0..params.len() {
+        let p: Param = params[i]
+        collect_pattern_names(ast, p.pat, mut out, depth + 1)?
+    }
+    .Ok(())
+}
+
+priv fn collect_var_names(
+    ast: AstProgram,
+    stmt: AstId,
+    mut out: Vec<str>,
+    depth: u64,
+) -> Result<(), SyntaxErr> {
+    let line: u64 = node_line(ast, stmt)
+    let col: u64 = node_col(ast, stmt)
+    if depth > MAX_COMPILE_DEPTH {
+        return .Err(syntax_err("profondeur de compilation depassee", line, col))
+    }
+    match ast.nodes[stmt.id.to_u64()].kind {
+        .VarDecl { is_var, pat, .. } => {
+            if is_var {
+                collect_pattern_names(ast, pat, mut out, depth + 1)?
+            }
+        }
+        .VarDecls { decls } => {
+            for i in 0..decls.len() {
+                collect_var_names(ast, decls[i], mut out, depth + 1)?
+            }
+        }
+        .Block { stmts } => {
+            for i in 0..stmts.len() {
+                collect_var_names(ast, stmts[i], mut out, depth + 1)?
+            }
+        }
+        .If { cons, alt, .. } => {
+            collect_var_names(ast, cons, mut out, depth + 1)?
+            match alt {
+                .Some(a) => collect_var_names(ast, a, mut out, depth + 1)?,
+                .None => ()
+            }
+        }
+        .While { body, .. } => collect_var_names(ast, body, mut out, depth + 1)?,
+        .DoWhile { body, .. } => collect_var_names(ast, body, mut out, depth + 1)?,
+        .For { init, body, .. } => {
+            match init {
+                .Some(i) => collect_var_names(ast, i, mut out, depth + 1)?,
+                .None => ()
+            }
+            collect_var_names(ast, body, mut out, depth + 1)?
+        }
+        .ForOf { is_var, pat, body, .. } => {
+            if is_var {
+                collect_pattern_names(ast, pat, mut out, depth + 1)?
+            }
+            collect_var_names(ast, body, mut out, depth + 1)?
+        }
+        .ForIn { is_var, pat, body, .. } => {
+            if is_var {
+                collect_pattern_names(ast, pat, mut out, depth + 1)?
+            }
+            collect_var_names(ast, body, mut out, depth + 1)?
+        }
+        .Try { body, catch_body, finally_body, .. } => {
+            collect_var_names(ast, body, mut out, depth + 1)?
+            match catch_body {
+                .Some(cb) => collect_var_names(ast, cb, mut out, depth + 1)?,
+                .None => ()
+            }
+            match finally_body {
+                .Some(fb) => collect_var_names(ast, fb, mut out, depth + 1)?,
+                .None => ()
+            }
+        }
+        .FuncDecl { .. } => ()
+        _ => ()
+    }
+    .Ok(())
+}
+
+priv fn vec_contains_str(xs: Vec<str>, needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_lexical_init(ast: AstProgram, id: AstId) -> bool {
+    match ast.nodes[id.id.to_u64()].kind {
+        .VarDecl { is_var, .. } => !is_var,
+        .VarDecls { decls } => {
+            for i in 0..decls.len() {
+                match ast.nodes[decls[i].id.to_u64()].kind {
+                    .VarDecl { is_var, .. } => {
+                        if !is_var { return true }
+                    }
+                    _ => ()
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn binop_op(op: BinOp, line: u64, col: u64) -> Result<Op, SyntaxErr> {
+    match op {
+        .Add => .Ok(Op.Add),
+        .Sub => .Ok(Op.Sub),
+        .Mul => .Ok(Op.Mul),
+        .Div => .Ok(Op.Div),
+        .Mod => .Ok(Op.Mod),
+        .Pow => .Ok(Op.Pow),
+        .Eq => .Ok(Op.Eq),
+        .StrictEq => .Ok(Op.StrictEq),
+        .Ne => .Ok(Op.Ne),
+        .StrictNe => .Ok(Op.StrictNe),
+        .Lt => .Ok(Op.Lt),
+        .Le => .Ok(Op.Le),
+        .Gt => .Ok(Op.Gt),
+        .Ge => .Ok(Op.Ge),
+        .BitAnd => .Ok(Op.BitAnd),
+        .BitOr => .Ok(Op.BitOr),
+        .BitXor => .Ok(Op.BitXor),
+        .Shl => .Ok(Op.Shl),
+        .Shr => .Ok(Op.Shr),
+        .UShr => .Ok(Op.UShr),
+        .In => .Ok(Op.In),
+        .And => .Err(syntax_err("And doit etre compile en court-circuit", line, col)),
+        .Or => .Err(syntax_err("Or doit etre compile en court-circuit", line, col)),
+        .Nullish => .Err(syntax_err("Nullish doit etre compile en court-circuit", line, col)),
+    }
+}
+
+priv fn assign_arith_op(op: AssignOp) -> Option<Op> {
+    match op {
+        .AddAssign => .Some(Op.Add),
+        .SubAssign => .Some(Op.Sub),
+        .MulAssign => .Some(Op.Mul),
+        .DivAssign => .Some(Op.Div),
+        .ModAssign => .Some(Op.Mod),
+        .PowAssign => .Some(Op.Pow),
+        .ShlAssign => .Some(Op.Shl),
+        .ShrAssign => .Some(Op.Shr),
+        .UShrAssign => .Some(Op.UShr),
+        .BitAndAssign => .Some(Op.BitAnd),
+        .BitOrAssign => .Some(Op.BitOr),
+        .BitXorAssign => .Some(Op.BitXor),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Binding de motifs (consomme la valeur au sommet de la pile)
+// mode DefVar (use_store=false) ou StoreVar (use_store=true, var hisse)
+// ---------------------------------------------------------------------------
+
+priv fn bind_name_value(
+    mut f: FuncProto,
+    mut st: FnState,
+    name: str,
+    is_const: bool,
+    use_store: bool,
+    line: u64,
+    col: u64,
+) {
+    let n: str = name.clone()
+    let idx: u32 = add_name(mut f, move n)
+    if use_store {
+        let _pc: u32 = emit(mut f, mut st, Op.StoreVar { name_idx: idx }, line, col)
+    } else {
+        let _pc: u32 = emit(mut f, mut st, Op.DefVar { name_idx: idx, is_const: is_const }, line, col)
+    }
+}
+
+// Valeur [v] au sommet. Si v === undefined, la remplace par l'expression
+// par defaut (evaluee paresseusement) ; sinon conserve v.
+priv fn default_if_undefined(
+    ast: AstProgram,
+    mut funcs: Vec<FuncProto>,
+    mut f: FuncProto,
+    mut st: FnState,
+    default_expr: AstId,
+    line: u64,
+    col: u64,
+    depth: u64,
+) -> Result<(), SyntaxErr> {
+    emit(mut f, mut st, Op.Dup, line, col)
+    push_undefined(mut f, mut st, line, col)
+    emit(mut f, mut st, Op.StrictEq, line, col)
+    let jkeep: u32 = emit_jump_if_false(mut f, mut st, line, col)
+    emit(mut f, mut st, Op.Pop, line, col)
+    compile_expr(ast, mut funcs, mut f, mut st, default_expr, depth + 1)?
+    let keep_pc: u32 = f.code.len().to_u32()
+    patch(mut f, jkeep, keep_pc)
+    .Ok(())
+}
+
+priv fn bind_pattern(
+    ast: AstProgram,
+    mut funcs: Vec<FuncProto>,
+    mut f: FuncProto,
+    mut st: FnState,
+    pat: PatternId,
+    is_const: bool,
+    use_store: bool,
+    line: u64,
+    col: u64,
+    depth: u64,
+) -> Result<(), SyntaxErr> {
+    if depth > MAX_COMPILE_DEPTH {
+        return .Err(syntax_err("profondeur de compilation depassee", line, col))
+    }
+    match ast.patterns[pat.id.to_u64()] {
+        .Ident { name } => {
+            bind_name_value(mut f, mut st, name.clone(), is_const, use_store, line, col)
+        }
+        .Default { inner, expr } => {
+            default_if_undefined(ast, mut funcs, mut f, mut st, expr, line, col, depth)?
+            bind_pattern(ast, mut funcs, mut f, mut st, inner, is_const, use_store, line, col, depth + 1)?
+        }
+        .Array { elems, rest } => {
+            let base: i64 = st.stack - 1
+            emit(mut f, mut st, Op.IterValues, line, col)
+            for i in 0..elems.len() {
+                emit(mut f, mut st, Op.IterNext, line, col)
+                emit(mut f, mut st, Op.Pop, line, col)
+                match elems[i] {
+                    .Some(p) => {
+                        bind_pattern(ast, mut funcs, mut f, mut st, p, is_const, use_store, line, col, depth + 1)?
+                    }
+                    .None => {
+                        emit(mut f, mut st, Op.Pop, line, col)
+                    }
+                }
+            }
+            match rest {
+                .Some(rpat) => {
+                    emit(mut f, mut st, Op.NewArr, line, col)
+                    let tmp_arr: u32 = tmp_idx(mut f, mut st)
+                    emit(mut f, mut st, Op.DefVar { name_idx: tmp_arr, is_const: false }, line, col)
+                    let loop_pc: u32 = f.code.len().to_u32()
+                    emit(mut f, mut st, Op.IterNext, line, col)
+                    let jdone: u32 = emit_jump_if_true(mut f, mut st, line, col)
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_arr }, line, col)
+                    emit(mut f, mut st, Op.Swap, line, col)
+                    emit(mut f, mut st, Op.ArrPush, line, col)
+                    emit(mut f, mut st, Op.StoreVar { name_idx: tmp_arr }, line, col)
+                    emit(mut f, mut st, Op.Jump { target: loop_pc }, line, col)
+                    let done_pc: u32 = f.code.len().to_u32()
+                    patch(mut f, jdone, done_pc)
+                    st.stack = base + 2
+                    emit(mut f, mut st, Op.Pop, line, col)
+                    emit(mut f, mut st, Op.Pop, line, col)
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_arr }, line, col)
+                    bind_pattern(ast, mut funcs, mut f, mut st, rpat, is_const, use_store, line, col, depth + 1)?
+                }
+                .None => {
+                    emit(mut f, mut st, Op.Pop, line, col)
+                }
+            }
+            st.stack = base
+        }
+        .Object { props, rest } => {
+            let base: i64 = st.stack - 1
+            let has_rest: bool = match rest {
+                .Some(_) => true,
+                .None => false,
+            }
+            if props.len() == 0 && !has_rest {
+                emit(mut f, mut st, Op.Pop, line, col)
+                st.stack = base
+            } else {
+                let tmp_o: u32 = tmp_idx(mut f, mut st)
+                emit(mut f, mut st, Op.DefVar { name_idx: tmp_o, is_const: false }, line, col)
+                for i in 0..props.len() {
+                    let keyname: str = props[i].key.clone()
+                    let vp: PatternId = props[i].value
+                    let key_idx: u32 = add_name(mut f, move keyname)
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                    emit(mut f, mut st, Op.GetProp { key_idx: key_idx }, line, col)
+                    bind_pattern(ast, mut funcs, mut f, mut st, vp, is_const, use_store, line, col, depth + 1)?
+                }
+                match rest {
+                    .Some(rname) => {
+                        emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                        emit(mut f, mut st, Op.KeysIter, line, col)
+                        emit(mut f, mut st, Op.NewObj, line, col)
+                        let tmp_rest: u32 = tmp_idx(mut f, mut st)
+                        emit(mut f, mut st, Op.DefVar { name_idx: tmp_rest, is_const: false }, line, col)
+                        let tmp_key: u32 = tmp_idx(mut f, mut st)
+                        let loop_pc: u32 = f.code.len().to_u32()
+                        emit(mut f, mut st, Op.IterNext, line, col)
+                        let jdone: u32 = emit_jump_if_true(mut f, mut st, line, col)
+                        emit(mut f, mut st, Op.DefVar { name_idx: tmp_key, is_const: false }, line, col)
+                        let skip_patches: Vec<u32> = []
+                        for pi in 0..props.len() {
+                            let exkey: str = props[pi].key.clone()
+                            emit(mut f, mut st, Op.LoadVar { name_idx: tmp_key }, line, col)
+                            let c: ConstVal = .Str { v: exkey }
+                            emit_const(mut f, mut st, move c, line, col)
+                            emit(mut f, mut st, Op.StrictEq, line, col)
+                            let jskip: u32 = emit_jump_if_true(mut f, mut st, line, col)
+                            skip_patches.push(move jskip)
+                        }
+                        emit(mut f, mut st, Op.LoadVar { name_idx: tmp_rest }, line, col)
+                        emit(mut f, mut st, Op.LoadVar { name_idx: tmp_key }, line, col)
+                        emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                        emit(mut f, mut st, Op.LoadVar { name_idx: tmp_key }, line, col)
+                        emit(mut f, mut st, Op.GetIndex, line, col)
+                        emit(mut f, mut st, Op.ObjSetDyn, line, col)
+                        emit(mut f, mut st, Op.StoreVar { name_idx: tmp_rest }, line, col)
+                        let skip_pc: u32 = f.code.len().to_u32()
+                        for si in 0..skip_patches.len() {
+                            patch(mut f, skip_patches[si], skip_pc)
+                        }
+                        emit(mut f, mut st, Op.Jump { target: loop_pc }, line, col)
+                        let done_pc: u32 = f.code.len().to_u32()
+                        patch(mut f, jdone, done_pc)
+                        st.stack = base + 2
+                        emit(mut f, mut st, Op.Pop, line, col)
+                        emit(mut f, mut st, Op.Pop, line, col)
+                        emit(mut f, mut st, Op.LoadVar { name_idx: tmp_rest }, line, col)
+                        bind_name_value(mut f, mut st, rname, is_const, use_store, line, col)
+                    }
+                    .None => ()
+                }
+                st.stack = base
+            }
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+struct ChainLink {
+    kind: u64, // 0 = Member, 1 = Index, 2 = Call
+    prop: str,
+    idx: AstId,
+    args: Vec<CallArg>,
+    optional: bool,
+}
+
+priv fn chain_member(prop: str, optional: bool) -> ChainLink {
+    ChainLink {
+        kind: 0,
+        prop: prop.clone(),
+        idx: AstId { id: 0 },
+        args: [],
+        optional: optional,
+    }
+}
+
+priv fn chain_index(idx: AstId, optional: bool) -> ChainLink {
+    ChainLink {
+        kind: 1,
+        prop: "",
+        idx: idx,
+        args: [],
+        optional: optional,
+    }
+}
+
+priv fn chain_call(args: Vec<CallArg>, optional: bool) -> ChainLink {
+    ChainLink {
+        kind: 2,
+        prop: "",
+        idx: AstId { id: 0 },
+        args: args.clone(),
+        optional: optional,
+    }
+}
+
+priv fn collect_chain(
+    ast: AstProgram,
+    id: AstId,
+    mut links: Vec<ChainLink>,
+    depth: u64,
+) -> Result<AstId, SyntaxErr> {
+    let line: u64 = node_line(ast, id)
+    let col: u64 = node_col(ast, id)
+    if depth > MAX_COMPILE_DEPTH {
+        return .Err(syntax_err("profondeur de compilation depassee", line, col))
+    }
+    match ast.nodes[id.id.to_u64()].kind {
+        .Member { obj, prop, optional } => {
+            let root: AstId = collect_chain(ast, obj, mut links, depth + 1)?
+            links.push(chain_member(prop.clone(), optional))
+            .Ok(root)
+        }
+        .Index { obj, idx, optional } => {
+            let root: AstId = collect_chain(ast, obj, mut links, depth + 1)?
+            links.push(chain_index(idx, optional))
+            .Ok(root)
+        }
+        .Call { callee, args, optional } => {
+            let root: AstId = collect_chain(ast, callee, mut links, depth + 1)?
+            links.push(chain_call(args, optional))
+            .Ok(root)
+        }
+        _ => .Ok(id),
+    }
+}
+
+priv fn args_have_spread(args: Vec<CallArg>) -> bool {
+    for i in 0..args.len() {
+        if args[i].is_spread {
+            return true
+        }
+    }
+    false
+}
+
+// Compile les arguments d'un appel.
+// - sans spread : pousse les argc valeurs sur la pile, retourne argc.
+// - avec spread : pousse un tableau d'arguments (NewArr + ArrPush/ArrSpread),
+//   l'appelant emet l'opcode *Spread. Retourne 0.
+priv fn compile_call_args(
+    ast: AstProgram,
+    mut funcs: Vec<FuncProto>,
+    mut f: FuncProto,
+    mut st: FnState,
+    args: Vec<CallArg>,
+    line: u64,
+    col: u64,
+    depth: u64,
+) -> Result<u32, SyntaxErr> {
+    if args_have_spread(args) {
+        emit(mut f, mut st, Op.NewArr, line, col)
+        for i in 0..args.len() {
+            let a: CallArg = args[i]
+            let aline: u64 = node_line(ast, a.expr)
+            let acol: u64 = node_col(ast, a.expr)
+            compile_expr(ast, mut funcs, mut f, mut st, a.expr, depth + 1)?
+            if a.is_spread {
+                emit(mut f, mut st, Op.ArrSpread, aline, acol)
+            } else {
+                emit(mut f, mut st, Op.ArrPush, aline, acol)
+            }
+        }
+        return .Ok(0u32)
+    }
+    for i in 0..args.len() {
+        let a: CallArg = args[i]
+        compile_expr(ast, mut funcs, mut f, mut st, a.expr, depth + 1)?
+    }
+    .Ok(args.len().to_u32())
+}
+
+priv fn compile_chain(
+    ast: AstProgram,
+    mut funcs: Vec<FuncProto>,
+    mut f: FuncProto,
+    mut st: FnState,
+    id: AstId,
+    line: u64,
+    col: u64,
+    depth: u64,
+) -> Result<(), SyntaxErr> {
+    let links: Vec<ChainLink> = []
+    let root: AstId = collect_chain(ast, id, mut links, depth + 1)?
+    compile_expr(ast, mut funcs, mut f, mut st, root, depth + 1)?
+    let end_patches: Vec<u32> = []
+    let i: u64 = 0
+    while i < links.len() {
+        let lk: ChainLink = links[i]
+        if lk.kind == 0 && i + 1 < links.len() && links[i + 1].kind == 2 {
+            // Appel de methode statique obj.m(args) / obj?.m?.(args)
+            let call: ChainLink = links[i + 1]
+            let key_idx: u32 = add_name(mut f, lk.prop.clone())
+            let m_opt: bool = lk.optional
+            let c_opt: bool = call.optional
+            if m_opt || c_opt {
+                // Test receveur nullish (m_opt) et/ou methode nullish (c_opt),
+                // sans perdre le receveur pour CallMethod.
+                if m_opt {
+                    emit(mut f, mut st, Op.Dup, line, col)
+                    let jn1: u32 = emit_jump_if_nullish(mut f, mut st, line, col)
+                    let null1_slot: u32 = jn1
+                    if c_opt {
+                        emit(mut f, mut st, Op.Dup, line, col)
+                        emit(mut f, mut st, Op.GetProp { key_idx: key_idx }, line, col)
+                        let jn2: u32 = emit_jump_if_nullish(mut f, mut st, line, col)
+                        let argc: u32 = compile_call_args(ast, mut funcs, mut f, mut st, call.args, line, col, depth)?
+                        let has_spread: bool = args_have_spread(call.args)
+                        if has_spread {
+                            emit(mut f, mut st, Op.CallMethodSpread { key_idx: key_idx }, line, col)
+                        } else {
+                            emit(mut f, mut st, Op.CallMethod { key_idx: key_idx, argc: argc }, line, col)
+                        }
+                        let jcont: u32 = emit_jump(mut f, mut st, line, col)
+                        let null_pc: u32 = f.code.len().to_u32()
+                        patch(mut f, null1_slot, null_pc)
+                        patch(mut f, jn2, null_pc)
+                        emit(mut f, mut st, Op.Pop, line, col)
+                        emit(mut f, mut st, Op.PushUndefined, line, col)
+                        let jend: u32 = emit_jump(mut f, mut st, line, col)
+                        end_patches.push(move jend)
+                        let cont_pc: u32 = f.code.len().to_u32()
+                        patch(mut f, jcont, cont_pc)
+                    } else {
+                        // m_opt seulement : receveur non-nullish apres le test.
+                        let argc: u32 = compile_call_args(ast, mut funcs, mut f, mut st, call.args, line, col, depth)?
+                        let has_spread: bool = args_have_spread(call.args)
+                        if has_spread {
+                            emit(mut f, mut st, Op.CallMethodSpread { key_idx: key_idx }, line, col)
+                        } else {
+                            emit(mut f, mut st, Op.CallMethod { key_idx: key_idx, argc: argc }, line, col)
+                        }
+                        let jcont: u32 = emit_jump(mut f, mut st, line, col)
+                        let null_pc: u32 = f.code.len().to_u32()
+                        patch(mut f, null1_slot, null_pc)
+                        emit(mut f, mut st, Op.Pop, line, col)
+                        emit(mut f, mut st, Op.PushUndefined, line, col)
+                        let jend: u32 = emit_jump(mut f, mut st, line, col)
+                        end_patches.push(move jend)
+                        let cont_pc: u32 = f.code.len().to_u32()
+                        patch(mut f, jcont, cont_pc)
+                    }
+                } else {
+                    // c_opt seul : obj.m?.(args), pattern documente :
+                    // <obj> ; Dup ; GetProp ; JumpIfNullish ; <args> ;
+                    // CallMethod ; Jump L_end ; L_null: Pop ; PushUndefined.
+                    emit(mut f, mut st, Op.Dup, line, col)
+                    emit(mut f, mut st, Op.GetProp { key_idx: key_idx }, line, col)
+                    let jn: u32 = emit_jump_if_nullish(mut f, mut st, line, col)
+                    let argc: u32 = compile_call_args(ast, mut funcs, mut f, mut st, call.args, line, col, depth)?
+                    let has_spread: bool = args_have_spread(call.args)
+                    if has_spread {
+                        emit(mut f, mut st, Op.CallMethodSpread { key_idx: key_idx }, line, col)
+                    } else {
+                        emit(mut f, mut st, Op.CallMethod { key_idx: key_idx, argc: argc }, line, col)
+                    }
+                    let jcont: u32 = emit_jump(mut f, mut st, line, col)
+                    let null_pc: u32 = f.code.len().to_u32()
+                    patch(mut f, jn, null_pc)
+                    emit(mut f, mut st, Op.Pop, line, col)
+                    emit(mut f, mut st, Op.PushUndefined, line, col)
+                    let jend: u32 = emit_jump(mut f, mut st, line, col)
+                    end_patches.push(move jend)
+                    let cont_pc: u32 = f.code.len().to_u32()
+                    patch(mut f, jcont, cont_pc)
+                }
+            } else {
+                let argc: u32 = compile_call_args(ast, mut funcs, mut f, mut st, call.args, line, col, depth)?
+                let has_spread: bool = args_have_spread(call.args)
+                if has_spread {
+                    emit(mut f, mut st, Op.CallMethodSpread { key_idx: key_idx }, line, col)
+                } else {
+                    emit(mut f, mut st, Op.CallMethod { key_idx: key_idx, argc: argc }, line, col)
+                }
+            }
+            i += 2
+        } else if lk.kind == 1 && i + 1 < links.len() && links[i + 1].kind == 2 {
+            // Appel de methode dynamique obj[k](args) / obj?.?.[k]?.(args)
+            let call: ChainLink = links[i + 1]
+            let k_opt: bool = lk.optional
+            let c_opt: bool = call.optional
+            if !k_opt && !c_opt {
+                compile_expr(ast, mut funcs, mut f, mut st, lk.idx, depth + 1)?
+                let argc: u32 = compile_call_args(ast, mut funcs, mut f, mut st, call.args, line, col, depth)?
+                let has_spread: bool = args_have_spread(call.args)
+                if has_spread {
+                    emit(mut f, mut st, Op.CallMethodDynSpread, line, col)
+                } else {
+                    emit(mut f, mut st, Op.CallMethodDyn { argc: argc }, line, col)
+                }
+            } else if k_opt && !c_opt {
+                emit(mut f, mut st, Op.Dup, line, col)
+                let jn: u32 = emit_jump_if_nullish(mut f, mut st, line, col)
+                compile_expr(ast, mut funcs, mut f, mut st, lk.idx, depth + 1)?
+                let argc: u32 = compile_call_args(ast, mut funcs, mut f, mut st, call.args, line, col, depth)?
+                let has_spread: bool = args_have_spread(call.args)
+                if has_spread {
+                    emit(mut f, mut st, Op.CallMethodDynSpread, line, col)
+                } else {
+                    emit(mut f, mut st, Op.CallMethodDyn { argc: argc }, line, col)
+                }
+                let jcont: u32 = emit_jump(mut f, mut st, line, col)
+                let null_pc: u32 = f.code.len().to_u32()
+                patch(mut f, jn, null_pc)
+                emit(mut f, mut st, Op.Pop, line, col)
+                emit(mut f, mut st, Op.PushUndefined, line, col)
+                let jend: u32 = emit_jump(mut f, mut st, line, col)
+                end_patches.push(move jend)
+                let cont_pc: u32 = f.code.len().to_u32()
+                patch(mut f, jcont, cont_pc)
+            } else if !k_opt && c_opt {
+                // Receveur et cle evalues une fois, methode testee avant args.
+                let base: i64 = st.stack - 1
+                let tmp_o: u32 = tmp_idx(mut f, mut st)
+                emit(mut f, mut st, Op.DefVar { name_idx: tmp_o, is_const: false }, line, col)
+                compile_expr(ast, mut funcs, mut f, mut st, lk.idx, depth + 1)?
+                let tmp_k: u32 = tmp_idx(mut f, mut st)
+                emit(mut f, mut st, Op.DefVar { name_idx: tmp_k, is_const: false }, line, col)
+                emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                emit(mut f, mut st, Op.LoadVar { name_idx: tmp_k }, line, col)
+                emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                emit(mut f, mut st, Op.LoadVar { name_idx: tmp_k }, line, col)
+                emit(mut f, mut st, Op.GetIndex, line, col)
+                let jn: u32 = emit_jump_if_nullish(mut f, mut st, line, col)
+                let argc: u32 = compile_call_args(ast, mut funcs, mut f, mut st, call.args, line, col, depth)?
+                let has_spread: bool = args_have_spread(call.args)
+                if has_spread {
+                    emit(mut f, mut st, Op.CallMethodDynSpread, line, col)
+                } else {
+                    emit(mut f, mut st, Op.CallMethodDyn { argc: argc }, line, col)
+                }
+                let jcont: u32 = emit_jump(mut f, mut st, line, col)
+                let null_pc: u32 = f.code.len().to_u32()
+                patch(mut f, jn, null_pc)
+                st.stack = base + 2
+                emit(mut f, mut st, Op.Pop, line, col)
+                emit(mut f, mut st, Op.Pop, line, col)
+                emit(mut f, mut st, Op.PushUndefined, line, col)
+                let jend: u32 = emit_jump(mut f, mut st, line, col)
+                end_patches.push(move jend)
+                let cont_pc: u32 = f.code.len().to_u32()
+                patch(mut f, jcont, cont_pc)
+            } else {
+                // k_opt et c_opt
+                let base: i64 = st.stack - 1
+                emit(mut f, mut st, Op.Dup, line, col)
+                let jn_obj: u32 = emit_jump_if_nullish(mut f, mut st, line, col)
+                let tmp_o: u32 = tmp_idx(mut f, mut st)
+                emit(mut f, mut st, Op.DefVar { name_idx: tmp_o, is_const: false }, line, col)
+                compile_expr(ast, mut funcs, mut f, mut st, lk.idx, depth + 1)?
+                let tmp_k: u32 = tmp_idx(mut f, mut st)
+                emit(mut f, mut st, Op.DefVar { name_idx: tmp_k, is_const: false }, line, col)
+                emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                emit(mut f, mut st, Op.LoadVar { name_idx: tmp_k }, line, col)
+                emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                emit(mut f, mut st, Op.LoadVar { name_idx: tmp_k }, line, col)
+                emit(mut f, mut st, Op.GetIndex, line, col)
+                let jn_meth: u32 = emit_jump_if_nullish(mut f, mut st, line, col)
+                let argc: u32 = compile_call_args(ast, mut funcs, mut f, mut st, call.args, line, col, depth)?
+                let has_spread: bool = args_have_spread(call.args)
+                if has_spread {
+                    emit(mut f, mut st, Op.CallMethodDynSpread, line, col)
+                } else {
+                    emit(mut f, mut st, Op.CallMethodDyn { argc: argc }, line, col)
+                }
+                let jcont: u32 = emit_jump(mut f, mut st, line, col)
+                let null_obj_pc: u32 = f.code.len().to_u32()
+                patch(mut f, jn_obj, null_obj_pc)
+                emit(mut f, mut st, Op.Pop, line, col)
+                emit(mut f, mut st, Op.PushUndefined, line, col)
+                let jend1: u32 = emit_jump(mut f, mut st, line, col)
+                end_patches.push(move jend1)
+                let null_meth_pc: u32 = f.code.len().to_u32()
+                patch(mut f, jn_meth, null_meth_pc)
+                st.stack = base + 2
+                emit(mut f, mut st, Op.Pop, line, col)
+                emit(mut f, mut st, Op.Pop, line, col)
+                emit(mut f, mut st, Op.PushUndefined, line, col)
+                let jend2: u32 = emit_jump(mut f, mut st, line, col)
+                end_patches.push(move jend2)
+                let cont_pc: u32 = f.code.len().to_u32()
+                patch(mut f, jcont, cont_pc)
+            }
+            i += 2
+        } else if lk.kind == 0 {
+            // Acces propriete statique
+            let key_idx: u32 = add_name(mut f, lk.prop.clone())
+            if lk.optional && i == links.len() - 1 {
+                emit(mut f, mut st, Op.GetPropOpt { key_idx: key_idx }, line, col)
+            } else if lk.optional {
+                emit(mut f, mut st, Op.Dup, line, col)
+                let jn: u32 = emit_jump_if_nullish(mut f, mut st, line, col)
+                emit(mut f, mut st, Op.GetProp { key_idx: key_idx }, line, col)
+                let jcont: u32 = emit_jump(mut f, mut st, line, col)
+                let null_pc: u32 = f.code.len().to_u32()
+                patch(mut f, jn, null_pc)
+                emit(mut f, mut st, Op.Pop, line, col)
+                emit(mut f, mut st, Op.PushUndefined, line, col)
+                let jend: u32 = emit_jump(mut f, mut st, line, col)
+                end_patches.push(move jend)
+                let cont_pc: u32 = f.code.len().to_u32()
+                patch(mut f, jcont, cont_pc)
+            } else {
+                emit(mut f, mut st, Op.GetProp { key_idx: key_idx }, line, col)
+            }
+            i += 1
+        } else if lk.kind == 1 {
+            // Acces index dynamique
+            if lk.optional {
+                emit(mut f, mut st, Op.Dup, line, col)
+                let jn: u32 = emit_jump_if_nullish(mut f, mut st, line, col)
+                compile_expr(ast, mut funcs, mut f, mut st, lk.idx, depth + 1)?
+                emit(mut f, mut st, Op.GetIndex, line, col)
+                if i == links.len() - 1 {
+                    // Pas de suite : le handler nullish pousse undefined.
+                    let jcont: u32 = emit_jump(mut f, mut st, line, col)
+                    let null_pc: u32 = f.code.len().to_u32()
+                    patch(mut f, jn, null_pc)
+                    emit(mut f, mut st, Op.Pop, line, col)
+                    emit(mut f, mut st, Op.PushUndefined, line, col)
+                    let cont_pc: u32 = f.code.len().to_u32()
+                    patch(mut f, jcont, cont_pc)
+                } else {
+                    let jcont: u32 = emit_jump(mut f, mut st, line, col)
+                    let null_pc: u32 = f.code.len().to_u32()
+                    patch(mut f, jn, null_pc)
+                    emit(mut f, mut st, Op.Pop, line, col)
+                    emit(mut f, mut st, Op.PushUndefined, line, col)
+                    let jend: u32 = emit_jump(mut f, mut st, line, col)
+                    end_patches.push(move jend)
+                    let cont_pc: u32 = f.code.len().to_u32()
+                    patch(mut f, jcont, cont_pc)
+                }
+            } else {
+                compile_expr(ast, mut funcs, mut f, mut st, lk.idx, depth + 1)?
+                emit(mut f, mut st, Op.GetIndex, line, col)
+            }
+            i += 1
+        } else {
+            // Appel de fonction simple (callee deja sur la pile)
+            if lk.optional {
+                emit(mut f, mut st, Op.Dup, line, col)
+                let jn: u32 = emit_jump_if_nullish(mut f, mut st, line, col)
+                let argc: u32 = compile_call_args(ast, mut funcs, mut f, mut st, lk.args, line, col, depth)?
+                let has_spread: bool = args_have_spread(lk.args)
+                if has_spread {
+                    emit(mut f, mut st, Op.CallSpread, line, col)
+                } else {
+                    emit(mut f, mut st, Op.Call { argc: argc }, line, col)
+                }
+                let jcont: u32 = emit_jump(mut f, mut st, line, col)
+                let null_pc: u32 = f.code.len().to_u32()
+                patch(mut f, jn, null_pc)
+                emit(mut f, mut st, Op.Pop, line, col)
+                emit(mut f, mut st, Op.PushUndefined, line, col)
+                let jend: u32 = emit_jump(mut f, mut st, line, col)
+                end_patches.push(move jend)
+                let cont_pc: u32 = f.code.len().to_u32()
+                patch(mut f, jcont, cont_pc)
+            } else {
+                let argc: u32 = compile_call_args(ast, mut funcs, mut f, mut st, lk.args, line, col, depth)?
+                let has_spread: bool = args_have_spread(lk.args)
+                if has_spread {
+                    emit(mut f, mut st, Op.CallSpread, line, col)
+                } else {
+                    emit(mut f, mut st, Op.Call { argc: argc }, line, col)
+                }
+            }
+            i += 1
+        }
+    }
+    let end_pc: u32 = f.code.len().to_u32()
+    for pi in 0..end_patches.len() {
+        patch(mut f, end_patches[pi], end_pc)
+    }
+    .Ok(())
+}
+
+// Compile une expression : laisse exactement une valeur au sommet de la pile.
+priv fn compile_expr(
+    ast: AstProgram,
+    mut funcs: Vec<FuncProto>,
+    mut f: FuncProto,
+    mut st: FnState,
+    id: AstId,
+    depth: u64,
+) -> Result<(), SyntaxErr> {
+    let line: u64 = node_line(ast, id)
+    let col: u64 = node_col(ast, id)
+    if depth > MAX_COMPILE_DEPTH {
+        return .Err(syntax_err("profondeur de compilation depassee", line, col))
+    }
+    match ast.nodes[id.id.to_u64()].kind {
+        .LitUndefined => {
+            push_undefined(mut f, mut st, line, col)
+        }
+        .LitNull => {
+            emit(mut f, mut st, Op.PushNull, line, col)
+        }
+        .LitBool { v } => {
+            if v {
+                emit(mut f, mut st, Op.PushTrue, line, col)
+            } else {
+                emit(mut f, mut st, Op.PushFalse, line, col)
+            }
+        }
+        .LitNum { v } => {
+            push_num(mut f, mut st, v, line, col)
+        }
+        .LitStr { v } => {
+            push_str(mut f, mut st, v.clone(), line, col)
+        }
+        .Template { parts, exprs } => {
+            let total: u32 = parts.len().to_u32() + exprs.len().to_u32()
+            if total == 0 {
+                emit(mut f, mut st, Op.BuildStr { parts: 0 }, line, col)
+            } else {
+                if parts.len() > 0 {
+                    push_str(mut f, mut st, parts[0].clone(), line, col)
+                }
+                for i in 0..exprs.len() {
+                    compile_expr(ast, mut funcs, mut f, mut st, exprs[i], depth + 1)?
+                    if i + 1 < parts.len() {
+                        push_str(mut f, mut st, parts[i + 1].clone(), line, col)
+                    }
+                }
+                emit(mut f, mut st, Op.BuildStr { parts: total }, line, col)
+            }
+        }
+        .Ident { name } => {
+            let name_idx: u32 = add_name(mut f, name.clone())
+            emit(mut f, mut st, Op.LoadVar { name_idx: name_idx }, line, col)
+        }
+        .This => {
+            emit(mut f, mut st, Op.PushThis, line, col)
+        }
+        .Array { elems } => {
+            emit(mut f, mut st, Op.NewArr, line, col)
+            for i in 0..elems.len() {
+                let a: CallArg = elems[i]
+                compile_expr(ast, mut funcs, mut f, mut st, a.expr, depth + 1)?
+                if a.is_spread {
+                    emit(mut f, mut st, Op.ArrSpread, line, col)
+                } else {
+                    emit(mut f, mut st, Op.ArrPush, line, col)
+                }
+            }
+        }
+        .Object { props } => {
+            emit(mut f, mut st, Op.NewObj, line, col)
+            for i in 0..props.len() {
+                let key: str = props[i].key.clone()
+                let value_id: AstId = props[i].value
+                let is_spread: bool = props[i].is_spread
+                if is_spread {
+                    compile_expr(ast, mut funcs, mut f, mut st, value_id, depth + 1)?
+                    emit(mut f, mut st, Op.ObjSpread, line, col)
+                } else {
+                    match props[i].key_expr {
+                        .Some(key_expr) => {
+                            compile_expr(ast, mut funcs, mut f, mut st, key_expr, depth + 1)?
+                            compile_expr(ast, mut funcs, mut f, mut st, value_id, depth + 1)?
+                            emit(mut f, mut st, Op.ObjSetDyn, line, col)
+                        }
+                        .None => {
+                            compile_expr(ast, mut funcs, mut f, mut st, value_id, depth + 1)?
+                            let key_idx: u32 = add_name(mut f, move key)
+                            emit(mut f, mut st, Op.ObjSet { key_idx: key_idx }, line, col)
+                        }
+                    }
+                }
+            }
+        }
+        .Member { .. } => {
+            compile_chain(ast, mut funcs, mut f, mut st, id, line, col, depth)?
+        }
+        .Index { .. } => {
+            compile_chain(ast, mut funcs, mut f, mut st, id, line, col, depth)?
+        }
+        .Call { .. } => {
+            compile_chain(ast, mut funcs, mut f, mut st, id, line, col, depth)?
+        }
+        .NewExpr { callee, args } => {
+            compile_expr(ast, mut funcs, mut f, mut st, callee, depth + 1)?
+            let argc: u32 = compile_call_args(ast, mut funcs, mut f, mut st, args, line, col, depth)?
+            let has_spread: bool = args_have_spread(args)
+            if has_spread {
+                emit(mut f, mut st, Op.NewCallSpread, line, col)
+            } else {
+                emit(mut f, mut st, Op.NewCall { argc: argc }, line, col)
+            }
+        }
+        .Unary { op, expr } => {
+            compile_unary(ast, mut funcs, mut f, mut st, op, expr, line, col, depth)?
+        }
+        .Await { expr } => {
+            compile_expr(ast, mut funcs, mut f, mut st, expr, depth + 1)?
+            emit(mut f, mut st, Op.Await, line, col)
+            st.saw_await = true
+        }
+        .Update { op, prefix, expr } => {
+            compile_update(ast, mut funcs, mut f, mut st, op, prefix, expr, line, col, depth)?
+        }
+        .Binary { op, left, right } => {
+            match op {
+                .And => {
+                    let base: i64 = st.stack
+                    compile_expr(ast, mut funcs, mut f, mut st, left, depth + 1)?
+                    emit(mut f, mut st, Op.Dup, line, col)
+                    let jend: u32 = emit_jump_if_false(mut f, mut st, line, col)
+                    emit(mut f, mut st, Op.Pop, line, col)
+                    st.stack = base
+                    compile_expr(ast, mut funcs, mut f, mut st, right, depth + 1)?
+                    let end_pc: u32 = f.code.len().to_u32()
+                    patch(mut f, jend, end_pc)
+                }
+                .Or => {
+                    let base: i64 = st.stack
+                    compile_expr(ast, mut funcs, mut f, mut st, left, depth + 1)?
+                    emit(mut f, mut st, Op.Dup, line, col)
+                    let jend: u32 = emit_jump_if_true(mut f, mut st, line, col)
+                    emit(mut f, mut st, Op.Pop, line, col)
+                    st.stack = base
+                    compile_expr(ast, mut funcs, mut f, mut st, right, depth + 1)?
+                    let end_pc: u32 = f.code.len().to_u32()
+                    patch(mut f, jend, end_pc)
+                }
+                .Nullish => {
+                    // left ; Dup ; JumpIfNullish L_rhs ; Jump L_end ;
+                    // L_rhs: Pop ; right ; L_end:
+                    let base: i64 = st.stack
+                    compile_expr(ast, mut funcs, mut f, mut st, left, depth + 1)?
+                    emit(mut f, mut st, Op.Dup, line, col)
+                    let jrhs: u32 = emit_jump_if_nullish(mut f, mut st, line, col)
+                    let jend: u32 = emit_jump(mut f, mut st, line, col)
+                    let rhs_pc: u32 = f.code.len().to_u32()
+                    patch(mut f, jrhs, rhs_pc)
+                    emit(mut f, mut st, Op.Pop, line, col)
+                    st.stack = base
+                    compile_expr(ast, mut funcs, mut f, mut st, right, depth + 1)?
+                    let end_pc: u32 = f.code.len().to_u32()
+                    patch(mut f, jend, end_pc)
+                }
+                _ => {
+                    compile_expr(ast, mut funcs, mut f, mut st, left, depth + 1)?
+                    compile_expr(ast, mut funcs, mut f, mut st, right, depth + 1)?
+                    let bop: Op = binop_op(op, line, col)?
+                    emit(mut f, mut st, bop, line, col)
+                }
+            }
+        }
+        .Assign { op, target, value } => {
+            compile_assign(ast, mut funcs, mut f, mut st, op, target, value, line, col, depth)?
+        }
+        .Cond { r#test, cons, alt } => {
+            let base: i64 = st.stack
+            compile_expr(ast, mut funcs, mut f, mut st, r#test, depth + 1)?
+            let jelse: u32 = emit_jump_if_false(mut f, mut st, line, col)
+            st.stack = base
+            compile_expr(ast, mut funcs, mut f, mut st, cons, depth + 1)?
+            let jend: u32 = emit_jump(mut f, mut st, line, col)
+            let alt_pc: u32 = f.code.len().to_u32()
+            patch(mut f, jelse, alt_pc)
+            st.stack = base
+            compile_expr(ast, mut funcs, mut f, mut st, alt, depth + 1)?
+            let end_pc: u32 = f.code.len().to_u32()
+            patch(mut f, jend, end_pc)
+        }
+        .FuncExpr { name, params, body, is_async, is_arrow, is_expr_body } => {
+            let fname: str = match name {
+                .Some(n) => n.clone(),
+                .None => {
+                    if is_arrow { "<arrow>" } else { "<anonymous>" }
+                }
+            }
+            if depth + 1 > MAX_COMPILE_DEPTH {
+                return .Err(syntax_err("profondeur de compilation depassee", line, col))
+            }
+            let func_id: u32 = compile_function(
+                ast,
+                mut funcs,
+                fname,
+                params,
+                body,
+                is_async,
+                is_arrow,
+                is_expr_body,
+                line,
+                col,
+                depth + 1,
+            )?
+            emit(mut f, mut st, Op.MakeClosure { func_id: func_id }, line, col)
+        }
+        _ => {
+            return .Err(syntax_err("instruction utilisee comme expression", line, col))
+        }
+    }
+    .Ok(())
+}
+
+priv fn compile_unary(
+    ast: AstProgram,
+    mut funcs: Vec<FuncProto>,
+    mut f: FuncProto,
+    mut st: FnState,
+    op: UnaryOp,
+    expr: AstId,
+    line: u64,
+    col: u64,
+    depth: u64,
+) -> Result<(), SyntaxErr> {
+    match op {
+        .Typeof => {
+            match ast.nodes[expr.id.to_u64()].kind {
+                .Ident { name } => {
+                    let name_idx: u32 = add_name(mut f, name.clone())
+                    emit(mut f, mut st, Op.TypeofVar { name_idx: name_idx }, line, col)
+                }
+                _ => {
+                    compile_expr(ast, mut funcs, mut f, mut st, expr, depth + 1)?
+                    emit(mut f, mut st, Op.Typeof, line, col)
+                }
+            }
+        }
+        .Delete => {
+            compile_delete(ast, mut funcs, mut f, mut st, expr, line, col, depth)?
+        }
+        .Void => {
+            compile_expr(ast, mut funcs, mut f, mut st, expr, depth + 1)?
+            emit(mut f, mut st, Op.Void, line, col)
+        }
+        .Neg => {
+            compile_expr(ast, mut funcs, mut f, mut st, expr, depth + 1)?
+            emit(mut f, mut st, Op.Neg, line, col)
+        }
+        .Pos => {
+            compile_expr(ast, mut funcs, mut f, mut st, expr, depth + 1)?
+            emit(mut f, mut st, Op.Pos, line, col)
+        }
+        .Not => {
+            compile_expr(ast, mut funcs, mut f, mut st, expr, depth + 1)?
+            emit(mut f, mut st, Op.Not, line, col)
+        }
+        .BitNot => {
+            compile_expr(ast, mut funcs, mut f, mut st, expr, depth + 1)?
+            emit(mut f, mut st, Op.BitNot, line, col)
+        }
+    }
+    .Ok(())
+}
+
+priv fn compile_delete(
+    ast: AstProgram,
+    mut funcs: Vec<FuncProto>,
+    mut f: FuncProto,
+    mut st: FnState,
+    expr: AstId,
+    line: u64,
+    col: u64,
+    depth: u64,
+) -> Result<(), SyntaxErr> {
+    match ast.nodes[expr.id.to_u64()].kind {
+        .Member { obj, prop, optional } => {
+            compile_expr(ast, mut funcs, mut f, mut st, obj, depth + 1)?
+            let key_idx: u32 = add_name(mut f, prop.clone())
+            if optional {
+                emit(mut f, mut st, Op.Dup, line, col)
+                let jn: u32 = emit_jump_if_nullish(mut f, mut st, line, col)
+                emit(mut f, mut st, Op.DeleteProp { key_idx: key_idx }, line, col)
+                let jcont: u32 = emit_jump(mut f, mut st, line, col)
+                let null_pc: u32 = f.code.len().to_u32()
+                patch(mut f, jn, null_pc)
+                emit(mut f, mut st, Op.Pop, line, col)
+                emit(mut f, mut st, Op.PushTrue, line, col)
+                let cont_pc: u32 = f.code.len().to_u32()
+                patch(mut f, jcont, cont_pc)
+            } else {
+                emit(mut f, mut st, Op.DeleteProp { key_idx: key_idx }, line, col)
+            }
+        }
+        .Index { obj, idx, optional } => {
+            compile_expr(ast, mut funcs, mut f, mut st, obj, depth + 1)?
+            if optional {
+                emit(mut f, mut st, Op.Dup, line, col)
+                let jn: u32 = emit_jump_if_nullish(mut f, mut st, line, col)
+                compile_expr(ast, mut funcs, mut f, mut st, idx, depth + 1)?
+                emit(mut f, mut st, Op.DeleteIndex, line, col)
+                let jcont: u32 = emit_jump(mut f, mut st, line, col)
+                let null_pc: u32 = f.code.len().to_u32()
+                patch(mut f, jn, null_pc)
+                emit(mut f, mut st, Op.Pop, line, col)
+                emit(mut f, mut st, Op.PushTrue, line, col)
+                let cont_pc: u32 = f.code.len().to_u32()
+                patch(mut f, jcont, cont_pc)
+            } else {
+                compile_expr(ast, mut funcs, mut f, mut st, idx, depth + 1)?
+                emit(mut f, mut st, Op.DeleteIndex, line, col)
+            }
+        }
+        _ => {
+            compile_expr(ast, mut funcs, mut f, mut st, expr, depth + 1)?
+            emit(mut f, mut st, Op.Pop, line, col)
+            emit(mut f, mut st, Op.PushTrue, line, col)
+        }
+    }
+    .Ok(())
+}
+
+priv fn compile_update(
+    ast: AstProgram,
+    mut funcs: Vec<FuncProto>,
+    mut f: FuncProto,
+    mut st: FnState,
+    op: UpdateOp,
+    prefix: bool,
+    expr: AstId,
+    line: u64,
+    col: u64,
+    depth: u64,
+) -> Result<(), SyntaxErr> {
+    let is_inc: bool = match op {
+        .Inc => true,
+        .Dec => false,
+    }
+    match ast.nodes[expr.id.to_u64()].kind {
+        .Ident { name } => {
+            let name_idx: u32 = add_name(mut f, name.clone())
+            if prefix {
+                emit(mut f, mut st, Op.LoadVar { name_idx: name_idx }, line, col)
+                push_num(mut f, mut st, 0.0, line, col)
+                emit(mut f, mut st, Op.Sub, line, col)
+                push_num(mut f, mut st, 1.0, line, col)
+                if is_inc {
+                    emit(mut f, mut st, Op.Add, line, col)
+                } else {
+                    emit(mut f, mut st, Op.Sub, line, col)
+                }
+                emit(mut f, mut st, Op.Dup, line, col)
+                emit(mut f, mut st, Op.StoreVar { name_idx: name_idx }, line, col)
+            } else {
+                emit(mut f, mut st, Op.LoadVar { name_idx: name_idx }, line, col)
+                push_num(mut f, mut st, 0.0, line, col)
+                emit(mut f, mut st, Op.Sub, line, col)
+                let tmp_old: u32 = tmp_idx(mut f, mut st)
+                emit(mut f, mut st, Op.Dup, line, col)
+                emit(mut f, mut st, Op.DefVar { name_idx: tmp_old, is_const: false }, line, col)
+                push_num(mut f, mut st, 1.0, line, col)
+                if is_inc {
+                    emit(mut f, mut st, Op.Add, line, col)
+                } else {
+                    emit(mut f, mut st, Op.Sub, line, col)
+                }
+                emit(mut f, mut st, Op.StoreVar { name_idx: name_idx }, line, col)
+                emit(mut f, mut st, Op.LoadVar { name_idx: tmp_old }, line, col)
+            }
+        }
+        .Member { obj, prop, .. } => {
+            compile_expr(ast, mut funcs, mut f, mut st, obj, depth + 1)?
+            let tmp_o: u32 = tmp_idx(mut f, mut st)
+            emit(mut f, mut st, Op.DefVar { name_idx: tmp_o, is_const: false }, line, col)
+            let key_idx: u32 = add_name(mut f, prop.clone())
+            if prefix {
+                emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                emit(mut f, mut st, Op.Dup, line, col)
+                emit(mut f, mut st, Op.GetProp { key_idx: key_idx }, line, col)
+                push_num(mut f, mut st, 0.0, line, col)
+                emit(mut f, mut st, Op.Sub, line, col)
+                push_num(mut f, mut st, 1.0, line, col)
+                if is_inc {
+                    emit(mut f, mut st, Op.Add, line, col)
+                } else {
+                    emit(mut f, mut st, Op.Sub, line, col)
+                }
+                emit(mut f, mut st, Op.SetProp { key_idx: key_idx }, line, col)
+            } else {
+                let tmp_old: u32 = tmp_idx(mut f, mut st)
+                emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                emit(mut f, mut st, Op.GetProp { key_idx: key_idx }, line, col)
+                push_num(mut f, mut st, 0.0, line, col)
+                emit(mut f, mut st, Op.Sub, line, col)
+                emit(mut f, mut st, Op.DefVar { name_idx: tmp_old, is_const: false }, line, col)
+                emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                emit(mut f, mut st, Op.LoadVar { name_idx: tmp_old }, line, col)
+                push_num(mut f, mut st, 1.0, line, col)
+                if is_inc {
+                    emit(mut f, mut st, Op.Add, line, col)
+                } else {
+                    emit(mut f, mut st, Op.Sub, line, col)
+                }
+                emit(mut f, mut st, Op.SetProp { key_idx: key_idx }, line, col)
+                emit(mut f, mut st, Op.Pop, line, col)
+                emit(mut f, mut st, Op.LoadVar { name_idx: tmp_old }, line, col)
+            }
+        }
+        .Index { obj, idx, .. } => {
+            compile_expr(ast, mut funcs, mut f, mut st, obj, depth + 1)?
+            let tmp_o: u32 = tmp_idx(mut f, mut st)
+            emit(mut f, mut st, Op.DefVar { name_idx: tmp_o, is_const: false }, line, col)
+            compile_expr(ast, mut funcs, mut f, mut st, idx, depth + 1)?
+            let tmp_k: u32 = tmp_idx(mut f, mut st)
+            emit(mut f, mut st, Op.DefVar { name_idx: tmp_k, is_const: false }, line, col)
+            if prefix {
+                emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                emit(mut f, mut st, Op.LoadVar { name_idx: tmp_k }, line, col)
+                emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                emit(mut f, mut st, Op.LoadVar { name_idx: tmp_k }, line, col)
+                emit(mut f, mut st, Op.GetIndex, line, col)
+                push_num(mut f, mut st, 0.0, line, col)
+                emit(mut f, mut st, Op.Sub, line, col)
+                push_num(mut f, mut st, 1.0, line, col)
+                if is_inc {
+                    emit(mut f, mut st, Op.Add, line, col)
+                } else {
+                    emit(mut f, mut st, Op.Sub, line, col)
+                }
+                emit(mut f, mut st, Op.SetIndex, line, col)
+            } else {
+                let tmp_old: u32 = tmp_idx(mut f, mut st)
+                emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                emit(mut f, mut st, Op.LoadVar { name_idx: tmp_k }, line, col)
+                emit(mut f, mut st, Op.GetIndex, line, col)
+                push_num(mut f, mut st, 0.0, line, col)
+                emit(mut f, mut st, Op.Sub, line, col)
+                emit(mut f, mut st, Op.DefVar { name_idx: tmp_old, is_const: false }, line, col)
+                emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                emit(mut f, mut st, Op.LoadVar { name_idx: tmp_k }, line, col)
+                emit(mut f, mut st, Op.LoadVar { name_idx: tmp_old }, line, col)
+                push_num(mut f, mut st, 1.0, line, col)
+                if is_inc {
+                    emit(mut f, mut st, Op.Add, line, col)
+                } else {
+                    emit(mut f, mut st, Op.Sub, line, col)
+                }
+                emit(mut f, mut st, Op.SetIndex, line, col)
+                emit(mut f, mut st, Op.Pop, line, col)
+                emit(mut f, mut st, Op.LoadVar { name_idx: tmp_old }, line, col)
+            }
+        }
+        _ => {
+            return .Err(syntax_err("cible d'update invalide", line, col))
+        }
+    }
+    .Ok(())
+}
+
+priv fn compile_assign_ident(
+    ast: AstProgram,
+    mut funcs: Vec<FuncProto>,
+    mut f: FuncProto,
+    mut st: FnState,
+    op: AssignOp,
+    name_idx: u32,
+    value: AstId,
+    line: u64,
+    col: u64,
+    depth: u64,
+) -> Result<(), SyntaxErr> {
+    match op {
+        .Assign => {
+            compile_expr(ast, mut funcs, mut f, mut st, value, depth + 1)?
+            emit(mut f, mut st, Op.Dup, line, col)
+            emit(mut f, mut st, Op.StoreVar { name_idx: name_idx }, line, col)
+        }
+        .AndAssign => {
+            emit(mut f, mut st, Op.LoadVar { name_idx: name_idx }, line, col)
+            emit(mut f, mut st, Op.Dup, line, col)
+            let jend: u32 = emit_jump_if_false(mut f, mut st, line, col)
+            emit(mut f, mut st, Op.Pop, line, col)
+            compile_expr(ast, mut funcs, mut f, mut st, value, depth + 1)?
+            emit(mut f, mut st, Op.Dup, line, col)
+            emit(mut f, mut st, Op.StoreVar { name_idx: name_idx }, line, col)
+            let end_pc: u32 = f.code.len().to_u32()
+            patch(mut f, jend, end_pc)
+        }
+        .OrAssign => {
+            emit(mut f, mut st, Op.LoadVar { name_idx: name_idx }, line, col)
+            emit(mut f, mut st, Op.Dup, line, col)
+            let jend: u32 = emit_jump_if_true(mut f, mut st, line, col)
+            emit(mut f, mut st, Op.Pop, line, col)
+            compile_expr(ast, mut funcs, mut f, mut st, value, depth + 1)?
+            emit(mut f, mut st, Op.Dup, line, col)
+            emit(mut f, mut st, Op.StoreVar { name_idx: name_idx }, line, col)
+            let end_pc: u32 = f.code.len().to_u32()
+            patch(mut f, jend, end_pc)
+        }
+        .NullishAssign => {
+            emit(mut f, mut st, Op.LoadVar { name_idx: name_idx }, line, col)
+            emit(mut f, mut st, Op.Dup, line, col)
+            let jassign: u32 = emit_jump_if_nullish(mut f, mut st, line, col)
+            emit(mut f, mut st, Op.Jump { target: 0 }, line, col)
+            let jend: u32 = f.code.len().to_u32() - 1
+            let assign_pc: u32 = f.code.len().to_u32()
+            patch(mut f, jassign, assign_pc)
+            emit(mut f, mut st, Op.Pop, line, col)
+            compile_expr(ast, mut funcs, mut f, mut st, value, depth + 1)?
+            emit(mut f, mut st, Op.Dup, line, col)
+            emit(mut f, mut st, Op.StoreVar { name_idx: name_idx }, line, col)
+            let end_pc: u32 = f.code.len().to_u32()
+            patch(mut f, jend, end_pc)
+        }
+        _ => {
+            match assign_arith_op(op) {
+                .Some(binop) => {
+                    emit(mut f, mut st, Op.LoadVar { name_idx: name_idx }, line, col)
+                    compile_expr(ast, mut funcs, mut f, mut st, value, depth + 1)?
+                    emit(mut f, mut st, binop, line, col)
+                    emit(mut f, mut st, Op.Dup, line, col)
+                    emit(mut f, mut st, Op.StoreVar { name_idx: name_idx }, line, col)
+                }
+                .None => {
+                    return .Err(syntax_err("operateur d'affectation inconnu", line, col))
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn compile_assign(
+    ast: AstProgram,
+    mut funcs: Vec<FuncProto>,
+    mut f: FuncProto,
+    mut st: FnState,
+    op: AssignOp,
+    target: AstId,
+    value: AstId,
+    line: u64,
+    col: u64,
+    depth: u64,
+) -> Result<(), SyntaxErr> {
+    let tline: u64 = node_line(ast, target)
+    let tcol: u64 = node_col(ast, target)
+    match ast.nodes[target.id.to_u64()].kind {
+        .Ident { name } => {
+            let name_idx: u32 = add_name(mut f, name.clone())
+            compile_assign_ident(ast, mut funcs, mut f, mut st, op, name_idx, value, line, col, depth)?
+        }
+        .Member { obj, prop, .. } => {
+            let key_idx: u32 = add_name(mut f, prop.clone())
+            compile_expr(ast, mut funcs, mut f, mut st, obj, depth + 1)?
+            let tmp_o: u32 = tmp_idx(mut f, mut st)
+            emit(mut f, mut st, Op.DefVar { name_idx: tmp_o, is_const: false }, line, col)
+            match op {
+                .Assign => {
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                    compile_expr(ast, mut funcs, mut f, mut st, value, depth + 1)?
+                    emit(mut f, mut st, Op.SetProp { key_idx: key_idx }, line, col)
+                }
+                .AndAssign => {
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                    emit(mut f, mut st, Op.GetProp { key_idx: key_idx }, line, col)
+                    emit(mut f, mut st, Op.Dup, line, col)
+                    let jend: u32 = emit_jump_if_false(mut f, mut st, line, col)
+                    emit(mut f, mut st, Op.Pop, line, col)
+                    compile_expr(ast, mut funcs, mut f, mut st, value, depth + 1)?
+                    let tmp_n: u32 = tmp_idx(mut f, mut st)
+                    emit(mut f, mut st, Op.DefVar { name_idx: tmp_n, is_const: false }, line, col)
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_n }, line, col)
+                    emit(mut f, mut st, Op.SetProp { key_idx: key_idx }, line, col)
+                    let end_pc: u32 = f.code.len().to_u32()
+                    patch(mut f, jend, end_pc)
+                }
+                .OrAssign => {
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                    emit(mut f, mut st, Op.GetProp { key_idx: key_idx }, line, col)
+                    emit(mut f, mut st, Op.Dup, line, col)
+                    let jend: u32 = emit_jump_if_true(mut f, mut st, line, col)
+                    emit(mut f, mut st, Op.Pop, line, col)
+                    compile_expr(ast, mut funcs, mut f, mut st, value, depth + 1)?
+                    let tmp_n: u32 = tmp_idx(mut f, mut st)
+                    emit(mut f, mut st, Op.DefVar { name_idx: tmp_n, is_const: false }, line, col)
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_n }, line, col)
+                    emit(mut f, mut st, Op.SetProp { key_idx: key_idx }, line, col)
+                    let end_pc: u32 = f.code.len().to_u32()
+                    patch(mut f, jend, end_pc)
+                }
+                .NullishAssign => {
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                    emit(mut f, mut st, Op.GetProp { key_idx: key_idx }, line, col)
+                    emit(mut f, mut st, Op.Dup, line, col)
+                    let jassign: u32 = emit_jump_if_nullish(mut f, mut st, line, col)
+                    let jend_pre: u32 = emit_jump(mut f, mut st, line, col)
+                    let assign_pc: u32 = f.code.len().to_u32()
+                    patch(mut f, jassign, assign_pc)
+                    emit(mut f, mut st, Op.Pop, line, col)
+                    compile_expr(ast, mut funcs, mut f, mut st, value, depth + 1)?
+                    let tmp_n: u32 = tmp_idx(mut f, mut st)
+                    emit(mut f, mut st, Op.DefVar { name_idx: tmp_n, is_const: false }, line, col)
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_n }, line, col)
+                    emit(mut f, mut st, Op.SetProp { key_idx: key_idx }, line, col)
+                    let end_pc: u32 = f.code.len().to_u32()
+                    patch(mut f, jend_pre, end_pc)
+                }
+                _ => {
+                    match assign_arith_op(op) {
+                        .Some(binop) => {
+                            emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                            emit(mut f, mut st, Op.GetProp { key_idx: key_idx }, line, col)
+                            compile_expr(ast, mut funcs, mut f, mut st, value, depth + 1)?
+                            emit(mut f, mut st, binop, line, col)
+                            let tmp_n: u32 = tmp_idx(mut f, mut st)
+                            emit(mut f, mut st, Op.DefVar { name_idx: tmp_n, is_const: false }, line, col)
+                            emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                            emit(mut f, mut st, Op.LoadVar { name_idx: tmp_n }, line, col)
+                            emit(mut f, mut st, Op.SetProp { key_idx: key_idx }, line, col)
+                        }
+                        .None => {
+                            return .Err(syntax_err("operateur d'affectation inconnu", line, col))
+                        }
+                    }
+                }
+            }
+        }
+        .Index { obj, idx, .. } => {
+            compile_expr(ast, mut funcs, mut f, mut st, obj, depth + 1)?
+            let tmp_o: u32 = tmp_idx(mut f, mut st)
+            emit(mut f, mut st, Op.DefVar { name_idx: tmp_o, is_const: false }, line, col)
+            compile_expr(ast, mut funcs, mut f, mut st, idx, depth + 1)?
+            let tmp_k: u32 = tmp_idx(mut f, mut st)
+            emit(mut f, mut st, Op.DefVar { name_idx: tmp_k, is_const: false }, line, col)
+            match op {
+                .Assign => {
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_k }, line, col)
+                    compile_expr(ast, mut funcs, mut f, mut st, value, depth + 1)?
+                    emit(mut f, mut st, Op.SetIndex, line, col)
+                }
+                .AndAssign => {
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_k }, line, col)
+                    emit(mut f, mut st, Op.GetIndex, line, col)
+                    emit(mut f, mut st, Op.Dup, line, col)
+                    let jend: u32 = emit_jump_if_false(mut f, mut st, line, col)
+                    emit(mut f, mut st, Op.Pop, line, col)
+                    compile_expr(ast, mut funcs, mut f, mut st, value, depth + 1)?
+                    let tmp_n: u32 = tmp_idx(mut f, mut st)
+                    emit(mut f, mut st, Op.DefVar { name_idx: tmp_n, is_const: false }, line, col)
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_k }, line, col)
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_n }, line, col)
+                    emit(mut f, mut st, Op.SetIndex, line, col)
+                    let end_pc: u32 = f.code.len().to_u32()
+                    patch(mut f, jend, end_pc)
+                }
+                .OrAssign => {
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_k }, line, col)
+                    emit(mut f, mut st, Op.GetIndex, line, col)
+                    emit(mut f, mut st, Op.Dup, line, col)
+                    let jend: u32 = emit_jump_if_true(mut f, mut st, line, col)
+                    emit(mut f, mut st, Op.Pop, line, col)
+                    compile_expr(ast, mut funcs, mut f, mut st, value, depth + 1)?
+                    let tmp_n: u32 = tmp_idx(mut f, mut st)
+                    emit(mut f, mut st, Op.DefVar { name_idx: tmp_n, is_const: false }, line, col)
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_k }, line, col)
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_n }, line, col)
+                    emit(mut f, mut st, Op.SetIndex, line, col)
+                    let end_pc: u32 = f.code.len().to_u32()
+                    patch(mut f, jend, end_pc)
+                }
+                .NullishAssign => {
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_k }, line, col)
+                    emit(mut f, mut st, Op.GetIndex, line, col)
+                    emit(mut f, mut st, Op.Dup, line, col)
+                    let jassign: u32 = emit_jump_if_nullish(mut f, mut st, line, col)
+                    let jend_pre: u32 = emit_jump(mut f, mut st, line, col)
+                    let assign_pc: u32 = f.code.len().to_u32()
+                    patch(mut f, jassign, assign_pc)
+                    emit(mut f, mut st, Op.Pop, line, col)
+                    compile_expr(ast, mut funcs, mut f, mut st, value, depth + 1)?
+                    let tmp_n: u32 = tmp_idx(mut f, mut st)
+                    emit(mut f, mut st, Op.DefVar { name_idx: tmp_n, is_const: false }, line, col)
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_k }, line, col)
+                    emit(mut f, mut st, Op.LoadVar { name_idx: tmp_n }, line, col)
+                    emit(mut f, mut st, Op.SetIndex, line, col)
+                    let end_pc: u32 = f.code.len().to_u32()
+                    patch(mut f, jend_pre, end_pc)
+                }
+                _ => {
+                    match assign_arith_op(op) {
+                        .Some(binop) => {
+                            emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                            emit(mut f, mut st, Op.LoadVar { name_idx: tmp_k }, line, col)
+                            emit(mut f, mut st, Op.GetIndex, line, col)
+                            compile_expr(ast, mut funcs, mut f, mut st, value, depth + 1)?
+                            emit(mut f, mut st, binop, line, col)
+                            let tmp_n: u32 = tmp_idx(mut f, mut st)
+                            emit(mut f, mut st, Op.DefVar { name_idx: tmp_n, is_const: false }, line, col)
+                            emit(mut f, mut st, Op.LoadVar { name_idx: tmp_o }, line, col)
+                            emit(mut f, mut st, Op.LoadVar { name_idx: tmp_k }, line, col)
+                            emit(mut f, mut st, Op.LoadVar { name_idx: tmp_n }, line, col)
+                            emit(mut f, mut st, Op.SetIndex, line, col)
+                        }
+                        .None => {
+                            return .Err(syntax_err("operateur d'affectation inconnu", line, col))
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            return .Err(syntax_err("cible d'affectation invalide", tline, tcol))
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Fonctions
+// ---------------------------------------------------------------------------
+
+priv fn compile_function(
+    ast: AstProgram,
+    mut funcs: Vec<FuncProto>,
+    name: str,
+    params: Vec<Param>,
+    body: AstId,
+    is_async: bool,
+    is_arrow: bool,
+    is_expr_body: bool,
+    line: u64,
+    col: u64,
+    depth: u64,
+) -> Result<u32, SyntaxErr> {
+    if depth > MAX_COMPILE_DEPTH {
+        return .Err(syntax_err("profondeur de compilation depassee", line, col))
+    }
+    let fname: str = name.clone()
+    let proto: FuncProto = func_proto_new(fname, is_async, is_arrow)
+    let st: FnState = new_fn_state(is_async)
+
+    // Binding cache __this dans l'Env de frame (capture lexicale des fleches).
+    let this_idx: u32 = add_name(mut proto, "__this")
+    emit(mut proto, mut st, Op.PushThis, line, col)
+    emit(mut proto, mut st, Op.DefVar { name_idx: this_idx, is_const: false }, line, col)
+
+    // Parametres : noms directs dans FuncProto.params ; motifs/defauts passent
+    // par un parametre synthetique @pN traite en prologue.
+    for i in 0..params.len() {
+        let p: Param = params[i]
+        let simple_ident: Option<str> = pattern_simple_ident(ast, p.pat)
+        let has_default: bool = match p.default_expr {
+            .Some(_) => true,
+            .None => false,
+        }
+        let direct: bool = match simple_ident {
+            .Some(_) => !has_default,
+            .None => false,
+        }
+        if direct {
+            match simple_ident {
+                .Some(nm) => {
+                    let direct_name: str = nm.clone()
+                    proto.params.push(move direct_name)
+                }
+                .None => ()
+            }
+            if p.is_rest {
+                proto.has_rest = true
+            }
+        } else {
+            let synthetic: str = "@p${i}"
+            proto.params.push(move synthetic)
+            if p.is_rest {
+                proto.has_rest = true
+            }
+        }
+    }
+
+    // Prologue : defauts de parametres et binding des motifs.
+    for i in 0..params.len() {
+        let p: Param = params[i]
+        let simple_ident: Option<str> = pattern_simple_ident(ast, p.pat)
+        let has_default: bool = match p.default_expr {
+            .Some(_) => true,
+            .None => false,
+        }
+        let direct: bool = match simple_ident {
+            .Some(_) => !has_default,
+            .None => false,
+        }
+        if !direct {
+            let synthetic: str = "@p${i}"
+            let pidx: u32 = add_name(mut proto, move synthetic)
+            // Pour un rest complexe, la VM lie le nom rest (dernier params) a
+            // un tableau des arguments restants ; on le charge puis on le
+            // destructure. Pour un parametre normal, @pN est l'argument brut.
+            emit(mut proto, mut st, Op.LoadVar { name_idx: pidx }, line, col)
+            match p.default_expr {
+                .Some(def) => {
+                    default_if_undefined(ast, mut funcs, mut proto, mut st, def, line, col, depth + 1)?
+                }
+                .None => ()
+            }
+            bind_pattern(ast, mut funcs, mut proto, mut st, p.pat, false, false, line, col, depth + 1)?
+        }
+    }
+
+    // Hissage `var` vers l'Env de frame (hors noms de parametres et noms de
+    // declarations de fonction directes qui seront definis par le hissage func).
+    let param_names: Vec<str> = []
+    collect_params_names(ast, params, mut param_names, depth + 1)?
+    let var_names: Vec<str> = []
+    if is_expr_body {
+        // Corps expression : pas de declarations.
+    } else {
+        collect_var_names(ast, body, mut var_names, depth + 1)?
+    }
+    let hoisted: Vec<str> = []
+    for i in 0..var_names.len() {
+        let vn: str = var_names[i].clone()
+        if !vec_contains_str(param_names, vn) && !vec_contains_str(hoisted, vn) {
+            push_undefined(mut proto, mut st, line, col)
+            bind_name_value(mut proto, mut st, vn.clone(), false, false, line, col)
+            hoisted.push(move vn)
+        }
+    }
+
+    // Corps
+    if is_expr_body {
+        compile_expr(ast, mut funcs, mut proto, mut st, body, depth + 1)?
+        if is_async {
+            emit(mut proto, mut st, Op.ReturnAsync, line, col)
+        } else {
+            emit(mut proto, mut st, Op.Return, line, col)
+        }
+    } else {
+        match ast.nodes[body.id.to_u64()].kind {
+            .Block { stmts } => {
+                compile_block_stmts(ast, mut funcs, mut proto, mut st, stmts, depth + 1)?
+            }
+            _ => {
+                compile_stmt(ast, mut funcs, mut proto, mut st, body, depth + 1)?
+            }
+        }
+        if is_async {
+            push_undefined(mut proto, mut st, line, col)
+            emit(mut proto, mut st, Op.ReturnAsync, line, col)
+        } else {
+            push_undefined(mut proto, mut st, line, col)
+            emit(mut proto, mut st, Op.Return, line, col)
+        }
+    }
+
+    let func_id: u32 = funcs.len().to_u32()
+    funcs.push(move proto)
+    .Ok(func_id)
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+// ---------------------------------------------------------------------------
+
+priv fn hoist_func_decls(
+    ast: AstProgram,
+    mut funcs: Vec<FuncProto>,
+    mut f: FuncProto,
+    mut st: FnState,
+    stmts: Vec<AstId>,
+    depth: u64,
+) -> Result<(), SyntaxErr> {
+    for i in 0..stmts.len() {
+        let id: AstId = stmts[i]
+        let lid: u64 = node_line(ast, id)
+        let cid: u64 = node_col(ast, id)
+        match ast.nodes[id.id.to_u64()].kind {
+            .FuncDecl { name, params, body, is_async } => {
+                if depth + 1 > MAX_COMPILE_DEPTH {
+                    return .Err(syntax_err("profondeur de compilation depassee", lid, cid))
+                }
+                let fname: str = name.clone()
+                let func_id: u32 = compile_function(
+                    ast,
+                    mut funcs,
+                    fname.clone(),
+                    params,
+                    body,
+                    is_async,
+                    false,
+                    false,
+                    lid,
+                    cid,
+                    depth + 1,
+                )?
+                emit(mut f, mut st, Op.MakeClosure { func_id: func_id }, lid, cid)
+                bind_name_value(mut f, mut st, fname.clone(), false, false, lid, cid)
+            }
+            _ => ()
+        }
+    }
+    .Ok(())
+}
+
+priv fn compile_block_stmts(
+    ast: AstProgram,
+    mut funcs: Vec<FuncProto>,
+    mut f: FuncProto,
+    mut st: FnState,
+    stmts: Vec<AstId>,
+    depth: u64,
+) -> Result<(), SyntaxErr> {
+    hoist_func_decls(ast, mut funcs, mut f, mut st, stmts, depth)?
+    for i in 0..stmts.len() {
+        let id: AstId = stmts[i]
+        match ast.nodes[id.id.to_u64()].kind {
+            .FuncDecl { .. } => ()
+            _ => {
+                compile_stmt(ast, mut funcs, mut f, mut st, id, depth + 1)?
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn compile_var_decl(
+    ast: AstProgram,
+    mut funcs: Vec<FuncProto>,
+    mut f: FuncProto,
+    mut st: FnState,
+    id: AstId,
+    depth: u64,
+) -> Result<(), SyntaxErr> {
+    let line: u64 = node_line(ast, id)
+    let col: u64 = node_col(ast, id)
+    match ast.nodes[id.id.to_u64()].kind {
+        .VarDecl { is_const, is_var, pat, init } => {
+            if is_var {
+                match init {
+                    .Some(expr) => {
+                        compile_expr(ast, mut funcs, mut f, mut st, expr, depth + 1)?
+                        bind_pattern(ast, mut funcs, mut f, mut st, pat, false, true, line, col, depth + 1)?
+                    }
+                    .None => ()
+                }
+            } else {
+                match init {
+                    .Some(expr) => {
+                        compile_expr(ast, mut funcs, mut f, mut st, expr, depth + 1)?
+                    }
+                    .None => {
+                        push_undefined(mut f, mut st, line, col)
+                    }
+                }
+                bind_pattern(ast, mut funcs, mut f, mut st, pat, is_const, false, line, col, depth + 1)?
+            }
+        }
+        _ => ()
+    }
+    .Ok(())
+}
+
+priv fn compile_break_continue(
+    ast: AstProgram,
+    mut f: FuncProto,
+    mut st: FnState,
+    is_break: bool,
+    line: u64,
+    col: u64,
+) -> Result<(), SyntaxErr> {
+    if st.loops.len() == 0 {
+        if is_break {
+            return .Err(syntax_err("break hors boucle", line, col))
+        }
+        return .Err(syntax_err("continue hors boucle", line, col))
+    }
+    let li: u64 = st.loops.len() - 1
+    let tdepth: u64 = st.loops[li].try_depth
+    let target_env: i64 = if is_break { st.loops[li].break_env } else { st.loops[li].continue_env }
+    let target_stack: i64 = if is_break { st.loops[li].break_stack } else { st.loops[li].continue_stack }
+
+    let local_env: i64 = st.env
+    let local_stack: i64 = st.stack
+
+    if st.tries.len() > tdepth {
+        let ti: u64 = st.tries.len()
+        while ti > tdepth {
+            ti -= 1
+            let ts: TryState = st.tries[ti]
+            let _pc: u32 = emit_raw(mut f, Op.LeaveTry, line, col)
+            local_env = ts.env_depth
+            local_stack = ts.stack_depth
+        }
+    }
+    while local_env > target_env {
+        let _pc: u32 = emit_raw(mut f, Op.LeaveEnv, line, col)
+        local_env -= 1
+    }
+    while local_stack > target_stack {
+        let _pc: u32 = emit_raw(mut f, Op.Pop, line, col)
+        local_stack -= 1
+    }
+    let jpc: u32 = emit_raw(mut f, Op.Jump { target: 0 }, line, col)
+    let ls: LoopState = st.loops.pop() ?? empty_loop_state()
+    if is_break {
+        ls.break_patches.push(move jpc)
+    } else {
+        ls.continue_patches.push(move jpc)
+    }
+    st.loops.push(move ls)
+    .Ok(())
+}
+
+priv fn compile_stmt(
+    ast: AstProgram,
+    mut funcs: Vec<FuncProto>,
+    mut f: FuncProto,
+    mut st: FnState,
+    id: AstId,
+    depth: u64,
+) -> Result<(), SyntaxErr> {
+    let line: u64 = node_line(ast, id)
+    let col: u64 = node_col(ast, id)
+    if depth > MAX_COMPILE_DEPTH {
+        return .Err(syntax_err("profondeur de compilation depassee", line, col))
+    }
+    match ast.nodes[id.id.to_u64()].kind {
+        .Empty => ()
+        .Block { stmts } => {
+            emit(mut f, mut st, Op.EnterEnv, line, col)
+            compile_block_stmts(ast, mut funcs, mut f, mut st, stmts, depth)?
+            emit(mut f, mut st, Op.LeaveEnv, line, col)
+        }
+        .ExprStmt { expr } => {
+            compile_expr(ast, mut funcs, mut f, mut st, expr, depth + 1)?
+            emit(mut f, mut st, Op.Pop, line, col)
+        }
+        .VarDecl { .. } => {
+            compile_var_decl(ast, mut funcs, mut f, mut st, id, depth)?
+        }
+        .VarDecls { decls } => {
+            for i in 0..decls.len() {
+                compile_var_decl(ast, mut funcs, mut f, mut st, decls[i], depth + 1)?
+            }
+        }
+        .Return { expr } => {
+            let base: i64 = st.stack
+            match expr {
+                .Some(e) => {
+                    compile_expr(ast, mut funcs, mut f, mut st, e, depth + 1)?
+                }
+                .None => {
+                    push_undefined(mut f, mut st, line, col)
+                }
+            }
+            if st.is_async {
+                let _pc: u32 = emit_raw(mut f, Op.ReturnAsync, line, col)
+            } else {
+                let _pc: u32 = emit_raw(mut f, Op.Return, line, col)
+            }
+            st.stack = base
+        }
+        .Throw { expr } => {
+            let base: i64 = st.stack
+            compile_expr(ast, mut funcs, mut f, mut st, expr, depth + 1)?
+            let _pc: u32 = emit_raw(mut f, Op.Throw, line, col)
+            st.stack = base
+        }
+        .Break => {
+            compile_break_continue(ast, mut f, mut st, true, line, col)?
+        }
+        .Continue => {
+            compile_break_continue(ast, mut f, mut st, false, line, col)?
+        }
+        .If { r#test, cons, alt } => {
+            compile_expr(ast, mut funcs, mut f, mut st, r#test, depth + 1)?
+            let jelse: u32 = emit_jump_if_false(mut f, mut st, line, col)
+            compile_stmt(ast, mut funcs, mut f, mut st, cons, depth + 1)?
+            match alt {
+                .Some(a) => {
+                    let jend: u32 = emit_jump(mut f, mut st, line, col)
+                    let alt_pc: u32 = f.code.len().to_u32()
+                    patch(mut f, jelse, alt_pc)
+                    compile_stmt(ast, mut funcs, mut f, mut st, a, depth + 1)?
+                    let end_pc: u32 = f.code.len().to_u32()
+                    patch(mut f, jend, end_pc)
+                }
+                .None => {
+                    let end_pc: u32 = f.code.len().to_u32()
+                    patch(mut f, jelse, end_pc)
+                }
+            }
+        }
+        .While { r#test, body } => {
+            let base_env: i64 = st.env
+            let base_stack: i64 = st.stack
+            let test_pc: u32 = f.code.len().to_u32()
+            compile_expr(ast, mut funcs, mut f, mut st, r#test, depth + 1)?
+            let jend: u32 = emit_jump_if_false(mut f, mut st, line, col)
+            let tdepth: u64 = st.tries.len()
+            st.loops.push(LoopState {
+                break_env: base_env,
+                continue_env: base_env,
+                break_stack: base_stack,
+                continue_stack: base_stack,
+                try_depth: tdepth,
+                break_patches: [],
+                continue_patches: [],
+            })
+            compile_stmt(ast, mut funcs, mut f, mut st, body, depth + 1)?
+            let ls: LoopState = st.loops.pop() ?? empty_loop_state()
+            for i in 0..ls.continue_patches.len() {
+                patch(mut f, ls.continue_patches[i], test_pc)
+            }
+            emit(mut f, mut st, Op.Jump { target: test_pc }, line, col)
+            let end_pc: u32 = f.code.len().to_u32()
+            patch(mut f, jend, end_pc)
+            for i in 0..ls.break_patches.len() {
+                patch(mut f, ls.break_patches[i], end_pc)
+            }
+            st.env = base_env
+            st.stack = base_stack
+        }
+        .DoWhile { body, r#test } => {
+            let base_env: i64 = st.env
+            let base_stack: i64 = st.stack
+            let top_pc: u32 = f.code.len().to_u32()
+            let tdepth: u64 = st.tries.len()
+            st.loops.push(LoopState {
+                break_env: base_env,
+                continue_env: base_env,
+                break_stack: base_stack,
+                continue_stack: base_stack,
+                try_depth: tdepth,
+                break_patches: [],
+                continue_patches: [],
+            })
+            compile_stmt(ast, mut funcs, mut f, mut st, body, depth + 1)?
+            let ls: LoopState = st.loops.pop() ?? empty_loop_state()
+            let cont_pc: u32 = f.code.len().to_u32()
+            for i in 0..ls.continue_patches.len() {
+                patch(mut f, ls.continue_patches[i], cont_pc)
+            }
+            compile_expr(ast, mut funcs, mut f, mut st, r#test, depth + 1)?
+            emit(mut f, mut st, Op.JumpIfTrue { target: top_pc }, line, col)
+            let end_pc: u32 = f.code.len().to_u32()
+            for i in 0..ls.break_patches.len() {
+                patch(mut f, ls.break_patches[i], end_pc)
+            }
+            st.env = base_env
+            st.stack = base_stack
+        }
+        .For { init, r#test, update, body } => {
+            let base_env: i64 = st.env
+            let base_stack: i64 = st.stack
+            let lexical: bool = match init {
+                .Some(i) => is_lexical_init(ast, i),
+                .None => false,
+            }
+            if lexical {
+                emit(mut f, mut st, Op.EnterEnv, line, col)
+            }
+            let loop_env: i64 = st.env
+            match init {
+                .Some(i) => {
+                    match ast.nodes[i.id.to_u64()].kind {
+                        .VarDecl { .. } => {
+                            compile_var_decl(ast, mut funcs, mut f, mut st, i, depth + 1)?
+                        }
+                        .VarDecls { .. } => {
+                            compile_stmt(ast, mut funcs, mut f, mut st, i, depth + 1)?
+                        }
+                        _ => {
+                            compile_expr(ast, mut funcs, mut f, mut st, i, depth + 1)?
+                            emit(mut f, mut st, Op.Pop, line, col)
+                        }
+                    }
+                }
+                .None => ()
+            }
+            let test_pc: u32 = f.code.len().to_u32()
+            let jend_opt: Option<u32> = .None
+            match r#test {
+                .Some(t) => {
+                    compile_expr(ast, mut funcs, mut f, mut st, t, depth + 1)?
+                    let j: u32 = emit_jump_if_false(mut f, mut st, line, col)
+                    jend_opt = .Some(j)
+                }
+                .None => ()
+            }
+            let tdepth: u64 = st.tries.len()
+            st.loops.push(LoopState {
+                break_env: base_env,
+                continue_env: loop_env,
+                break_stack: base_stack,
+                continue_stack: base_stack,
+                try_depth: tdepth,
+                break_patches: [],
+                continue_patches: [],
+            })
+            compile_stmt(ast, mut funcs, mut f, mut st, body, depth + 1)?
+            let ls: LoopState = st.loops.pop() ?? empty_loop_state()
+            let cont_pc: u32 = f.code.len().to_u32()
+            for i in 0..ls.continue_patches.len() {
+                patch(mut f, ls.continue_patches[i], cont_pc)
+            }
+            match update {
+                .Some(u) => {
+                    compile_expr(ast, mut funcs, mut f, mut st, u, depth + 1)?
+                    emit(mut f, mut st, Op.Pop, line, col)
+                }
+                .None => ()
+            }
+            emit(mut f, mut st, Op.Jump { target: test_pc }, line, col)
+            let exit_normal_pc: u32 = f.code.len().to_u32()
+            if lexical {
+                emit(mut f, mut st, Op.LeaveEnv, line, col)
+            }
+            let after_pc: u32 = f.code.len().to_u32()
+            for i in 0..ls.break_patches.len() {
+                patch(mut f, ls.break_patches[i], after_pc)
+            }
+            match jend_opt {
+                .Some(j) => patch(mut f, j, exit_normal_pc),
+                .None => ()
+            }
+            st.env = base_env
+            st.stack = base_stack
+        }
+        .ForOf { is_const, is_var, pat, iter, body } => {
+            compile_for_iteration(ast, mut funcs, mut f, mut st, false, is_const, is_var, pat, iter, body, line, col, depth)?
+        }
+        .ForIn { is_const, is_var, pat, iter, body } => {
+            compile_for_iteration(ast, mut funcs, mut f, mut st, true, is_const, is_var, pat, iter, body, line, col, depth)?
+        }
+        .Try { body, catch_param, catch_body, finally_body } => {
+            compile_try(ast, mut funcs, mut f, mut st, body, catch_param, catch_body, finally_body, line, col, depth)?
+        }
+        .FuncDecl { name, params, body, is_async } => {
+            let fname: str = name.clone()
+            let func_id: u32 = compile_function(
+                ast,
+                mut funcs,
+                fname.clone(),
+                params,
+                body,
+                is_async,
+                false,
+                false,
+                line,
+                col,
+                depth + 1,
+            )?
+            emit(mut f, mut st, Op.MakeClosure { func_id: func_id }, line, col)
+            bind_name_value(mut f, mut st, fname.clone(), false, false, line, col)
+        }
+        _ => {
+            compile_expr(ast, mut funcs, mut f, mut st, id, depth + 1)?
+            emit(mut f, mut st, Op.Pop, line, col)
+        }
+    }
+    .Ok(())
+}
+
+priv fn compile_for_iteration(
+    ast: AstProgram,
+    mut funcs: Vec<FuncProto>,
+    mut f: FuncProto,
+    mut st: FnState,
+    is_for_in: bool,
+    is_const: bool,
+    is_var: bool,
+    pat: PatternId,
+    iter: AstId,
+    body: AstId,
+    line: u64,
+    col: u64,
+    depth: u64,
+) -> Result<(), SyntaxErr> {
+    let outer_env: i64 = st.env
+    let base_stack: i64 = st.stack
+    let lexical: bool = !is_var
+
+    compile_expr(ast, mut funcs, mut f, mut st, iter, depth + 1)?
+    if is_for_in {
+        emit(mut f, mut st, Op.KeysIter, line, col)
+    } else {
+        emit(mut f, mut st, Op.IterValues, line, col)
+    }
+    let loop_top: u32 = f.code.len().to_u32()
+    emit(mut f, mut st, Op.IterNext, line, col)
+    let jdone: u32 = emit_jump_if_true(mut f, mut st, line, col)
+    // Chemin non termine : pile [iter, value]
+    if lexical {
+        emit(mut f, mut st, Op.EnterEnv, line, col)
+    }
+    bind_pattern(ast, mut funcs, mut f, mut st, pat, is_const, is_var, line, col, depth + 1)?
+    let tdepth: u64 = st.tries.len()
+    st.loops.push(LoopState {
+        break_env: outer_env,
+        continue_env: outer_env,
+        break_stack: base_stack,
+        continue_stack: base_stack + 1,
+        try_depth: tdepth,
+        break_patches: [],
+        continue_patches: [],
+    })
+    compile_stmt(ast, mut funcs, mut f, mut st, body, depth + 1)?
+    let ls: LoopState = st.loops.pop() ?? empty_loop_state()
+    for i in 0..ls.continue_patches.len() {
+        patch(mut f, ls.continue_patches[i], loop_top)
+    }
+    if lexical {
+        emit(mut f, mut st, Op.LeaveEnv, line, col)
+    }
+    emit(mut f, mut st, Op.Jump { target: loop_top }, line, col)
+    let done_pc: u32 = f.code.len().to_u32()
+    patch(mut f, jdone, done_pc)
+    // Chemin termine : pile [iter, undefined] (valeur poussee par IterNext).
+    st.stack = base_stack + 2
+    emit(mut f, mut st, Op.Pop, line, col)
+    emit(mut f, mut st, Op.Pop, line, col)
+    let after_pc: u32 = f.code.len().to_u32()
+    for i in 0..ls.break_patches.len() {
+        patch(mut f, ls.break_patches[i], after_pc)
+    }
+    st.env = outer_env
+    st.stack = base_stack
+    .Ok(())
+}
+
+priv fn compile_try(
+    ast: AstProgram,
+    mut funcs: Vec<FuncProto>,
+    mut f: FuncProto,
+    mut st: FnState,
+    body: AstId,
+    catch_param: Option<PatternId>,
+    catch_body: Option<AstId>,
+    finally_body: Option<AstId>,
+    line: u64,
+    col: u64,
+    depth: u64,
+) -> Result<(), SyntaxErr> {
+    let has_catch: bool = match catch_body {
+        .Some(_) => true,
+        .None => false,
+    }
+    let has_finally: bool = match finally_body {
+        .Some(_) => true,
+        .None => false,
+    }
+    if !has_catch && !has_finally {
+        return .Err(syntax_err("try sans catch ni finally", line, col))
+    }
+    let outer_env: i64 = st.env
+    let outer_stack: i64 = st.stack
+    let enter_pc: u32 = emit(mut f, mut st, Op.EnterTry {
+        catch_pc: 0,
+        finally_pc: 0,
+        has_catch: has_catch,
+        has_finally: has_finally,
+    }, line, col)
+    let h_stack: i64 = st.stack
+    let h_env: i64 = st.env
+    st.tries.push(TryState { stack_depth: h_stack, env_depth: h_env })
+
+    // Corps try
+    compile_stmt(ast, mut funcs, mut f, mut st, body, depth + 1)?
+    st.stack = h_stack
+    st.env = h_env
+    emit(mut f, mut st, Op.LeaveTry, line, col)
+    let after_patches: Vec<u32> = []
+    let j_after_try: u32 = emit_jump(mut f, mut st, line, col)
+    after_patches.push(move j_after_try)
+
+    let catch_pc: u32 = 0
+    let finally_pc: u32 = 0
+
+    if has_catch {
+        let cp: u32 = f.code.len().to_u32()
+        catch_pc = cp
+        // La VM pousse la valeur levee sur la pile au catch_pc.
+        st.stack = h_stack + 1
+        st.env = h_env
+        emit(mut f, mut st, Op.EnterEnv, line, col)
+        match catch_param {
+            .Some(pat) => {
+                bind_pattern(ast, mut funcs, mut f, mut st, pat, false, false, line, col, depth + 1)?
+            }
+            .None => {
+                emit(mut f, mut st, Op.Pop, line, col)
+            }
+        }
+        match catch_body {
+            .Some(cb) => {
+                compile_stmt(ast, mut funcs, mut f, mut st, cb, depth + 1)?
+            }
+            .None => ()
+        }
+        st.stack = h_stack
+        st.env = h_env + 1
+        emit(mut f, mut st, Op.LeaveEnv, line, col)
+        emit(mut f, mut st, Op.LeaveTry, line, col)
+        let j_after_catch: u32 = emit_jump(mut f, mut st, line, col)
+        after_patches.push(move j_after_catch)
+    }
+
+    // Le handler de ce try est depile avant la compilation du finally (la VM
+    // l'a deja depile en sautant vers finally_pc).
+    let _ts: TryState = st.tries.pop() ?? TryState { stack_depth: 0, env_depth: 0 }
+    if has_finally {
+        let fp: u32 = f.code.len().to_u32()
+        finally_pc = fp
+        st.stack = h_stack
+        st.env = h_env
+        match finally_body {
+            .Some(fb) => {
+                compile_stmt(ast, mut funcs, mut f, mut st, fb, depth + 1)?
+            }
+            .None => ()
+        }
+        st.stack = h_stack
+        st.env = h_env
+        emit(mut f, mut st, Op.EndFinally, line, col)
+    }
+
+    let after_pc: u32 = f.code.len().to_u32()
+    for i in 0..after_patches.len() {
+        patch(mut f, after_patches[i], after_pc)
+    }
+    if has_catch {
+        patch_catch(mut f, enter_pc, catch_pc)
+    }
+    if has_finally {
+        patch_finally(mut f, enter_pc, finally_pc)
+    }
+    let end_pc: u32 = if has_catch { catch_pc } else { finally_pc }
+    let h_entry: HandlerEntry = HandlerEntry {
+        start_pc: enter_pc,
+        end_pc: end_pc,
+        catch_pc: catch_pc,
+        finally_pc: finally_pc,
+        has_catch: has_catch,
+        has_finally: has_finally,
+        stack_depth: h_stack.to_u32(),
+        env_depth: h_env.to_u32(),
+    }
+    f.handlers.push(h_entry)
+    st.stack = outer_stack
+    st.env = outer_env
+    .Ok(())
+}
+// ---------------------------------------------------------------------------
+// Point d'entree
+// ---------------------------------------------------------------------------
+
+pub fn compile_program(prog: AstProgram) -> Result<BytecodeProgram, SyntaxErr> {
+    let funcs: Vec<FuncProto> = []
+    let placeholder: FuncProto = func_proto_new("", false, false)
+    funcs.push(move placeholder)
+
+    let main_f: FuncProto = func_proto_new("main", false, false)
+    let st: FnState = new_fn_state(false)
+
+    let this_idx: u32 = add_name(mut main_f, "__this")
+    emit(mut main_f, mut st, Op.PushThis, 0, 0)
+    emit(mut main_f, mut st, Op.DefVar { name_idx: this_idx, is_const: false }, 0, 0)
+
+    // Hissage var top-level (hors noms de fonctions directes)
+    let var_names: Vec<str> = []
+    for i in 0..prog.stmts.len() {
+        collect_var_names(prog, prog.stmts[i], mut var_names, 1)?
+    }
+    let hoisted: Vec<str> = []
+    for i in 0..var_names.len() {
+        let vn: str = var_names[i].clone()
+        if !vec_contains_str(hoisted, vn) {
+            push_undefined(mut main_f, mut st, 0, 0)
+            bind_name_value(mut main_f, mut st, vn, false, false, 0, 0)
+            hoisted.push(move vn)
+        }
+    }
+
+    // Hissage des declarations de fonction top-level
+    hoist_func_decls(prog, mut funcs, mut main_f, mut st, prog.stmts, 0)?
+
+    let returned_value: bool = false
+    let last_idx: i64 = prog.stmts.len().to_i64() - 1
+    for i in 0..prog.stmts.len() {
+        let sid: AstId = prog.stmts[i]
+        let line: u64 = node_line(prog, sid)
+        let col: u64 = node_col(prog, sid)
+        match prog.nodes[sid.id.to_u64()].kind {
+            .FuncDecl { .. } => ()
+            .ExprStmt { expr } => {
+                if i.to_i64() == last_idx {
+                    compile_expr(prog, mut funcs, mut main_f, mut st, expr, 1)?
+                    let _pc: u32 = emit_raw(mut main_f, Op.Return, line, col)
+                    st.stack = 0
+                    returned_value = true
+                } else {
+                    compile_stmt(prog, mut funcs, mut main_f, mut st, sid, 1)?
+                }
+            }
+            _ => {
+                compile_stmt(prog, mut funcs, mut main_f, mut st, sid, 1)?
+            }
+        }
+    }
+    if !returned_value {
+        push_undefined(mut main_f, mut st, 0, 0)
+        let _pc: u32 = emit_raw(mut main_f, Op.Return, 0, 0)
+        st.stack = 0
+    }
+
+    if st.saw_await {
+        main_f.is_async = true
+        for pc in 0..main_f.code.len() {
+            match main_f.code[pc] {
+                .Return => {
+                    main_f.code[pc] = Op.ReturnAsync
+                }
+                _ => ()
+            }
+        }
+    }
+
+    funcs[0] = main_f
+    let out: BytecodeProgram = BytecodeProgram { funcs: funcs, entry_func: 0 }
+    match verify_bytecode(out) {
+        .Ok(_) => .Ok(out),
+        .Err(mmsg) => {
+            let msg: str = "bytecode invalide: ${mmsg}"
+            .Err(syntax_err("${msg}", 0, 0))
+        }
+    }
+}
