@@ -9,7 +9,7 @@ invariants et le workflow de développement.
 ## État du dépôt
 
 - GitHub : `agonn78/a1code-blood` (le dossier local peut porter un autre nom).
-- Version courante : **0.1.2-effort** (OpenRouter unique, TUI markdown/footer, `/effort` selon le modèle) ; images/presse-papiers ajoutés sur `main` (section `[Unreleased]` du changelog, non publiés).
+- Version courante : **0.1.3** (OpenRouter unique, TUI markdown/footer, `/effort` selon le modèle, images/presse-papiers, `/web`, cartes de diff et coloration syntaxique, sous-agents multi-modèles, grants « toujours » par portée et padding global).
 - Compilateur épinglé : **Blood 0.0.22** (voir § Installation).
 - Docs locaux NON versionnés (présents seulement sur la machine d'origine, dans
   `.gitignore`) : `DESIGN.md` (conception du harness), `PLAN.md`, `FEATURES.md`
@@ -50,7 +50,7 @@ blood build a1code.main -o a1code
   interruption, Échap avec `BLOOD_THREADS=1`, images 2×4 Mio, grille d'écran pour le
   rendu différentiel, `/connect` en échec qui reprend la file). Un seul build Blood
   via `tools/build-slim.sh --pack --raw-out` fournit le brut aux smokes et le packé
-  au plafond de taille / `--version` (même principe en release).
+  à `--version` (même principe en release) ; les tailles sont mesurées à titre informatif.
   Release (`.github/workflows/release.yml`) : uniquement sur tag `v*` — ne pas taguer
   sans consigne explicite.
 --pattern subagents : copies WSL isolées (`~/ewan-work-<lane>`) par chantier parallèle,
