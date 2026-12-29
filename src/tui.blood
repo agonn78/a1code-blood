@@ -11,6 +11,7 @@ pub enum Msg {
     Delta { text: str }
     Thinking
     ThinkingDelta { text: str }
+    ThinkingEnd
     TurnDone { session: a1code.events.State, emitted: Vec<a1code.events.Event> }
     TurnFailed { session: a1code.events.State, detail: str, emitted: Vec<a1code.events.Event> = [] }
     BangDone { text: str }
@@ -255,10 +256,13 @@ pub struct App {
     /// Indicateur final `Thought for X.Y sec` (gris discret).
     thought_label: str
     thinking_started_ns: u64
+    /// Temps de raisonnement cumulé des segments déjà clos du tour courant.
+    thinking_accumulated_ns: u64
     /// Vrai quand le tour raisonné s'est terminé et que son bloc doit être
     /// inséré au-dessus de la réponse finale dans le transcript projeté.
     thinking_settled: bool
     live: str
+    live_gen: u64
     pending_echo: str
     notice: str
     /// Dernière notice observée par `sync_notice_ttl` (détection de changement).
@@ -350,6 +354,7 @@ pub struct App {
     cache_rows_compactions: Vec<u64>
     cache_rows: Vec<RenderRow>
     cache_live_len: u64
+    cache_live_gen: u64
     cache_live_w: u64
     cache_live_rows: Vec<RenderRow>
 }
@@ -397,8 +402,10 @@ pub fn new_app(move session: a1code.events.State, cfg: AppConfig) -> App {
         thinking_active: false,
         thought_label: "",
         thinking_started_ns: 0u64,
+        thinking_accumulated_ns: 0u64,
         thinking_settled: false,
         live: "",
+        live_gen: 0u64,
         pending_echo: "",
         notice: "",
         notice_seen: "",
@@ -465,6 +472,7 @@ pub fn new_app(move session: a1code.events.State, cfg: AppConfig) -> App {
         cache_rows_compactions: [],
         cache_rows: [],
         cache_live_len: 0u64,
+        cache_live_gen: 0u64,
         cache_live_w: 0u64,
         cache_live_rows: [],
     }
@@ -517,9 +525,17 @@ priv fn set_session(mut app: App, move s: a1code.events.State) {
 priv fn reset_thinking_ephemeral(mut app: App) {
     app.live_thinking = ""
     app.thinking_active = false
+    app.thinking = false
     app.thought_label = ""
     app.thinking_started_ns = 0u64
+    app.thinking_accumulated_ns = 0u64
     app.thinking_settled = false
+}
+
+/// Invalide le cache des rangées live quand `app.live` change (même longueur
+/// possible après remplacement/remise à zéro).
+priv fn bump_live(mut app: App) {
+    app.live_gen += 1u64
 }
 
 priv fn switch_session_context(mut app: App, move s: a1code.events.State) -> u64 {
@@ -893,28 +909,46 @@ pub fn format_thought_duration(elapsed_ns: u64) -> str {
     "Thought for ${tenths / 10u64}.${tenths % 10u64} sec"
 }
 
-/// Démarre le chrono de raisonnement au premier signal/fragment du tour.
+/// Démarre le chrono de raisonnement au premier signal/fragment du segment.
+/// Ne touche jamais au texte de raisonnement ni à l'indicateur déjà posé :
+/// seuls `reset_thinking_ephemeral` (nouveau tour/session/compaction) les
+/// effacent.
 priv fn start_thinking_at(mut app: App, now_ns: u64) {
     if !app.thinking_active {
         app.thinking_active = true
-        app.live_thinking = ""
-        app.thought_label = ""
         app.thinking_started_ns = now_ns
         app.thinking_settled = false
     }
     app.thinking = true
 }
 
-/// Arrête le chrono et pose l'indicateur `Thought for X.Y sec` (seulement
-/// si un raisonnement était en cours).
-priv fn finish_thinking_at(mut app: App, now_ns: u64) {
+/// Met le chrono en pause sans effacer le raisonnement : le temps écoulé est
+/// accumulé et l'indicateur reflète le cumul des segments du tour.
+priv fn pause_thinking_at(mut app: App, now_ns: u64) {
     if !app.thinking_active {
         return
     }
     let elapsed_ns: u64 = if now_ns > app.thinking_started_ns { now_ns - app.thinking_started_ns } else { 0u64 }
-    app.thought_label = format_thought_duration(elapsed_ns)
+    app.thinking_accumulated_ns += elapsed_ns
+    app.thought_label = format_thought_duration(app.thinking_accumulated_ns)
     app.thinking_active = false
     app.thinking_started_ns = 0u64
+    app.thinking = false
+}
+
+/// Clôt le chrono du tour : accumule le segment ouvert, formate le libellé
+/// final s'il y a eu du raisonnement, puis éteint l'activité.
+priv fn finish_thinking_at(mut app: App, now_ns: u64) {
+    if app.thinking_active {
+        let elapsed_ns: u64 = if now_ns > app.thinking_started_ns { now_ns - app.thinking_started_ns } else { 0u64 }
+        app.thinking_accumulated_ns += elapsed_ns
+    }
+    app.thinking_active = false
+    app.thinking_started_ns = 0u64
+    app.thinking = false
+    if app.thinking_accumulated_ns > 0u64 {
+        app.thought_label = format_thought_duration(app.thinking_accumulated_ns)
+    }
 }
 
 /// Rangées éphémères de raisonnement : indicateur `Thought for X.Y sec`
@@ -1048,17 +1082,20 @@ pub fn is_error_notice(line: str) -> bool {
     line.starts_with("erreur") || line.starts_with("attention")
 }
 
+/// Vrai pour une notice persistante (erreur, avertissement, arrêt de tour).
+priv fn is_persistent_notice(msg: str) -> bool {
+    is_error_notice(msg.clone()) || msg.starts_with("arrêt :") || msg.starts_with("avertissement")
+}
+
 /// Vrai si la notice est une confirmation/bascule temporaire destinée à
 /// disparaître automatiquement. Restent visibles : erreurs, avertissements,
-/// opérations en cours (suffixe `…`) et état de file (`en file (`).
+/// arrêts de tour, opérations en cours (suffixe `…`) et état de file
+/// (`en file (`).
 priv fn is_transient_notice(msg: str) -> bool {
     if msg.is_empty() {
         return false
     }
-    if is_error_notice(msg.clone()) {
-        return false
-    }
-    if msg.starts_with("attention") || msg.starts_with("avertissement") {
+    if is_persistent_notice(msg.clone()) {
         return false
     }
     if msg.ends_with("…") {
@@ -1534,12 +1571,32 @@ priv fn bound_live_tail(cur: str, add: str, max_chars: u64) -> str {
     combined[i..combined.len()].clone()
 }
 
-/// Applique un événement de progression sous-agent à `subagents_live`
-/// (création à la première notification, mise à jour ensuite).
-priv fn apply_subagent_progress(mut app: App, id: str, description: str, agent: str, model: str, kind: str, text: str) {
-    let idx: u64 = match find_subagent_live_index(app, id.clone()) {
+/// Horloge de départ d'un sous-agent : jamais zéro pour une entrée en cours.
+priv fn subagent_started_ns(app: App) -> u64 needs { std.sys.Clock } {
+    let fresh: u64 = std.sys.Clock.now()
+    if fresh > 0u64 {
+        fresh
+    } else if app.last_now_ns > 0u64 {
+        app.last_now_ns
+    } else {
+        1u64
+    }
+}
+
+/// Applique un événement de progression sous-agent à `subagents_live`.
+/// Seul `kind == "start"` crée l'entrée ; un id égal à la session parente est
+/// ignoré (défense en profondeur contre une progression mal routée).
+priv fn apply_subagent_progress(mut app: App, id: str, description: str, agent: str, model: str, kind: str, text: str) needs { std.sys.Clock } {
+    if !app.session.session_id.is_empty() && id == app.session.session_id {
+        return
+    }
+    let found: Option<u64> = find_subagent_live_index(app, id.clone())
+    let idx: u64 = match found {
         .Some(i) => i,
         .None => {
+            if kind != "start" {
+                return
+            }
             app.subagents_live.push(SubagentLive {
                 id: id.clone(),
                 description: "",
@@ -1549,20 +1606,23 @@ priv fn apply_subagent_progress(mut app: App, id: str, description: str, agent: 
                 last_step: "",
                 live_tail: "",
                 log_lines: [],
-                started_ns: app.last_now_ns,
+                started_ns: subagent_started_ns(app),
             })
             app.subagents_live.len() - 1u64
         }
     }
     let upd = app.subagents_live[idx].clone()
     if kind == "start" {
+        // Démarrage (ou reprise du même id) : chrono et suivi repartent à zéro.
+        upd.started_ns = subagent_started_ns(app)
+        upd.last_step = ""
+        upd.live_tail = ""
+        upd.log_lines = []
         if !description.is_empty() { upd.description = description.clone() }
         if !agent.is_empty() { upd.agent = agent.clone() }
         if !model.is_empty() { upd.model = model.clone() }
         upd.status = "running"
-        if upd.last_step.is_empty() {
-            upd.last_step = "démarre…"
-        }
+        upd.last_step = "démarre…"
     } else {
         if upd.description.is_empty() && !description.is_empty() { upd.description = description.clone() }
         if upd.agent.is_empty() && !agent.is_empty() { upd.agent = agent.clone() }
@@ -1573,6 +1633,8 @@ priv fn apply_subagent_progress(mut app: App, id: str, description: str, agent: 
         if upd.status == "running" {
             upd.last_step = "réfléchit…"
         }
+    } else if kind == "thinking_end" {
+        // Signal de fin de raisonnement : rien à journaliser côté sous-agent.
     } else if kind == "delta" {
         if upd.status == "running" {
             upd.live_tail = bound_live_tail(upd.live_tail.clone(), text.clone(), 300u64)
@@ -1596,11 +1658,24 @@ priv fn apply_subagent_progress(mut app: App, id: str, description: str, agent: 
     app.subagents_live[idx] = upd
 }
 
-/// Reconcile les entrées live avec l'état officiel de session après un tour
-/// (les messages `try_send` peuvent avoir été perdus sous charge).
-priv fn reconcile_live_with_session(mut app: App) {
+/// Reconcile les entrées live avec l'état officiel de session après un tour :
+/// une entrée `running` sans résumé correspondant (ou dont le résumé est
+/// terminé) est clôturée, y compris si sa notification a été perdue. Un
+/// sous-agent d'arrière-plan légitime reste `running` dans le résumé de session
+/// et n'est donc jamais clôturé prématurément.
+priv fn reconcile_live_with_session(mut app: App) needs { std.sys.Clock } {
+    let kept: Vec<SubagentLive> = []
     let n: u64 = app.subagents_live.len()
     for i in 0..n {
+        let lv = app.subagents_live[i].clone()
+        if !app.session.session_id.is_empty() && lv.id == app.session.session_id {
+            continue
+        }
+        kept.push(lv)
+    }
+    app.subagents_live = kept
+    let m: u64 = app.subagents_live.len()
+    for i in 0..m {
         if app.subagents_live[i].status == "running" {
             let id: str = app.subagents_live[i].id.clone()
             match find_subagent_summary(app, id.clone()) {
@@ -1609,7 +1684,9 @@ priv fn reconcile_live_with_session(mut app: App) {
                         apply_subagent_progress(mut app, id, "", "", "", "end", sa.status)
                     }
                 }
-                .None => {}
+                .None => {
+                    apply_subagent_progress(mut app, id, "", "", "", "end", "interrompu")
+                }
             }
         }
     }
@@ -3269,7 +3346,7 @@ priv fn flush_tool_group(mut out: Vec<RenderRow>, mut tools: Vec<str>, mut branc
     let head: str = group_summary_text(tools, fails, has_edit, added_total, removed_total)
     let hint: str = if expanded { " · ctrl+o replier" } else { " · ctrl+o" }
     let head_line: str = "${head}${hint}"
-    out.push(RenderRow { kind: .GroupHead, text: truncate_chars(head_line, if width > 2u64 { width - 2u64 } else { 1u64 }), spans: [], first: true })
+    out.push(RenderRow { kind: .GroupHead, text: truncate_display(head_line, if width > 2u64 { width - 2u64 } else { 1u64 }), spans: [], first: true })
     let total: u64 = branches.len()
     let branch_w: u64 = if width > 4u64 { width - 4u64 } else { 1u64 }
     if !expanded {
@@ -3283,7 +3360,7 @@ priv fn flush_tool_group(mut out: Vec<RenderRow>, mut tools: Vec<str>, mut branc
             }
             err_seen += 1u64
             let mark: str = if err_seen == fails { "└ " } else { "├ " }
-            out.push(RenderRow { kind: .ToolError, text: "  ${mark}${truncate_chars(br.label, branch_w)}", spans: [], first: true, meta: br.subagent_id.clone() })
+            out.push(RenderRow { kind: .ToolError, text: "  ${mark}${truncate_display(br.label, branch_w)}", spans: [], first: true, meta: br.subagent_id.clone() })
         }
         for i in 0..total {
             let br = branches[i].clone()
@@ -3319,7 +3396,7 @@ priv fn flush_tool_group(mut out: Vec<RenderRow>, mut tools: Vec<str>, mut branc
             let stats_inner: str = diff_stats_text(br.diff.added, br.diff.removed)
             let stats: str = if stats_inner.is_empty() { "" } else { "  (${stats_inner})" }
             let full_label: str = "${br.label}${stats}"
-            out.push(RenderRow { kind, text: "  ${mark}${truncate_chars(full_label, branch_w)}", spans: [], first: true, meta: br.subagent_id.clone() })
+            out.push(RenderRow { kind, text: "  ${mark}${truncate_display(full_label, branch_w)}", spans: [], first: true, meta: br.subagent_id.clone() })
         }
         if total > shown {
             out.push(RenderRow { kind: .ToolBranch, text: "  └ … (+${total - shown} de plus)", spans: [], first: true })
@@ -3518,7 +3595,7 @@ priv fn ensure_settled_cache(mut app: App, width: u64) {
     let exp = app.tools_expanded
     let exp_c: Vec<u64> = app.expanded_compactions.clone()
     let cwd = app.display_cwd.clone()
-    if app.cache_rows_ok && app.cache_rows_w == width && app.cache_rows_sid == sid && app.cache_rows_ws == ws && app.cache_rows_expanded == exp && u64_lists_equal(app.cache_rows_compactions.clone(), exp_c.clone()) && app.cache_rows_tlen <= tlen {
+    if app.cache_rows_ok && app.cache_rows_gen == app.cache_gen && app.cache_rows_w == width && app.cache_rows_sid == sid && app.cache_rows_ws == ws && app.cache_rows_expanded == exp && u64_lists_equal(app.cache_rows_compactions.clone(), exp_c.clone()) && app.cache_rows_tlen <= tlen {
         if app.cache_rows_tlen < tlen {
             let session_snap = app.session.clone()
             let start_row = app.cache_rows_tlen
@@ -3544,16 +3621,18 @@ priv fn ensure_settled_cache(mut app: App, width: u64) {
 priv fn ensure_live_cache(mut app: App, width: u64) {
     if app.live.is_empty() {
         app.cache_live_len = 0u64
+        app.cache_live_gen = app.live_gen
         app.cache_live_w = width
         app.cache_live_rows = []
         return
     }
-    if app.cache_live_len == app.live.len() && app.cache_live_w == width {
+    if app.cache_live_gen == app.live_gen && app.cache_live_w == width {
         return
     }
     let out: Vec<RenderRow> = []
     push_markdown_block(mut out, app.live, width, false)
     app.cache_live_len = app.live.len()
+    app.cache_live_gen = app.live_gen
     app.cache_live_w = width
     app.cache_live_rows = out
 }
@@ -4407,15 +4486,19 @@ priv layer TuiCancelToken(cell: std.sync.Shared<std.sync.Mutex<u64>>, generation
 
 priv layer TuiDeltaSink(sink: std.sync.Sink<Msg>, waker: terminal.Waker): a1code.agent.DeltaSink needs { terminal.TermWakeSys } {
     fn delta(text: str) {
-        let _ = sink.try_send(.Delta { text: text.clone() })
+        let _ = sink.send(.Delta { text: text.clone() })
         let _ = waker.wake()
     }
     fn thinking() {
-        let _ = sink.try_send(.Thinking)
+        let _ = sink.send(.Thinking)
         let _ = waker.wake()
     }
     fn thinking_delta(text: str) {
-        let _ = sink.try_send(.ThinkingDelta { text: text.clone() })
+        let _ = sink.send(.ThinkingDelta { text: text.clone() })
+        let _ = waker.wake()
+    }
+    fn thinking_end() {
+        let _ = sink.send(.ThinkingEnd)
         let _ = waker.wake()
     }
 }
@@ -4441,6 +4524,9 @@ priv layer TuiSubagentDeltaSink(id: str): a1code.agent.DeltaSink needs { a1code.
         a1code.agent.SubagentProgress.event(id.clone(), "thinking", "")
     }
     fn thinking_delta(_text: str) {}
+    fn thinking_end() {
+        a1code.agent.SubagentProgress.event(id.clone(), "thinking_end", "")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5003,7 +5089,7 @@ priv fn worker_loop(prompt_ch: std.sync.Channel<TurnRequest>, done_sink: std.syn
 
 /// Démarre un tour sans toucher au brouillon (`app.input`/`app.images`) :
 /// utilisé par la soumission directe comme par le drainage de la file.
-priv fn launch_prompt(mut app: App, text: str, prompt_sink: std.sync.Sink<TurnRequest>, bang: bool, move images: Vec<a1code.image_input.ImageAttachment>) -> bool needs { a1code.wire.Cancel } {
+priv fn launch_prompt(mut app: App, text: str, prompt_sink: std.sync.Sink<TurnRequest>, bang: bool, move images: Vec<a1code.image_input.ImageAttachment>) -> bool needs { a1code.wire.Cancel, std.sys.Clock } {
     a1code.wire.Cancel.reset()
     app.busy = true
     app.thinking = false
@@ -5011,10 +5097,11 @@ priv fn launch_prompt(mut app: App, text: str, prompt_sink: std.sync.Sink<TurnRe
     app.turn_generation += 1u64
     app.pending_echo = if images.is_empty() { text.clone() } else { "${text} ${a1code.image_input.format_line(images)}" }
     app.live = ""
+    bump_live(mut app)
     app.cache_live_len = 0u64
     app.cache_live_rows = []
     app.scroll_back = 0u64
-    app.turn_started_ns = app.last_now_ns
+    app.turn_started_ns = std.sys.Clock.now()
     app.notice = ""
     app.pending_was_compact = false
     let req = TurnRequest { prompt: text.clone(), session: app.session.clone(), model: app.model.clone(), api_base: app.api_base.clone(), api_key: app.api_key.clone(), generation: app.turn_generation, credits_generation: app.credits_generation, effort: app.effort.clone(), web_tools: app.web_tools, code_mode: app.code_mode, bang, images: images.clone() }
@@ -5022,6 +5109,7 @@ priv fn launch_prompt(mut app: App, text: str, prompt_sink: std.sync.Sink<TurnRe
         .Ok(_) => true,
         .Err(_) => {
             app.busy = false
+            app.turn_started_ns = 0u64
             app.pending_echo = ""
             app.notice = "erreur : worker indisponible"
             false
@@ -5029,7 +5117,7 @@ priv fn launch_prompt(mut app: App, text: str, prompt_sink: std.sync.Sink<TurnRe
     }
 }
 
-priv fn submit_text(mut app: App, move text: str, prompt_sink: std.sync.Sink<TurnRequest>, bang: bool, move images: Vec<a1code.image_input.ImageAttachment>) -> tui.Action needs { std.sys.Fs, std.sys.Env, a1code.wire.Cancel } {
+priv fn submit_text(mut app: App, move text: str, prompt_sink: std.sync.Sink<TurnRequest>, bang: bool, move images: Vec<a1code.image_input.ImageAttachment>) -> tui.Action needs { std.sys.Fs, std.sys.Env, a1code.wire.Cancel, std.sys.Clock } {
     let had_images: bool = !images.is_empty()
     let sent: bool = launch_prompt(mut app, text.clone(), prompt_sink, bang, move images)
     if !sent {
@@ -5261,10 +5349,11 @@ priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink
         app.turn_generation += 1u64
         app.pending_echo = ""
         app.live = ""
+        bump_live(mut app)
         app.cache_live_len = 0u64
         app.cache_live_rows = []
         app.scroll_back = 0u64
-        app.turn_started_ns = app.last_now_ns
+        app.turn_started_ns = std.sys.Clock.now()
         app.notice = "compaction en cours…"
         app.pending_was_compact = true
         let req_c = TurnRequest { prompt: "", session: app.session.clone(), model: app.model.clone(), api_base: app.api_base.clone(), api_key: app.api_key.clone(), generation: app.turn_generation, credits_generation: app.credits_generation, effort: app.effort.clone(), code_mode: app.code_mode, compact_focus: .Some(focus_c) }
@@ -5272,6 +5361,7 @@ priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink
             .Ok(_) => {}
             .Err(_) => {
                 app.busy = false
+                app.turn_started_ns = 0u64
                 app.pending_was_compact = false
                 app.notice = "erreur : worker indisponible"
             }
@@ -5835,9 +5925,12 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<ApprovalEv
             tui.Action.Redraw
         }
         .Delta { text } => {
-            finish_thinking_at(mut app, std.sys.Clock.now())
+            if text != "\n\n" {
+                pause_thinking_at(mut app, std.sys.Clock.now())
+            }
             app.thinking = false
             app.live.push(text)
+            bump_live(mut app)
             tui.Action.Redraw
         }
         .Thinking => {
@@ -5847,6 +5940,10 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<ApprovalEv
         .ThinkingDelta { text } => {
             start_thinking_at(mut app, std.sys.Clock.now())
             app.live_thinking = append_thinking_text(app.live_thinking.clone(), text, THINKING_MAX_BYTES)
+            tui.Action.Redraw
+        }
+        .ThinkingEnd => {
+            pause_thinking_at(mut app, std.sys.Clock.now())
             tui.Action.Redraw
         }
         .TurnDone { session, emitted } => {
@@ -5859,14 +5956,16 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<ApprovalEv
             if app.pending || !app.approval_queue.is_empty() {
                 deny_all_pending(mut app, answer_sink)
             }
-            app.session = session
+            set_session(mut app, session)
             app.busy = false
             app.thinking = false
+            app.turn_started_ns = 0u64
             app.pending = false
             app.pending_path = ""
             app.pending_tool = ""
             app.pending_args = ""
             app.live = ""
+            bump_live(mut app)
             app.cache_live_len = 0u64
             app.cache_live_rows = []
             app.pending_echo = ""
@@ -5896,19 +5995,21 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<ApprovalEv
         }
         .TurnFailed { session, detail, emitted } => {
             finish_thinking_at(mut app, std.sys.Clock.now())
-            app.thinking_settled = false
+            reset_thinking_ephemeral(mut app)
             if app.pending || !app.approval_queue.is_empty() {
                 deny_all_pending(mut app, answer_sink)
             }
-            app.session = session
+            set_session(mut app, session)
             app.pending_was_compact = false
             app.busy = false
             app.thinking = false
+            app.turn_started_ns = 0u64
             app.pending = false
             app.pending_path = ""
             app.pending_tool = ""
             app.pending_args = ""
             app.live = ""
+            bump_live(mut app)
             app.cache_live_len = 0u64
             app.cache_live_rows = []
             app.pending_echo = ""
@@ -5935,11 +6036,13 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<ApprovalEv
             }
             app.busy = false
             app.thinking = false
+            app.turn_started_ns = 0u64
             app.pending = false
             app.pending_path = ""
             app.pending_tool = ""
             app.pending_args = ""
             app.live = ""
+            bump_live(mut app)
             app.cache_live_len = 0u64
             app.cache_live_rows = []
             app.pending_echo = ""
@@ -6146,7 +6249,7 @@ priv fn deny_all_pending(mut app: App, answer_sink: std.sync.Sink<ApprovalEvent>
     load_pending_head(mut app)
 }
 
-priv fn approval_key(mut app: App, code: u32, mods: u8, answer_sink: std.sync.Sink<ApprovalEvent>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { a1code.wire.Cancel } {
+priv fn approval_key(mut app: App, code: u32, mods: u8, answer_sink: std.sync.Sink<ApprovalEvent>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { a1code.wire.Cancel, std.sys.Clock } {
     if code == 'y' || code == 'Y' || code == '1' {
         return approval_choice_send(mut app, 1u8, answer_sink)
     }
@@ -6174,7 +6277,9 @@ priv fn approval_key(mut app: App, code: u32, mods: u8, answer_sink: std.sync.Si
         let gen = app.turn_generation
         std.sync.Shared.with_mutex<u64, ()>(cancel_cell, |mut v: u64| -> () { v = gen })
         a1code.wire.Cancel.cancel()
+        pause_thinking_at(mut app, std.sys.Clock.now())
         app.live = ""
+        bump_live(mut app)
         app.thinking = false
         app.notice = "annulation demandée…"
         return tui.Action.Redraw
@@ -6656,7 +6761,9 @@ priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: st
                 let gen = app.turn_generation
                 std.sync.Shared.with_mutex<u64, ()>(cancel_cell, |mut v: u64| -> () { v = gen })
                 a1code.wire.Cancel.cancel()
+                pause_thinking_at(mut app, std.sys.Clock.now())
                 app.live = ""
+                bump_live(mut app)
                 app.thinking = false
                 app.notice = "annulation demandée…"
                 return tui.Action.Redraw
@@ -6675,6 +6782,7 @@ priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: st
                 let gen = app.turn_generation
                 std.sync.Shared.with_mutex<u64, ()>(cancel_cell, |mut v: u64| -> () { v = gen })
                 a1code.wire.Cancel.cancel()
+                pause_thinking_at(mut app, std.sys.Clock.now())
                 app.notice = "annulation demandée…"
                 return tui.Action.Redraw
             }
@@ -7110,8 +7218,9 @@ priv fn draw_render_row(mut v: tui.View<Msg>, row: RenderRow, pal: tui.Theme, te
             v.text("", .{ wrap: false, width: .Fill })
         }
         .Prompt => {
+            let lead: str = if row.first { "> " } else { "  " }
             v.rich(.{ wrap: false, width: .Fill }) { v =>
-                v.span("> ", tui.Style { foreground: pal.danger.foreground, bold: true })
+                v.span(lead, tui.Style { foreground: pal.danger.foreground, bold: true })
                 v.span(row.text, tui.Style { foreground: ui.tokens.PackedColor.hex(0xFF5F5F) })
             }
         }
@@ -7645,15 +7754,6 @@ priv fn status_bar_layout(app: App, term_w: u64) -> StatusBarLayout {
             pills: [],
         }
     }
-    let core_disp: str = left_core.clone()
-    let core_w: u64 = display_width(core_disp.clone())
-    let left_truncated: bool = false
-    if core_w + right_w_min + 2u64 > term_w {
-        let max_core: u64 = term_w - right_w_min - 2u64
-        core_disp = truncate_display(left_core, max_core)
-        core_w = display_width(core_disp.clone())
-        left_truncated = true
-    }
     let notice_raw: str = if !app.notice.is_empty() {
         app.notice.clone()
     } else if !app.queue.is_empty() {
@@ -7661,10 +7761,38 @@ priv fn status_bar_layout(app: App, term_w: u64) -> StatusBarLayout {
     } else {
         ""
     }
+    let persistent_notice: bool = !notice_raw.is_empty() && is_persistent_notice(notice_raw.clone())
+    let core_disp: str = left_core.clone()
+    let core_w: u64 = display_width(core_disp.clone())
+    let left_truncated: bool = false
     let notice_part: str = ""
-    let avail_notice: u64 = if term_w > core_w + right_w_min + 2u64 { term_w - core_w - right_w_min - 2u64 } else { 0u64 }
-    if !notice_raw.is_empty() && avail_notice >= 4u64 {
-        notice_part = " · ${truncate_display(notice_raw, avail_notice - 3u64)}"
+    if persistent_notice {
+        // Erreur / arrêt / avertissement : la notice passe avant le dossier et
+        // les pilules optionnelles, sans jamais toucher à cache + crédits.
+        let max_left: u64 = term_w - right_w_min - 2u64
+        let full_notice_w: u64 = 3u64 + display_width(notice_raw.clone())
+        let notice_budget: u64 = if full_notice_w > max_left { max_left } else { full_notice_w }
+        if notice_budget > 3u64 {
+            notice_part = " · ${truncate_display(notice_raw.clone(), notice_budget - 3u64)}"
+        }
+        let notice_w: u64 = display_width(notice_part.clone())
+        let core_budget: u64 = if max_left > notice_w { max_left - notice_w } else { 0u64 }
+        if core_w > core_budget {
+            core_disp = truncate_display(left_core, core_budget)
+            core_w = display_width(core_disp.clone())
+            left_truncated = true
+        }
+    } else {
+        if core_w + right_w_min + 2u64 > term_w {
+            let max_core: u64 = term_w - right_w_min - 2u64
+            core_disp = truncate_display(left_core, max_core)
+            core_w = display_width(core_disp.clone())
+            left_truncated = true
+        }
+        let avail_notice: u64 = if term_w > core_w + right_w_min + 2u64 { term_w - core_w - right_w_min - 2u64 } else { 0u64 }
+        if !notice_raw.is_empty() && avail_notice >= 4u64 {
+            notice_part = " · ${truncate_display(notice_raw, avail_notice - 3u64)}"
+        }
     }
     let left_w: u64 = core_w + display_width(notice_part.clone())
     // Extras optionnels à droite (ctx puis coût) seulement s'il reste de la
@@ -7930,8 +8058,11 @@ priv fn ui_padding(term_w: u64, term_h: u64) -> (u8, u8) {
 
 priv fn running_subagent_indices(app: App) -> Vec<u64> {
     let out: Vec<u64> = []
+    let parent_id: str = app.session.session_id.clone()
     for i in 0..app.subagents_live.len() {
-        if app.subagents_live[i].status == "running" {
+        let id: str = app.subagents_live[i].id.clone()
+        let is_parent: bool = !parent_id.is_empty() && id == parent_id
+        if app.subagents_live[i].status == "running" && !is_parent {
             out.push(i)
         }
     }
@@ -8339,20 +8470,19 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
     ensure_settled_cache(mut app, term_w)
     ensure_live_cache(mut app, term_w)
     let extra_rows: Vec<RenderRow> = []
+    let cache_len: u64 = app.cache_rows.len()
+    let base_len: u64 = cache_len
     if !app.pending_echo.is_empty() {
         // Même séparateur que l'entrée réglée : règle `─` avant chaque
         // nouveau message utilisateur, sans doublon si la dernière rangée
-        // du cache est déjà une règle. Un blanc de fin du cache est remplacé
-        // par la règle (comme `push_section_divider`) pour que l'écho en
-        // cours et le message réglé aient exactement la même hauteur.
-        let cache_len: u64 = app.cache_rows.len()
+        // du cache est déjà une règle. Un blanc de fin du cache est masqué
+        // (sans jamais muter `cache_rows`) et remplacé par la règle pour que
+        // l'écho en cours et le message réglé aient exactement la même hauteur.
         if cache_len > 0u64 {
             let last_kind: RowKind = app.cache_rows[cache_len - 1u64].kind
             if last_kind != .Rule {
                 if last_kind == .Blank {
-                    let _removed: Option<RenderRow> = try { .Some(app.cache_rows.pop()?) } catch {
-                        std.NotFound { .. } => .None,
-                    }
+                    base_len = cache_len - 1u64
                 }
                 push_rule_row(mut extra_rows, term_w)
             }
@@ -8404,7 +8534,6 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
             extra_rows.push(lr.clone())
         }
     }
-    let base_len = app.cache_rows.len()
     let settled_extra_len: u64 = settled_thinking.len()
     let hero_total: u64 = hero_n + 1u64
     let total = hero_total + base_len + settled_extra_len + extra_rows.len()
@@ -8553,7 +8682,7 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
     // Les deltas SSE réveillent l'UI instantanément via `waker.wake()`.
     let config = tui.RunConfig { title: "a1code", tick_ms: 500u64 }
     provide { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let inbox: std.sync.Channel<Msg> = std.sync.Channel.new<Msg>(32u64)
+        let inbox: std.sync.Channel<Msg> = std.sync.Channel.new<Msg>(256u64)
         let prompt_ch: std.sync.Channel<TurnRequest> = std.sync.Channel.new<TurnRequest>(4u64)
         let approval_ev_ch: std.sync.Channel<ApprovalEvent> = std.sync.Channel.new<ApprovalEvent>(16u64)
         let bg_ch: std.sync.Channel<BgSubagentJob> = std.sync.Channel.new<BgSubagentJob>(8u64)
@@ -10799,7 +10928,7 @@ test "tui: /subagents — parsing, menu interactif (live+terminés dédupliqués
     }
     assert menu_has
     let reg: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>> = std.sync.Shared.new_mutex<Vec<(str, bool)>>([("sa1", false)])
-    provide { std.sys.MemFs, TuiSubagentControl(reg) } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, TuiSubagentControl(reg) } {
         let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
         app.session.subagents.push(a1code.events.SubagentSummary { id: "sa1", call_id: "c1", agent: "general", model: "meta/m", description: "audit", status: "running", files_modified: ["a.txt"], prompt_tokens: 10u64, completion_tokens: 5u64, cost_micros: 1_500_000u64 })
         apply_subagent_progress(mut app, "sa1", "audit", "general", "meta/m", "start", ".")
@@ -10841,6 +10970,7 @@ test "tui: /subagents — parsing, menu interactif (live+terminés dédupliqués
 }
 
 test "tui: SubagentProgress — suivi live borné, barre sous spinner (assainie) et attach_row exact" {
+    provide { std.sys.Clock.Live } {
     let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
     app.busy = true
     app.last_now_ns = 1_000_000_000u64
@@ -10908,6 +11038,7 @@ test "tui: SubagentProgress — suivi live borné, barre sous spinner (assainie)
     assert t.contains("[agent8 · m8]")
     assert !t.contains("[agent9 · m9]")
     assert t.contains("(+1 autres sous-agents · cliquer)")
+    }
 }
 
 test "tui: vue session sous-agent — live, clavier (échap/q/c) et transcript persisté" {
@@ -11403,7 +11534,8 @@ test "tui: rendu multi-ligne — composer, curseur et transcript" {
     let tt = tui.TestApp.new<Msg>(80, 24)
     tt.draw { mut v => draw_app(mut app_t, mut v, theme_palette()) }
     assert tt.contains("> ligne1")
-    assert tt.contains("> ligne2")
+    assert tt.contains("  ligne2")
+    assert !tt.contains("> ligne2")
 }
 
 test "tui: saut de ligne — raccourcis, menu auto, file et soumission" {
@@ -12057,8 +12189,11 @@ test "tui: ThinkingDelta masqué/visible gris, assaini, borné ; indicateur Thou
         let _ = on_msg(mut app_c, .Thinking, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
         std.sys.Clock.Test.advance(std.time.millis(5000i64))
         let _ = on_msg(mut app_c, .TurnFailed { session: empty_session(), detail: "boom" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
-        assert app_c.thought_label == "Thought for 5.0 sec"
+        assert app_c.thought_label.is_empty()
+        assert app_c.live_thinking.is_empty()
+        assert app_c.thinking_accumulated_ns == 0u64
         assert !app_c.thinking_settled
+        assert app_c.turn_started_ns == 0u64
         }
         std.sync.Sink.release(move ans_sink)
         drain_approval_channel(move ans_ch)
@@ -12657,6 +12792,8 @@ test "tui: notices erreur, avertissement et en cours ne disparaissent jamais" {
         "lecture du presse-papiers…",
         "presse-papiers : lecture en cours…",
         "en file (2) — envoyé après la réponse",
+        "arrêt : budget de tours atteint",
+        "arrêt : boucle d'outils détectée",
     ]
     let t0: u64 = 1_000_000_000u64
     for i in 0..persistents.len() {
@@ -12808,4 +12945,350 @@ test "tui: séparateur HR en écho pending_echo, sans doublon ni saut" {
     assert p3 != 9999u64
     assert p3 >= 1u64
     assert !test_line_is_rule(lines3[p3 - 1u64].clone())
+}
+
+test "tui: sous-agent — progression défensive, reprise et réconciliation" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    let ans_ch: std.sync.Channel<ApprovalEvent> = std.sync.Channel.new<ApprovalEvent>(4u64)
+    let ans_sink = ans_ch.sink()
+    let prompt_ch: std.sync.Channel<TurnRequest> = std.sync.Channel.new<TurnRequest>(4u64)
+    let prompt_sink = prompt_ch.sink()
+    let credits_ch: std.sync.Channel<CreditsRequest> = std.sync.Channel.new<CreditsRequest>(4u64)
+    let credits_sink = credits_ch.sink()
+    let clip_ch: std.sync.Channel<ClipboardRequest> = std.sync.Channel.new<ClipboardRequest>(4u64)
+    let clip_sink = clip_ch.sink()
+    let clip_cancel: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let ctl_reg: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>> = std.sync.Shared.new_mutex<Vec<(str, bool)>>([])
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Null, a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]), a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Test, std.tasks.Tasks.Deterministic, TuiSubagentControl(ctl_reg) } {
+        std.sys.Clock.Test.reset()
+        let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        app.busy = true
+        app.last_now_ns = 1_000_000_000u64
+        // Progression mal routée avec l'id parent : aucune entrée live créée.
+        let _ = on_msg(mut app, .SubagentProgress { id: "local", description: "", agent: "", model: "", kind: "tool_start", text: "read_file x" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.subagents_live.is_empty()
+        assert subagent_strip_h_for(app, 24u64) == 0u64
+        let _ = on_msg(mut app, .SubagentProgress { id: "local", description: "parent", agent: "explore", model: "m1", kind: "start", text: "." }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.subagents_live.is_empty()
+        let t_fake = tui.TestApp.new<Msg>(80, 24)
+        t_fake.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert !t_fake.contains("↳")
+        assert !t_fake.contains("subagents 1")
+        // Vrai sous-agent : start -> tool_start -> end, rendu puis effacé.
+        let _ = on_msg(mut app, .SubagentProgress { id: "sa1", description: "audit", agent: "explore", model: "m1", kind: "start", text: "." }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.subagents_live.len() == 1u64
+        let started_first: u64 = app.subagents_live[0u64].started_ns
+        assert started_first > 0u64
+        let _ = on_msg(mut app, .SubagentProgress { id: "sa1", description: "", agent: "", model: "", kind: "tool_start", text: "read_file src/a" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.subagents_live[0u64].last_step.contains("read_file src/a")
+        let t_run = tui.TestApp.new<Msg>(80, 24)
+        t_run.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert t_run.contains("↳ [explore · m1]")
+        std.sys.Clock.Test.advance(std.time.millis(5000i64))
+        let _ = on_msg(mut app, .SubagentProgress { id: "sa1", description: "", agent: "", model: "", kind: "end", text: "ok" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.subagents_live[0u64].status == "ok"
+        // Reprise du même id : chrono, étape, queue et journal repartent à zéro.
+        let _ = on_msg(mut app, .SubagentProgress { id: "sa1", description: "reprise", agent: "explore", model: "m2", kind: "start", text: "." }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        let lv = app.subagents_live[0u64].clone()
+        assert lv.status == "running"
+        assert lv.description == "reprise"
+        assert lv.last_step == "démarre…"
+        assert lv.live_tail == ""
+        assert lv.log_lines.is_empty()
+        assert lv.started_ns > started_first
+        assert lv.started_ns > 0u64
+        let _ = on_msg(mut app, .SubagentProgress { id: "sa1", description: "", agent: "", model: "", kind: "end", text: "ok" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.subagents_live[0u64].status == "ok"
+        assert subagent_strip_h_for(app, 24u64) == 0u64
+        let t_end = tui.TestApp.new<Msg>(80, 24)
+        t_end.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert !t_end.contains("↳")
+        // Réconciliation : fond légitime conservé, orphelin clôturé, parent filtré.
+        let app2 = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        app2.session.subagents.push(a1code.events.SubagentSummary { id: "sa_bg", call_id: "c1", agent: "general", model: "m", description: "fond", status: "running" })
+        apply_subagent_progress(mut app2, "sa_bg", "fond", "general", "m", "start", ".")
+        apply_subagent_progress(mut app2, "sa_orphan", "orphelin", "general", "m", "start", ".")
+        reconcile_live_with_session(mut app2)
+        match find_subagent_live_index(app2, "sa_bg") {
+            .Some(i) => assert app2.subagents_live[i].status == "running",
+            .None => assert false,
+        }
+        match find_subagent_live_index(app2, "sa_orphan") {
+            .Some(i) => assert app2.subagents_live[i].status == "interrompu",
+            .None => assert false,
+        }
+        assert subagent_strip_h_for(app2, 24u64) == 1u64
+        let app3 = new_app(sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        app3.subagents_live.push(SubagentLive { id: "local", status: "running", started_ns: 1u64 })
+        assert running_subagent_indices(app3).is_empty()
+        assert subagent_strip_h_for(app3, 24u64) == 0u64
+        reconcile_live_with_session(mut app3)
+        assert app3.subagents_live.is_empty()
+        std.sync.Sink.release(move ans_sink)
+        drain_approval_channel(move ans_ch)
+        std.sync.Sink.release(move prompt_sink)
+        prompt_ch.close()
+        let _ = std.sync.Channel.into_vec(move prompt_ch)
+        std.sync.Sink.release(move credits_sink)
+        credits_ch.close()
+        let _ = std.sync.Channel.into_vec(move credits_ch)
+        std.sync.Sink.release(move clip_sink)
+        clip_ch.close()
+        let _ = std.sync.Channel.into_vec(move clip_ch)
+        std.sync.Shared.release_mutex<u64>(move clip_cancel)
+        std.sync.Shared.release_mutex<Vec<(str, bool)>>(move ctl_reg)
+    }
+}
+
+test "tui: thinking — cumul segments, pause, Échap, échec et cache TurnDone" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Null, a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]), a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Test, std.tasks.Tasks.Deterministic } {
+        let _mk: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
+        let ans_ch: std.sync.Channel<ApprovalEvent> = std.sync.Channel.new<ApprovalEvent>(8u64)
+        let ans_sink = ans_ch.sink()
+        let prompt_ch: std.sync.Channel<TurnRequest> = std.sync.Channel.new<TurnRequest>(8u64)
+        let prompt_sink = prompt_ch.sink()
+        let credits_ch: std.sync.Channel<CreditsRequest> = std.sync.Channel.new<CreditsRequest>(4u64)
+        let credits_sink = credits_ch.sink()
+        let clip_ch: std.sync.Channel<ClipboardRequest> = std.sync.Channel.new<ClipboardRequest>(4u64)
+        let clip_sink = clip_ch.sink()
+        let clip_cancel: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+        let cancel_cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+        let question_cell: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>> = std.sync.Shared.new_mutex<Option<std.sync.Sink<str>>>(.None)
+        let ctl_reg: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>> = std.sync.Shared.new_mutex<Vec<(str, bool)>>([])
+        provide { TuiSubagentControl(ctl_reg) } {
+            let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+            sync_journal(mut app)
+            std.sys.Clock.Test.reset()
+            let _ = on_msg(mut app, .Thinking, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+            assert app.thinking && app.thinking_active
+            let _ = on_msg(mut app, .ThinkingDelta { text: "raisonnement A" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+            assert app.live_thinking == "raisonnement A"
+            std.sys.Clock.Test.advance(std.time.millis(2000i64))
+            let _ = on_msg(mut app, .ThinkingEnd, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+            assert !app.thinking_active
+            assert app.thinking_started_ns == 0u64
+            assert !app.thinking
+            assert app.thought_label == "Thought for 2.0 sec"
+            std.sys.Clock.Test.advance(std.time.millis(100_000i64))
+            let _ = on_msg(mut app, .Thinking, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+            assert app.thinking_active
+            assert app.live_thinking == "raisonnement A"
+            let _ = on_msg(mut app, .ThinkingDelta { text: "raisonnement B" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+            std.sys.Clock.Test.advance(std.time.millis(3000i64))
+            let _ = on_msg(mut app, .Delta { text: "réponse" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+            assert !app.thinking_active
+            assert app.live == "réponse"
+            assert app.live_thinking.contains("raisonnement A")
+            assert app.live_thinking.contains("raisonnement B")
+            let done_state = a1code.events.State { session_id: "local", model: "m-test", transcript: ["user: q", "assistant: réponse"], turns: 1u64, compactions: 0u64, last_delta: false, history: [] }
+            let _ = on_msg(mut app, .TurnDone { session: done_state, emitted: [] }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+            assert app.thought_label == "Thought for 5.0 sec"
+            assert app.thinking_settled
+            assert app.turn_started_ns == 0u64
+            assert app.live_thinking.contains("raisonnement A")
+            assert app.live_thinking.contains("raisonnement B")
+            // Un delta ordinaire au milieu ne doit pas effacer le texte pensé.
+            let app_mid = new_app(empty_session(), AppConfig { model: "m-test", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+            std.sys.Clock.Test.reset()
+            let _ = on_msg(mut app_mid, .ThinkingDelta { text: "abc" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+            let _ = on_msg(mut app_mid, .Delta { text: "x" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+            let _ = on_msg(mut app_mid, .ThinkingDelta { text: "def" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+            assert app_mid.live_thinking == "abcdef"
+            // Échap pendant un tour : le temps d'attente d'annulation n'est pas facturé.
+            let app_cancel = new_app(empty_session(), AppConfig { model: "m-test", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+            app_cancel.busy = true
+            app_cancel.turn_generation = 1u64
+            std.sys.Clock.Test.reset()
+            let esc_ev = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }
+            let _ = on_msg(mut app_cancel, .Thinking, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+            std.sys.Clock.Test.advance(std.time.millis(2000i64))
+            let _ = handle_key_cancellable(mut app_cancel, esc_ev, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+            assert !app_cancel.thinking_active
+            assert app_cancel.thinking_started_ns == 0u64
+            assert app_cancel.thought_label == "Thought for 2.0 sec"
+            std.sys.Clock.Test.advance(std.time.millis(100_000i64))
+            assert app_cancel.thought_label == "Thought for 2.0 sec"
+            // Échap sur approbation en attente : même pause immédiate.
+            let app_ap = new_app(empty_session(), AppConfig { model: "m-test", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+            app_ap.busy = true
+            app_ap.pending = true
+            app_ap.pending_call_id = "c1"
+            app_ap.turn_generation = 1u64
+            std.sys.Clock.Test.reset()
+            let _ = on_msg(mut app_ap, .Thinking, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+            std.sys.Clock.Test.advance(std.time.millis(1500i64))
+            let _ = handle_key_cancellable(mut app_ap, esc_ev, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+            assert !app_ap.thinking_active
+            assert app_ap.thinking_started_ns == 0u64
+            assert app_ap.thought_label == "Thought for 1.5 sec"
+            // TurnFailed : aucun libellé Thought for résiduel.
+            let app_fail = new_app(empty_session(), AppConfig { model: "m-test", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+            sync_journal(mut app_fail)
+            app_fail.busy = true
+            std.sys.Clock.Test.reset()
+            let _ = on_msg(mut app_fail, .Thinking, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+            let _ = on_msg(mut app_fail, .ThinkingDelta { text: "secret" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+            std.sys.Clock.Test.advance(std.time.millis(5000i64))
+            let _ = on_msg(mut app_fail, .TurnFailed { session: sample_session(), detail: "boom" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+            assert app_fail.thought_label.is_empty()
+            assert app_fail.live_thinking.is_empty()
+            assert app_fail.thinking_accumulated_ns == 0u64
+            assert !app_fail.thinking_settled
+            assert app_fail.turn_started_ns == 0u64
+            let tf = tui.TestApp.new<Msg>(80, 24)
+            tf.draw { mut v => draw_app(mut app_fail, mut v, theme_palette()) }
+            assert !tf.contains("Thought for")
+            // Échec de lancement (prompt et /compact) : turn_started_ns remis à zéro.
+            let closed_ch: std.sync.Channel<TurnRequest> = std.sync.Channel.new<TurnRequest>(1u64)
+            let closed_sink = closed_ch.sink()
+            closed_ch.close()
+            let app_lp = new_app(empty_session(), AppConfig { model: "m-test", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+            let ok_lp: bool = launch_prompt(mut app_lp, "x", closed_sink, false, [])
+            assert !ok_lp
+            assert app_lp.turn_started_ns == 0u64
+            assert app_lp.notice.contains("worker indisponible")
+            let app_cp = new_app(empty_session(), AppConfig { model: "m-test", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+            let _ = dispatch_submit(mut app_cp, "/compact", closed_sink, clip_sink, clip_cancel, true)
+            assert app_cp.turn_started_ns == 0u64
+            assert app_cp.notice.contains("worker indisponible")
+            std.sync.Sink.release(move closed_sink)
+            let _ = std.sync.Channel.into_vec(move closed_ch)
+            // TurnDone remplace la session et reconstruit le cache à longueur égale.
+            let sess_a = a1code.events.State { session_id: "local", model: "m-test", transcript: ["user: un", "assistant: ancien"], turns: 1u64, compactions: 0u64, last_delta: false, history: [] }
+            let app_cache = new_app(sess_a, AppConfig { model: "m-test", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+            sync_journal(mut app_cache)
+            app_cache.display_cwd = "/tmp/demo"
+            let tc1 = tui.TestApp.new<Msg>(80, 24)
+            tc1.draw { mut v => draw_app(mut app_cache, mut v, theme_palette()) }
+            assert tc1.contains("ancien")
+            assert app_cache.cache_rows_ok
+            assert app_cache.cache_rows_gen == app_cache.cache_gen
+            let sess_b = a1code.events.State { session_id: "local", model: "m-test", transcript: ["user: un", "assistant: nouveau"], turns: 1u64, compactions: 0u64, last_delta: false, history: [] }
+            let _ = on_msg(mut app_cache, .TurnDone { session: sess_b, emitted: [] }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+            assert !app_cache.cache_rows_ok
+            let tc2 = tui.TestApp.new<Msg>(80, 24)
+            tc2.draw { mut v => draw_app(mut app_cache, mut v, theme_palette()) }
+            assert tc2.contains("nouveau")
+            assert !tc2.contains("ancien")
+            assert app_cache.cache_rows_ok
+            assert app_cache.cache_rows_gen == app_cache.cache_gen
+        }
+        std.sync.Sink.release(move ans_sink)
+        drain_approval_channel(move ans_ch)
+        std.sync.Sink.release(move prompt_sink)
+        prompt_ch.close()
+        let _ = std.sync.Channel.into_vec(move prompt_ch)
+        std.sync.Sink.release(move credits_sink)
+        credits_ch.close()
+        let _ = std.sync.Channel.into_vec(move credits_ch)
+        std.sync.Sink.release(move clip_sink)
+        clip_ch.close()
+        let _ = std.sync.Channel.into_vec(move clip_ch)
+        std.sync.Shared.release_mutex<u64>(move clip_cancel)
+        std.sync.Shared.release_mutex<u64>(move cancel_cell)
+        release_question_cell(move question_cell)
+        std.sync.Shared.release_mutex<Vec<(str, bool)>>(move ctl_reg)
+    }
+}
+
+test "tui: écho pending sur cache terminé par un blanc — cache_rows jamais muté" {
+    let s = empty_session()
+    s.transcript = ["user: salut", "assistant: bonjour\n "]
+    let app = new_app(s, AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+    app.display_cwd = "/tmp/demo"
+    app.pending_echo = "nouveau"
+    let t = tui.TestApp.new<Msg>(80, 24)
+    t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+    assert !app.cache_rows.is_empty()
+    let len1: u64 = app.cache_rows.len()
+    assert app.cache_rows[len1 - 1u64].kind == .Blank
+    let lines1 = t.text().lines()
+    let p1: u64 = 9999u64
+    for i in 0..lines1.len() {
+        if lines1[i].trim().starts_with("> nouveau") {
+            p1 = i
+        }
+    }
+    assert p1 != 9999u64
+    assert p1 >= 1u64
+    assert test_line_is_rule(lines1[p1 - 1u64].clone())
+    // Un second rendu ne mute toujours pas le cache (blanc final conservé).
+    let t2 = tui.TestApp.new<Msg>(80, 24)
+    t2.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+    assert app.cache_rows.len() == len1
+    assert app.cache_rows[len1 - 1u64].kind == .Blank
+    assert t2.contains("> nouveau")
+}
+
+test "tui: notices d'arrêt persistantes et jamais évincées par les pilules" {
+    let t0: u64 = 1_000_000_000u64
+    let stops: Vec<str> = ["arrêt : budget de tours atteint", "arrêt : boucle d'outils détectée"]
+    for i in 0..stops.len() {
+        let msg = stops[i].clone()
+        assert !is_transient_notice(msg.clone())
+        let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        app.notice = msg.clone()
+        app.display_cwd = "/tmp/un-dossier-tres-long-pour-le-footer"
+        assert !sync_notice_ttl(mut app, t0)
+        assert !sync_notice_ttl(mut app, t0 + NOTICE_TTL_NS * 10u64)
+        assert app.notice == msg
+        let l = status_bar_layout(app, 48u64)
+        assert l.notice_part.contains("arrêt")
+        assert l.right_text.contains("cache —")
+        assert l.right_text.contains("crédits —")
+    }
+    let app_e = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+    app_e.display_cwd = "/tmp/un-dossier-tres-long-pour-le-footer"
+    app_e.notice = "erreur : boom detail"
+    let l_e = status_bar_layout(app_e, 48u64)
+    assert l_e.notice_part.contains("erreur")
+    assert l_e.right_text.contains("cache")
+    assert l_e.right_text.contains("crédits")
+}
+
+test "tui: TuiDeltaSink — livraison fiable en rafale (> 32 chunks)" {
+    provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let inbox: std.sync.Channel<Msg> = std.sync.Channel.new<Msg>(8u64)
+        let wch: terminal.WakeChannel = terminal.WakeChannel.open()
+        let waker: terminal.Waker = wch.waker()
+        let delta_sink: std.sync.Sink<Msg> = inbox.sink()
+        let ok_burst: bool = scope {
+            let producer = fork {
+                provide { TuiDeltaSink(delta_sink, waker) } {
+                    for i in 0..64u64 {
+                        a1code.agent.DeltaSink.delta("chunk-${i}")
+                    }
+                }
+            }
+            let received: Vec<str> = []
+            for _i in 0..64u64 {
+                let got: Result<Msg, str> = try { .Ok(inbox.recv()?) } catch {
+                    std.sync.ChannelClosed { .. } => .Err("closed"),
+                }
+                match move got {
+                    .Ok(m) => {
+                        match move m {
+                            .Delta { text } => received.push(text),
+                            _ => {}
+                        }
+                    }
+                    .Err(_) => break,
+                }
+            }
+            let _ = std.tasks.Task.join(move producer)
+            let in_order: bool = true
+            for i in 0..received.len() {
+                if received[i] != "chunk-${i}" {
+                    in_order = false
+                }
+            }
+            received.len() == 64u64 && in_order
+        }
+        assert ok_burst
+        std.sync.Sink.release(move delta_sink)
+        inbox.close()
+        let _ = std.sync.Channel.into_vec(move inbox)
+        terminal.WakeChannel.close(move wch)
+    }
 }
