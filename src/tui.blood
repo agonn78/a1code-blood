@@ -9,6 +9,7 @@ pub enum Msg {
     SubagentDone { outcome: a1code.agent.SubagentOutcome }
     Delta { text: str }
     Thinking
+    ThinkingDelta { text: str }
     TurnDone { session: a1code.events.State, emitted: Vec<a1code.events.Event> }
     TurnFailed { session: a1code.events.State, detail: str }
     BangDone { text: str }
@@ -146,6 +147,7 @@ priv enum RowKind {
     CodeHead
     CodeBody
     CodeFoot
+    Thinking
 }
 
 priv struct RenderRow {
@@ -177,6 +179,19 @@ pub struct App {
     clipboard_seq: u64
     busy: bool
     thinking: bool
+    /// Affichage du raisonnement en temps réel (`/thinking on|off`, opt-in).
+    show_thinking: bool
+    /// Texte de raisonnement du tour en cours/dernier tour, volatile et borné
+    /// à [[THINKING_MAX_BYTES]] (jamais journalisé).
+    live_thinking: str
+    /// Vrai pendant la phase de raisonnement (chrono actif).
+    thinking_active: bool
+    /// Indicateur final `Thought for X.Y sec` (gris discret).
+    thought_label: str
+    thinking_started_ns: u64
+    /// Vrai quand le tour raisonné s'est terminé et que son bloc doit être
+    /// inséré au-dessus de la réponse finale dans le transcript projeté.
+    thinking_settled: bool
     live: str
     pending_echo: str
     notice: str
@@ -265,6 +280,7 @@ pub struct AppConfig {
     configured: bool
     effort: str = ""
     model_spec: Option<a1code.model_http.ModelInfo> = Option.None
+    show_thinking: bool = false
 }
 
 priv fn empty_menu() -> Menu {
@@ -294,6 +310,12 @@ pub fn new_app(move session: a1code.events.State, cfg: AppConfig) -> App {
         clipboard_seq: 0u64,
         busy: false,
         thinking: false,
+        show_thinking: cfg.show_thinking,
+        live_thinking: "",
+        thinking_active: false,
+        thought_label: "",
+        thinking_started_ns: 0u64,
+        thinking_settled: false,
         live: "",
         pending_echo: "",
         notice: "",
@@ -400,11 +422,22 @@ priv fn set_session(mut app: App, move s: a1code.events.State) {
 /// l'ancien contexte, elle est retirée et ne peut jamais partir dans la
 /// nouvelle session. Incrémente l'époque pour rejeter toute entrée obsolète.
 /// Rend le nombre d'éléments retirés.
+/// Efface tout état éphémère de raisonnement (nouveau prompt, changement de
+/// session, `/new`, reprise, annulation) — jamais journalisé.
+priv fn reset_thinking_ephemeral(mut app: App) {
+    app.live_thinking = ""
+    app.thinking_active = false
+    app.thought_label = ""
+    app.thinking_started_ns = 0u64
+    app.thinking_settled = false
+}
+
 priv fn switch_session_context(mut app: App, move s: a1code.events.State) -> u64 {
     let dropped: u64 = app.queue.len()
     app.queue = []
     app.session_epoch += 1u64
     app.selected_image = .None
+    reset_thinking_ephemeral(mut app)
     set_session(mut app, s)
     dropped
 }
@@ -705,6 +738,145 @@ priv fn truncate_chars(s: str, max: u64) -> str {
     out
 }
 
+/// Assainit le texte de raisonnement en conservant ses sauts de ligne (les
+/// séquences ANSI/C0/C1/BiDi sont retirées, UTF-8 invalide remplacé).
+priv fn sanitize_display_multiline(s: str) -> str {
+    if !terminal.has_term_hazard(s.clone()) {
+        return s.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    terminal.push_sanitized(mut out, s, true)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Tail UTF-8-safe d'au plus `max_bytes` octets, préfixée par `…` quand
+/// tronquée ; borne dure de la mémoire du raisonnement affiché.
+priv fn tail_utf8_bounded(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let ell: str = "…"
+    if max_bytes <= ell.len() {
+        return ell
+    }
+    let budget: u64 = max_bytes - ell.len()
+    let start: u64 = s.floor_char_boundary(s.len() - budget)
+    let cut: u64 = start
+    while cut < s.len() && ell.len() + (s.len() - cut) > max_bytes {
+        let d = std.text.decode_char(s, cut)
+        cut += d.len
+    }
+    "${ell}${s[cut..s.len()].clone()}"
+}
+
+/// Ajoute `piece` (assainie) au texte de raisonnement en gardant la queue
+/// bornée à `max_bytes` (frontière UTF-8). Pur.
+priv fn append_thinking_text(existing: str, piece: str, max_bytes: u64) -> str {
+    let clean: str = sanitize_display_multiline(piece)
+    if clean.is_empty() {
+        return existing.clone()
+    }
+    if clean.len() >= max_bytes {
+        return tail_utf8_bounded(clean, max_bytes)
+    }
+    let combined: str = "${existing}${clean}"
+    tail_utf8_bounded(combined, max_bytes)
+}
+
+/// Plafond mémoire du texte de raisonnement conservé dans `App` (octets).
+priv const THINKING_MAX_BYTES: u64 = 16_384u64
+/// Nombre maximal de rangées affichées pour le raisonnement (queue visible).
+priv const THINKING_MAX_ROWS: u64 = 8u64
+
+/// Format exact de l'indicateur de fin de raisonnement, arrondi au dixième
+/// de seconde : `0 ms` → `Thought for 0.0 sec`, `3240 ms` → `3.2 sec`.
+pub fn format_thought_duration(elapsed_ns: u64) -> str {
+    let elapsed_ms: u64 = elapsed_ns / 1_000_000u64
+    let tenths: u64 = (elapsed_ms + 50u64) / 100u64
+    "Thought for ${tenths / 10u64}.${tenths % 10u64} sec"
+}
+
+/// Démarre le chrono de raisonnement au premier signal/fragment du tour.
+priv fn start_thinking_at(mut app: App, now_ns: u64) {
+    if !app.thinking_active {
+        app.thinking_active = true
+        app.live_thinking = ""
+        app.thought_label = ""
+        app.thinking_started_ns = now_ns
+        app.thinking_settled = false
+    }
+    app.thinking = true
+}
+
+/// Arrête le chrono et pose l'indicateur `Thought for X.Y sec` (seulement
+/// si un raisonnement était en cours).
+priv fn finish_thinking_at(mut app: App, now_ns: u64) {
+    if !app.thinking_active {
+        return
+    }
+    let elapsed_ns: u64 = if now_ns > app.thinking_started_ns { now_ns - app.thinking_started_ns } else { 0u64 }
+    app.thought_label = format_thought_duration(elapsed_ns)
+    app.thinking_active = false
+    app.thinking_started_ns = 0u64
+}
+
+/// Rangées éphémères de raisonnement : indicateur `Thought for X.Y sec`
+/// toujours affiché une fois posé, texte live en gris seulement si
+/// `show_thinking` ; queue bornée à [[THINKING_MAX_ROWS]].
+priv fn build_thinking_rows(app: App, term_w: u64) -> Vec<RenderRow> {
+    let out: Vec<RenderRow> = []
+    if !app.thought_label.is_empty() {
+        out.push(RenderRow { kind: .Thinking, text: truncate_display(app.thought_label.clone(), term_w), spans: [], first: true })
+    }
+    if app.show_thinking && !app.live_thinking.is_empty() {
+        let wrapped: Vec<RenderRow> = []
+        push_wrapped_text(mut wrapped, .Thinking, app.live_thinking.clone(), term_w)
+        if wrapped.len() > THINKING_MAX_ROWS {
+            out.push(RenderRow { kind: .Thinking, text: "…", spans: [], first: true })
+            let keep: u64 = THINKING_MAX_ROWS - 1u64
+            let start: u64 = wrapped.len() - keep
+            for i in start..wrapped.len() {
+                out.push(wrapped[i].clone())
+            }
+        } else {
+            for i in 0..wrapped.len() {
+                out.push(wrapped[i].clone())
+            }
+        }
+    }
+    out
+}
+
+/// Point d'insertion du bloc de raisonnement dans les rangées settled, juste
+/// après le dernier prompt utilisateur et avant sa réponse finale ; `None`
+/// sans réponse assistante après ce prompt.
+priv fn thinking_insert_index(rows: Vec<RenderRow>) -> Option<u64> {
+    let last_prompt: Option<u64> = Option.None
+    for i in 0..rows.len() {
+        if rows[i].kind == .Prompt {
+            last_prompt = .Some(i)
+        }
+    }
+    let .Some(ip) = last_prompt else { return .None }
+    let has_answer: bool = false
+    for i in ip + 1u64..rows.len() {
+        let k = rows[i].kind
+        if k == .Assistant || k == .GroupHead || k == .ToolBranch || k == .ToolError || k == .ModHead || k == .ModFoot || k == .CodeHead || k == .Rule {
+            has_answer = true
+            break
+        }
+    }
+    if !has_answer {
+        return .None
+    }
+    let ins: u64 = ip + 1u64
+    if ins < rows.len() && rows[ins].kind == .Blank {
+        .Some(ins + 1u64)
+    } else {
+        .Some(ins)
+    }
+}
+
 priv fn format_elapsed_ns(ns: u64) -> str {
     let s: u64 = ns / 1_000_000_000u64
     if s < 60u64 {
@@ -973,6 +1145,29 @@ priv fn apply_web_command(mut app: App, arg: str) -> tui.Action {
         return tui.Action.Redraw
     }
     app.notice = "usage : /web [on|off]"
+    tui.Action.Redraw
+}
+
+/// `/thinking [on|off]` : active ou masque l'affichage temps réel du
+/// raisonnement (sans argument : bascule). Purement en mémoire, jamais
+/// journalisé ni persisté.
+priv fn apply_thinking_command(mut app: App, arg: str) -> tui.Action {
+    let mode: str = std.text.lower(arg.trim().clone())
+    if mode.is_empty() {
+        app.show_thinking = !app.show_thinking
+    } else if mode == "on" {
+        app.show_thinking = true
+    } else if mode == "off" {
+        app.show_thinking = false
+    } else {
+        app.notice = "usage : /thinking [on|off]"
+        return tui.Action.Redraw
+    }
+    app.notice = if app.show_thinking {
+        "thinking en temps réel activé"
+    } else {
+        "thinking en temps réel masqué"
+    }
     tui.Action.Redraw
 }
 
@@ -1293,6 +1488,7 @@ pub enum ConfigCmd {
     Todos
     Models { query: str }
     Web { arg: str }
+    Thinking { arg: str }
     Sessions
     Subagents { arg: str }
     New
@@ -1405,6 +1601,7 @@ pub fn parse_config_cmd(trimmed: str) -> Option<ConfigCmd> {
     if cmd == "/todos" { return .Some(.Todos) }
     if cmd == "/models" { return .Some(.Models { query: slash_arg(trimmed, "/models") ?? "" }) }
     if cmd == "/web" { return .Some(.Web { arg: slash_arg(trimmed, "/web") ?? "" }) }
+    if cmd == "/thinking" { return .Some(.Thinking { arg: slash_arg(trimmed, "/thinking") ?? "" }) }
     if cmd == "/sessions" { return .Some(.Sessions) }
     if cmd == "/subagents" { return .Some(.Subagents { arg: slash_arg(trimmed, "/subagents") ?? "" }) }
     if cmd == "/new" { return .Some(.New) }
@@ -1442,6 +1639,7 @@ commandes :
   /models refresh    rafraîchir le catalogue depuis l'API
   /models img        filtrer les modèles qui acceptent les images
   /web [on|off]      outils web OpenRouter (Beta, facturés en plus des tokens, non persistés ; web_search + web_fetch, Exa)
+  /thinking [on|off] afficher/masquer le raisonnement en temps réel (gris discret, indicateur Thought for X.Y sec)
   /image <chemin>    joindre une image locale (PNG, JPEG, WebP, GIF ; max 4, 8 Mio)
   /image remove <n>  retirer l'image n du brouillon (alias rm ; all ou /image clear pour tout retirer)
   /paste-image       coller l'image du presse-papiers (hors boucle UI)
@@ -2645,6 +2843,7 @@ priv fn slash_menu_items() -> Vec<MenuItem> {
         MenuItem { name: "/connect", about: "connecter OpenRouter (clé API)", tail: "", value: "/connect" },
         MenuItem { name: "/models", about: "catalogue chat OpenRouter", tail: "[filtre|refresh|img]", value: "/models" },
         MenuItem { name: "/web", about: "outils web OpenRouter (Exa)", tail: "[on|off]", value: "/web " },
+        MenuItem { name: "/thinking", about: "raisonnement en temps réel (gris)", tail: "[on|off]", value: "/thinking " },
         MenuItem { name: "/image", about: "joindre une image locale", tail: "<chemin>|remove <n>|clear", value: "/image " },
         MenuItem { name: "/paste-image", about: "coller l'image du presse-papiers", tail: "alt+v", value: "/paste-image" },
         MenuItem { name: "/queue", about: "voir ou récupérer la file d'attente", tail: "[pop]", value: "/queue" },
@@ -3391,6 +3590,10 @@ priv layer TuiDeltaSink(sink: std.sync.Sink<Msg>, waker: terminal.Waker): a1code
         let _ = sink.try_send(.Thinking)
         let _ = waker.wake()
     }
+    fn thinking_delta(text: str) {
+        let _ = sink.try_send(.ThinkingDelta { text: text.clone() })
+        let _ = waker.wake()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3954,6 +4157,7 @@ priv fn launch_prompt(mut app: App, text: str, prompt_sink: std.sync.Sink<TurnRe
     a1code.wire.Cancel.reset()
     app.busy = true
     app.thinking = false
+    reset_thinking_ephemeral(mut app)
     app.turn_generation += 1u64
     app.pending_echo = if images.is_empty() { text.clone() } else { "${text} ${a1code.image_input.format_line(images)}" }
     app.live = ""
@@ -4012,6 +4216,10 @@ priv fn queue_prompt(mut app: App, clipboard_sink: std.sync.Sink<ClipboardReques
     if cmd_name == "/image" {
         app.input = a1code.tui_input.clear(move app.input)
         return process_image_command(mut app, trimmed)
+    }
+    if cmd_name == "/thinking" {
+        app.input = a1code.tui_input.clear(move app.input)
+        return apply_thinking_command(mut app, slash_arg(trimmed, "/thinking") ?? "")
     }
     if trimmed.is_empty() && !has_images {
         return tui.Action.Redraw
@@ -4199,6 +4407,7 @@ priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink
         a1code.wire.Cancel.reset()
         app.busy = true
         app.thinking = false
+        reset_thinking_ephemeral(mut app)
         app.turn_generation += 1u64
         app.pending_echo = ""
         app.live = ""
@@ -4490,6 +4699,10 @@ priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink
             consume_composer(mut app, consume)
             return apply_web_command(mut app, arg)
         }
+        .Some(.Thinking { arg }) => {
+            consume_composer(mut app, consume)
+            return apply_thinking_command(mut app, arg)
+        }
         .Some(.Sessions) => {
             consume_composer(mut app, consume)
             return open_sessions_menu(mut app)
@@ -4759,17 +4972,26 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<ApprovalEv
             tui.Action.Redraw
         }
         .Delta { text } => {
+            finish_thinking_at(mut app, std.sys.Clock.now())
             app.thinking = false
             app.live.push(text)
             tui.Action.Redraw
         }
         .Thinking => {
-            app.thinking = true
+            start_thinking_at(mut app, std.sys.Clock.now())
+            tui.Action.Redraw
+        }
+        .ThinkingDelta { text } => {
+            start_thinking_at(mut app, std.sys.Clock.now())
+            app.live_thinking = append_thinking_text(app.live_thinking.clone(), text, THINKING_MAX_BYTES)
             tui.Action.Redraw
         }
         .TurnDone { session, emitted } => {
             let modified = a1code.agent.modified_files(emitted.clone())
             let compact_had_events: bool = !emitted.is_empty()
+            let compact_turn: bool = app.pending_was_compact
+            finish_thinking_at(mut app, std.sys.Clock.now())
+            app.thinking_settled = !app.thought_label.is_empty() && !compact_turn
             if app.pending || !app.approval_queue.is_empty() {
                 deny_all_pending(mut app, answer_sink)
             }
@@ -4805,6 +5027,8 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<ApprovalEv
             drain_queue_loop(mut app, prompt_sink, clipboard_sink, clipboard_cancel_cell)
         }
         .TurnFailed { session, detail } => {
+            finish_thinking_at(mut app, std.sys.Clock.now())
+            app.thinking_settled = false
             if app.pending || !app.approval_queue.is_empty() {
                 deny_all_pending(mut app, answer_sink)
             }
@@ -5876,6 +6100,9 @@ priv fn draw_render_row(mut v: tui.View<Msg>, row: RenderRow, pal: tui.Theme, te
                 }
             }
         }
+        .Thinking => {
+            v.text_untrusted(row.text, .{ foreground: dim, wrap: false, width: .Fill })
+        }
         .CodeFoot => {
             v.rich(.{ wrap: false, width: .Fill, background: pal.raised }) { v =>
                 v.span("╰─", tui.Style { foreground: dim, background: pal.raised })
@@ -6414,6 +6641,45 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
         push_blank(mut extra_rows)
         push_wrapped_text(mut extra_rows, .Prompt, app.pending_echo, if term_w > 2u64 { term_w - 2u64 } else { 1u64 })
     }
+    // Raisonnement éphémère : intégré avant la réponse live pendant le tour,
+    // puis inséré entre le prompt et la réponse finale une fois le tour réglé.
+    let thinking_rows: Vec<RenderRow> = build_thinking_rows(app, term_w)
+    let settled_thinking: Vec<RenderRow> = []
+    let cache_insert: u64 = 0u64
+    let has_cache_insert: bool = false
+    if !thinking_rows.is_empty() {
+        let streaming_answer: bool = !app.cache_live_rows.is_empty() || app.busy
+        if !streaming_answer && app.thinking_settled && !app.pending_was_compact {
+            match thinking_insert_index(app.cache_rows.clone()) {
+                .Some(ins) => {
+                    let block: Vec<RenderRow> = []
+                    for r in thinking_rows.clone() {
+                        block.push(r.clone())
+                    }
+                    block.push(RenderRow { kind: .Blank, text: "", spans: [], first: true })
+                    settled_thinking = block
+                    cache_insert = ins
+                    has_cache_insert = true
+                }
+                .None => {
+                    push_blank(mut extra_rows)
+                    for r in thinking_rows.clone() {
+                        extra_rows.push(r.clone())
+                    }
+                }
+            }
+        } else if !app.pending_echo.is_empty() || streaming_answer {
+            push_blank(mut extra_rows)
+            for r in thinking_rows.clone() {
+                extra_rows.push(r.clone())
+            }
+        } else {
+            push_blank(mut extra_rows)
+            for r in thinking_rows.clone() {
+                extra_rows.push(r.clone())
+            }
+        }
+    }
     if !app.cache_live_rows.is_empty() {
         push_blank(mut extra_rows)
         for lr in app.cache_live_rows.clone() {
@@ -6421,8 +6687,9 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
         }
     }
     let base_len = app.cache_rows.len()
+    let settled_extra_len: u64 = settled_thinking.len()
     let hero_total: u64 = hero_n + 1u64
-    let total = hero_total + base_len + extra_rows.len()
+    let total = hero_total + base_len + settled_extra_len + extra_rows.len()
     let max_back = if total > conv_h { total - conv_h } else { 0u64 }
     if app.scroll_back > max_back {
         app.scroll_back = max_back
@@ -6440,7 +6707,22 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
                     v.text("", .{ wrap: false, width: .Fill })
                 } else {
                     let j: u64 = i - hero_total
-                    if j < base_len {
+                    if has_cache_insert {
+                        if j < cache_insert {
+                            if j < base_len {
+                                draw_render_row(mut v, app.cache_rows[j].clone(), pal, term_w)
+                            }
+                        } else if j < cache_insert + settled_extra_len {
+                            draw_render_row(mut v, settled_thinking[j - cache_insert].clone(), pal, term_w)
+                        } else {
+                            let after: u64 = j - settled_extra_len
+                            if after < base_len {
+                                draw_render_row(mut v, app.cache_rows[after].clone(), pal, term_w)
+                            } else {
+                                draw_render_row(mut v, extra_rows[after - base_len].clone(), pal, term_w)
+                            }
+                        }
+                    } else if j < base_len {
                         draw_render_row(mut v, app.cache_rows[j].clone(), pal, term_w)
                     } else {
                         draw_render_row(mut v, extra_rows[j - base_len].clone(), pal, term_w)
@@ -6512,7 +6794,7 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
         let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
         let launch_configured: bool = a1code.auth.is_configured()
         let launch_spec = a1code.model_http.spec_for_runtime_from(launch_model.clone(), launch_base.clone())
-        let app = new_app(move session, AppConfig { model: launch_model, api_base: launch_base, api_key: launch_key, configured: launch_configured, model_spec: launch_spec })
+        let app = new_app(move session, AppConfig { model: launch_model, api_base: launch_base, api_key: launch_key, configured: launch_configured, model_spec: launch_spec, show_thinking: a1code.config_file.load_show_thinking() })
         sync_journal(mut app)
         refresh_display_context(mut app)
         refresh_model_spec(mut app)
@@ -9230,4 +9512,191 @@ test "tui: pièces jointes — clavier, souris et position exacte de la barre" {
     std.sync.Shared.release_mutex<u64>(move cancel_cell)
     release_question_cell(move question_cell)
     std.sync.Shared.release_mutex<Vec<(str, bool)>>(move ctl_reg)
+}
+
+test "tui: /thinking — parse, bascule, aide/menu et config load_show_thinking" {
+    assert parse_config_cmd("/thinking") is .Some(.Thinking { arg: "" })
+    assert parse_config_cmd("/thinking on") is .Some(.Thinking { arg: "on" })
+    assert parse_config_cmd("/thinking off") is .Some(.Thinking { arg: "off" })
+    assert help_text().contains("/thinking [on|off]")
+    let items = slash_menu_items()
+    let has_item: bool = false
+    for i in 0..items.len() {
+        if items[i].name == "/thinking" {
+            has_item = true
+        }
+    }
+    assert has_item
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        assert !a1code.config_file.load_show_thinking()
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        std.sys.write_text("/cfg/a1code/config.toml", "show_thinking = true\n")?
+        assert a1code.config_file.load_show_thinking()
+        std.sys.write_text("/cfg/a1code/config.toml", "show_thinking = oui\n")?
+        assert !a1code.config_file.load_show_thinking()
+    }
+    let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+    assert !app.show_thinking
+    assert apply_thinking_command(mut app, "on") == tui.Action.Redraw
+    assert app.show_thinking
+    assert app.notice == "thinking en temps réel activé"
+    assert apply_thinking_command(mut app, "off") == tui.Action.Redraw
+    assert !app.show_thinking
+    assert app.notice == "thinking en temps réel masqué"
+    let _ = apply_thinking_command(mut app, "")
+    assert app.show_thinking
+    assert app.notice == "thinking en temps réel activé"
+    let _ = apply_thinking_command(mut app, "bizarre")
+    assert app.notice == "usage : /thinking [on|off]"
+}
+
+test "tui: format_thought_duration — arrondi au dixième de seconde" {
+    assert format_thought_duration(0u64) == "Thought for 0.0 sec"
+    assert format_thought_duration(3_240_000_000u64) == "Thought for 3.2 sec"
+    assert format_thought_duration(12_960_000_000u64) == "Thought for 13.0 sec"
+    assert format_thought_duration(1_000_000_000u64) == "Thought for 1.0 sec"
+    assert format_thought_duration(1_049_000_000u64) == "Thought for 1.0 sec"
+    assert format_thought_duration(1_050_000_000u64) == "Thought for 1.1 sec"
+}
+
+test "tui: ThinkingDelta masqué/visible gris, assaini, borné ; indicateur Thought for 3.2 sec" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Null, a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]), a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Test, std.tasks.Tasks.Deterministic } {
+        let ans_ch: std.sync.Channel<ApprovalEvent> = std.sync.Channel.new<ApprovalEvent>(4u64)
+        let ans_sink = ans_ch.sink()
+        let prompt_ch: std.sync.Channel<TurnRequest> = std.sync.Channel.new<TurnRequest>(8u64)
+        let prompt_sink = prompt_ch.sink()
+        let credits_ch: std.sync.Channel<CreditsRequest> = std.sync.Channel.new<CreditsRequest>(4u64)
+        let credits_sink = credits_ch.sink()
+        let clip_ch: std.sync.Channel<ClipboardRequest> = std.sync.Channel.new<ClipboardRequest>(4u64)
+        let clip_sink = clip_ch.sink()
+        let clip_cancel: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+        let ctl_reg: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>> = std.sync.Shared.new_mutex<Vec<(str, bool)>>([])
+        provide { TuiSubagentControl(ctl_reg) } {
+        let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
+        let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+        sync_journal(mut app)
+        let before_opt: Option<str> = try { .Some(std.sys.Fs.read_text(a1code.SESSION_PATH)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+        let before_journal: str = before_opt ?? ""
+        std.sys.Clock.Test.reset()
+        let act_t = on_msg(mut app, .Thinking, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert act_t == tui.Action.Redraw
+        assert app.thinking && app.thinking_active && app.live_thinking.is_empty()
+        let _ = on_msg(mut app, .ThinkingDelta { text: "secret-1" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live_thinking == "secret-1"
+        assert app.thinking
+        app.busy = true
+        app.pending_echo = "question"
+        let t_hidden = tui.TestApp.new<Msg>(80, 24)
+        t_hidden.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert !t_hidden.contains("secret-1")
+        assert t_hidden.contains("Réfléchit")
+        let after_opt: Option<str> = try { .Some(std.sys.Fs.read_text(a1code.SESSION_PATH)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+        let after_journal: str = after_opt ?? ""
+        assert after_journal == before_journal
+        assert !after_journal.contains("secret-1")
+        let _ = apply_thinking_command(mut app, "on")
+        assert app.show_thinking
+        let t_visible = tui.TestApp.new<Msg>(80, 24)
+        t_visible.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert t_visible.contains("secret-1")
+        assert t_visible.ansi_str().contains("138;138;138")
+        let _ = on_msg(mut app, .ThinkingDelta { text: " \u{1b}[31mrouge\u{1b}[0m" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert !app.live_thinking.contains("\u{1b}")
+        assert app.live_thinking.contains("rouge")
+        std.sys.Clock.Test.advance(std.time.millis(3240i64))
+        let act_d = on_msg(mut app, .Delta { text: "réponse finale" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert act_d == tui.Action.Redraw
+        assert !app.thinking_active
+        assert app.thought_label == "Thought for 3.2 sec"
+        assert app.live == "réponse finale"
+        let t_done = tui.TestApp.new<Msg>(80, 24)
+        t_done.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert t_done.contains("Thought for 3.2 sec")
+        assert t_done.contains("secret-1")
+        assert t_done.contains("rouge")
+        assert t_done.contains("réponse finale")
+        assert t_done.ansi_str().contains("138;138;138")
+        assert t_done.ansi_str().contains("255;255;255")
+        let _ = apply_thinking_command(mut app, "off")
+        let t_off = tui.TestApp.new<Msg>(80, 24)
+        t_off.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert t_off.contains("Thought for 3.2 sec")
+        assert !t_off.contains("secret-1")
+        app.pending_echo = ""
+        app.busy = false
+        app.live = ""
+        let done_state = a1code.events.State { session_id: "local", model: "m-test", transcript: ["user: question", "assistant: réponse finale"], turns: 1u64, compactions: 0u64, last_delta: false, history: [] }
+        let _ = on_msg(mut app, .TurnDone { session: done_state, emitted: [] }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert !app.busy
+        assert app.thought_label == "Thought for 3.2 sec"
+        assert app.thinking_settled
+        let _ = apply_thinking_command(mut app, "on")
+        let t_settled = tui.TestApp.new<Msg>(80, 24)
+        t_settled.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert t_settled.contains("Thought for 3.2 sec")
+        assert t_settled.contains("secret-1")
+        let thought_row: u64 = 1000u64
+        let answer_row: u64 = 1000u64
+        for r in 0..24u64 {
+            let line = t_settled.row(r)
+            if line.contains("Thought for 3.2 sec") {
+                thought_row = r
+            }
+            if line.contains("réponse finale") {
+                answer_row = r
+            }
+        }
+        assert thought_row < answer_row
+        // /thinking reste utilisable pendant un tour (busy) sans être mis en file.
+        app.busy = true
+        app.input = a1code.tui_input.set_text(move app.input, "/thinking off")
+        assert queue_prompt(mut app, clip_sink, clip_cancel) == tui.Action.Redraw
+        assert !app.show_thinking
+        assert app.notice == "thinking en temps réel masqué"
+        assert app.queue.is_empty()
+        app.busy = false
+        assert launch_prompt(mut app, "nouveau", prompt_sink, false, [])
+        assert app.live_thinking.is_empty()
+        assert app.thought_label.is_empty()
+        assert !app.thinking_active
+        assert !app.thinking_settled
+        // Borne dure 16 Kio UTF-8-safe et assainissement ANSI.
+        let app_b = new_app(empty_session(), AppConfig { model: "m-test", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true, show_thinking: true })
+        std.sys.Clock.Test.reset()
+        let big: str = ""
+        for _i in 0..20_000u64 {
+            big.push("é")
+        }
+        let _ = on_msg(mut app_b, .ThinkingDelta { text: big.clone() }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app_b.live_thinking.len() <= THINKING_MAX_BYTES
+        assert app_b.live_thinking.starts_with("…")
+        assert app_b.live_thinking.ends_with("é")
+        let app_c = new_app(empty_session(), AppConfig { model: "m-test", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+        std.sys.Clock.Test.reset()
+        let _ = on_msg(mut app_c, .ThinkingDelta { text: "\u{1b}[31mrouge\u{1b}[0m" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert !app_c.live_thinking.contains("\u{1b}")
+        assert app_c.live_thinking.contains("rouge")
+        std.sys.Clock.Test.reset()
+        let _ = on_msg(mut app_c, .Thinking, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        std.sys.Clock.Test.advance(std.time.millis(5000i64))
+        let _ = on_msg(mut app_c, .TurnFailed { session: empty_session(), detail: "boom" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app_c.thought_label == "Thought for 5.0 sec"
+        assert !app_c.thinking_settled
+        }
+        std.sync.Sink.release(move ans_sink)
+        drain_approval_channel(move ans_ch)
+        std.sync.Sink.release(move prompt_sink)
+        prompt_ch.close()
+        let _ = std.sync.Channel.into_vec(move prompt_ch)
+        std.sync.Sink.release(move credits_sink)
+        credits_ch.close()
+        let _ = std.sync.Channel.into_vec(move credits_ch)
+        std.sync.Sink.release(move clip_sink)
+        clip_ch.close()
+        let _ = std.sync.Channel.into_vec(move clip_ch)
+        std.sync.Shared.release_mutex<u64>(move clip_cancel)
+        std.sync.Shared.release_mutex<Vec<(str, bool)>>(move ctl_reg)
+    }
 }

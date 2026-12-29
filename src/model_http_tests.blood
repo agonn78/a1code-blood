@@ -272,6 +272,64 @@ test "accumulateur SSE : reasoning_content/reasoning/thinking lèvent pending_th
     assert reply == a1code.model.Reply.Text { text: "Bonjour" }
 }
 
+test "accumulateur SSE : reasoning/reasoning_content/reasoning_details extraits sans entrer dans le texte" {
+    let acc: DeltaAcc = delta_acc_new()
+    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"reasoning_content\":\"raison-1 \"}}]}"))?
+    assert acc.pending_thinking
+    assert acc.pending_thinking_text == "raison-1 "
+    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"reasoning\":\"raison-2\",\"content\":\"Bonjour\"}}]}"))?
+    assert acc.pending_thinking_text == "raison-1 raison-2"
+    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\" détail-3\"}]}}]}"))?
+    assert acc.pending_thinking_text == "raison-1 raison-2 détail-3"
+    let (chunks, reply) = delta_acc_finish(move acc)?
+    assert chunks == ["Bonjour"]
+    assert reply == a1code.model.Reply.Text { text: "Bonjour" }
+}
+
+test "accumulateur SSE : le texte de raisonnement reste borné à 16 Kio" {
+    let acc: DeltaAcc = delta_acc_new()
+    let big: str = ""
+    for _i in 0..20_000u64 {
+        big.push("é")
+    }
+    let encoded: str = std.json.encode(big.clone())
+    let chunk_raw: str = "{\"choices\":[{\"delta\":{\"reasoning\":${encoded}}}]}"
+    delta_acc_apply_value(mut acc, parse_fixture(chunk_raw.clone()))?
+    assert acc.pending_thinking
+    assert acc.pending_thinking_text.len() <= 16_384u64
+    assert !acc.pending_thinking_text.is_empty()
+}
+
+test "HttpModel pull : reasoning/reasoning_content/reasoning_details rendus en ThinkingText sans polluer le texte" {
+    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
+        a1code.wire.StubCtrl.on_post(
+            "/v1/chat/completions",
+            200,
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"A\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"B\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"reasoning_details\":[{\"text\":\"C\"}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Bonjour\"}}]}\n\ndata: [DONE]\n\n",
+        )
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
+        let id: u64 = a1code.model.StreamingPull.open(messages)?
+        assert a1code.model.StreamingPull.next_chunk(id)? == .Thinking
+        let seen_thinking: str = ""
+        let seen_text: str = ""
+        loop {
+            match a1code.model.StreamingPull.next_chunk(id)? {
+                .Usage { .. } => {}
+                .Cancelled => break,
+                .Thinking => {}
+                .ThinkingText { text } => seen_thinking.push(text)
+                .Text { text } => seen_text.push(text)
+                .Done => break,
+            }
+        }
+        assert seen_thinking == "ABC"
+        assert seen_text == "Bonjour"
+        let reply = a1code.model.StreamingPull.finish(id)?
+        assert reply == a1code.model.Reply.Text { text: "Bonjour" }
+        assert a1code.wire.StubCtrl.open_body_count() == 0u64
+    }
+}
+
 test "HttpModel pull : reasoning_content puis texte donne Thinking avant le texte, sans le contenu reasoning" {
     provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, a1code.agent.NeverCancelled, std.sys.Clock.Live, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
         a1code.wire.StubCtrl.on_post(
@@ -289,6 +347,7 @@ test "HttpModel pull : reasoning_content puis texte donne Thinking avant le text
                 .Usage { .. } => {}
                 .Cancelled => break,
                 .Thinking => thinking_count += 1u64,
+                .ThinkingText { .. } => {}
                 .Text { text } => {
                     assert text == "salut"
                     saw_text = true
@@ -385,7 +444,7 @@ test "delta_acc_finish reconnaît le JSON nu Ollama arrivé en plusieurs deltas"
 
 test "delta_acc_finish convertit la fixture d accumulée en ToolCalls" {
     let text: str = "```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"package.blood\"}}\n```"
-    let acc = DeltaAcc { chunks: [text.clone()], text, calls: [], seen_delta: true, pending_thinking: false, prompt_tokens: 0u64, completion_tokens: 0u64, cached_tokens: 0u64, usage_seen: false }
+    let acc = DeltaAcc { chunks: [text.clone()], text, calls: [], seen_delta: true, pending_thinking: false, pending_thinking_text: "", prompt_tokens: 0u64, completion_tokens: 0u64, cached_tokens: 0u64, usage_seen: false }
     let (_chunks, reply) = delta_acc_finish(move acc)?
     assert reply == a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_text_0", name: "read_file", args_json: "{\"path\":\"package.blood\"}" }] }
 }

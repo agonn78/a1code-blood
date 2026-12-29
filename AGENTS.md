@@ -98,7 +98,9 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, `Stub
   `seq` assigné par `store.append`). L'état est une projection (`events.project`) ;
   reprise, `/rewind` (préfixe) et archivage (`/new` → `session-<n>.jsonl`) en découlent.
   Jamais d'état autoritaire hors du journal. Les deltas `thinking` ne sont JAMAIS
-  journalisés ni affichés en contenu — seul un signal « Thinking… » transite.
+  journalisés ; leur texte peut être affiché en direct en mémoire uniquement via
+  `/thinking on` (`show_thinking = true`, opt-in `config.toml`) en gris discret,
+  avec l'indicateur `Thought for X.Y sec` en fin de raisonnement.
 - **Sécurité** : `policy.decide_in` est l'unique lieu de décision ; `Deny` (écriture sur
   chemin sensible) court-circuite tout, y compris l'approbation auto. Les grants
   « toujours » sont en mémoire de **session UI uniquement**, jamais persistés ; le

@@ -784,17 +784,24 @@ priv struct ToolCallAcc {
     priv args: str
 }
 
+/// Plafond mémoire du texte de raisonnement accumulé dans un flux (octets,
+/// frontière UTF-8) : le raisonnement reste volatile et ne doit jamais faire
+/// croître la RAM sans borne.
+priv const MAX_REASONING_MEM: u64 = 16_384u64
+
 /// État d'assemblage d'un flux SSE Chat Completions : deltas de texte dans l'ordre
 /// d'arrivée (`chunks`, concaténés dans `text`) et fragments de tool_calls par index.
 /// `pending_thinking` : un delta de raisonnement a été vu et pas encore signalé
-/// à l'appelant du pull — seul ce booléen survit, jamais le contenu du
-/// raisonnement (il n'entre ni dans `text`/`chunks`, ni dans les tool-calls).
+/// à l'appelant du pull ; `pending_thinking_text` porte le fragment (borné à
+/// [[MAX_REASONING_MEM]]) à rendre ensuite en `.ThinkingText`, sans jamais entrer
+/// dans `text`/`chunks` ni dans les tool-calls.
 priv struct DeltaAcc {
     priv chunks: Vec<str>
     priv text: str
     priv calls: Vec<ToolCallAcc>
     priv seen_delta: bool
     priv pending_thinking: bool
+    priv pending_thinking_text: str
     /// Usage rapporté par le fournisseur (chunk final `usage` Chat) :
     /// tokens prompt/complétion.
     priv prompt_tokens: u64
@@ -804,7 +811,99 @@ priv struct DeltaAcc {
 }
 
 priv fn delta_acc_new() -> DeltaAcc {
-    DeltaAcc { chunks: [], text: "", calls: [], seen_delta: false, pending_thinking: false, prompt_tokens: 0u64, completion_tokens: 0u64, cached_tokens: 0u64, usage_seen: false }
+    DeltaAcc { chunks: [], text: "", calls: [], seen_delta: false, pending_thinking: false, pending_thinking_text: "", prompt_tokens: 0u64, completion_tokens: 0u64, cached_tokens: 0u64, usage_seen: false }
+}
+
+/// Texte d'un tableau `reasoning_details` OpenRouter (objets `{text: ...}` ou
+/// `{summary: ...}`) ; concaténé dans l'ordre, vide sinon.
+priv fn reasoning_details_text(details: std.json.Value) -> str {
+    let out: str = ""
+    if details.is_array() {
+        for i in 0..details.len() {
+            let .Some(item) = details.at_view(i) else { continue }
+            if !item.is_object() {
+                continue
+            }
+            let piece: str = match item.get_view("text") {
+                .Some(raw) => match raw.as_str_view() {
+                    .Some(s) => s.to_owned(),
+                    .None => "",
+                },
+                .None => match item.get_view("summary") {
+                    .Some(raw) => match raw.as_str_view() {
+                        .Some(s) => s.to_owned(),
+                        .None => "",
+                    },
+                    .None => "",
+                },
+            }
+            out.push(piece)
+        }
+    } else if details.is_object() {
+        match details.get_view("text") {
+            .Some(raw) => match raw.as_str_view() {
+                .Some(s) => out.push(s),
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    out
+}
+
+/// Extrait un delta de raisonnement (`reasoning_content`/`reasoning`/`thinking`
+/// ou `reasoning_details`) : un champ présent non-null lève `pending_thinking`
+/// (même vide), son texte alimente `pending_thinking_text` sans jamais toucher
+/// `text`/`chunks` et reste borné à [[MAX_REASONING_MEM]] (frontière UTF-8).
+priv fn delta_acc_apply_reasoning(mut acc: DeltaAcc, delta: std.json.Value) {
+    let seen: bool = false
+    let piece: str = ""
+    for field in ["reasoning_content", "reasoning", "thinking"] {
+        match delta.get_view(field) {
+            .Some(raw) if !raw.is_null() => {
+                seen = true
+                if piece.is_empty() {
+                    match raw.as_str_view() {
+                        .Some(s) => {
+                            if !s.is_empty() {
+                                piece = s.to_owned()
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    match delta.get_view("reasoning_details") {
+        .Some(raw) if !raw.is_null() => {
+            seen = true
+            if piece.is_empty() {
+                let detail_piece: str = reasoning_details_text(raw.clone())
+                if !detail_piece.is_empty() {
+                    piece = detail_piece
+                }
+            }
+        }
+        _ => {}
+    }
+    if seen {
+        acc.pending_thinking = true
+    }
+    if !piece.is_empty() {
+        let existing: str = acc.pending_thinking_text.clone()
+        if existing.len() >= MAX_REASONING_MEM {
+            acc.pending_thinking_text = existing[0..existing.floor_char_boundary(MAX_REASONING_MEM)].clone()
+        } else {
+            let combined: str = "${existing}${piece}"
+            if combined.len() > MAX_REASONING_MEM {
+                acc.pending_thinking_text = combined[0..combined.floor_char_boundary(MAX_REASONING_MEM)].clone()
+            } else {
+                acc.pending_thinking_text = combined
+            }
+        }
+    }
 }
 
 /// Emplacement (position dans `calls`) du fragment d'`index` donné, créé si absent.
@@ -925,16 +1024,9 @@ priv fn delta_acc_apply_value(mut acc: DeltaAcc, chunk: std.json.Value) fails { 
         fail a1code.model.ModelError.BadResponse { detail: "delta présent mais non objet dans le flux" }
     }
     acc.seen_delta = true
-    // Signal Thinking : tranche retenue = champ de raisonnement présent et
-    // non-null (`reasoning_content`/`reasoning`/`thinking` selon les
-    // fournisseurs), même vide — le signal d'activité suffit. Le contenu
-    // n'est jamais lu au-delà de ce test : il n'entre dans aucun champ.
-    for field in ["reasoning_content", "reasoning", "thinking"] {
-        match delta.get_view(field) {
-            .Some(raw) if !raw.is_null() => acc.pending_thinking = true,
-            _ => {}
-        }
-    }
+    // Signal + texte de raisonnement : le contenu reste en mémoire volatile
+    // (champ `pending_thinking_text`, jamais dans `text`/`chunks`/tool-calls).
+    delta_acc_apply_reasoning(mut acc, delta.clone())
     // `content: null` (premier chunk de llama.cpp : {"role":"assistant","content":null})
     // est un delta vide légitime ; seul un autre type présent reste un BadResponse.
     match delta.get_view("content") {
@@ -1432,7 +1524,7 @@ priv fn delta_acc_apply_line(mut acc: DeltaAcc, line: str) -> bool fails { a1cod
 /// sans appel d'outil, la réponse est le texte concaténé des deltas. Un flux sans
 /// aucun delta exploitable est un `BadResponse`.
 priv fn delta_acc_finish(move acc: DeltaAcc) -> (Vec<str>, a1code.model.Reply) fails { a1code.model.ModelError } {
-    let DeltaAcc { chunks, text, calls, seen_delta, pending_thinking: _, prompt_tokens: _, completion_tokens: _, cached_tokens: _, usage_seen: _ } = move acc
+    let DeltaAcc { chunks, text, calls, seen_delta, pending_thinking: _, pending_thinking_text: _, prompt_tokens: _, completion_tokens: _, cached_tokens: _, usage_seen: _ } = move acc
     if !calls.is_empty() {
         let sorted: Vec<ToolCallAcc> = calls
         let n: u64 = sorted.len()
@@ -1580,6 +1672,11 @@ pub fn pull_http_next_one(move stream: PullHttpStream) -> (PullHttpStream, a1cod
             acc.pending_thinking = false
             return (PullHttpStream { id, handle, acc, pending, done, handed, usage_handed }, .Thinking)
         }
+        if !acc.pending_thinking_text.is_empty() {
+            let text: str = acc.pending_thinking_text.clone()
+            acc.pending_thinking_text = ""
+            return (PullHttpStream { id, handle, acc, pending, done, handed, usage_handed }, .ThinkingText { text })
+        }
         if handed < acc.chunks.len() {
             let text: str = acc.chunks[handed].clone()
             return (PullHttpStream { id, handle, acc, pending, done, handed: handed + 1u64, usage_handed }, .Text { text })
@@ -1646,6 +1743,7 @@ pub fn pull_http_finish_stream(move stream: PullHttpStream) -> a1code.model.Repl
         match chunk {
             .Text { .. } => {}
             .Thinking => {}
+            .ThinkingText { .. } => {}
             .Usage { .. } => {}
             .Cancelled => {
                 a1code.wire.Client.close_body_quiet(move current.handle)
