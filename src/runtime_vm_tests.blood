@@ -1,0 +1,2767 @@
+namespace a1code.runtime
+
+// ============================================================================
+// Tests des Lots 4 & 5 — VM bytecode, builtins JS, Promises, microtâches
+// ============================================================================
+
+priv fn vt_loc(line: u32, col: u32) -> SrcLoc {
+    SrcLoc { line: line, col: col }
+}
+
+priv fn vt_emit(mut f: FuncProto, op: Op) -> u32 {
+    emit_op(mut f, op, vt_loc(0u32, 0u32))
+}
+
+priv fn vt_const(mut f: FuncProto, move c: ConstVal) -> u32 {
+    add_const(mut f, c)
+}
+
+priv fn vt_name(mut f: FuncProto, move n: str) -> u32 {
+    add_name(mut f, n)
+}
+
+priv fn vt_push_num(mut f: FuncProto, x: f64) -> u32 {
+    let ci: u32 = vt_const(mut f, .Num { v: x })
+    vt_emit(mut f, Op.PushConst { idx: ci })
+}
+
+priv fn vt_push_str(mut f: FuncProto, s: str) -> u32 {
+    let ci: u32 = vt_const(mut f, .Str { v: s.clone() })
+    vt_emit(mut f, Op.PushConst { idx: ci })
+}
+
+priv fn vt_push_bool(mut f: FuncProto, b: bool) -> u32 {
+    let ci: u32 = vt_const(mut f, .Bool { v: b })
+    vt_emit(mut f, Op.PushConst { idx: ci })
+}
+
+priv fn vt_load(mut f: FuncProto, name: str) -> u32 {
+    let ni: u32 = vt_name(mut f, name.clone())
+    vt_emit(mut f, Op.LoadVar { name_idx: ni })
+}
+
+priv fn vt_store(mut f: FuncProto, name: str) -> u32 {
+    let ni: u32 = vt_name(mut f, name.clone())
+    vt_emit(mut f, Op.StoreVar { name_idx: ni })
+}
+
+priv fn vt_def(mut f: FuncProto, name: str, is_const: bool) -> u32 {
+    let ni: u32 = vt_name(mut f, name.clone())
+    vt_emit(mut f, Op.DefVar { name_idx: ni, is_const: is_const })
+}
+
+priv fn vt_get_prop(mut f: FuncProto, name: str) -> u32 {
+    let ni: u32 = vt_name(mut f, name.clone())
+    vt_emit(mut f, Op.GetProp { key_idx: ni })
+}
+
+priv fn vt_set_prop(mut f: FuncProto, name: str) -> u32 {
+    let ni: u32 = vt_name(mut f, name.clone())
+    vt_emit(mut f, Op.SetProp { key_idx: ni })
+}
+
+priv fn vt_call_method(mut f: FuncProto, name: str, argc: u32) -> u32 {
+    let ni: u32 = vt_name(mut f, name.clone())
+    vt_emit(mut f, Op.CallMethod { key_idx: ni, argc: argc })
+}
+
+priv fn vt_single(move f: FuncProto) -> BytecodeProgram {
+    BytecodeProgram { funcs: [f], entry_func: 0u32 }
+}
+
+priv fn vt_prog2(f0: FuncProto, f1: FuncProto) -> BytecodeProgram {
+    BytecodeProgram { funcs: [f0.clone(), f1.clone()], entry_func: 0u32 }
+}
+
+priv fn vt_prog3(f0: FuncProto, f1: FuncProto, f2: FuncProto) -> BytecodeProgram {
+    BytecodeProgram { funcs: [f0.clone(), f1.clone(), f2.clone()], entry_func: 0u32 }
+}
+
+priv fn vt_run_null(prog: BytecodeProgram) -> Result<JsOutput, JsError> needs { JsHost, std.sys.Clock } {
+    let vm: Vm = vm_new(prog.clone(), default_limits())?
+    vm_run(mut vm)
+}
+
+test "vm smoke : arithmétique de base" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_push_num(mut f, 2.0)
+        let _ = vt_push_num(mut f, 3.0)
+        let _ = vt_emit(mut f, Op.Add)
+        let _ = vt_push_num(mut f, 4.0)
+        let _ = vt_emit(mut f, Op.Mul)
+        let _ = vt_emit(mut f, Op.Return)
+        let out: JsOutput = vt_run_null(vt_single(f))?
+        assert out.value == .Num { v: 20.0 }
+        assert out.value_json == "20"
+        assert out.value_text == "20"
+        assert out.logs.is_empty()
+        assert out.ticks > 0u64
+    }
+}
+
+priv fn vt_push_const(mut f: FuncProto, move c: ConstVal) -> u32 {
+    let ci: u32 = vt_const(mut f, c)
+    vt_emit(mut f, Op.PushConst { idx: ci })
+}
+
+priv fn vt_push_consts(mut f: FuncProto, args: Vec<ConstVal>) {
+    for i in 0..args.len() {
+        let c: ConstVal = args[i].clone()
+        let _ = vt_push_const(mut f, c)
+    }
+}
+
+priv fn vt_call_global(mut f: FuncProto, name: str, args: Vec<ConstVal>) {
+    let _ = vt_load(mut f, name.clone())
+    vt_push_consts(mut f, args)
+    let argc: u32 = args.len().to_u32()
+    let _ = vt_emit(mut f, Op.Call { argc: argc })
+}
+
+priv fn vt_call_method_on(mut f: FuncProto, obj_name: str, method: str, args: Vec<ConstVal>) {
+    let _ = vt_load(mut f, obj_name.clone())
+    vt_push_consts(mut f, args)
+    let argc: u32 = args.len().to_u32()
+    let _ = vt_call_method(mut f, method.clone(), argc)
+}
+
+priv fn vt_top_call_method(mut f: FuncProto, method: str, args: Vec<ConstVal>) {
+    vt_push_consts(mut f, args)
+    let argc: u32 = args.len().to_u32()
+    let _ = vt_call_method(mut f, method.clone(), argc)
+}
+
+priv fn vt_make_arr(mut f: FuncProto, vals: Vec<ConstVal>) {
+    let _ = vt_emit(mut f, Op.NewArr)
+    for i in 0..vals.len() {
+        let c: ConstVal = vals[i].clone()
+        let _ = vt_push_const(mut f, c)
+        let _ = vt_emit(mut f, Op.ArrPush)
+    }
+}
+
+priv fn vt_make_obj(mut f: FuncProto, entries: Vec<(str, ConstVal)>) {
+    let _ = vt_emit(mut f, Op.NewObj)
+    for i in 0..entries.len() {
+        let c: ConstVal = entries[i].1.clone()
+        let _ = vt_push_const(mut f, c)
+        let k: str = entries[i].0.clone()
+        let ki: u32 = vt_name(mut f, k)
+        let _ = vt_emit(mut f, Op.ObjSet { key_idx: ki })
+    }
+}
+
+test "vm : arithmétique, coercitions, bitwise ToInt32/ToUint32" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut f, Op.NewArr)
+        // (-1) >>> 0
+        let _ = vt_push_num(mut f, -1.0)
+        let _ = vt_push_num(mut f, 0.0)
+        let _ = vt_emit(mut f, Op.UShr)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // (2^32 + 1) | 0 = 1
+        let _ = vt_push_num(mut f, 4294967297.0)
+        let _ = vt_push_num(mut f, 0.0)
+        let _ = vt_emit(mut f, Op.BitOr)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // ~0 = -1
+        let _ = vt_push_num(mut f, 0.0)
+        let _ = vt_emit(mut f, Op.BitNot)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // -8 >> 1 = -4
+        let _ = vt_push_num(mut f, -8.0)
+        let _ = vt_push_num(mut f, 1.0)
+        let _ = vt_emit(mut f, Op.Shr)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // 1 << 33 = 2
+        let _ = vt_push_num(mut f, 1.0)
+        let _ = vt_push_num(mut f, 33.0)
+        let _ = vt_emit(mut f, Op.Shl)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // "5" + 3 = "53"
+        let _ = vt_push_str(mut f, "5")
+        let _ = vt_push_num(mut f, 3.0)
+        let _ = vt_emit(mut f, Op.Add)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // "10" - 3 = 7
+        let _ = vt_push_str(mut f, "10")
+        let _ = vt_push_num(mut f, 3.0)
+        let _ = vt_emit(mut f, Op.Sub)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // null == undefined
+        let _ = vt_emit(mut f, Op.PushNull)
+        let _ = vt_emit(mut f, Op.PushUndefined)
+        let _ = vt_emit(mut f, Op.Eq)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // "1" == 1
+        let _ = vt_push_str(mut f, "1")
+        let _ = vt_push_num(mut f, 1.0)
+        let _ = vt_emit(mut f, Op.Eq)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // typeof undeclared
+        let ni: u32 = vt_name(mut f, "jamaisDefini")
+        let _ = vt_emit(mut f, Op.TypeofVar { name_idx: ni })
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // typeof null
+        let _ = vt_emit(mut f, Op.PushNull)
+        let _ = vt_emit(mut f, Op.Typeof)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_emit(mut f, Op.Return)
+        let out: JsOutput = vt_run_null(vt_single(f))?
+        assert out.value_json == "[4294967295,1,-1,-4,2,\"53\",7,true,true,\"undefined\",\"object\"]"
+    }
+}
+
+test "vm : variables, scopes, EnterEnv/LeaveEnv et closure mutable counter()" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        // Scopes imbriqués : [x_interne=2, x_externe=1]
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut f, Op.NewArr)
+        let _ = vt_push_num(mut f, 1.0)
+        let _ = vt_def(mut f, "x", false)
+        let _ = vt_emit(mut f, Op.EnterEnv)
+        let _ = vt_push_num(mut f, 2.0)
+        let _ = vt_def(mut f, "x", false)
+        let _ = vt_load(mut f, "x")
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_emit(mut f, Op.LeaveEnv)
+        let _ = vt_load(mut f, "x")
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_emit(mut f, Op.Return)
+        let out: JsOutput = vt_run_null(vt_single(f))?
+        assert out.value_json == "[2,1]"
+
+        // Closure mutable : counter() rend 1 puis 2.
+        let main_f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut main_f, Op.EnterEnv)
+        let _ = vt_push_num(mut main_f, 0.0)
+        let _ = vt_def(mut main_f, "count", false)
+        let ci: u32 = vt_const(mut main_f, .Undefined)
+        let _ = vt_emit(mut main_f, Op.PushConst { idx: ci })
+        let _ = vt_emit(mut main_f, Op.Pop)
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_def(mut main_f, "counter", false)
+        let _ = vt_load(mut main_f, "counter")
+        let _ = vt_emit(mut main_f, Op.Call { argc: 0u32 })
+        let _ = vt_emit(mut main_f, Op.Pop)
+        let _ = vt_load(mut main_f, "counter")
+        let _ = vt_emit(mut main_f, Op.Call { argc: 0u32 })
+        let _ = vt_emit(mut main_f, Op.Return)
+
+        let counter_f: FuncProto = func_proto_new("counter", false, false)
+        let ni: u32 = vt_name(mut counter_f, "count")
+        let _ = vt_push_num(mut counter_f, 0.0)
+        let _ = vt_emit(mut counter_f, Op.Pop)
+        let _ = vt_load(mut counter_f, "count")
+        let _ = vt_push_num(mut counter_f, 1.0)
+        let _ = vt_emit(mut counter_f, Op.Add)
+        let _ = vt_emit(mut counter_f, Op.Dup)
+        let _ = vt_emit(mut counter_f, Op.StoreVar { name_idx: ni })
+        let _ = vt_emit(mut counter_f, Op.Return)
+
+        let out2: JsOutput = vt_run_null(vt_prog2(main_f, counter_f))?
+        assert out2.value_json == "2"
+    }
+}
+
+test "vm : objets, tableaux, spread, CallMethod, CallMethodDyn et NewCall" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let f: FuncProto = func_proto_new("main", false, false)
+        // Objet {a:1,b:2}, delete a, spread dans obj2, arr [1,2,3], spread
+        let _ = vt_make_obj(mut f, [("a", .Num { v: 1.0 }), ("b", .Num { v: 2.0 })])
+        let _ = vt_def(mut f, "o", false)
+        let _ = vt_load(mut f, "o")
+        let _ = vt_emit(mut f, Op.EnterEnv)
+        let _ = vt_load(mut f, "o")
+        let _ = vt_emit(mut f, Op.LeaveEnv)
+        let _ = vt_emit(mut f, Op.Pop)
+        // GetProp/SetProp
+        let _ = vt_load(mut f, "o")
+        let _ = vt_push_num(mut f, 9.0)
+        let _ = vt_set_prop(mut f, "c")
+        let _ = vt_emit(mut f, Op.Pop)
+        // o["b"] = 7 via SetIndex
+        let _ = vt_load(mut f, "o")
+        let _ = vt_push_str(mut f, "b")
+        let _ = vt_push_num(mut f, 7.0)
+        let _ = vt_emit(mut f, Op.SetIndex)
+        let _ = vt_emit(mut f, Op.Pop)
+        // delete o.a
+        let _ = vt_load(mut f, "o")
+        let ki: u32 = vt_name(mut f, "a")
+        let _ = vt_emit(mut f, Op.DeleteProp { key_idx: ki })
+        let _ = vt_emit(mut f, Op.Pop)
+        // obj spread { ...o, d: 4 }
+        let _ = vt_emit(mut f, Op.NewObj)
+        let _ = vt_load(mut f, "o")
+        let _ = vt_emit(mut f, Op.ObjSpread)
+        let _ = vt_push_num(mut f, 4.0)
+        let ki_d: u32 = vt_name(mut f, "d")
+        let _ = vt_emit(mut f, Op.ObjSet { key_idx: ki_d })
+        let _ = vt_def(mut f, "p", false)
+        // tableau [1,2,3] puis spread dans []
+        let _ = vt_make_arr(mut f, [.Num { v: 1.0 }, .Num { v: 2.0 }, .Num { v: 3.0 }])
+        let _ = vt_def(mut f, "arr", false)
+        let _ = vt_emit(mut f, Op.NewArr)
+        let _ = vt_load(mut f, "arr")
+        let _ = vt_emit(mut f, Op.ArrSpread)
+        let _ = vt_push_num(mut f, 4.0)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_def(mut f, "arr2", false)
+        // arr2.length = 4 ; p.c = 9 ; p.b = 7 ; "b" in p ; "a" in p
+        let _ = vt_emit(mut f, Op.NewArr)
+        let _ = vt_load(mut f, "arr2")
+        let _ = vt_get_prop(mut f, "length")
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_load(mut f, "p")
+        let _ = vt_get_prop(mut f, "c")
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_load(mut f, "p")
+        let _ = vt_get_prop(mut f, "b")
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_push_str(mut f, "b")
+        let _ = vt_load(mut f, "p")
+        let _ = vt_emit(mut f, Op.In)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_push_str(mut f, "a")
+        let _ = vt_load(mut f, "p")
+        let _ = vt_emit(mut f, Op.In)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_emit(mut f, Op.Return)
+        let out: JsOutput = vt_run_null(vt_single(f))?
+        assert out.value_json == "[4,9,7,true,false]"
+    }
+}
+
+test "vm : for..of et for..in via IterValues/KeysIter/IterNext" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        // somme [10,20,30] = 60
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_push_num(mut f, 0.0)
+        let _ = vt_def(mut f, "sum", false)
+        let _ = vt_make_arr(mut f, [.Num { v: 10.0 }, .Num { v: 20.0 }, .Num { v: 30.0 }])
+        let _ = vt_emit(mut f, Op.IterValues) // stack: iter
+        let loop_pc: u32 = vt_emit(mut f, Op.IterNext)
+        let jd_pc: u32 = vt_emit(mut f, Op.JumpIfTrue { target: 0u32 })
+        // corps : LoadVar sum; Swap? Après JumpIfTrue, pile: iter, value
+        // LoadVar sum -> iter, value, sum ; Add -> iter, sum+value ; StoreVar -> iter
+        let _ = vt_load(mut f, "sum")
+        let _ = vt_emit(mut f, Op.Add)
+        let _ = vt_store(mut f, "sum")
+        let _ = vt_emit(mut f, Op.Jump { target: loop_pc })
+        let exit_pc: u32 = f.code.len().to_u32()
+        let _ = vt_emit(mut f, Op.Pop) // undefined
+        let _ = vt_emit(mut f, Op.Pop) // iter
+        let _ = vt_load(mut f, "sum")
+        let _ = vt_emit(mut f, Op.Return)
+        assert patch_jump(mut f, jd_pc, exit_pc)
+        let out: JsOutput = vt_run_null(vt_single(f))?
+        assert out.value_json == "60"
+
+        // for..in sur {a:1,b:2,c:3} : compte 3 clés
+        let g: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_push_num(mut g, 0.0)
+        let _ = vt_def(mut g, "n", false)
+        let _ = vt_make_obj(mut g, [("a", .Num { v: 1.0 }), ("b", .Num { v: 2.0 }), ("c", .Num { v: 3.0 })])
+        let _ = vt_emit(mut g, Op.KeysIter)
+        let lp: u32 = vt_emit(mut g, Op.IterNext)
+        let jd: u32 = vt_emit(mut g, Op.JumpIfTrue { target: 0u32 })
+        let _ = vt_emit(mut g, Op.Pop) // clé
+        let _ = vt_load(mut g, "n")
+        let _ = vt_push_num(mut g, 1.0)
+        let _ = vt_emit(mut g, Op.Add)
+        let _ = vt_store(mut g, "n")
+        let _ = vt_emit(mut g, Op.Jump { target: lp })
+        let ex: u32 = g.code.len().to_u32()
+        let _ = vt_emit(mut g, Op.Pop)
+        let _ = vt_emit(mut g, Op.Pop)
+        let _ = vt_load(mut g, "n")
+        let _ = vt_emit(mut g, Op.Return)
+        assert patch_jump(mut g, jd, ex)
+        let out2: JsOutput = vt_run_null(vt_single(g))?
+        assert out2.value_json == "3"
+    }
+}
+
+test "vm : CallMethod, CallMethodDyn et NewCall (constructeur)" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let main_f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut main_f, Op.EnterEnv)
+        // o = {} ; o.m = add
+        let _ = vt_emit(mut main_f, Op.NewObj)
+        let _ = vt_def(mut main_f, "o", false)
+        let _ = vt_load(mut main_f, "o")
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_set_prop(mut main_f, "m")
+        let _ = vt_emit(mut main_f, Op.Pop)
+        // total = o.m(2,3)
+        let _ = vt_load(mut main_f, "o")
+        let _ = vt_push_num(mut main_f, 2.0)
+        let _ = vt_push_num(mut main_f, 3.0)
+        let _ = vt_call_method(mut main_f, "m", 2u32)
+        let _ = vt_def(mut main_f, "total", false)
+        // total += o["m"](4,5)
+        let _ = vt_load(mut main_f, "o")
+        let _ = vt_push_str(mut main_f, "m")
+        let _ = vt_push_num(mut main_f, 4.0)
+        let _ = vt_push_num(mut main_f, 5.0)
+        let _ = vt_emit(mut main_f, Op.CallMethodDyn { argc: 2u32 })
+        let _ = vt_load(mut main_f, "total")
+        let _ = vt_emit(mut main_f, Op.Add)
+        let _ = vt_store(mut main_f, "total")
+        // Ctor = function(x){ this.x = x }
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 2u32 })
+        let _ = vt_def(mut main_f, "Ctor", false)
+        // inst = new Ctor(7)
+        let _ = vt_load(mut main_f, "Ctor")
+        let _ = vt_push_num(mut main_f, 7.0)
+        let _ = vt_emit(mut main_f, Op.NewCall { argc: 1u32 })
+        let _ = vt_def(mut main_f, "inst", false)
+        // return [total, inst.x]
+        let _ = vt_emit(mut main_f, Op.NewArr)
+        let _ = vt_load(mut main_f, "total")
+        let _ = vt_emit(mut main_f, Op.ArrPush)
+        let _ = vt_load(mut main_f, "inst")
+        let _ = vt_get_prop(mut main_f, "x")
+        let _ = vt_emit(mut main_f, Op.ArrPush)
+        let _ = vt_emit(mut main_f, Op.Return)
+
+        let add_f: FuncProto = func_proto_new("add", false, false)
+        add_f.params.push("a")
+        add_f.params.push("b")
+        let _ = vt_load(mut add_f, "a")
+        let _ = vt_load(mut add_f, "b")
+        let _ = vt_emit(mut add_f, Op.Add)
+        let _ = vt_emit(mut add_f, Op.Return)
+
+        let ctor_f: FuncProto = func_proto_new("Ctor", false, false)
+        ctor_f.params.push("x")
+        let _ = vt_emit(mut ctor_f, Op.PushThis)
+        let _ = vt_load(mut ctor_f, "x")
+        let _ = vt_set_prop(mut ctor_f, "x")
+        let _ = vt_emit(mut ctor_f, Op.Pop)
+        let _ = vt_emit(mut ctor_f, Op.PushUndefined)
+        let _ = vt_emit(mut ctor_f, Op.Return)
+
+        match vt_run_null(vt_prog3(main_f, add_f, ctor_f)) {
+            .Ok(out) => assert out.value_json == "[14,7]",
+            .Err(e) => {
+                dbg(e.message)
+                assert false
+            }
+        }
+    }
+}
+test "vm : try/catch rattrape un Throw et restaure pile/env" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let f: FuncProto = func_proto_new("main", false, false)
+        let enter_pc: u32 = vt_emit(mut f, Op.EnterTry { catch_pc: 0u32, finally_pc: 0u32, has_catch: true, has_finally: false })
+        let _ = vt_push_str(mut f, "boom")
+        let _ = vt_emit(mut f, Op.Throw)
+        let catch_pc: u32 = f.code.len().to_u32()
+        let _ = vt_push_str(mut f, "caught:")
+        // pile de catch : [thrown] ; PushStr -> [thrown, "caught:"] ; Swap -> ["caught:", thrown]
+        let _ = vt_emit(mut f, Op.Swap)
+        let _ = vt_emit(mut f, Op.Add)
+        let _ = vt_emit(mut f, Op.Return)
+        assert patch_enter_try(mut f, enter_pc, catch_pc, 0u32)
+        let out: JsOutput = vt_run_null(vt_single(f))?
+        assert out.value_json == "\"caught:boom\""
+    }
+}
+
+test "vm : try/finally exécute finally puis termine le Return" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_push_num(mut f, 0.0)
+        let _ = vt_def(mut f, "fin", false)
+        let enter_pc: u32 = vt_emit(mut f, Op.EnterTry { catch_pc: 0u32, finally_pc: 0u32, has_catch: false, has_finally: true })
+        let _ = vt_push_str(mut f, "valeur")
+        let _ = vt_emit(mut f, Op.Return)
+        let finally_pc: u32 = f.code.len().to_u32()
+        let _ = vt_push_num(mut f, 1.0)
+        let _ = vt_store(mut f, "fin")
+        let _ = vt_emit(mut f, Op.EndFinally)
+        assert patch_enter_try_finally(mut f, enter_pc, finally_pc)
+        let vm: Vm = vm_new(vt_single(f), default_limits())?
+        let out: JsOutput = vm_run(mut vm)?
+        assert out.value_json == "\"valeur\""
+        assert (env_get(vm.heap, vm.global_env, "fin")?) == .Num { v: 1.0 }
+    }
+}
+
+test "vm : un Return dans finally écrase le Return entrant" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let f: FuncProto = func_proto_new("main", false, false)
+        let enter_pc: u32 = vt_emit(mut f, Op.EnterTry { catch_pc: 0u32, finally_pc: 0u32, has_catch: false, has_finally: true })
+        let _ = vt_push_str(mut f, "depuis-try")
+        let _ = vt_emit(mut f, Op.Return)
+        let finally_pc: u32 = f.code.len().to_u32()
+        let _ = vt_push_str(mut f, "depuis-finally")
+        let _ = vt_emit(mut f, Op.Return)
+        assert patch_enter_try_finally(mut f, enter_pc, finally_pc)
+        let out: JsOutput = vt_run_null(vt_single(f))?
+        assert out.value_json == "\"depuis-finally\""
+    }
+}
+
+test "vm : try/catch/finally avec Return dans catch" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_push_num(mut f, 0.0)
+        let _ = vt_def(mut f, "fin", false)
+        let enter_pc: u32 = vt_emit(mut f, Op.EnterTry { catch_pc: 0u32, finally_pc: 0u32, has_catch: true, has_finally: true })
+        let _ = vt_push_str(mut f, "boom")
+        let _ = vt_emit(mut f, Op.Throw)
+        let catch_pc: u32 = f.code.len().to_u32()
+        let _ = vt_emit(mut f, Op.Pop)
+        let _ = vt_push_str(mut f, "catch-ret")
+        let _ = vt_emit(mut f, Op.Return)
+        let finally_pc: u32 = f.code.len().to_u32()
+        let _ = vt_push_num(mut f, 7.0)
+        let _ = vt_store(mut f, "fin")
+        let _ = vt_emit(mut f, Op.EndFinally)
+        assert patch_enter_try(mut f, enter_pc, catch_pc, finally_pc)
+        let vm: Vm = vm_new(vt_single(f), default_limits())?
+        let out: JsOutput = vm_run(mut vm)?
+        assert out.value_json == "\"catch-ret\""
+        assert (env_get(vm.heap, vm.global_env, "fin")?) == .Num { v: 7.0 }
+    }
+}
+
+test "vm : ReturnAsync traverse finally et résout la Promise" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        // main: let fin=0; let f = async_f; f()
+        let main_f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_push_num(mut main_f, 0.0)
+        let _ = vt_def(mut main_f, "fin_async", false)
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_def(mut main_f, "f", false)
+        let _ = vt_load(mut main_f, "f")
+        let _ = vt_emit(mut main_f, Op.Call { argc: 0u32 })
+        let _ = vt_emit(mut main_f, Op.Return)
+
+        let af: FuncProto = func_proto_new("async_f", true, false)
+        let enter_pc: u32 = vt_emit(mut af, Op.EnterTry { catch_pc: 0u32, finally_pc: 0u32, has_catch: false, has_finally: true })
+        let _ = vt_push_str(mut af, "valeur-async")
+        let _ = vt_emit(mut af, Op.ReturnAsync)
+        let finally_pc: u32 = af.code.len().to_u32()
+        let _ = vt_push_num(mut af, 1.0)
+        let _ = vt_store(mut af, "fin_async")
+        let _ = vt_emit(mut af, Op.EndFinally)
+        assert patch_enter_try_finally(mut af, enter_pc, finally_pc)
+
+        let vm: Vm = vm_new(vt_prog2(main_f, af), default_limits())?
+        let out: JsOutput = vm_run(mut vm)?
+        assert out.value_json == "\"valeur-async\""
+        assert (env_get(vm.heap, vm.global_env, "fin_async")?) == .Num { v: 1.0 }
+    }
+}
+test "vm : JSON.parse et JSON.stringify" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_call_method_on(mut f, "JSON", "parse", [.Str { v: "{\"a\":1,\"b\":[2,3]}" }])
+        let _ = vt_def(mut f, "obj", false)
+        let _ = vt_emit(mut f, Op.NewArr)
+        let _ = vt_load(mut f, "obj")
+        let _ = vt_get_prop(mut f, "a")
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_load(mut f, "obj")
+        let _ = vt_get_prop(mut f, "b")
+        let _ = vt_push_num(mut f, 1.0)
+        let _ = vt_emit(mut f, Op.GetIndex)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_load(mut f, "JSON")
+        let _ = vt_load(mut f, "obj")
+        let _ = vt_call_method(mut f, "stringify", 1u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_emit(mut f, Op.Return)
+        let out: JsOutput = vt_run_null(vt_single(f))?
+        assert out.value_json == "[1,3,\"{\\\"a\\\":1,\\\"b\\\":[2,3]}\"]"
+    }
+}
+
+test "vm : Object.keys/values/entries/fromEntries/assign/hasOwn/freeze" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_make_obj(mut f, [("a", .Num { v: 1.0 }), ("b", .Num { v: 2.0 })])
+        let _ = vt_def(mut f, "o", false)
+        let _ = vt_emit(mut f, Op.NewArr)
+        // keys
+        let _ = vt_load(mut f, "Object")
+        let _ = vt_load(mut f, "o")
+        let _ = vt_call_method(mut f, "keys", 1u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // values
+        let _ = vt_load(mut f, "Object")
+        let _ = vt_load(mut f, "o")
+        let _ = vt_call_method(mut f, "values", 1u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // entries
+        let _ = vt_load(mut f, "Object")
+        let _ = vt_load(mut f, "o")
+        let _ = vt_call_method(mut f, "entries", 1u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // fromEntries([["c", 3]])
+        let _ = vt_load(mut f, "Object")
+        let _ = vt_emit(mut f, Op.NewArr)
+        let _ = vt_make_arr(mut f, [.Str { v: "c" }, .Num { v: 3.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_call_method(mut f, "fromEntries", 1u32)
+        let _ = vt_def(mut f, "fe", false)
+        let _ = vt_load(mut f, "fe")
+        let _ = vt_get_prop(mut f, "c")
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // assign({}, {x:4}, {y:5})
+        let _ = vt_load(mut f, "Object")
+        let _ = vt_emit(mut f, Op.NewObj)
+        let _ = vt_make_obj(mut f, [("x", .Num { v: 4.0 })])
+        let _ = vt_make_obj(mut f, [("y", .Num { v: 5.0 })])
+        let _ = vt_call_method(mut f, "assign", 3u32)
+        let _ = vt_def(mut f, "asg", false)
+        let _ = vt_load(mut f, "asg")
+        let _ = vt_get_prop(mut f, "x")
+        let _ = vt_load(mut f, "asg")
+        let _ = vt_get_prop(mut f, "y")
+        let _ = vt_emit(mut f, Op.Add)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // hasOwn
+        let _ = vt_call_method_on(mut f, "Object", "hasOwn", [.Str { v: "a" }])
+        // Oups : hasOwn attend (obj, key) ; construit correctement ci-dessous.
+        let _ = vt_emit(mut f, Op.Pop)
+        let _ = vt_load(mut f, "Object")
+        let _ = vt_load(mut f, "o")
+        let _ = vt_push_str(mut f, "a")
+        let _ = vt_call_method(mut f, "hasOwn", 2u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_load(mut f, "Object")
+        let _ = vt_load(mut f, "o")
+        let _ = vt_push_str(mut f, "z")
+        let _ = vt_call_method(mut f, "hasOwn", 2u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // freeze et tentative d'écriture (TypeError)
+        let _ = vt_load(mut f, "Object")
+        let _ = vt_load(mut f, "o")
+        let _ = vt_call_method(mut f, "freeze", 1u32)
+        let _ = vt_emit(mut f, Op.Pop)
+        let enter_pc: u32 = vt_emit(mut f, Op.EnterTry { catch_pc: 0u32, finally_pc: 0u32, has_catch: true, has_finally: false })
+        let _ = vt_load(mut f, "o")
+        let _ = vt_push_num(mut f, 9.0)
+        let _ = vt_set_prop(mut f, "a")
+        let _ = vt_emit(mut f, Op.Pop)
+        let _ = vt_push_str(mut f, "pas-erreur")
+        let _ = vt_emit(mut f, Op.Return)
+        let catch_pc: u32 = f.code.len().to_u32()
+        let _ = vt_emit(mut f, Op.Pop) // ErrorObj levée
+        let _ = vt_push_str(mut f, "type-error")
+        assert patch_enter_try(mut f, enter_pc, catch_pc, 0u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // valeur inchangée
+        let _ = vt_load(mut f, "o")
+        let _ = vt_get_prop(mut f, "a")
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_emit(mut f, Op.Return)
+        let out: JsOutput = vt_run_null(vt_single(f))?
+        assert out.value_json == "[[\"a\",\"b\"],[1,2],[[\"a\",1],[\"b\",2]],3,9,true,false,\"type-error\",1]"
+    }
+}
+test "vm : Array méthodes non-callback (push/pop/shift/unshift/slice/splice/concat/join/indexOf/reverse/flat/from)" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_make_arr(mut f, [.Num { v: 3.0 }, .Num { v: 1.0 }, .Num { v: 2.0 }])
+        let _ = vt_def(mut f, "arr", false)
+        let _ = vt_emit(mut f, Op.NewArr)
+        // push(4) -> 4
+        let _ = vt_load(mut f, "arr")
+        let _ = vt_push_num(mut f, 4.0)
+        let _ = vt_call_method(mut f, "push", 1u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // pop() -> 4
+        let _ = vt_load(mut f, "arr")
+        let _ = vt_call_method(mut f, "pop", 0u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // shift() -> 3
+        let _ = vt_load(mut f, "arr")
+        let _ = vt_call_method(mut f, "shift", 0u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // unshift(0) -> 3
+        let _ = vt_load(mut f, "arr")
+        let _ = vt_push_num(mut f, 0.0)
+        let _ = vt_call_method(mut f, "unshift", 1u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // slice(1,3) -> [1,2]
+        let _ = vt_load(mut f, "arr")
+        let _ = vt_push_num(mut f, 1.0)
+        let _ = vt_push_num(mut f, 3.0)
+        let _ = vt_call_method(mut f, "slice", 2u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // splice(1,1,9,8) -> [1]
+        let _ = vt_load(mut f, "arr")
+        let _ = vt_push_num(mut f, 1.0)
+        let _ = vt_push_num(mut f, 1.0)
+        let _ = vt_push_num(mut f, 9.0)
+        let _ = vt_push_num(mut f, 8.0)
+        let _ = vt_call_method(mut f, "splice", 4u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // join("-") -> "0-9-8-2"
+        let _ = vt_load(mut f, "arr")
+        let _ = vt_push_str(mut f, "-")
+        let _ = vt_call_method(mut f, "join", 1u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // concat([5,6],7)
+        let _ = vt_load(mut f, "arr")
+        let _ = vt_make_arr(mut f, [.Num { v: 5.0 }, .Num { v: 6.0 }])
+        let _ = vt_push_num(mut f, 7.0)
+        let _ = vt_call_method(mut f, "concat", 2u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // indexOf(8), lastIndexOf(2), includes(9), includes(99)
+        let _ = vt_load(mut f, "arr")
+        let _ = vt_push_num(mut f, 8.0)
+        let _ = vt_call_method(mut f, "indexOf", 1u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_load(mut f, "arr")
+        let _ = vt_push_num(mut f, 2.0)
+        let _ = vt_call_method(mut f, "lastIndexOf", 1u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_load(mut f, "arr")
+        let _ = vt_push_num(mut f, 9.0)
+        let _ = vt_call_method(mut f, "includes", 1u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_load(mut f, "arr")
+        let _ = vt_push_num(mut f, 99.0)
+        let _ = vt_call_method(mut f, "includes", 1u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // reverse puis join(",")
+        let _ = vt_load(mut f, "arr")
+        let _ = vt_call_method(mut f, "reverse", 0u32)
+        let _ = vt_emit(mut f, Op.Pop)
+        let _ = vt_load(mut f, "arr")
+        let _ = vt_push_str(mut f, ",")
+        let _ = vt_call_method(mut f, "join", 1u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // nested [1,[2,[3]]]
+        let _ = vt_emit(mut f, Op.NewArr)
+        let _ = vt_push_num(mut f, 1.0)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_emit(mut f, Op.NewArr)
+        let _ = vt_push_num(mut f, 2.0)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_emit(mut f, Op.NewArr)
+        let _ = vt_push_num(mut f, 3.0)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_def(mut f, "nested", false)
+        let _ = vt_load(mut f, "nested")
+        let _ = vt_call_method(mut f, "flat", 0u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_load(mut f, "nested")
+        let _ = vt_push_num(mut f, 2.0)
+        let _ = vt_call_method(mut f, "flat", 1u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // Array.isArray(arr), Array.isArray({})
+        let _ = vt_load(mut f, "Array")
+        let _ = vt_load(mut f, "arr")
+        let _ = vt_call_method(mut f, "isArray", 1u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_load(mut f, "Array")
+        let _ = vt_emit(mut f, Op.NewObj)
+        let _ = vt_call_method(mut f, "isArray", 1u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // Array.from("abc")
+        let _ = vt_load(mut f, "Array")
+        let _ = vt_push_str(mut f, "abc")
+        let _ = vt_call_method(mut f, "from", 1u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_emit(mut f, Op.Return)
+        let out: JsOutput = vt_run_null(vt_single(f))?
+        assert out.value_json == "[4,4,3,3,[1,2],[1],\"0-9-8-2\",[0,9,8,2,5,6,7],2,3,true,false,\"2,8,9,0\",[1,2,[3]],[1,2,3],true,false,[\"a\",\"b\",\"c\"]]"
+    }
+}
+
+test "vm : Array.map/filter/reduce/find/findIndex/some/every/forEach/sort avec callbacks JS" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let main_f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_push_num(mut main_f, 0.0)
+        let _ = vt_def(mut main_f, "total", false)
+        let _ = vt_make_arr(mut main_f, [.Num { v: 1.0 }, .Num { v: 2.0 }, .Num { v: 3.0 }, .Num { v: 4.0 }])
+        let _ = vt_def(mut main_f, "arr", false)
+        let _ = vt_make_arr(mut main_f, [.Num { v: 3.0 }, .Num { v: 1.0 }, .Num { v: 4.0 }, .Num { v: 2.0 }])
+        let _ = vt_def(mut main_f, "nest", false)
+        let _ = vt_emit(mut main_f, Op.NewArr)
+        // map(double)
+        let _ = vt_load(mut main_f, "arr")
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_call_method(mut main_f, "map", 1u32)
+        let _ = vt_emit(mut main_f, Op.ArrPush)
+        // filter(even)
+        let _ = vt_load(mut main_f, "arr")
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 2u32 })
+        let _ = vt_call_method(mut main_f, "filter", 1u32)
+        let _ = vt_emit(mut main_f, Op.ArrPush)
+        // reduce(sum, 0)
+        let _ = vt_load(mut main_f, "arr")
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 3u32 })
+        let _ = vt_push_num(mut main_f, 0.0)
+        let _ = vt_call_method(mut main_f, "reduce", 2u32)
+        let _ = vt_emit(mut main_f, Op.ArrPush)
+        // reduce(sum) sans initial
+        let _ = vt_load(mut main_f, "arr")
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 3u32 })
+        let _ = vt_call_method(mut main_f, "reduce", 1u32)
+        let _ = vt_emit(mut main_f, Op.ArrPush)
+        // find(gt2) -> 3 ; findIndex(gt2) -> 2
+        let _ = vt_load(mut main_f, "arr")
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 4u32 })
+        let _ = vt_call_method(mut main_f, "find", 1u32)
+        let _ = vt_emit(mut main_f, Op.ArrPush)
+        let _ = vt_load(mut main_f, "arr")
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 4u32 })
+        let _ = vt_call_method(mut main_f, "findIndex", 1u32)
+        let _ = vt_emit(mut main_f, Op.ArrPush)
+        // some(even) -> true ; every(positive) -> true ; every(even) -> false
+        let _ = vt_load(mut main_f, "arr")
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 2u32 })
+        let _ = vt_call_method(mut main_f, "some", 1u32)
+        let _ = vt_emit(mut main_f, Op.ArrPush)
+        let _ = vt_load(mut main_f, "arr")
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 5u32 })
+        let _ = vt_call_method(mut main_f, "every", 1u32)
+        let _ = vt_emit(mut main_f, Op.ArrPush)
+        let _ = vt_load(mut main_f, "arr")
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 2u32 })
+        let _ = vt_call_method(mut main_f, "every", 1u32)
+        let _ = vt_emit(mut main_f, Op.ArrPush)
+        // forEach(addtotal) ; total=10
+        let _ = vt_load(mut main_f, "arr")
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 6u32 })
+        let _ = vt_call_method(mut main_f, "forEach", 1u32)
+        let _ = vt_emit(mut main_f, Op.Pop)
+        let _ = vt_load(mut main_f, "total")
+        let _ = vt_emit(mut main_f, Op.ArrPush)
+        // sort(cmp) sur nest -> [1,2,3,4]
+        let _ = vt_load(mut main_f, "nest")
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 7u32 })
+        let _ = vt_call_method(mut main_f, "sort", 1u32)
+        let _ = vt_emit(mut main_f, Op.ArrPush)
+        // sort() par défaut sur ["b","a","c"] -> ["a","b","c"]
+        let _ = vt_make_arr(mut main_f, [.Str { v: "b" }, .Str { v: "a" }, .Str { v: "c" }])
+        let _ = vt_call_method(mut main_f, "sort", 0u32)
+        let _ = vt_emit(mut main_f, Op.ArrPush)
+        let _ = vt_emit(mut main_f, Op.Return)
+
+        let f1: FuncProto = func_proto_new("double", false, false)
+        f1.params.push("x")
+        let _ = vt_load(mut f1, "x")
+        let _ = vt_push_num(mut f1, 2.0)
+        let _ = vt_emit(mut f1, Op.Mul)
+        let _ = vt_emit(mut f1, Op.Return)
+
+        let f2: FuncProto = func_proto_new("even", false, false)
+        f2.params.push("x")
+        let _ = vt_load(mut f2, "x")
+        let _ = vt_push_num(mut f2, 2.0)
+        let _ = vt_emit(mut f2, Op.Mod)
+        let _ = vt_push_num(mut f2, 0.0)
+        let _ = vt_emit(mut f2, Op.StrictEq)
+        let _ = vt_emit(mut f2, Op.Return)
+
+        let f3: FuncProto = func_proto_new("sum", false, false)
+        f3.params.push("acc")
+        f3.params.push("x")
+        let _ = vt_load(mut f3, "acc")
+        let _ = vt_load(mut f3, "x")
+        let _ = vt_emit(mut f3, Op.Add)
+        let _ = vt_emit(mut f3, Op.Return)
+
+        let f4: FuncProto = func_proto_new("gt2", false, false)
+        f4.params.push("x")
+        let _ = vt_load(mut f4, "x")
+        let _ = vt_push_num(mut f4, 2.0)
+        let _ = vt_emit(mut f4, Op.Gt)
+        let _ = vt_emit(mut f4, Op.Return)
+
+        let f5: FuncProto = func_proto_new("positive", false, false)
+        f5.params.push("x")
+        let _ = vt_load(mut f5, "x")
+        let _ = vt_push_num(mut f5, 0.0)
+        let _ = vt_emit(mut f5, Op.Gt)
+        let _ = vt_emit(mut f5, Op.Return)
+
+        let f6: FuncProto = func_proto_new("addtotal", false, false)
+        f6.params.push("x")
+        let _ = vt_load(mut f6, "total")
+        let _ = vt_load(mut f6, "x")
+        let _ = vt_emit(mut f6, Op.Add)
+        let _ = vt_store(mut f6, "total")
+        let _ = vt_emit(mut f6, Op.PushUndefined)
+        let _ = vt_emit(mut f6, Op.Return)
+
+        let f7: FuncProto = func_proto_new("cmp", false, false)
+        f7.params.push("a")
+        f7.params.push("b")
+        let _ = vt_load(mut f7, "a")
+        let _ = vt_load(mut f7, "b")
+        let _ = vt_emit(mut f7, Op.Sub)
+        let _ = vt_emit(mut f7, Op.Return)
+
+        let prog: BytecodeProgram = BytecodeProgram {
+            funcs: [main_f, f1, f2, f3, f4, f5, f6, f7],
+            entry_func: 0u32,
+        }
+        let out: JsOutput = vt_run_null(prog)?
+        assert out.value_json == "[[2,4,6,8],[2,4],10,10,3,2,true,true,false,10,[1,2,3,4],[\"a\",\"b\",\"c\"]]"
+    }
+}
+priv fn vt_call_on_str(mut f: FuncProto, s: str, method: str, args: Vec<ConstVal>) {
+    let _ = vt_push_str(mut f, s.clone())
+    vt_push_consts(mut f, args)
+    let argc: u32 = args.len().to_u32()
+    let _ = vt_call_method(mut f, method.clone(), argc)
+}
+
+test "vm : méthodes String (slice/substring/indexOf/trim/case/split/replace/repeat/pad/charAt/at)" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut f, Op.NewArr)
+        vt_call_on_str(mut f, "  Bonjour Monde  ", "trim", [])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "abcdef", "slice", [.Num { v: 1.0 }, .Num { v: 4.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "abcdef", "slice", [.Num { v: -3.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "abcdef", "substring", [.Num { v: 4.0 }, .Num { v: 1.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "hello world", "indexOf", [.Str { v: "o" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "hello world", "lastIndexOf", [.Str { v: "o" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "hello world", "includes", [.Str { v: "wor" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "hello world", "startsWith", [.Str { v: "hel" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "hello world", "endsWith", [.Str { v: "rld" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "AbC", "toLowerCase", [])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "AbC", "toUpperCase", [])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "a,b,c", "split", [.Str { v: "," }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "abc", "split", [.Str { v: "" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "foobar", "replace", [.Str { v: "o" }, .Str { v: "0" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "foobar", "replaceAll", [.Str { v: "o" }, .Str { v: "0" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "ab", "repeat", [.Num { v: 3.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "5", "padStart", [.Num { v: 3.0 }, .Str { v: "0" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "5", "padEnd", [.Num { v: 3.0 }, .Str { v: "x" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "abc", "charAt", [.Num { v: 1.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "abc", "charCodeAt", [.Num { v: 0.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "abc", "at", [.Num { v: -1.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "abc", "concat", [.Str { v: "d" }, .Str { v: "e" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_call_method_on(mut f, "String", "fromCharCode", [.Num { v: 65.0 }, .Num { v: 66.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "hello", "trim", [])
+        let _ = vt_emit(mut f, Op.Pop)
+        let _ = vt_push_str(mut f, "hello")
+        let _ = vt_get_prop(mut f, "length")
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_push_str(mut f, "é")
+        let _ = vt_get_prop(mut f, "length")
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_push_str(mut f, "abc")
+        let _ = vt_push_num(mut f, 1.0)
+        let _ = vt_emit(mut f, Op.GetIndex)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_emit(mut f, Op.Return)
+        let out: JsOutput = vt_run_null(vt_single(f))?
+        assert out.value_json == "[\"Bonjour Monde\",\"bcd\",\"def\",\"bcd\",4,7,true,true,true,\"abc\",\"ABC\",[\"a\",\"b\",\"c\"],[\"a\",\"b\",\"c\"],\"f0obar\",\"f00bar\",\"ababab\",\"005\",\"5xx\",\"b\",97,\"c\",\"abcde\",\"AB\",5,1,\"b\"]"
+    }
+}
+
+test "vm : Math, Number, String, Boolean, parseInt/parseFloat/isNaN/isFinite" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut f, Op.NewArr)
+        let _ = vt_call_method_on(mut f, "Math", "floor", [.Num { v: 2.9 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_call_method_on(mut f, "Math", "ceil", [.Num { v: 2.1 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_call_method_on(mut f, "Math", "round", [.Num { v: 2.5 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_call_method_on(mut f, "Math", "trunc", [.Num { v: -2.9 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_call_method_on(mut f, "Math", "abs", [.Num { v: -5.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_call_method_on(mut f, "Math", "min", [.Num { v: 3.0 }, .Num { v: 1.0 }, .Num { v: 2.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_call_method_on(mut f, "Math", "max", [.Num { v: 3.0 }, .Num { v: 1.0 }, .Num { v: 2.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_call_method_on(mut f, "Math", "pow", [.Num { v: 2.0 }, .Num { v: 10.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_call_method_on(mut f, "Math", "sqrt", [.Num { v: 9.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_call_method_on(mut f, "Math", "sign", [.Num { v: -4.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_call_global(mut f, "Number", [.Str { v: "42" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // Number.isNaN(Number("x"))
+        let _ = vt_load(mut f, "Number")
+        let _ = vt_call_global(mut f, "Number", [.Str { v: "x" }])
+        let _ = vt_call_method(mut f, "isNaN", 1u32)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_call_global(mut f, "String", [.Num { v: 123.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_call_global(mut f, "Boolean", [.Num { v: 0.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_call_global(mut f, "Boolean", [.Str { v: "x" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_call_global(mut f, "parseInt", [.Str { v: "42px" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_call_global(mut f, "parseInt", [.Str { v: "ff" }, .Num { v: 16.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_call_global(mut f, "parseFloat", [.Str { v: "3.14xyz" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_call_global(mut f, "isNaN", [.Str { v: "x" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_call_global(mut f, "isFinite", [.Num { v: 42.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // isFinite(Infinity) -> false
+        let _ = vt_load(mut f, "isFinite")
+        let _ = vt_load(mut f, "Infinity")
+        let _ = vt_emit(mut f, Op.Call { argc: 1u32 })
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_call_method_on(mut f, "Number", "isInteger", [.Num { v: 3.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_call_method_on(mut f, "Number", "isInteger", [.Num { v: 3.5 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_call_method_on(mut f, "Number", "isFinite", [.Num { v: 3.5 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_emit(mut f, Op.Return)
+        let out: JsOutput = vt_run_null(vt_single(f))?
+        assert out.value_json == "[2,3,3,-2,5,1,3,1024,3,-1,42,true,\"123\",false,true,42,255,3.14,true,true,false,true,false,true]"
+
+        // Math.random : déterministe entre deux VM, dans [0,1).
+        let rf: FuncProto = func_proto_new("rand", false, false)
+        let _ = vt_call_method_on(mut rf, "Math", "random", [])
+        let _ = vt_emit(mut rf, Op.Return)
+        let vm1: Vm = vm_new(vt_single(rf.clone()), default_limits())?
+        let o1: JsOutput = vm_run(mut vm1)?
+        let vm2: Vm = vm_new(vt_single(rf.clone()), default_limits())?
+        let o2: JsOutput = vm_run(mut vm2)?
+        assert o1.value_json == o2.value_json
+        match o1.value {
+            .Num { v } => {
+                assert v >= 0.0
+                assert v < 1.0
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "vm : console.log/warn/error alimente logs et JsHost.log" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_load(mut f, "console")
+        let _ = vt_push_str(mut f, "bonjour")
+        let _ = vt_push_num(mut f, 42.0)
+        let _ = vt_push_bool(mut f, true)
+        let _ = vt_call_method(mut f, "log", 3u32)
+        let _ = vt_emit(mut f, Op.Pop)
+        let _ = vt_call_method_on(mut f, "console", "warn", [.Str { v: "warn" }])
+        let _ = vt_emit(mut f, Op.Pop)
+        let _ = vt_call_method_on(mut f, "console", "error", [.Str { v: "err" }])
+        let _ = vt_emit(mut f, Op.Pop)
+        let _ = vt_emit(mut f, Op.PushUndefined)
+        let _ = vt_emit(mut f, Op.Return)
+        let out: JsOutput = vt_run_null(vt_single(f))?
+        assert out.logs.len() == 3u64
+        assert out.logs[0] == "bonjour 42 true"
+        assert out.logs[1] == "warn"
+        assert out.logs[2] == "err"
+        assert out.value_json == "null"
+    }
+}
+test "vm : Promise.resolve().then().then() chaîne résolue avant sortie" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let main_f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_call_method_on(mut main_f, "Promise", "resolve", [.Num { v: 5.0 }])
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_call_method(mut main_f, "then", 1u32)
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 2u32 })
+        let _ = vt_call_method(mut main_f, "then", 1u32)
+        let _ = vt_emit(mut main_f, Op.Return)
+
+        let double_f: FuncProto = func_proto_new("double", false, false)
+        double_f.params.push("x")
+        let _ = vt_load(mut double_f, "x")
+        let _ = vt_push_num(mut double_f, 2.0)
+        let _ = vt_emit(mut double_f, Op.Mul)
+        let _ = vt_emit(mut double_f, Op.Return)
+
+        let inc_f: FuncProto = func_proto_new("inc", false, false)
+        inc_f.params.push("x")
+        let _ = vt_load(mut inc_f, "x")
+        let _ = vt_push_num(mut inc_f, 1.0)
+        let _ = vt_emit(mut inc_f, Op.Add)
+        let _ = vt_emit(mut inc_f, Op.Return)
+
+        let out: JsOutput = vt_run_null(vt_prog3(main_f, double_f, inc_f))?
+        assert out.value_json == "11"
+    }
+}
+
+test "vm : Promise.reject().catch() rattrape le rejet" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let main_f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_call_method_on(mut main_f, "Promise", "reject", [.Str { v: "bad" }])
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_call_method(mut main_f, "catch", 1u32)
+        let _ = vt_emit(mut main_f, Op.Return)
+
+        let cb: FuncProto = func_proto_new("cb", false, false)
+        cb.params.push("e")
+        let _ = vt_push_str(mut cb, "caught:")
+        let _ = vt_load(mut cb, "e")
+        let _ = vt_emit(mut cb, Op.Add)
+        let _ = vt_emit(mut cb, Op.Return)
+
+        let out: JsOutput = vt_run_null(vt_prog2(main_f, cb))?
+        assert out.value_json == "\"caught:bad\""
+    }
+}
+
+test "vm : Promise.finally fulfilled et rejected" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        // fulfuilled : finally retourne 99 ignore -> 7 puis x+1 -> 8
+        let m1: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_call_method_on(mut m1, "Promise", "resolve", [.Num { v: 7.0 }])
+        let _ = vt_emit(mut m1, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_call_method(mut m1, "finally", 1u32)
+        let _ = vt_emit(mut m1, Op.MakeClosure { func_id: 2u32 })
+        let _ = vt_call_method(mut m1, "then", 1u32)
+        let _ = vt_emit(mut m1, Op.Return)
+
+        let fin_cb: FuncProto = func_proto_new("fin_cb", false, false)
+        let _ = vt_push_num(mut fin_cb, 99.0)
+        let _ = vt_emit(mut fin_cb, Op.Return)
+
+        let inc_cb: FuncProto = func_proto_new("inc_cb", false, false)
+        inc_cb.params.push("x")
+        let _ = vt_load(mut inc_cb, "x")
+        let _ = vt_push_num(mut inc_cb, 1.0)
+        let _ = vt_emit(mut inc_cb, Op.Add)
+        let _ = vt_emit(mut inc_cb, Op.Return)
+
+        let out1: JsOutput = vt_run_null(vt_prog3(m1, fin_cb, inc_cb))?
+        assert out1.value_json == "8"
+
+        // rejected : finally ne masque pas le rejet -> catch "rej:err"
+        let m2: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_call_method_on(mut m2, "Promise", "reject", [.Str { v: "err" }])
+        let _ = vt_emit(mut m2, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_call_method(mut m2, "finally", 1u32)
+        let _ = vt_emit(mut m2, Op.MakeClosure { func_id: 2u32 })
+        let _ = vt_call_method(mut m2, "catch", 1u32)
+        let _ = vt_emit(mut m2, Op.Return)
+
+        let fin_cb2: FuncProto = func_proto_new("fin_cb", false, false)
+        let _ = vt_push_num(mut fin_cb2, 1.0)
+        let _ = vt_emit(mut fin_cb2, Op.Return)
+
+        let catch_cb: FuncProto = func_proto_new("catch_cb", false, false)
+        catch_cb.params.push("e")
+        let _ = vt_push_str(mut catch_cb, "rej:")
+        let _ = vt_load(mut catch_cb, "e")
+        let _ = vt_emit(mut catch_cb, Op.Add)
+        let _ = vt_emit(mut catch_cb, Op.Return)
+
+        let out2: JsOutput = vt_run_null(vt_prog3(m2, fin_cb2, catch_cb))?
+        assert out2.value_json == "\"rej:err\""
+    }
+}
+
+test "vm : Promise.all avec valeurs, promesses résolues et new Promise(executor)" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let main_f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut main_f, Op.NewArr)
+        let _ = vt_call_method_on(mut main_f, "Promise", "resolve", [.Num { v: 1.0 }])
+        let _ = vt_emit(mut main_f, Op.ArrPush)
+        let _ = vt_push_num(mut main_f, 2.0)
+        let _ = vt_emit(mut main_f, Op.ArrPush)
+        let _ = vt_load(mut main_f, "Promise")
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_emit(mut main_f, Op.NewCall { argc: 1u32 })
+        let _ = vt_emit(mut main_f, Op.ArrPush)
+        let _ = vt_def(mut main_f, "arr", false)
+        let _ = vt_load(mut main_f, "Promise")
+        let _ = vt_load(mut main_f, "arr")
+        let _ = vt_call_method(mut main_f, "all", 1u32)
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 2u32 })
+        let _ = vt_call_method(mut main_f, "then", 1u32)
+        let _ = vt_emit(mut main_f, Op.Return)
+
+        let exec_f: FuncProto = func_proto_new("executor", false, false)
+        exec_f.params.push("resolve")
+        let _ = vt_load(mut exec_f, "resolve")
+        let _ = vt_push_num(mut exec_f, 3.0)
+        let _ = vt_emit(mut exec_f, Op.Call { argc: 1u32 })
+        let _ = vt_emit(mut exec_f, Op.Pop)
+        let _ = vt_emit(mut exec_f, Op.PushUndefined)
+        let _ = vt_emit(mut exec_f, Op.Return)
+
+        let join_f: FuncProto = func_proto_new("join", false, false)
+        join_f.params.push("res")
+        let _ = vt_load(mut join_f, "res")
+        let _ = vt_push_str(mut join_f, "-")
+        let _ = vt_call_method(mut join_f, "join", 1u32)
+        let _ = vt_emit(mut join_f, Op.Return)
+
+        let out: JsOutput = vt_run_null(vt_prog3(main_f, exec_f, join_f))?
+        assert out.value_json == "\"1-2-3\""
+    }
+}
+
+test "vm : Promise.allSettled et Promise.race" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        // allSettled([reject("x"), resolve(2)])
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut f, Op.NewArr)
+        let _ = vt_call_method_on(mut f, "Promise", "reject", [.Str { v: "x" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_call_method_on(mut f, "Promise", "resolve", [.Num { v: 2.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_def(mut f, "arr", false)
+        let _ = vt_load(mut f, "Promise")
+        let _ = vt_load(mut f, "arr")
+        let _ = vt_call_method(mut f, "allSettled", 1u32)
+        let _ = vt_emit(mut f, Op.Return)
+        let out: JsOutput = vt_run_null(vt_single(f))?
+        assert out.value_json == "[{\"status\":\"rejected\",\"reason\":\"x\"},{\"status\":\"fulfilled\",\"value\":2}]"
+
+        // race([new Promise(()=>{}), resolve("second")]) -> "second"
+        let m2: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut m2, Op.NewArr)
+        let _ = vt_load(mut m2, "Promise")
+        let _ = vt_emit(mut m2, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_emit(mut m2, Op.NewCall { argc: 1u32 })
+        let _ = vt_emit(mut m2, Op.ArrPush)
+        let _ = vt_call_method_on(mut m2, "Promise", "resolve", [.Str { v: "second" }])
+        let _ = vt_emit(mut m2, Op.ArrPush)
+        let _ = vt_def(mut m2, "arr", false)
+        let _ = vt_load(mut m2, "Promise")
+        let _ = vt_load(mut m2, "arr")
+        let _ = vt_call_method(mut m2, "race", 1u32)
+        let _ = vt_emit(mut m2, Op.Return)
+
+        let noop_f: FuncProto = func_proto_new("noop", false, false)
+        let _ = vt_emit(mut noop_f, Op.PushUndefined)
+        let _ = vt_emit(mut noop_f, Op.Return)
+        let out2: JsOutput = vt_run_null(vt_prog2(m2, noop_f))?
+        assert out2.value_json == "\"second\""
+    }
+}
+
+test "vm : ordre FIFO des microtâches (A, B, puis C imbriqué)" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let main_f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut main_f, Op.NewArr)
+        let _ = vt_def(mut main_f, "order", false)
+        let _ = vt_call_method_on(mut main_f, "Promise", "resolve", [])
+        let _ = vt_def(mut main_f, "p0", false)
+        let _ = vt_load(mut main_f, "p0")
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_call_method(mut main_f, "then", 1u32)
+        let _ = vt_emit(mut main_f, Op.Pop)
+        let _ = vt_load(mut main_f, "p0")
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 2u32 })
+        let _ = vt_call_method(mut main_f, "then", 1u32)
+        let _ = vt_emit(mut main_f, Op.Pop)
+        let _ = vt_load(mut main_f, "order")
+        let _ = vt_emit(mut main_f, Op.Return)
+
+        let cb_a: FuncProto = func_proto_new("cb_a", false, false)
+        let _ = vt_load(mut cb_a, "order")
+        let _ = vt_push_str(mut cb_a, "A")
+        let _ = vt_call_method(mut cb_a, "push", 1u32)
+        let _ = vt_emit(mut cb_a, Op.Pop)
+        let _ = vt_load(mut cb_a, "Promise")
+        let _ = vt_call_method(mut cb_a, "resolve", 0u32)
+        let _ = vt_emit(mut cb_a, Op.MakeClosure { func_id: 3u32 })
+        let _ = vt_call_method(mut cb_a, "then", 1u32)
+        let _ = vt_emit(mut cb_a, Op.Pop)
+        let _ = vt_emit(mut cb_a, Op.PushUndefined)
+        let _ = vt_emit(mut cb_a, Op.Return)
+
+        let cb_b: FuncProto = func_proto_new("cb_b", false, false)
+        let _ = vt_load(mut cb_b, "order")
+        let _ = vt_push_str(mut cb_b, "B")
+        let _ = vt_call_method(mut cb_b, "push", 1u32)
+        let _ = vt_emit(mut cb_b, Op.Pop)
+        let _ = vt_emit(mut cb_b, Op.PushUndefined)
+        let _ = vt_emit(mut cb_b, Op.Return)
+
+        let cb_c: FuncProto = func_proto_new("cb_c", false, false)
+        let _ = vt_load(mut cb_c, "order")
+        let _ = vt_push_str(mut cb_c, "C")
+        let _ = vt_call_method(mut cb_c, "push", 1u32)
+        let _ = vt_emit(mut cb_c, Op.Pop)
+        let _ = vt_emit(mut cb_c, Op.PushUndefined)
+        let _ = vt_emit(mut cb_c, Op.Return)
+
+        let prog: BytecodeProgram = BytecodeProgram {
+            funcs: [main_f, cb_a, cb_b, cb_c],
+            entry_func: 0u32,
+        }
+        let out: JsOutput = vt_run_null(prog)?
+        assert out.value_json == "[\"A\",\"B\",\"C\"]"
+    }
+}
+
+test "vm : exception dans un callback then rejette la promise dérivée et catch la rattrape" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let main_f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_call_method_on(mut main_f, "Promise", "resolve", [])
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_call_method(mut main_f, "then", 1u32)
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 2u32 })
+        let _ = vt_call_method(mut main_f, "catch", 1u32)
+        let _ = vt_emit(mut main_f, Op.Return)
+
+        let thrower: FuncProto = func_proto_new("thrower", false, false)
+        let _ = vt_push_str(mut thrower, "boom")
+        let _ = vt_emit(mut thrower, Op.Throw)
+
+        let ident: FuncProto = func_proto_new("ident", false, false)
+        ident.params.push("e")
+        let _ = vt_load(mut ident, "e")
+        let _ = vt_emit(mut ident, Op.Return)
+
+        let out: JsOutput = vt_run_null(vt_prog3(main_f, thrower, ident))?
+        assert out.value_json == "\"boom\""
+    }
+}
+// ---------------------------------------------------------------------------
+// Hôte mock de test et hôte toujours annulé
+// ---------------------------------------------------------------------------
+
+priv fn vt_mock_call(name: str, args_json: str) -> Result<str, JsError> {
+    if args_json.contains("cancel") {
+        return .Err(js_fatal(.Cancelled, "annulé par l'hôte"))
+    }
+    if args_json.contains("loop") {
+        return .Err(js_fatal(.LoopDetected, "boucle détectée"))
+    }
+    if args_json.contains("limit") {
+        return .Err(js_fatal(.LimitExceeded, "budget hôte dépassé"))
+    }
+    if args_json.contains("deny") {
+        return .Err(js_err(.PolicyDenied, "refusé par la politique"))
+    }
+    if name == "fs.read" {
+        return .Ok("{\"content\":\"bonjour\"}")
+    }
+    if name == "fs.list" {
+        return .Ok("[\"a.txt\"]")
+    }
+    if name == "shell.exec" {
+        return .Ok("\"ok\"")
+    }
+    .Ok("{\"ok\":true}")
+}
+
+pub layer JsHost.Mock: JsHost {
+    fn call(name: str, args_json: str) -> Result<str, JsError> {
+        vt_mock_call(name, args_json)
+    }
+
+    fn log(_line: str) {}
+
+    fn cancelled() -> bool {
+        false
+    }
+}
+
+pub layer JsHost.CancelAlways: JsHost {
+    fn call(_name: str, _args_json: str) -> Result<str, JsError> {
+        .Err(js_fatal(.Cancelled, "annulé"))
+    }
+
+    fn log(_line: str) {}
+
+    fn cancelled() -> bool {
+        true
+    }
+}
+
+test "vm : async/await sur promise résolue" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let main_f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_def(mut main_f, "f", false)
+        let _ = vt_load(mut main_f, "f")
+        let _ = vt_emit(mut main_f, Op.Call { argc: 0u32 })
+        let _ = vt_emit(mut main_f, Op.Return)
+
+        let af: FuncProto = func_proto_new("f", true, false)
+        let _ = vt_call_method_on(mut af, "Promise", "resolve", [.Num { v: 10.0 }])
+        let _ = vt_emit(mut af, Op.Await)
+        let _ = vt_push_num(mut af, 5.0)
+        let _ = vt_emit(mut af, Op.Add)
+        let _ = vt_emit(mut af, Op.ReturnAsync)
+
+        let out: JsOutput = vt_run_null(vt_prog2(main_f, af))?
+        assert out.value_json == "15"
+    }
+}
+
+test "vm : async/await suspend la frame sur promise pendante puis reprend via microtâche" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let main_f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_def(mut main_f, "f", false)
+        let _ = vt_load(mut main_f, "f")
+        let _ = vt_emit(mut main_f, Op.Call { argc: 0u32 })
+        let _ = vt_emit(mut main_f, Op.Return)
+
+        let af: FuncProto = func_proto_new("f", true, false)
+        let _ = vt_call_method_on(mut af, "Promise", "resolve", [.Num { v: 1.0 }])
+        let _ = vt_emit(mut af, Op.MakeClosure { func_id: 2u32 })
+        let _ = vt_call_method(mut af, "then", 1u32)
+        let _ = vt_def(mut af, "p", false)
+        let _ = vt_load(mut af, "p")
+        let _ = vt_emit(mut af, Op.Await)
+        let _ = vt_push_num(mut af, 10.0)
+        let _ = vt_emit(mut af, Op.Mul)
+        let _ = vt_emit(mut af, Op.ReturnAsync)
+
+        let add2: FuncProto = func_proto_new("add2", false, false)
+        add2.params.push("x")
+        let _ = vt_load(mut add2, "x")
+        let _ = vt_push_num(mut add2, 2.0)
+        let _ = vt_emit(mut add2, Op.Add)
+        let _ = vt_emit(mut add2, Op.Return)
+
+        let out: JsOutput = vt_run_null(vt_prog3(main_f, af, add2))?
+        assert out.value_json == "30"
+    }
+}
+
+test "vm : async/await sur rejection rattrapée par try/catch JS" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let main_f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_def(mut main_f, "f", false)
+        let _ = vt_load(mut main_f, "f")
+        let _ = vt_emit(mut main_f, Op.Call { argc: 0u32 })
+        let _ = vt_emit(mut main_f, Op.Return)
+
+        let af: FuncProto = func_proto_new("f", true, false)
+        let enter_pc: u32 = vt_emit(mut af, Op.EnterTry { catch_pc: 0u32, finally_pc: 0u32, has_catch: true, has_finally: false })
+        let _ = vt_call_method_on(mut af, "Promise", "reject", [.Str { v: "nope" }])
+        let _ = vt_emit(mut af, Op.Await)
+        let _ = vt_emit(mut af, Op.Pop)
+        let _ = vt_push_str(mut af, "no")
+        let _ = vt_emit(mut af, Op.ReturnAsync)
+        let catch_pc: u32 = af.code.len().to_u32()
+        let _ = vt_push_str(mut af, "recover:")
+        let _ = vt_emit(mut af, Op.Swap)
+        let _ = vt_emit(mut af, Op.Add)
+        let _ = vt_emit(mut af, Op.ReturnAsync)
+        assert patch_enter_try(mut af, enter_pc, catch_pc, 0u32)
+
+        let out: JsOutput = vt_run_null(vt_prog2(main_f, af))?
+        assert out.value_json == "\"recover:nope\""
+    }
+}
+
+test "vm : async/await rejet différé d'un then rattrapé par try/catch" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let main_f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_def(mut main_f, "f", false)
+        let _ = vt_load(mut main_f, "f")
+        let _ = vt_emit(mut main_f, Op.Call { argc: 0u32 })
+        let _ = vt_emit(mut main_f, Op.Return)
+
+        let af: FuncProto = func_proto_new("f", true, false)
+        let enter_pc: u32 = vt_emit(mut af, Op.EnterTry { catch_pc: 0u32, finally_pc: 0u32, has_catch: true, has_finally: false })
+        let _ = vt_call_method_on(mut af, "Promise", "resolve", [])
+        let _ = vt_emit(mut af, Op.MakeClosure { func_id: 2u32 })
+        let _ = vt_call_method(mut af, "then", 1u32)
+        let _ = vt_emit(mut af, Op.Await)
+        let _ = vt_emit(mut af, Op.Pop)
+        let _ = vt_push_str(mut af, "no")
+        let _ = vt_emit(mut af, Op.ReturnAsync)
+        let catch_pc: u32 = af.code.len().to_u32()
+        let _ = vt_push_str(mut af, "caught:")
+        let _ = vt_emit(mut af, Op.Swap)
+        let _ = vt_emit(mut af, Op.Add)
+        let _ = vt_emit(mut af, Op.ReturnAsync)
+        assert patch_enter_try(mut af, enter_pc, catch_pc, 0u32)
+
+        let thrower: FuncProto = func_proto_new("thrower", false, false)
+        let _ = vt_push_str(mut thrower, "async-boom")
+        let _ = vt_emit(mut thrower, Op.Throw)
+
+        let out: JsOutput = vt_run_null(vt_prog3(main_f, af, thrower))?
+        assert out.value_json == "\"caught:async-boom\""
+    }
+}
+
+test "vm : async sans catch rejette la promise finale (TypeError)" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let main_f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_def(mut main_f, "f", false)
+        let _ = vt_load(mut main_f, "f")
+        let _ = vt_emit(mut main_f, Op.Call { argc: 0u32 })
+        let _ = vt_emit(mut main_f, Op.Return)
+
+        let af: FuncProto = func_proto_new("f", true, false)
+        let _ = vt_load(mut af, "TypeError")
+        let _ = vt_push_str(mut af, "boum")
+        let _ = vt_emit(mut af, Op.NewCall { argc: 1u32 })
+        let _ = vt_emit(mut af, Op.Throw)
+
+        let res: Result<JsOutput, JsError> = vt_run_null(vt_prog2(main_f, af))
+        match res {
+            .Err(e) => {
+                assert e.kind == .TypeError
+                assert e.message == "boum"
+                assert e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "vm : globalThis.tools -> JsHost.Mock fulfilled et rejected" {
+    provide { JsHost.Mock, std.sys.Clock.Fixed } {
+        // await tools.fs.read({path:"a"}) -> {content:"bonjour"} puis content + "!"
+        let main_f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_def(mut main_f, "f", false)
+        let _ = vt_load(mut main_f, "f")
+        let _ = vt_emit(mut main_f, Op.Call { argc: 0u32 })
+        let _ = vt_emit(mut main_f, Op.Return)
+
+        let af: FuncProto = func_proto_new("f", true, false)
+        let _ = vt_load(mut af, "tools")
+        let _ = vt_get_prop(mut af, "fs")
+        let _ = vt_make_obj(mut af, [("path", .Str { v: "a" })])
+        let _ = vt_call_method(mut af, "read", 1u32)
+        let _ = vt_emit(mut af, Op.Await)
+        let _ = vt_get_prop(mut af, "content")
+        let _ = vt_push_str(mut af, "!")
+        let _ = vt_emit(mut af, Op.Add)
+        let _ = vt_emit(mut af, Op.ReturnAsync)
+        let out: JsOutput = vt_run_null(vt_prog2(main_f, af))?
+        assert out.value_json == "\"bonjour!\""
+
+        // rejet PolicyDenied rattrapé par try/catch : e.message == "refusé par la politique"
+        let m2: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut m2, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_def(mut m2, "f", false)
+        let _ = vt_load(mut m2, "f")
+        let _ = vt_emit(mut m2, Op.Call { argc: 0u32 })
+        let _ = vt_emit(mut m2, Op.Return)
+
+        let af2: FuncProto = func_proto_new("f", true, false)
+        let enter_pc: u32 = vt_emit(mut af2, Op.EnterTry { catch_pc: 0u32, finally_pc: 0u32, has_catch: true, has_finally: false })
+        let _ = vt_load(mut af2, "tools")
+        let _ = vt_get_prop(mut af2, "fs")
+        let _ = vt_make_obj(mut af2, [("path", .Str { v: "deny" })])
+        let _ = vt_call_method(mut af2, "read", 1u32)
+        let _ = vt_emit(mut af2, Op.Await)
+        let _ = vt_emit(mut af2, Op.Pop)
+        let _ = vt_push_str(mut af2, "no")
+        let _ = vt_emit(mut af2, Op.ReturnAsync)
+        let catch_pc: u32 = af2.code.len().to_u32()
+        let _ = vt_get_prop(mut af2, "message")
+        let _ = vt_push_str(mut af2, "err:")
+        let _ = vt_emit(mut af2, Op.Swap)
+        let _ = vt_emit(mut af2, Op.Add)
+        let _ = vt_emit(mut af2, Op.ReturnAsync)
+        assert patch_enter_try(mut af2, enter_pc, catch_pc, 0u32)
+        let out2: JsOutput = vt_run_null(vt_prog2(m2, af2))?
+        assert out2.value_json == "\"err:refusé par la politique\""
+
+        // Promise.all([tools.fs.read(...), tools.fs.read(...)]).then(arr => ...)
+        let m3: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut m3, Op.NewArr)
+        let _ = vt_load(mut m3, "tools")
+        let _ = vt_get_prop(mut m3, "fs")
+        let _ = vt_make_obj(mut m3, [("path", .Str { v: "a" })])
+        let _ = vt_call_method(mut m3, "read", 1u32)
+        let _ = vt_emit(mut m3, Op.ArrPush)
+        let _ = vt_load(mut m3, "tools")
+        let _ = vt_get_prop(mut m3, "fs")
+        let _ = vt_make_obj(mut m3, [("path", .Str { v: "b" })])
+        let _ = vt_call_method(mut m3, "read", 1u32)
+        let _ = vt_emit(mut m3, Op.ArrPush)
+        let _ = vt_def(mut m3, "arr", false)
+        let _ = vt_load(mut m3, "Promise")
+        let _ = vt_load(mut m3, "arr")
+        let _ = vt_call_method(mut m3, "all", 1u32)
+        let _ = vt_emit(mut m3, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_call_method(mut m3, "then", 1u32)
+        let _ = vt_emit(mut m3, Op.Return)
+        let join_cb: FuncProto = func_proto_new("join_cb", false, false)
+        join_cb.params.push("res")
+        let _ = vt_load(mut join_cb, "res")
+        let _ = vt_push_num(mut join_cb, 0.0)
+        let _ = vt_emit(mut join_cb, Op.GetIndex)
+        let _ = vt_get_prop(mut join_cb, "content")
+        let _ = vt_load(mut join_cb, "res")
+        let _ = vt_push_num(mut join_cb, 1.0)
+        let _ = vt_emit(mut join_cb, Op.GetIndex)
+        let _ = vt_get_prop(mut join_cb, "content")
+        let _ = vt_emit(mut join_cb, Op.Add)
+        let _ = vt_emit(mut join_cb, Op.Return)
+        let out3: JsOutput = vt_run_null(vt_prog2(m3, join_cb))?
+        assert out3.value_json == "\"bonjourbonjour\""
+    }
+}
+
+priv fn vt_build_fatal_host_prog(cmd: str) -> BytecodeProgram {
+    let main_f: FuncProto = func_proto_new("main", false, false)
+    let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 1u32 })
+    let _ = vt_def(mut main_f, "f", false)
+    let _ = vt_load(mut main_f, "f")
+    let _ = vt_emit(mut main_f, Op.Call { argc: 0u32 })
+    let _ = vt_emit(mut main_f, Op.Return)
+
+    let af: FuncProto = func_proto_new("f", true, false)
+    let enter_pc: u32 = vt_emit(mut af, Op.EnterTry { catch_pc: 0u32, finally_pc: 0u32, has_catch: true, has_finally: false })
+    let _ = vt_load(mut af, "tools")
+    let _ = vt_get_prop(mut af, "shell")
+    let _ = vt_make_obj(mut af, [("cmd", .Str { v: cmd.clone() })])
+    let _ = vt_call_method(mut af, "exec", 1u32)
+    let _ = vt_emit(mut af, Op.Await)
+    let _ = vt_emit(mut af, Op.Pop)
+    let _ = vt_push_str(mut af, "no")
+    let _ = vt_emit(mut af, Op.ReturnAsync)
+    let catch_pc: u32 = af.code.len().to_u32()
+    let _ = vt_emit(mut af, Op.Pop)
+    let _ = vt_push_str(mut af, "caught")
+    let _ = vt_emit(mut af, Op.ReturnAsync)
+    assert patch_enter_try(mut af, enter_pc, catch_pc, 0u32)
+    vt_prog2(main_f, af)
+}
+
+test "vm : erreur hôte fatale (LoopDetected/Cancelled/LimitExceeded) non rattrapable par try/catch" {
+    provide { JsHost.Mock, std.sys.Clock.Fixed } {
+        match vt_run_null(vt_build_fatal_host_prog("loop")) {
+            .Err(e) => {
+                assert e.kind == .LoopDetected
+                assert !e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+        match vt_run_null(vt_build_fatal_host_prog("cancel")) {
+            .Err(e) => {
+                assert e.kind == .Cancelled
+                assert !e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+        match vt_run_null(vt_build_fatal_host_prog("limit")) {
+            .Err(e) => {
+                assert e.kind == .LimitExceeded
+                assert !e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "vm : JsHost.cancelled() coupe l'exécution en erreur fatale Cancelled" {
+    provide { JsHost.CancelAlways, std.sys.Clock.Fixed } {
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_push_num(mut f, 1.0)
+        let _ = vt_emit(mut f, Op.Return)
+        match vt_run_null(vt_single(f)) {
+            .Err(e) => {
+                assert e.kind == .Cancelled
+                assert !e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+priv fn vt_build_spin_loop() -> BytecodeProgram {
+    let f: FuncProto = func_proto_new("main", false, false)
+    let _ = vt_emit(mut f, Op.EnterEnv)
+    let _ = vt_push_num(mut f, 0.0)
+    let _ = vt_def(mut f, "i", false)
+    let loop_pc: u32 = f.code.len().to_u32()
+    let _ = vt_load(mut f, "i")
+    let _ = vt_push_num(mut f, 1.0)
+    let _ = vt_emit(mut f, Op.Add)
+    let _ = vt_store(mut f, "i")
+    let _ = vt_emit(mut f, Op.Jump { target: loop_pc })
+    vt_single(f)
+}
+
+priv fn vt_build_recursion() -> BytecodeProgram {
+    let main_f: FuncProto = func_proto_new("main", false, false)
+    let _ = vt_emit(mut main_f, Op.EnterEnv)
+    let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 1u32 })
+    let _ = vt_def(mut main_f, "rec", false)
+    let enter_pc: u32 = vt_emit(mut main_f, Op.EnterTry { catch_pc: 0u32, finally_pc: 0u32, has_catch: true, has_finally: false })
+    let _ = vt_load(mut main_f, "rec")
+    let _ = vt_push_num(mut main_f, 0.0)
+    let _ = vt_emit(mut main_f, Op.Call { argc: 1u32 })
+    let _ = vt_emit(mut main_f, Op.Return)
+    let catch_pc: u32 = main_f.code.len().to_u32()
+    let _ = vt_emit(mut main_f, Op.Pop)
+    let _ = vt_push_str(mut main_f, "caught")
+    let _ = vt_emit(mut main_f, Op.Return)
+    assert patch_enter_try(mut main_f, enter_pc, catch_pc, 0u32)
+
+    let rec_f: FuncProto = func_proto_new("rec", false, false)
+    rec_f.params.push("n")
+    let _ = vt_load(mut rec_f, "rec")
+    let _ = vt_load(mut rec_f, "n")
+    let _ = vt_push_num(mut rec_f, 1.0)
+    let _ = vt_emit(mut rec_f, Op.Add)
+    let _ = vt_emit(mut rec_f, Op.Call { argc: 1u32 })
+    let _ = vt_emit(mut rec_f, Op.Return)
+    vt_prog2(main_f, rec_f)
+}
+
+priv fn vt_build_microtask_loop() -> BytecodeProgram {
+    let main_f: FuncProto = func_proto_new("main", false, false)
+    let _ = vt_emit(mut main_f, Op.EnterEnv)
+    let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 1u32 })
+    let _ = vt_def(mut main_f, "loop", false)
+    let _ = vt_call_method_on(mut main_f, "Promise", "resolve", [])
+    let _ = vt_load(mut main_f, "loop")
+    let _ = vt_call_method(mut main_f, "then", 1u32)
+    let _ = vt_emit(mut main_f, Op.Return)
+
+    let loop_f: FuncProto = func_proto_new("loop", false, false)
+    let _ = vt_call_method_on(mut loop_f, "Promise", "resolve", [])
+    let _ = vt_load(mut loop_f, "loop")
+    let _ = vt_call_method(mut loop_f, "then", 1u32)
+    let _ = vt_emit(mut loop_f, Op.Return)
+    vt_prog2(main_f, loop_f)
+}
+
+priv fn vt_build_repeat_huge() -> BytecodeProgram {
+    let f: FuncProto = func_proto_new("main", false, false)
+    let enter_pc: u32 = vt_emit(mut f, Op.EnterTry { catch_pc: 0u32, finally_pc: 0u32, has_catch: true, has_finally: false })
+    let _ = vt_push_str(mut f, "a")
+    let _ = vt_push_num(mut f, 1_000_000_000.0)
+    let _ = vt_call_method(mut f, "repeat", 1u32)
+    let _ = vt_emit(mut f, Op.Return)
+    let catch_pc: u32 = f.code.len().to_u32()
+    let _ = vt_emit(mut f, Op.Pop)
+    let _ = vt_push_str(mut f, "caught")
+    let _ = vt_emit(mut f, Op.Return)
+    assert patch_enter_try(mut f, enter_pc, catch_pc, 0u32)
+    vt_single(f)
+}
+
+priv fn vt_build_double_string() -> BytecodeProgram {
+    let f: FuncProto = func_proto_new("main", false, false)
+    let _ = vt_emit(mut f, Op.EnterEnv)
+    let _ = vt_push_str(mut f, "abcdefgh")
+    let _ = vt_def(mut f, "x", false)
+    let enter_pc: u32 = vt_emit(mut f, Op.EnterTry { catch_pc: 0u32, finally_pc: 0u32, has_catch: true, has_finally: false })
+    let loop_pc: u32 = f.code.len().to_u32()
+    let _ = vt_load(mut f, "x")
+    let _ = vt_load(mut f, "x")
+    let _ = vt_emit(mut f, Op.Add)
+    let _ = vt_store(mut f, "x")
+    let _ = vt_emit(mut f, Op.Jump { target: loop_pc })
+    let catch_pc: u32 = f.code.len().to_u32()
+    let _ = vt_emit(mut f, Op.Pop)
+    let _ = vt_push_str(mut f, "caught")
+    let _ = vt_emit(mut f, Op.Return)
+    assert patch_enter_try(mut f, enter_pc, catch_pc, 0u32)
+    vt_single(f)
+}
+
+priv fn vt_build_gc_loop(iters: f64) -> BytecodeProgram {
+    let main_f: FuncProto = func_proto_new("main", false, false)
+    let _ = vt_emit(mut main_f, Op.EnterEnv)
+    let _ = vt_push_num(mut main_f, 0.0)
+    let _ = vt_def(mut main_f, "i", false)
+    let loop_pc: u32 = main_f.code.len().to_u32()
+    // cycle objet : a = {} ; a.self = a
+    let _ = vt_emit(mut main_f, Op.NewObj)
+    let _ = vt_def(mut main_f, "a", false)
+    let _ = vt_load(mut main_f, "a")
+    let _ = vt_load(mut main_f, "a")
+    let ki_self: u32 = vt_name(mut main_f, "self")
+    let _ = vt_emit(mut main_f, Op.ObjSet { key_idx: ki_self })
+    let _ = vt_emit(mut main_f, Op.Pop)
+    // cycle closure/env : EnterEnv ; MakeClosure ; DefVar self ; LeaveEnv
+    let _ = vt_emit(mut main_f, Op.EnterEnv)
+    let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 1u32 })
+    let _ = vt_def(mut main_f, "self", false)
+    let _ = vt_emit(mut main_f, Op.LeaveEnv)
+    // i += 1
+    let _ = vt_load(mut main_f, "i")
+    let _ = vt_push_num(mut main_f, 1.0)
+    let _ = vt_emit(mut main_f, Op.Add)
+    let _ = vt_store(mut main_f, "i")
+    // if i < iters -> loop
+    let _ = vt_load(mut main_f, "i")
+    let _ = vt_push_num(mut main_f, iters)
+    let _ = vt_emit(mut main_f, Op.Lt)
+    let jf_pc: u32 = vt_emit(mut main_f, Op.JumpIfFalse { target: 0u32 })
+    let _ = vt_emit(mut main_f, Op.Jump { target: loop_pc })
+    let exit_pc: u32 = main_f.code.len().to_u32()
+    assert patch_jump(mut main_f, jf_pc, exit_pc)
+    let _ = vt_load(mut main_f, "i")
+    let _ = vt_emit(mut main_f, Op.Return)
+
+    let dummy_f: FuncProto = func_proto_new("dummy", false, false)
+    let _ = vt_emit(mut dummy_f, Op.PushUndefined)
+    let _ = vt_emit(mut dummy_f, Op.Return)
+    vt_prog2(main_f, dummy_f)
+}
+
+test "vm : boucle infinie stoppée par max_ticks (fatal non rattrapable)" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let limits: Limits = Limits { max_ticks: 500u64, ..default_limits() }
+        let vm: Vm = vm_new(vt_build_spin_loop(), limits)?
+        match vm_run(mut vm) {
+            .Err(e) => {
+                assert e.kind == .LimitExceeded
+                assert !e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "vm : deadline Clock.Test dépasse max_active_ms (fatal)" {
+    provide { JsHost.Null, std.sys.Clock.Test } {
+        let limits: Limits = Limits { max_ticks: 10_000_000u64, max_active_ms: 5u64, ..default_limits() }
+        let vm: Vm = vm_new(vt_build_spin_loop(), limits)?
+        std.sys.Clock.Test.advance(std.time.millis(20i64))
+        match vm_run(mut vm) {
+            .Err(e) => {
+                assert e.kind == .LimitExceeded
+                assert !e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "vm : max_call_depth fatal même dans un try/catch JS" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let limits: Limits = Limits { max_call_depth: 8u64, ..default_limits() }
+        let vm: Vm = vm_new(vt_build_recursion(), limits)?
+        match vm_run(mut vm) {
+            .Err(e) => {
+                assert e.kind == .LimitExceeded
+                assert !e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "vm : max_microtasks stoppe une chaîne infinie de microtâches" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let limits: Limits = Limits { max_microtasks: 40u64, max_ticks: 100_000u64, ..default_limits() }
+        let vm: Vm = vm_new(vt_build_microtask_loop(), limits)?
+        match vm_run(mut vm) {
+            .Err(e) => {
+                assert e.kind == .LimitExceeded
+                assert !e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "vm : \"a\".repeat(1e9) et x = x + x échouent en LimitExceeded fatal non rattrapable" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let vm1: Vm = vm_new(vt_build_repeat_huge(), default_limits())?
+        match vm_run(mut vm1) {
+            .Err(e) => {
+                assert e.kind == .LimitExceeded
+                assert !e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+        let limits: Limits = Limits { max_string_bytes: 1024u64, max_heap_bytes: 65_536u64, ..default_limits() }
+        let vm2: Vm = vm_new(vt_build_double_string(), limits)?
+        match vm_run(mut vm2) {
+            .Err(e) => {
+                assert e.kind == .LimitExceeded
+                assert !e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "vm : GC sur boucle de closures/cycles (gc_runs > 0, mémoire bornée)" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let limits: Limits = Limits {
+            gc_threshold_objects: 32u64,
+            max_heap_bytes: 131_072u64,
+            max_ticks: 1_000_000u64,
+            ..default_limits()
+        }
+        let vm: Vm = vm_new(vt_build_gc_loop(2_000.0), limits)?
+        let out: JsOutput = vm_run(mut vm)?
+        assert out.value_json == "2000"
+        assert out.gc_runs > 0u64
+        assert out.peak_bytes <= 131_072u64
+    }
+}
+
+test "vm : vm_step_slice rend Running à mi-chemin puis Done (yield coopératif)" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut f, Op.EnterEnv)
+        let _ = vt_push_num(mut f, 0.0)
+        let _ = vt_def(mut f, "i", false)
+        let loop_pc: u32 = f.code.len().to_u32()
+        let _ = vt_load(mut f, "i")
+        let _ = vt_push_num(mut f, 1.0)
+        let _ = vt_emit(mut f, Op.Add)
+        let _ = vt_store(mut f, "i")
+        let _ = vt_load(mut f, "i")
+        let _ = vt_push_num(mut f, 100.0)
+        let _ = vt_emit(mut f, Op.Lt)
+        let jf_pc: u32 = vt_emit(mut f, Op.JumpIfFalse { target: 0u32 })
+        let _ = vt_emit(mut f, Op.Jump { target: loop_pc })
+        let exit_pc: u32 = f.code.len().to_u32()
+        assert patch_jump(mut f, jf_pc, exit_pc)
+        let _ = vt_load(mut f, "i")
+        let _ = vt_emit(mut f, Op.Return)
+
+        let vm: Vm = vm_new(vt_single(f), default_limits())?
+        let first: VmStatus = vm_step_slice(mut vm, 5u64)
+        match first {
+            .Running => (),
+            _ => assert false,
+        }
+        let running_slices: u64 = 0u64
+        let go: bool = true
+        while go {
+            match vm_step_slice(mut vm, 7u64) {
+                .Running => {
+                    running_slices += 1u64
+                    if running_slices > 100_000u64 {
+                        assert false
+                    }
+                }
+                .Done { value } => {
+                    assert value == .Num { v: 100.0 }
+                    go = false
+                }
+                .Failed { error } => {
+                    dbg(error.message)
+                    assert false
+                }
+            }
+        }
+        assert running_slices > 0u64
+    }
+}
+
+test "vm : logs console bornés par max_output_bytes" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_load(mut f, "console")
+        let _ = vt_push_str(mut f, "abcdefghij")
+        let _ = vt_push_str(mut f, "klmnopqrst")
+        let _ = vt_call_method(mut f, "log", 2u32)
+        let _ = vt_emit(mut f, Op.Pop)
+        let _ = vt_call_method_on(mut f, "console", "warn", [.Str { v: "seconde-ligne" }])
+        let _ = vt_emit(mut f, Op.Pop)
+        let _ = vt_emit(mut f, Op.PushUndefined)
+        let _ = vt_emit(mut f, Op.Return)
+        let limits: Limits = Limits { max_output_bytes: 16u64, ..default_limits() }
+        let vm: Vm = vm_new(vt_single(f), limits)?
+        let out: JsOutput = vm_run(mut vm)?
+        assert out.logs.len() == 1u64
+        assert out.logs[0].len() <= 16u64
+        assert out.logs[0].starts_with("abcdefghij")
+    }
+}
+test "vm : catch restaure la profondeur d'Environnement (HandlerEntry.env_depth)" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut f, Op.EnterEnv)
+        let _ = vt_push_num(mut f, 1.0)
+        let _ = vt_def(mut f, "x", false)
+        let enter_pc: u32 = vt_emit(mut f, Op.EnterTry { catch_pc: 0u32, finally_pc: 0u32, has_catch: true, has_finally: false })
+        let _ = vt_emit(mut f, Op.EnterEnv)
+        let _ = vt_push_num(mut f, 2.0)
+        let _ = vt_def(mut f, "x", false)
+        let _ = vt_push_str(mut f, "boom")
+        let _ = vt_emit(mut f, Op.Throw)
+        let catch_pc: u32 = f.code.len().to_u32()
+        let _ = vt_emit(mut f, Op.Pop)
+        let _ = vt_load(mut f, "x")
+        let _ = vt_emit(mut f, Op.Return)
+        assert patch_enter_try(mut f, enter_pc, catch_pc, 0u32)
+        let out: JsOutput = vt_run_null(vt_single(f))?
+        assert out.value_json == "1"
+    }
+}
+
+test "vm : await sur valeur non-Promise l'enveloppe implicitement" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let main_f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_def(mut main_f, "f", false)
+        let _ = vt_load(mut main_f, "f")
+        let _ = vt_emit(mut main_f, Op.Call { argc: 0u32 })
+        let _ = vt_emit(mut main_f, Op.Return)
+
+        let af: FuncProto = func_proto_new("f", true, false)
+        let _ = vt_push_num(mut af, 41.0)
+        let _ = vt_emit(mut af, Op.Await)
+        let _ = vt_push_num(mut af, 1.0)
+        let _ = vt_emit(mut af, Op.Add)
+        let _ = vt_emit(mut af, Op.ReturnAsync)
+        let out: JsOutput = vt_run_null(vt_prog2(main_f, af))?
+        assert out.value_json == "42"
+    }
+}
+
+test "vm : globalThis.tools expose fs.read/write/edit/list, grep, glob, shell.exec, search" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut f, Op.NewArr)
+        // tools.fs.{read,write,edit,list}
+        let _ = vt_load(mut f, "globalThis")
+        let _ = vt_get_prop(mut f, "tools")
+        let _ = vt_get_prop(mut f, "fs")
+        let _ = vt_get_prop(mut f, "read")
+        let _ = vt_emit(mut f, Op.Typeof)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_load(mut f, "tools")
+        let _ = vt_get_prop(mut f, "fs")
+        let _ = vt_get_prop(mut f, "write")
+        let _ = vt_emit(mut f, Op.Typeof)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_load(mut f, "tools")
+        let _ = vt_get_prop(mut f, "fs")
+        let _ = vt_get_prop(mut f, "edit")
+        let _ = vt_emit(mut f, Op.Typeof)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_load(mut f, "tools")
+        let _ = vt_get_prop(mut f, "fs")
+        let _ = vt_get_prop(mut f, "list")
+        let _ = vt_emit(mut f, Op.Typeof)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // tools.grep/glob/search
+        let _ = vt_load(mut f, "tools")
+        let _ = vt_get_prop(mut f, "grep")
+        let _ = vt_emit(mut f, Op.Typeof)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_load(mut f, "tools")
+        let _ = vt_get_prop(mut f, "glob")
+        let _ = vt_emit(mut f, Op.Typeof)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_load(mut f, "tools")
+        let _ = vt_get_prop(mut f, "search")
+        let _ = vt_emit(mut f, Op.Typeof)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        // tools.shell.exec
+        let _ = vt_load(mut f, "tools")
+        let _ = vt_get_prop(mut f, "shell")
+        let _ = vt_get_prop(mut f, "exec")
+        let _ = vt_emit(mut f, Op.Typeof)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_emit(mut f, Op.Return)
+        let out: JsOutput = vt_run_null(vt_single(f))?
+        assert out.value_json == "[\"function\",\"function\",\"function\",\"function\",\"function\",\"function\",\"function\",\"function\"]"
+    }
+}
+
+test "vm : globals interdits absents et trimStart/trimEnd" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut f, Op.NewArr)
+        let names: Vec<str> = ["eval", "Function", "Proxy", "Reflect", "process", "require", "import", "fetch", "fs"]
+        for i in 0..names.len() {
+            let ni: u32 = vt_name(mut f, names[i].clone())
+            let _ = vt_emit(mut f, Op.TypeofVar { name_idx: ni })
+            let _ = vt_emit(mut f, Op.ArrPush)
+        }
+        vt_call_on_str(mut f, "  x  ", "trimStart", [])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "  x  ", "trimEnd", [])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_emit(mut f, Op.Return)
+        let out: JsOutput = vt_run_null(vt_single(f))?
+        assert out.value_json == "[\"undefined\",\"undefined\",\"undefined\",\"undefined\",\"undefined\",\"undefined\",\"undefined\",\"undefined\",\"undefined\",\"x  \",\"  x\"]"
+    }
+}
+// ---------------------------------------------------------------------------
+// Tests de non-régression audit Lots 4 & 5
+// ---------------------------------------------------------------------------
+
+priv fn vt_build_finally_jump_return(is_async: bool) -> BytecodeProgram {
+    if !is_async {
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_push_num(mut f, 0.0)
+        let _ = vt_def(mut f, "k", false)
+        let enter_pc: u32 = vt_emit(mut f, Op.EnterTry { catch_pc: 0u32, finally_pc: 0u32, has_catch: false, has_finally: true })
+        let _ = vt_push_str(mut f, "valeur")
+        let _ = vt_emit(mut f, Op.Return)
+        let finally_pc: u32 = f.code.len().to_u32()
+        let loop_pc: u32 = f.code.len().to_u32()
+        let _ = vt_load(mut f, "k")
+        let _ = vt_push_num(mut f, 1.0)
+        let _ = vt_emit(mut f, Op.Add)
+        let _ = vt_store(mut f, "k")
+        let _ = vt_load(mut f, "k")
+        let _ = vt_push_num(mut f, 3.0)
+        let _ = vt_emit(mut f, Op.Lt)
+        let jf_pc: u32 = vt_emit(mut f, Op.JumpIfFalse { target: 0u32 })
+        let _ = vt_emit(mut f, Op.Jump { target: loop_pc })
+        let exit_pc: u32 = f.code.len().to_u32()
+        assert patch_jump(mut f, jf_pc, exit_pc)
+        let jfwd_pc: u32 = vt_emit(mut f, Op.Jump { target: 0u32 })
+        let _ = vt_push_num(mut f, 999.0)
+        let _ = vt_emit(mut f, Op.Pop)
+        let after_dummy: u32 = f.code.len().to_u32()
+        assert patch_jump(mut f, jfwd_pc, after_dummy)
+        let _ = vt_emit(mut f, Op.EndFinally)
+        assert patch_enter_try(mut f, enter_pc, 0u32, finally_pc)
+        return vt_single(f)
+    }
+    let main_f: FuncProto = func_proto_new("main", false, false)
+    let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 1u32 })
+    let _ = vt_def(mut main_f, "f", false)
+    let _ = vt_load(mut main_f, "f")
+    let _ = vt_emit(mut main_f, Op.Call { argc: 0u32 })
+    let _ = vt_emit(mut main_f, Op.Return)
+
+    let af: FuncProto = func_proto_new("f", true, false)
+    let _ = vt_push_num(mut af, 0.0)
+    let _ = vt_def(mut af, "k", false)
+    let enter_pc: u32 = vt_emit(mut af, Op.EnterTry { catch_pc: 0u32, finally_pc: 0u32, has_catch: false, has_finally: true })
+    let _ = vt_push_str(mut af, "valeur-async")
+    let _ = vt_emit(mut af, Op.ReturnAsync)
+    let finally_pc: u32 = af.code.len().to_u32()
+    let loop_pc: u32 = af.code.len().to_u32()
+    let _ = vt_load(mut af, "k")
+    let _ = vt_push_num(mut af, 1.0)
+    let _ = vt_emit(mut af, Op.Add)
+    let _ = vt_store(mut af, "k")
+    let _ = vt_load(mut af, "k")
+    let _ = vt_push_num(mut af, 3.0)
+    let _ = vt_emit(mut af, Op.Lt)
+    let jf_pc: u32 = vt_emit(mut af, Op.JumpIfFalse { target: 0u32 })
+    let _ = vt_emit(mut af, Op.Jump { target: loop_pc })
+    let exit_pc: u32 = af.code.len().to_u32()
+    assert patch_jump(mut af, jf_pc, exit_pc)
+    let jfwd_pc: u32 = vt_emit(mut af, Op.Jump { target: 0u32 })
+    let _ = vt_push_num(mut af, 999.0)
+    let _ = vt_emit(mut af, Op.Pop)
+    let after_dummy: u32 = af.code.len().to_u32()
+    assert patch_jump(mut af, jfwd_pc, after_dummy)
+    let _ = vt_emit(mut af, Op.EndFinally)
+    assert patch_enter_try(mut af, enter_pc, 0u32, finally_pc)
+    vt_prog2(main_f, af)
+}
+
+test "vm : Op.Jump interne dans finally préserve Return et ReturnAsync" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let vm1: Vm = vm_new(vt_build_finally_jump_return(false), default_limits())?
+        let out1: JsOutput = vm_run(mut vm1)?
+        assert out1.value_json == "\"valeur\""
+        assert (env_get(vm1.heap, vm1.global_env, "k")?) == .Num { v: 3.0 }
+
+        let vm2: Vm = vm_new(vt_build_finally_jump_return(true), default_limits())?
+        let out2: JsOutput = vm_run(mut vm2)?
+        assert out2.value_json == "\"valeur-async\""
+    }
+}
+
+test "vm : Op.Jump interne dans finally préserve Throw (re-propagé au catch externe)" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let f: FuncProto = func_proto_new("main", false, false)
+        let outer_pc: u32 = vt_emit(mut f, Op.EnterTry { catch_pc: 0u32, finally_pc: 0u32, has_catch: true, has_finally: false })
+        let inner_pc: u32 = vt_emit(mut f, Op.EnterTry { catch_pc: 0u32, finally_pc: 0u32, has_catch: false, has_finally: true })
+        let _ = vt_push_str(mut f, "boom")
+        let _ = vt_emit(mut f, Op.Throw)
+        let finally_pc: u32 = f.code.len().to_u32()
+        let jfwd_pc: u32 = vt_emit(mut f, Op.Jump { target: 0u32 })
+        let _ = vt_push_num(mut f, 999.0)
+        let _ = vt_emit(mut f, Op.Pop)
+        let after_dummy: u32 = f.code.len().to_u32()
+        assert patch_jump(mut f, jfwd_pc, after_dummy)
+        let _ = vt_emit(mut f, Op.EndFinally)
+        let catch_pc: u32 = f.code.len().to_u32()
+        let _ = vt_push_str(mut f, "caught:")
+        let _ = vt_emit(mut f, Op.Swap)
+        let _ = vt_emit(mut f, Op.Add)
+        let _ = vt_emit(mut f, Op.Return)
+        assert patch_enter_try(mut f, outer_pc, catch_pc, 0u32)
+        assert patch_enter_try(mut f, inner_pc, 0u32, finally_pc)
+        let out: JsOutput = vt_run_null(vt_single(f))?
+        assert out.value_json == "\"caught:boom\""
+    }
+}
+
+test "vm : Op.Jump sortant d'un finally écrase la complétion entrante" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let f: FuncProto = func_proto_new("main", false, false)
+        let enter_pc: u32 = vt_emit(mut f, Op.EnterTry { catch_pc: 0u32, finally_pc: 0u32, has_catch: false, has_finally: true })
+        let _ = vt_push_str(mut f, "depuis-try")
+        let _ = vt_emit(mut f, Op.Return)
+        let finally_pc: u32 = f.code.len().to_u32()
+        let out_jump_pc: u32 = vt_emit(mut f, Op.Jump { target: 0u32 })
+        let _ = vt_push_str(mut f, "dans-finally")
+        let _ = vt_emit(mut f, Op.Pop)
+        let _ = vt_emit(mut f, Op.EndFinally)
+        let after_finally: u32 = f.code.len().to_u32()
+        assert patch_jump(mut f, out_jump_pc, after_finally)
+        let _ = vt_push_str(mut f, "override")
+        let _ = vt_emit(mut f, Op.Return)
+        assert patch_enter_try(mut f, enter_pc, 0u32, finally_pc)
+        let out: JsOutput = vt_run_null(vt_single(f))?
+        assert out.value_json == "\"override\""
+    }
+}
+
+test "vm : Promise.finally retournant une Promise pending (résolue et rejetée)" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        // pending résolue : finally retourne Promise.resolve().then(()=>99) ; valeur 7 conservée -> 8
+        let main1: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_call_method_on(mut main1, "Promise", "resolve", [.Num { v: 7.0 }])
+        let _ = vt_emit(mut main1, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_call_method(mut main1, "finally", 1u32)
+        let _ = vt_emit(mut main1, Op.MakeClosure { func_id: 2u32 })
+        let _ = vt_call_method(mut main1, "then", 1u32)
+        let _ = vt_emit(mut main1, Op.Return)
+
+        let fin1: FuncProto = func_proto_new("fin1", false, false)
+        let _ = vt_call_method_on(mut fin1, "Promise", "resolve", [])
+        let _ = vt_emit(mut fin1, Op.MakeClosure { func_id: 3u32 })
+        let _ = vt_call_method(mut fin1, "then", 1u32)
+        let _ = vt_emit(mut fin1, Op.Return)
+
+        let inc: FuncProto = func_proto_new("inc", false, false)
+        inc.params.push("v")
+        let _ = vt_load(mut inc, "v")
+        let _ = vt_push_num(mut inc, 1.0)
+        let _ = vt_emit(mut inc, Op.Add)
+        let _ = vt_emit(mut inc, Op.Return)
+
+        let ret99: FuncProto = func_proto_new("ret99", false, false)
+        let _ = vt_push_num(mut ret99, 99.0)
+        let _ = vt_emit(mut ret99, Op.Return)
+
+        let prog1: BytecodeProgram = BytecodeProgram { funcs: [main1, fin1, inc, ret99], entry_func: 0u32 }
+        let out1: JsOutput = vt_run_null(prog1)?
+        assert out1.value_json == "8"
+
+        // pending rejetée : finally retourne Promise.resolve().then(()=>{throw "boom"}) -> catch "caught:boom"
+        let main2: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_call_method_on(mut main2, "Promise", "resolve", [.Num { v: 7.0 }])
+        let _ = vt_emit(mut main2, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_call_method(mut main2, "finally", 1u32)
+        let _ = vt_emit(mut main2, Op.MakeClosure { func_id: 2u32 })
+        let _ = vt_call_method(mut main2, "catch", 1u32)
+        let _ = vt_emit(mut main2, Op.Return)
+
+        let fin2: FuncProto = func_proto_new("fin2", false, false)
+        let _ = vt_call_method_on(mut fin2, "Promise", "resolve", [])
+        let _ = vt_emit(mut fin2, Op.MakeClosure { func_id: 3u32 })
+        let _ = vt_call_method(mut fin2, "then", 1u32)
+        let _ = vt_emit(mut fin2, Op.Return)
+
+        let catch_cb: FuncProto = func_proto_new("catch_cb", false, false)
+        catch_cb.params.push("e")
+        let _ = vt_push_str(mut catch_cb, "caught:")
+        let _ = vt_load(mut catch_cb, "e")
+        let _ = vt_emit(mut catch_cb, Op.Add)
+        let _ = vt_emit(mut catch_cb, Op.Return)
+
+        let thrower: FuncProto = func_proto_new("thrower", false, false)
+        let _ = vt_push_str(mut thrower, "boom")
+        let _ = vt_emit(mut thrower, Op.Throw)
+
+        let prog2: BytecodeProgram = BytecodeProgram { funcs: [main2, fin2, catch_cb, thrower], entry_func: 0u32 }
+        let out2: JsOutput = vt_run_null(prog2)?
+        assert out2.value_json == "\"caught:boom\""
+    }
+}
+
+test "vm : Array.sort() sur 5 000 éléments inversés (tri fusion rapide et correct)" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut f, Op.NewArr)
+        let _ = vt_def(mut f, "arr", false)
+        let _ = vt_push_num(mut f, 0.0)
+        let _ = vt_def(mut f, "i", false)
+        let loop_pc: u32 = f.code.len().to_u32()
+        let _ = vt_load(mut f, "arr")
+        let _ = vt_push_num(mut f, 14_999.0)
+        let _ = vt_load(mut f, "i")
+        let _ = vt_emit(mut f, Op.Sub)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_emit(mut f, Op.Pop)
+        let _ = vt_load(mut f, "i")
+        let _ = vt_push_num(mut f, 1.0)
+        let _ = vt_emit(mut f, Op.Add)
+        let _ = vt_store(mut f, "i")
+        let _ = vt_load(mut f, "i")
+        let _ = vt_push_num(mut f, 5_000.0)
+        let _ = vt_emit(mut f, Op.Lt)
+        let jf_pc: u32 = vt_emit(mut f, Op.JumpIfFalse { target: 0u32 })
+        let _ = vt_emit(mut f, Op.Jump { target: loop_pc })
+        let exit_pc: u32 = f.code.len().to_u32()
+        assert patch_jump(mut f, jf_pc, exit_pc)
+        let _ = vt_load(mut f, "arr")
+        let _ = vt_call_method(mut f, "sort", 0u32)
+        let _ = vt_emit(mut f, Op.Pop)
+        let _ = vt_emit(mut f, Op.NewArr)
+        let _ = vt_load(mut f, "arr")
+        let _ = vt_push_num(mut f, 0.0)
+        let _ = vt_emit(mut f, Op.GetIndex)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_load(mut f, "arr")
+        let _ = vt_push_num(mut f, 4_999.0)
+        let _ = vt_emit(mut f, Op.GetIndex)
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_load(mut f, "arr")
+        let _ = vt_get_prop(mut f, "length")
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_emit(mut f, Op.Return)
+        let out: JsOutput = vt_run_null(vt_single(f))?
+        assert out.value_json == "[10000,14999,5000]"
+    }
+}
+
+test "vm : Array.flat itératif gère cycle et profondeur importante" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        // cycle a=[]; a.push(a); a.flat(1e9) -> LimitExceeded fatal propre
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut f, Op.NewArr)
+        let _ = vt_def(mut f, "a", false)
+        let _ = vt_load(mut f, "a")
+        let _ = vt_load(mut f, "a")
+        let _ = vt_call_method(mut f, "push", 1u32)
+        let _ = vt_emit(mut f, Op.Pop)
+        let _ = vt_load(mut f, "a")
+        let _ = vt_push_num(mut f, 1_000_000_000.0)
+        let _ = vt_call_method(mut f, "flat", 1u32)
+        let _ = vt_emit(mut f, Op.Return)
+        let limits: Limits = Limits { max_collection_len: 256u64, ..default_limits() }
+        let vm: Vm = vm_new(vt_single(f), limits)?
+        match vm_run(mut vm) {
+            .Err(e) => {
+                assert e.kind == .LimitExceeded
+                assert !e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+
+        // profondeur importante : 5 000 imbrications, flat(1e9) -> [1]
+        let g: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut g, Op.NewArr)
+        let _ = vt_push_num(mut g, 1.0)
+        let _ = vt_emit(mut g, Op.ArrPush)
+        let _ = vt_def(mut g, "cur", false)
+        let _ = vt_push_num(mut g, 0.0)
+        let _ = vt_def(mut g, "i", false)
+        let loop_pc: u32 = g.code.len().to_u32()
+        let _ = vt_emit(mut g, Op.NewArr)
+        let _ = vt_load(mut g, "cur")
+        let _ = vt_emit(mut g, Op.ArrPush)
+        let _ = vt_store(mut g, "cur")
+        let _ = vt_load(mut g, "i")
+        let _ = vt_push_num(mut g, 1.0)
+        let _ = vt_emit(mut g, Op.Add)
+        let _ = vt_store(mut g, "i")
+        let _ = vt_load(mut g, "i")
+        let _ = vt_push_num(mut g, 5_000.0)
+        let _ = vt_emit(mut g, Op.Lt)
+        let jf_pc: u32 = vt_emit(mut g, Op.JumpIfFalse { target: 0u32 })
+        let _ = vt_emit(mut g, Op.Jump { target: loop_pc })
+        let exit_pc: u32 = g.code.len().to_u32()
+        assert patch_jump(mut g, jf_pc, exit_pc)
+        let _ = vt_load(mut g, "cur")
+        let _ = vt_push_num(mut g, 1_000_000_000.0)
+        let _ = vt_call_method(mut g, "flat", 1u32)
+        let _ = vt_emit(mut g, Op.Return)
+        let out: JsOutput = vt_run_null(vt_single(g))?
+        assert out.value_json == "[1]"
+    }
+}
+
+test "vm : String.repeat(1e30) et padStart/padEnd multi-octets échouent proprement" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let f: FuncProto = func_proto_new("main", false, false)
+        let enter_pc: u32 = vt_emit(mut f, Op.EnterTry { catch_pc: 0u32, finally_pc: 0u32, has_catch: true, has_finally: false })
+        let _ = vt_push_str(mut f, "a")
+        let _ = vt_push_num(mut f, 1.0e30)
+        let _ = vt_call_method(mut f, "repeat", 1u32)
+        let _ = vt_emit(mut f, Op.Return)
+        let catch_pc: u32 = f.code.len().to_u32()
+        let _ = vt_emit(mut f, Op.Pop)
+        let _ = vt_push_str(mut f, "caught")
+        let _ = vt_emit(mut f, Op.Return)
+        assert patch_enter_try(mut f, enter_pc, catch_pc, 0u32)
+        let vm1: Vm = vm_new(vt_single(f), default_limits())?
+        match vm_run(mut vm1) {
+            .Err(e) => {
+                assert e.kind == .LimitExceeded
+                assert !e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+
+        let p1: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_push_str(mut p1, "a")
+        let _ = vt_push_num(mut p1, 600_000.0)
+        let _ = vt_push_str(mut p1, "é")
+        let _ = vt_call_method(mut p1, "padStart", 2u32)
+        let _ = vt_emit(mut p1, Op.Return)
+        let vm2: Vm = vm_new(vt_single(p1), default_limits())?
+        match vm_run(mut vm2) {
+            .Err(e) => {
+                assert e.kind == .LimitExceeded
+                assert !e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+
+        let p2: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_push_str(mut p2, "a")
+        let _ = vt_push_num(mut p2, 600_000.0)
+        let _ = vt_push_str(mut p2, "é")
+        let _ = vt_call_method(mut p2, "padEnd", 2u32)
+        let _ = vt_emit(mut p2, Op.Return)
+        let vm3: Vm = vm_new(vt_single(p2), default_limits())?
+        match vm_run(mut vm3) {
+            .Err(e) => {
+                assert e.kind == .LimitExceeded
+                assert !e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "vm : tools.fs.write avec 30 Ko passe le sérialiseur d'arguments (max_subcall_args_bytes)" {
+    provide { JsHost.Mock, std.sys.Clock.Fixed } {
+        let big: str = std.text.repeat("x", 30_000u64)
+        let main_f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_def(mut main_f, "f", false)
+        let _ = vt_load(mut main_f, "f")
+        let _ = vt_emit(mut main_f, Op.Call { argc: 0u32 })
+        let _ = vt_emit(mut main_f, Op.Return)
+
+        let af: FuncProto = func_proto_new("f", true, false)
+        let _ = vt_load(mut af, "tools")
+        let _ = vt_get_prop(mut af, "fs")
+        let _ = vt_make_obj(mut af, [("content", .Str { v: big.clone() })])
+        let _ = vt_call_method(mut af, "write", 1u32)
+        let _ = vt_emit(mut af, Op.Await)
+        let _ = vt_emit(mut af, Op.Pop)
+        let _ = vt_push_str(mut af, "written")
+        let _ = vt_emit(mut af, Op.ReturnAsync)
+
+        let out: JsOutput = vt_run_null(vt_prog2(main_f, af))?
+        assert out.value_json == "\"written\""
+    }
+}
+
+test "vm : Promise.all(42) rejette une Promise TypeError (pas de throw synchrone)" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let main_f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_load(mut main_f, "Promise")
+        let _ = vt_push_num(mut main_f, 42.0)
+        let _ = vt_call_method(mut main_f, "all", 1u32)
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_call_method(mut main_f, "catch", 1u32)
+        let _ = vt_emit(mut main_f, Op.Return)
+
+        let cb: FuncProto = func_proto_new("cb", false, false)
+        cb.params.push("e")
+        let _ = vt_load(mut cb, "e")
+        let _ = vt_get_prop(mut cb, "name")
+        let _ = vt_emit(mut cb, Op.Return)
+
+        let out: JsOutput = vt_run_null(vt_prog2(main_f, cb))?
+        assert out.value_json == "\"TypeError\""
+    }
+}
+
+test "vm : await top-level sur Promise jamais réglée -> RuntimeError claire" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let main_f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_def(mut main_f, "f", false)
+        let _ = vt_load(mut main_f, "f")
+        let _ = vt_emit(mut main_f, Op.Call { argc: 0u32 })
+        let _ = vt_emit(mut main_f, Op.Return)
+
+        let af: FuncProto = func_proto_new("f", true, false)
+        let _ = vt_load(mut af, "Promise")
+        let _ = vt_emit(mut af, Op.MakeClosure { func_id: 2u32 })
+        let _ = vt_emit(mut af, Op.NewCall { argc: 1u32 })
+        let _ = vt_emit(mut af, Op.Await)
+        let _ = vt_emit(mut af, Op.ReturnAsync)
+
+        let noop_f: FuncProto = func_proto_new("noop", false, false)
+        let _ = vt_emit(mut noop_f, Op.PushUndefined)
+        let _ = vt_emit(mut noop_f, Op.Return)
+
+        let prog: BytecodeProgram = BytecodeProgram { funcs: [main_f, af, noop_f], entry_func: 0u32 }
+        let res: Result<JsOutput, JsError> = vt_run_null(prog)
+        match res {
+            .Err(e) => {
+                assert e.kind == .RuntimeError
+                assert e.message == "promesse top-level jamais réglée"
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "vm : GC garde en vie une Promise pending référencée seulement par son resolveur" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        // main: f() (async)
+        let main_f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut main_f, Op.MakeClosure { func_id: 1u32 })
+        let _ = vt_def(mut main_f, "f", false)
+        let _ = vt_load(mut main_f, "f")
+        let _ = vt_emit(mut main_f, Op.Call { argc: 0u32 })
+        let _ = vt_emit(mut main_f, Op.Return)
+
+        // f: saved_resolve = undefined ; p = new Promise(executor) ; d = p.then(identity) ;
+        //    boucle GC 500 objets ; saved_resolve(7) ; await d ; return async
+        let af: FuncProto = func_proto_new("f", true, false)
+        let _ = vt_emit(mut af, Op.PushUndefined)
+        let _ = vt_def(mut af, "saved_resolve", false)
+        let _ = vt_load(mut af, "Promise")
+        let _ = vt_emit(mut af, Op.MakeClosure { func_id: 2u32 })
+        let _ = vt_emit(mut af, Op.NewCall { argc: 1u32 })
+        let _ = vt_emit(mut af, Op.MakeClosure { func_id: 3u32 })
+        let _ = vt_call_method(mut af, "then", 1u32)
+        let _ = vt_def(mut af, "d", false)
+        let _ = vt_push_num(mut af, 0.0)
+        let _ = vt_def(mut af, "i", false)
+        let loop_pc: u32 = af.code.len().to_u32()
+        let _ = vt_emit(mut af, Op.NewObj)
+        let _ = vt_emit(mut af, Op.Pop)
+        let _ = vt_load(mut af, "i")
+        let _ = vt_push_num(mut af, 1.0)
+        let _ = vt_emit(mut af, Op.Add)
+        let _ = vt_store(mut af, "i")
+        let _ = vt_load(mut af, "i")
+        let _ = vt_push_num(mut af, 500.0)
+        let _ = vt_emit(mut af, Op.Lt)
+        let jf_pc: u32 = vt_emit(mut af, Op.JumpIfFalse { target: 0u32 })
+        let _ = vt_emit(mut af, Op.Jump { target: loop_pc })
+        let exit_pc: u32 = af.code.len().to_u32()
+        assert patch_jump(mut af, jf_pc, exit_pc)
+        let _ = vt_load(mut af, "saved_resolve")
+        let _ = vt_push_num(mut af, 7.0)
+        let _ = vt_emit(mut af, Op.Call { argc: 1u32 })
+        let _ = vt_emit(mut af, Op.Pop)
+        let _ = vt_load(mut af, "d")
+        let _ = vt_emit(mut af, Op.Await)
+        let _ = vt_emit(mut af, Op.ReturnAsync)
+
+        let executor: FuncProto = func_proto_new("executor", false, false)
+        executor.params.push("resolve")
+        let _ = vt_load(mut executor, "resolve")
+        let _ = vt_store(mut executor, "saved_resolve")
+        let _ = vt_emit(mut executor, Op.PushUndefined)
+        let _ = vt_emit(mut executor, Op.Return)
+
+        let identity: FuncProto = func_proto_new("identity", false, false)
+        identity.params.push("v")
+        let _ = vt_load(mut identity, "v")
+        let _ = vt_emit(mut identity, Op.Return)
+
+        let prog: BytecodeProgram = BytecodeProgram { funcs: [main_f, af, executor, identity], entry_func: 0u32 }
+        let limits: Limits = Limits {
+            gc_threshold_objects: 16u64,
+            max_heap_bytes: 262_144u64,
+            ..default_limits()
+        }
+        let vm: Vm = vm_new(prog, limits)?
+        let out: JsOutput = vm_run(mut vm)?
+        assert out.value_json == "7"
+        assert out.gc_runs > 0u64
+    }
+}
+
+test "vm : DefVar const rejeté en redéclaration, non-const idempotent" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let g: FuncProto = func_proto_new("main", false, false)
+        let enter_g: u32 = vt_emit(mut g, Op.EnterTry { catch_pc: 0u32, finally_pc: 0u32, has_catch: true, has_finally: false })
+        let _ = vt_push_num(mut g, 1.0)
+        let _ = vt_def(mut g, "x", true)
+        let _ = vt_push_num(mut g, 2.0)
+        let _ = vt_def(mut g, "x", true)
+        let _ = vt_push_str(mut g, "pas-erreur")
+        let _ = vt_emit(mut g, Op.Return)
+        let catch_g: u32 = g.code.len().to_u32()
+        let _ = vt_get_prop(mut g, "name")
+        let _ = vt_emit(mut g, Op.Return)
+        assert patch_enter_try(mut g, enter_g, catch_g, 0u32)
+        let out1: JsOutput = vt_run_null(vt_single(g))?
+        assert out1.value_json == "\"TypeError\""
+
+        // Ancienne liaison non-const + nouvelle const -> rejetée aussi.
+        let h: FuncProto = func_proto_new("main", false, false)
+        let enter_h: u32 = vt_emit(mut h, Op.EnterTry { catch_pc: 0u32, finally_pc: 0u32, has_catch: true, has_finally: false })
+        let _ = vt_push_num(mut h, 1.0)
+        let _ = vt_def(mut h, "x", false)
+        let _ = vt_push_num(mut h, 2.0)
+        let _ = vt_def(mut h, "x", true)
+        let _ = vt_push_str(mut h, "pas-erreur")
+        let _ = vt_emit(mut h, Op.Return)
+        let catch_h: u32 = h.code.len().to_u32()
+        let _ = vt_get_prop(mut h, "name")
+        let _ = vt_emit(mut h, Op.Return)
+        assert patch_enter_try(mut h, enter_h, catch_h, 0u32)
+        let out2: JsOutput = vt_run_null(vt_single(h))?
+        assert out2.value_json == "\"TypeError\""
+
+        // non-const -> non-const idempotent : la valeur est mise à jour.
+        let k: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_push_num(mut k, 1.0)
+        let _ = vt_def(mut k, "y", false)
+        let _ = vt_push_num(mut k, 2.0)
+        let _ = vt_def(mut k, "y", false)
+        let _ = vt_load(mut k, "y")
+        let _ = vt_emit(mut k, Op.Return)
+        let out3: JsOutput = vt_run_null(vt_single(k))?
+        assert out3.value_json == "2"
+    }
+}
+test "vm : KMP indexOf/lastIndexOf sur quasi-correspondances longues (200k/100k)" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let big: str = std.text.repeat("a", 200_000u64)
+        let pat_b: str = std.text.concat(std.text.repeat("a", 100_000u64), "b")
+        let pat_l: str = std.text.repeat("b", 1u64)
+        let pat_l2: str = std.text.concat(pat_l, std.text.repeat("a", 100_000u64))
+
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_push_str(mut f, big.clone())
+        let _ = vt_push_str(mut f, pat_b.clone())
+        let _ = vt_call_method(mut f, "indexOf", 1u32)
+        let _ = vt_emit(mut f, Op.Return)
+        let out1: JsOutput = vt_run_null(vt_single(f))?
+        assert out1.value_json == "-1"
+
+        let g: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_push_str(mut g, big.clone())
+        let _ = vt_push_str(mut g, pat_l2.clone())
+        let _ = vt_call_method(mut g, "lastIndexOf", 1u32)
+        let _ = vt_emit(mut g, Op.Return)
+        let out2: JsOutput = vt_run_null(vt_single(g))?
+        assert out2.value_json == "-1"
+    }
+}
+
+test "vm : startsWith/endsWith directs (offset, négatif, multi-octets UTF-8)" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut f, Op.NewArr)
+        vt_call_on_str(mut f, "hello world", "startsWith", [.Str { v: "hello" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "hello world", "startsWith", [.Str { v: "world" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "hello world", "startsWith", [.Str { v: "world" }, .Num { v: 6.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "hello world", "endsWith", [.Str { v: "world" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "hello world", "endsWith", [.Str { v: "hello" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "hello world", "endsWith", [.Str { v: "hello" }, .Num { v: 5.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "é😀abc", "startsWith", [.Str { v: "é😀" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "é😀abc", "startsWith", [.Str { v: "😀" }, .Num { v: 1.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "é😀abc", "startsWith", [.Str { v: "é" }, .Num { v: 1.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "é😀abc", "endsWith", [.Str { v: "abc" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "é😀abc", "endsWith", [.Str { v: "😀abc" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "é😀abc", "endsWith", [.Str { v: "😀" }, .Num { v: 3.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_emit(mut f, Op.Return)
+        let out: JsOutput = vt_run_null(vt_single(f))?
+        assert out.value_json == "[true,false,true,true,false,true,true,true,false,true,true,false]"
+    }
+}
+
+test "vm : replaceAll/split KMP sur 50k « a » avec motif quasi-compatible" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let big: str = std.text.repeat("a", 50_000u64)
+        let pat: str = std.text.concat(std.text.repeat("a", 1_000u64), "b")
+
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_push_str(mut f, big.clone())
+        let _ = vt_push_str(mut f, pat.clone())
+        let _ = vt_push_str(mut f, "x")
+        let _ = vt_call_method(mut f, "replaceAll", 2u32)
+        let _ = vt_get_prop(mut f, "length")
+        let _ = vt_emit(mut f, Op.Return)
+        let out1: JsOutput = vt_run_null(vt_single(f))?
+        assert out1.value_json == "50000"
+
+        let g: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_push_str(mut g, big.clone())
+        let _ = vt_push_str(mut g, pat.clone())
+        let _ = vt_call_method(mut g, "split", 1u32)
+        let _ = vt_get_prop(mut g, "length")
+        let _ = vt_emit(mut g, Op.Return)
+        let out2: JsOutput = vt_run_null(vt_single(g))?
+        assert out2.value_json == "1"
+    }
+}
+
+test "vm : indexOf/includes/lastIndexOf sur chaîne UTF-8 (accents + emoji)" {
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let f: FuncProto = func_proto_new("main", false, false)
+        let _ = vt_emit(mut f, Op.NewArr)
+        vt_call_on_str(mut f, "café😀bar", "indexOf", [.Str { v: "😀" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "café😀bar", "includes", [.Str { v: "café" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "café😀bar", "includes", [.Str { v: "é😀" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "café😀bar", "includes", [.Str { v: "x" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "é😀aé😀a", "lastIndexOf", [.Str { v: "a" }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        vt_call_on_str(mut f, "é😀aé😀a", "indexOf", [.Str { v: "a" }, .Num { v: 3.0 }])
+        let _ = vt_emit(mut f, Op.ArrPush)
+        let _ = vt_emit(mut f, Op.Return)
+        let out: JsOutput = vt_run_null(vt_single(f))?
+        assert out.value_json == "[4,true,true,false,5,5]"
+    }
+}

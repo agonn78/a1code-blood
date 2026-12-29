@@ -1,0 +1,2158 @@
+namespace a1code.runtime
+
+// ============================================================================
+// Lot 4 — Builtins purs du runtime A1 (A1 Runtime)
+// ============================================================================
+//
+// Ce module regroupe les builtins JavaScript purs (sans suspension ni callback
+// JS) : conversion/formatage, Object.*, Array (méthodes non-callback), String,
+// Number/globaux, Math (sauf PRNG détenu par la VM), JSON, Error et
+// l'initialisation de l'environnement global. Les méthodes à callback
+// (Array.map/filter/reduce/..., Promise.*, console, tools) vivent dans
+// `runtime_vm.blood` car elles passent par la pile `frames`.
+
+priv const RTB_HIDDEN_THIS: str = "[[a1:this]]"
+priv const RTB_MAX_TOSTRING_DEPTH: u64 = 24u64
+
+// ---------------------------------------------------------------------------
+// Accès arguments et valeurs
+// ---------------------------------------------------------------------------
+
+priv fn rtb_arg(args: Vec<JsVal>, i: u64) -> JsVal {
+    if i < args.len() {
+        args[i].clone()
+    } else {
+        .Undefined
+    }
+}
+
+priv fn rtb_check_cancel() -> Result<(), JsError> needs { JsHost } {
+    if JsHost.cancelled() {
+        return .Err(js_fatal(.Cancelled, "exécution annulée"))
+    }
+    .Ok(())
+}
+
+priv fn rtb_add_str_len(heap: Heap, a: u64, b: u64) -> Result<u64, JsError> {
+    if a > heap.limits.max_string_bytes || b > heap.limits.max_string_bytes
+        || b > heap.limits.max_string_bytes - a
+    {
+        return .Err(js_fatal(.LimitExceeded, "chaîne trop longue"))
+    }
+    .Ok(a + b)
+}
+
+priv fn rtb_check_str_budget(heap: Heap, total: u64) -> Result<(), JsError> {
+    if total > heap.limits.max_string_bytes {
+        return .Err(js_fatal(.LimitExceeded, "chaîne trop longue"))
+    }
+    if heap.live_bytes > heap.limits.max_heap_bytes
+        || total > heap.limits.max_heap_bytes - heap.live_bytes
+    {
+        return .Err(js_fatal(.LimitExceeded, "plafond mémoire dépassé"))
+    }
+    .Ok(())
+}
+
+pub fn rtb_value_to_string(heap: Heap, v: JsVal) -> Result<str, JsError> {
+    rtb_value_to_string_depth(heap, v, 0u64)
+}
+
+priv fn rtb_value_to_string_depth(heap: Heap, v: JsVal, depth: u64) -> Result<str, JsError> {
+    if depth > RTB_MAX_TOSTRING_DEPTH {
+        return .Ok("[...]")
+    }
+    match v {
+        .Undefined => .Ok("undefined"),
+        .Null => .Ok("null"),
+        .Bool { v: b } => .Ok(if b { "true" } else { "false" }),
+        .Num { .. } => .Ok(to_string(v)),
+        .Str { v: s } => .Ok(s.clone()),
+        .Obj { h } => match get_obj_cloned(heap, h) {
+            .Some(.Array { items }) => {
+                let out: str = ""
+                for i in 0..items.len() {
+                    if i > 0u64 {
+                        out.push(",")
+                    }
+                    let part: str = match items[i].clone() {
+                        .Undefined | .Null => "",
+                        .Str { v: s } => s,
+                        .Bool { .. } | .Num { .. } => to_string(items[i].clone()),
+                        .Obj { h: ih } => {
+                            match get_obj_cloned(heap, ih) {
+                                .Some(.Array { .. }) => rtb_value_to_string_depth(heap, items[i].clone(), depth + 1u64)?,
+                                .Some(.ErrorObj { name, message }) => {
+                                    if message.is_empty() {
+                                        name
+                                    } else {
+                                        "${name}: ${message}"
+                                    }
+                                }
+                                .Some(.Object { .. }) | .Some(.Closure { .. }) | .Some(.NativeFn { .. }) | .Some(.Promise { .. }) | .Some(.Env { .. }) => {
+                                    rtb_value_to_string_depth(heap, items[i].clone(), depth + 1u64)?
+                                }
+                                .None => "[object Object]".clone(),
+                            }
+                        }
+                    }
+                    out.push(part)
+                    if out.len() > heap.limits.max_string_bytes {
+                        return .Err(js_fatal(.LimitExceeded, "chaîne trop longue"))
+                    }
+                }
+                .Ok(out)
+            }
+            .Some(.ErrorObj { name, message }) => {
+                if message.is_empty() {
+                    .Ok(name)
+                } else {
+                    .Ok("${name}: ${message}")
+                }
+            }
+            .Some(.Object { .. }) => .Ok("[object Object]"),
+            .Some(.Closure { .. }) | .Some(.NativeFn { .. }) => .Ok("function () { [native code] }"),
+            .Some(.Promise { .. }) => .Ok("[object Promise]"),
+            .Some(.Env { .. }) => .Ok("[object Object]"),
+            .None => .Ok("[object Object]"),
+        },
+    }
+}
+
+pub fn rtb_to_property_key(heap: Heap, v: JsVal) -> Result<str, JsError> {
+    match v {
+        .Str { v: s } => .Ok(s.clone()),
+        .Num { .. } => .Ok(to_string(v)),
+        .Bool { .. } => .Ok(to_string(v)),
+        .Null => .Ok("null".clone()),
+        .Undefined => .Ok("undefined".clone()),
+        .Obj { .. } => rtb_value_to_string(heap, v),
+    }
+}
+
+pub fn rtb_to_primitive(heap: Heap, v: JsVal) -> Result<JsVal, JsError> {
+    match v {
+        .Obj { .. } => {
+            let s: str = rtb_value_to_string(heap, v.clone())?
+            .Ok(.Str { v: s })
+        }
+        _ => .Ok(v.clone()),
+    }
+}
+
+pub fn rtb_js_add(heap: Heap, a: JsVal, b: JsVal) -> Result<JsVal, JsError> {
+    let pa: JsVal = rtb_to_primitive(heap, a)?
+    let pb: JsVal = rtb_to_primitive(heap, b)?
+    if pa is .Str { v: _ } || pb is .Str { v: _ } {
+        let sa: str = rtb_value_to_string(heap, pa)?
+        let sb: str = rtb_value_to_string(heap, pb)?
+        let out: str = checked_str_concat(heap, sa, sb)?
+        return .Ok(.Str { v: out })
+    }
+    .Ok(.Num { v: to_number(pa) + to_number(pb) })
+}
+
+/// Compare selon Abstract Relational Comparison : -1, 0, 1, ou 2 si NaN/unordered.
+pub fn rtb_js_compare(heap: Heap, a: JsVal, b: JsVal) -> Result<i32, JsError> {
+    let pa: JsVal = rtb_to_primitive(heap, a)?
+    let pb: JsVal = rtb_to_primitive(heap, b)?
+    if pa is .Str { v: _ } && pb is .Str { v: _ } {
+        let sa: str = match pa {
+            .Str { v: s } => s,
+            _ => "".clone(),
+        }
+        let sb: str = match pb {
+            .Str { v: s } => s,
+            _ => "".clone(),
+        }
+        let ord = std.text.cmp(sa, sb)
+        if ord is .Less {
+            return .Ok(-1i32)
+        }
+        if ord is .Greater {
+            return .Ok(1i32)
+        }
+        return .Ok(0i32)
+    }
+    let na: f64 = to_number(pa)
+    let nb: f64 = to_number(pb)
+    if std.f64.is_nan(na) || std.f64.is_nan(nb) {
+        return .Ok(2i32)
+    }
+    if na < nb {
+        .Ok(-1i32)
+    } else if na > nb {
+        .Ok(1i32)
+    } else {
+        .Ok(0i32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Aides tableaux / objets / chaînes
+// ---------------------------------------------------------------------------
+
+priv fn rtb_array_items(heap: Heap, h: Handle) -> Result<Vec<JsVal>, JsError> {
+    match get_obj_cloned(heap, h) {
+        .Some(.Array { items }) => .Ok(items),
+        .Some(_) => .Err(js_err(.TypeError, "tableau attendu")),
+        .None => .Err(js_err(.RuntimeError, "handle invalide")),
+    }
+}
+
+priv fn rtb_array_store(mut heap: Heap, h: Handle, move items: Vec<JsVal>) -> Result<(), JsError> {
+    if items.len() > heap.limits.max_collection_len {
+        return .Err(js_fatal(.LimitExceeded, "plafond de collection atteint"))
+    }
+    replace_obj(mut heap, h, .Array { items: items })
+}
+
+priv fn rtb_this_array(heap: Heap, this_val: JsVal) -> Result<Handle, JsError> {
+    match this_val {
+        .Obj { h } => match get_obj(heap, h) {
+            .Some(.Array { .. }) => .Ok(h),
+            .Some(_) => .Err(js_err(.TypeError, "tableau attendu")),
+            .None => .Err(js_err(.RuntimeError, "handle invalide")),
+        },
+        _ => .Err(js_err(.TypeError, "tableau attendu")),
+    }
+}
+
+priv fn rtb_this_string(heap: Heap, this_val: JsVal) -> Result<str, JsError> {
+    match this_val {
+        .Str { v: s } => .Ok(s.clone()),
+        _ => rtb_value_to_string(heap, this_val),
+    }
+}
+
+priv fn rtb_str_chars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c: u32 in s.chars() {
+        out.push(c)
+    }
+    out
+}
+
+priv fn rtb_str_from_chars(chars: Vec<u32>, from: u64, to: u64) -> Result<str, JsError> {
+    let out: str = ""
+    let i: u64 = from
+    while i < to && i < chars.len() {
+        out.push(std.text.from_scalar(chars[i]))
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn rtb_char_at(chars: Vec<u32>, i: u64) -> u32 {
+    if i < chars.len() {
+        chars[i]
+    } else {
+        0u32
+    }
+}
+
+priv fn rtb_clamped_index(x: f64, lo: i64, hi: i64) -> i64 {
+    if std.f64.is_nan(x) {
+        return 0i64
+    }
+    if std.f64.is_infinite(x) {
+        if x < 0.0 {
+            return lo
+        }
+        return hi
+    }
+    let t: f64 = std.f64.trunc(x)
+    if t < lo.to_f64() {
+        return lo
+    }
+    if t > hi.to_f64() {
+        return hi
+    }
+    t.to_i64()
+}
+
+priv fn rtb_arg_i64(args: Vec<JsVal>, idx: u64, default_val: i64) -> i64 {
+    let v: JsVal = rtb_arg(args, idx)
+    match v {
+        .Undefined => default_val,
+        _ => rtb_clamped_index(to_number(v), -1_000_000_000i64, 1_000_000_000i64),
+    }
+}
+
+priv fn rtb_obj_entries_list(heap: Heap, v: JsVal) -> Result<Vec<(str, JsVal)>, JsError> {
+    match v {
+        .Obj { h } => match get_obj_cloned(heap, h) {
+            .Some(.Object { data }) => .Ok(data.entries),
+            .Some(.Array { items }) => {
+                let out: Vec<(str, JsVal)> = []
+                for i in 0..items.len() {
+                    out.push(("${i}", items[i].clone()))
+                }
+                .Ok(out)
+            }
+            .Some(.ErrorObj { name, message }) => {
+                let out: Vec<(str, JsVal)> = [("name".clone(), .Str { v: name }), ("message".clone(), .Str { v: message })]
+                .Ok(out)
+            }
+            .Some(_) => .Ok([]),
+            .None => .Err(js_err(.RuntimeError, "handle invalide")),
+        },
+        .Str { v: s } => {
+            let out: Vec<(str, JsVal)> = []
+            let chars: Vec<u32> = rtb_str_chars(s)
+            for i in 0..chars.len() {
+                out.push(("${i}", .Str { v: std.text.from_scalar(chars[i]) }))
+            }
+            .Ok(out)
+        }
+        .Null | .Undefined => .Err(js_err(.TypeError, "objet attendu")),
+        _ => .Ok([]),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conversions globales / Number / parseInt / parseFloat / isNaN / isFinite
+// ---------------------------------------------------------------------------
+
+priv fn rtb_parse_int(heap: Heap, s_in: str, radix_in: i64) -> f64 {
+    let t: str = std.text.trim(s_in)
+    if t.is_empty() {
+        return std.f64.NAN
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(t)
+    let n: u64 = bytes.len()
+    let mut_i: u64 = 0u64
+    let neg: bool = false
+    if mut_i < n && (bytes[mut_i] == '-' || bytes[mut_i] == '+') {
+        if bytes[mut_i] == '-' {
+            neg = true
+        }
+        mut_i += 1u64
+    }
+    let mut_radix: i64 = radix_in
+    let mut_has_prefix: bool = false
+    if mut_i + 1u64 < n && bytes[mut_i] == '0' && (bytes[mut_i + 1u64] == 'x' || bytes[mut_i + 1u64] == 'X') {
+        if mut_radix == 0i64 || mut_radix == 16i64 {
+            mut_radix = 16i64
+            mut_i += 2u64
+            mut_has_prefix = true
+        }
+    }
+    if mut_radix == 0i64 {
+        mut_radix = 10i64
+    }
+    if mut_radix < 2i64 || mut_radix > 36i64 {
+        return std.f64.NAN
+    }
+    let base: u64 = mut_radix.to_u64()
+    let acc: f64 = 0.0
+    let digits: u64 = 0u64
+    while mut_i < n {
+        let b: u8 = bytes[mut_i]
+        let d: i64 = if b >= '0' && b <= '9' {
+            (b - '0').to_i64()
+        } else if b >= 'a' && b <= 'z' {
+            10i64 + (b - 'a').to_i64()
+        } else if b >= 'A' && b <= 'Z' {
+            10i64 + (b - 'A').to_i64()
+        } else {
+            -1i64
+        }
+        if d < 0i64 || d.to_u64() >= base {
+            break
+        }
+        acc = acc * base.to_f64() + d.to_f64()
+        digits += 1u64
+        mut_i += 1u64
+    }
+    if digits == 0u64 {
+        return std.f64.NAN
+    }
+    let _ = mut_has_prefix
+    if neg {
+        -acc
+    } else {
+        acc
+    }
+}
+
+priv fn rtb_parse_float(s_in: str) -> f64 {
+    let t: str = std.text.trim(s_in)
+    if t.is_empty() {
+        return std.f64.NAN
+    }
+    if t.starts_with("Infinity") || t.starts_with("+Infinity") {
+        return std.f64.INFINITY
+    }
+    if t.starts_with("-Infinity") {
+        return std.f64.NEG_INFINITY
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(t)
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    let start: u64 = 0u64
+    if i < n && (bytes[i] == '+' || bytes[i] == '-') {
+        i += 1u64
+    }
+    let digits_before: u64 = 0u64
+    while i < n && bytes[i] >= '0' && bytes[i] <= '9' {
+        digits_before += 1u64
+        i += 1u64
+    }
+    let digits_after: u64 = 0u64
+    if i < n && bytes[i] == '.' {
+        i += 1u64
+        while i < n && bytes[i] >= '0' && bytes[i] <= '9' {
+            digits_after += 1u64
+            i += 1u64
+        }
+    }
+    if digits_before == 0u64 && digits_after == 0u64 {
+        return std.f64.NAN
+    }
+    let end_mantissa: u64 = i
+    if i < n && (bytes[i] == 'e' || bytes[i] == 'E') {
+        let save: u64 = i
+        i += 1u64
+        if i < n && (bytes[i] == '+' || bytes[i] == '-') {
+            i += 1u64
+        }
+        let exp_digits: u64 = 0u64
+        while i < n && bytes[i] >= '0' && bytes[i] <= '9' {
+            exp_digits += 1u64
+            i += 1u64
+        }
+        if exp_digits == 0u64 {
+            i = save
+        }
+    }
+    let prefix: str = t[0..i].clone()
+    let _ = (start, end_mantissa)
+    std.num.parse_f64(prefix) ?? std.f64.NAN
+}
+
+// ---------------------------------------------------------------------------
+// Math (hors random, géré par la VM pour l'état PRNG)
+// ---------------------------------------------------------------------------
+
+priv fn rtb_math_unary(name: str, x: f64) -> f64 {
+    if name == "Math.floor" {
+        std.f64.floor(x)
+    } else if name == "Math.ceil" {
+        std.f64.ceil(x)
+    } else if name == "Math.round" {
+        if std.f64.is_nan(x) || std.f64.is_infinite(x) {
+            x
+        } else {
+            std.f64.floor(x + 0.5)
+        }
+    } else if name == "Math.trunc" {
+        std.f64.trunc(x)
+    } else if name == "Math.abs" {
+        if x < 0.0 {
+            -x
+        } else {
+            x
+        }
+    } else if name == "Math.sqrt" {
+        if std.f64.is_nan(x) || x < 0.0 {
+            std.f64.NAN
+        } else if x == 0.0 {
+            x
+        } else if std.f64.is_infinite(x) {
+            x
+        } else {
+            std.f64.pow(x, 0.5)
+        }
+    } else if name == "Math.sign" {
+        if std.f64.is_nan(x) {
+            std.f64.NAN
+        } else if x > 0.0 {
+            1.0
+        } else if x < 0.0 {
+            -1.0
+        } else {
+            x
+        }
+    } else {
+        std.f64.NAN
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Object.*
+// ---------------------------------------------------------------------------
+
+priv fn rtb_object_keys(mut heap: Heap, v: JsVal) -> Result<JsVal, JsError> {
+    match v {
+        .Obj { h } => match get_obj_cloned(heap, h) {
+            .Some(.Object { data }) => {
+                let out: Vec<JsVal> = []
+                for i in 0..data.entries.len() {
+                    out.push(.Str { v: data.entries[i].0.clone() })
+                }
+                let ah: Handle = arr_from(mut heap, move out)?
+                .Ok(.Obj { h: ah })
+            }
+            .Some(.Array { items }) => {
+                let out: Vec<JsVal> = []
+                for i in 0..items.len() {
+                    out.push(.Str { v: "${i}" })
+                }
+                let ah: Handle = arr_from(mut heap, move out)?
+                .Ok(.Obj { h: ah })
+            }
+            .Some(.ErrorObj { .. }) => {
+                let keys: Vec<str> = ["name".clone(), "message".clone()]
+                let out: Vec<JsVal> = []
+                for i in 0..keys.len() {
+                    out.push(.Str { v: keys[i].clone() })
+                }
+                let ah: Handle = arr_from(mut heap, move out)?
+                .Ok(.Obj { h: ah })
+            }
+            .Some(_) => {
+                let out: Vec<JsVal> = []
+                let ah: Handle = arr_from(mut heap, move out)?
+                .Ok(.Obj { h: ah })
+            }
+            .None => .Err(js_err(.RuntimeError, "handle invalide")),
+        },
+        .Str { v: s } => {
+            let out: Vec<JsVal> = []
+            let chars: Vec<u32> = rtb_str_chars(s)
+            for i in 0..chars.len() {
+                out.push(.Str { v: "${i}" })
+            }
+            let ah: Handle = arr_from(mut heap, move out)?
+            .Ok(.Obj { h: ah })
+        }
+        .Null | .Undefined => .Err(js_err(.TypeError, "objet attendu")),
+        _ => {
+            let out: Vec<JsVal> = []
+            let ah: Handle = arr_from(mut heap, move out)?
+            .Ok(.Obj { h: ah })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Table des builtins connus
+// ---------------------------------------------------------------------------
+
+pub fn rtb_builtin_known(name: str) -> bool {
+    if name == "parseInt" || name == "parseFloat" || name == "isNaN" || name == "isFinite" || name == "String" || name == "Number" || name == "Boolean" || name == "Error" || name == "TypeError" || name == "RangeError" || name == "SyntaxError" || name == "value.toString" || name == "value.valueOf" {
+        return true
+    }
+    if name == "Object.keys" || name == "Object.values" || name == "Object.entries" || name == "Object.fromEntries" || name == "Object.assign" || name == "Object.hasOwn" || name == "Object.freeze" {
+        return true
+    }
+    if name == "Array.isArray" || name == "Array.from" {
+        return true
+    }
+    if name == "Array.prototype.push" || name == "Array.prototype.pop" || name == "Array.prototype.shift" || name == "Array.prototype.unshift" || name == "Array.prototype.slice" || name == "Array.prototype.splice" || name == "Array.prototype.concat" || name == "Array.prototype.join" || name == "Array.prototype.indexOf" || name == "Array.prototype.lastIndexOf" || name == "Array.prototype.includes" || name == "Array.prototype.reverse" || name == "Array.prototype.flat" || name == "Array.prototype.map" || name == "Array.prototype.filter" || name == "Array.prototype.reduce" || name == "Array.prototype.find" || name == "Array.prototype.findIndex" || name == "Array.prototype.some" || name == "Array.prototype.every" || name == "Array.prototype.forEach" || name == "Array.prototype.sort" {
+        return true
+    }
+    if name == "String.prototype.slice" || name == "String.prototype.substring" || name == "String.prototype.indexOf" || name == "String.prototype.lastIndexOf" || name == "String.prototype.includes" || name == "String.prototype.startsWith" || name == "String.prototype.endsWith" || name == "String.prototype.trim" || name == "String.prototype.trimStart" || name == "String.prototype.trimEnd" || name == "String.prototype.toLowerCase" || name == "String.prototype.toUpperCase" || name == "String.prototype.split" || name == "String.prototype.replace" || name == "String.prototype.replaceAll" || name == "String.prototype.repeat" || name == "String.prototype.padStart" || name == "String.prototype.padEnd" || name == "String.prototype.charAt" || name == "String.prototype.charCodeAt" || name == "String.prototype.at" || name == "String.prototype.concat" || name == "String.fromCharCode" {
+        return true
+    }
+    if name == "Number.isInteger" || name == "Number.isNaN" || name == "Number.isFinite" || name == "Number.parseInt" || name == "Number.parseFloat" {
+        return true
+    }
+    if name == "Math.floor" || name == "Math.ceil" || name == "Math.round" || name == "Math.trunc" || name == "Math.abs" || name == "Math.min" || name == "Math.max" || name == "Math.pow" || name == "Math.sqrt" || name == "Math.sign" || name == "Math.random" {
+        return true
+    }
+    if name == "JSON.parse" || name == "JSON.stringify" {
+        return true
+    }
+    if name == "Promise.resolve" || name == "Promise.reject" || name == "Promise.all" || name == "Promise.allSettled" || name == "Promise.race" || name == "Promise.prototype.then" || name == "Promise.prototype.catch" || name == "Promise.prototype.finally" {
+        return true
+    }
+    name == "console.log" || name == "console.warn" || name == "console.error"
+}
+
+// ---------------------------------------------------------------------------
+// String.prototype.*
+// ---------------------------------------------------------------------------
+
+priv fn rtb_kmp_check_size(heap: Heap, m: u64) -> Result<(), JsError> {
+    if m > heap.limits.max_string_bytes {
+        return .Err(js_fatal(.LimitExceeded, "motif trop long"))
+    }
+    if m > 0u64 && m > heap.limits.max_heap_bytes / 4u64 {
+        return .Err(js_fatal(.LimitExceeded, "plafond mémoire dépassé"))
+    }
+    .Ok(())
+}
+
+priv fn rtb_kmp_lps_chars(needle: Vec<u32>, heap: Heap) -> Result<Vec<u32>, JsError> needs { JsHost } {
+    let m: u64 = needle.len()
+    rtb_kmp_check_size(heap, m)?
+    let lps: Vec<u32> = Vec.with_capacity<u32>(m)
+    let z: u64 = 0u64
+    while z < m {
+        lps.push(0u32)
+        z += 1u64
+    }
+    if m <= 1u64 {
+        return .Ok(lps)
+    }
+    let mut_len: u64 = 0u64
+    let mut_i: u64 = 1u64
+    while mut_i < m {
+        if (mut_i & 1_023u64) == 0u64 {
+            rtb_check_cancel()?
+        }
+        while mut_len > 0u64 && needle[mut_i] != needle[mut_len] {
+            mut_len = lps[mut_len - 1u64].to_u64()
+        }
+        if needle[mut_i] == needle[mut_len] {
+            mut_len += 1u64
+        }
+        lps[mut_i] = mut_len.to_u32()
+        mut_i += 1u64
+    }
+    .Ok(lps)
+}
+
+priv fn rtb_kmp_scan_chars(
+    hay: Vec<u32>,
+    needle: Vec<u32>,
+    lps: Vec<u32>,
+    from: u64,
+) -> Result<i64, JsError> needs { JsHost } {
+    let hlen: u64 = hay.len()
+    let nlen: u64 = needle.len()
+    if nlen == 0u64 {
+        let r: u64 = if from <= hlen { from } else { hlen }
+        return .Ok(r.to_i64())
+    }
+    if nlen > hlen || from >= hlen {
+        return .Ok(-1i64)
+    }
+    let j: u64 = 0u64
+    let i: u64 = from
+    let it: u64 = 0u64
+    while i < hlen {
+        if (it & 1_023u64) == 1_023u64 {
+            rtb_check_cancel()?
+        }
+        while j > 0u64 && hay[i] != needle[j] {
+            j = lps[j - 1u64].to_u64()
+        }
+        if hay[i] == needle[j] {
+            j += 1u64
+        }
+        if j == nlen {
+            return .Ok((i + 1u64 - nlen).to_i64())
+        }
+        i += 1u64
+        it += 1u64
+    }
+    .Ok(-1i64)
+}
+
+priv fn rtb_kmp_find_chars(
+    hay: Vec<u32>,
+    needle: Vec<u32>,
+    from: u64,
+    heap: Heap,
+) -> Result<i64, JsError> needs { JsHost } {
+    if needle.len() == 0u64 {
+        let r: u64 = if from <= hay.len() { from } else { hay.len() }
+        return .Ok(r.to_i64())
+    }
+    let lps: Vec<u32> = rtb_kmp_lps_chars(needle, heap)?
+    rtb_kmp_scan_chars(hay, needle, lps, from)
+}
+
+priv fn rtb_kmp_last_chars(
+    hay: Vec<u32>,
+    needle: Vec<u32>,
+    from_index: u64,
+    heap: Heap,
+) -> Result<i64, JsError> needs { JsHost } {
+    let hlen: u64 = hay.len()
+    let nlen: u64 = needle.len()
+    if nlen == 0u64 {
+        let r: u64 = if from_index <= hlen { from_index } else { hlen }
+        return .Ok(r.to_i64())
+    }
+    if nlen > hlen {
+        return .Ok(-1i64)
+    }
+    let upper: u64 = if from_index > hlen - nlen { hlen - nlen } else { from_index }
+    let rev: Vec<u32> = Vec.with_capacity<u32>(nlen)
+    let rpos: i64 = nlen.to_i64() - 1i64
+    while rpos >= 0i64 {
+        rev.push(needle[rpos.to_u64()])
+        rpos -= 1i64
+    }
+    let lps: Vec<u32> = rtb_kmp_lps_chars(rev, heap)?
+    let start_k: u64 = hlen - (upper + nlen)
+    let k: u64 = start_k
+    let j: u64 = 0u64
+    let it: u64 = 0u64
+    while k < hlen {
+        if (it & 1_023u64) == 1_023u64 {
+            rtb_check_cancel()?
+        }
+        let ch: u32 = hay[hlen - 1u64 - k]
+        while j > 0u64 && ch != rev[j] {
+            j = lps[j - 1u64].to_u64()
+        }
+        if ch == rev[j] {
+            j += 1u64
+        }
+        if j == nlen {
+            return .Ok((hlen - 1u64 - k).to_i64())
+        }
+        k += 1u64
+        it += 1u64
+    }
+    .Ok(-1i64)
+}
+
+priv fn rtb_chars_match_at(
+    hay: Vec<u32>,
+    needle: Vec<u32>,
+    at: u64,
+) -> Result<bool, JsError> needs { JsHost } {
+    if at > hay.len() || needle.len() > hay.len() - at {
+        return .Ok(false)
+    }
+    let j: u64 = 0u64
+    let it: u64 = 0u64
+    while j < needle.len() {
+        if (it & 1_023u64) == 1_023u64 {
+            rtb_check_cancel()?
+        }
+        if hay[at + j] != needle[j] {
+            return .Ok(false)
+        }
+        j += 1u64
+        it += 1u64
+    }
+    .Ok(true)
+}
+
+priv fn rtb_kmp_lps_bytes(needle: Vec<u8>, heap: Heap) -> Result<Vec<u32>, JsError> needs { JsHost } {
+    let m: u64 = needle.len()
+    rtb_kmp_check_size(heap, m)?
+    let lps: Vec<u32> = Vec.with_capacity<u32>(m)
+    let z: u64 = 0u64
+    while z < m {
+        lps.push(0u32)
+        z += 1u64
+    }
+    if m <= 1u64 {
+        return .Ok(lps)
+    }
+    let mut_len: u64 = 0u64
+    let mut_i: u64 = 1u64
+    while mut_i < m {
+        if (mut_i & 1_023u64) == 0u64 {
+            rtb_check_cancel()?
+        }
+        while mut_len > 0u64 && needle[mut_i] != needle[mut_len] {
+            mut_len = lps[mut_len - 1u64].to_u64()
+        }
+        if needle[mut_i] == needle[mut_len] {
+            mut_len += 1u64
+        }
+        lps[mut_i] = mut_len.to_u32()
+        mut_i += 1u64
+    }
+    .Ok(lps)
+}
+
+priv fn rtb_kmp_scan_bytes(
+    hay: Vec<u8>,
+    needle: Vec<u8>,
+    lps: Vec<u32>,
+    from: u64,
+) -> Result<i64, JsError> needs { JsHost } {
+    let hlen: u64 = hay.len()
+    let nlen: u64 = needle.len()
+    if nlen == 0u64 {
+        let r: u64 = if from <= hlen { from } else { hlen }
+        return .Ok(r.to_i64())
+    }
+    if nlen > hlen || from >= hlen {
+        return .Ok(-1i64)
+    }
+    let j: u64 = 0u64
+    let i: u64 = from
+    let it: u64 = 0u64
+    while i < hlen {
+        if (it & 1_023u64) == 1_023u64 {
+            rtb_check_cancel()?
+        }
+        while j > 0u64 && hay[i] != needle[j] {
+            j = lps[j - 1u64].to_u64()
+        }
+        if hay[i] == needle[j] {
+            j += 1u64
+        }
+        if j == nlen {
+            return .Ok((i + 1u64 - nlen).to_i64())
+        }
+        i += 1u64
+        it += 1u64
+    }
+    .Ok(-1i64)
+}
+
+priv fn rtb_string_replace_part(heap: Heap, s: str, search: str, repl: str, all: bool) -> Result<str, JsError> needs { JsHost } {
+    if search.is_empty() {
+        if all {
+            let chars: Vec<u32> = rtb_str_chars(s)
+            let repeats: u64 = chars.len() + 1u64
+            let total: u64 = s.len()
+            if !repl.is_empty() {
+                if repeats > heap.limits.max_string_bytes / repl.len() {
+                    return .Err(js_fatal(.LimitExceeded, "chaîne trop longue"))
+                }
+                let repl_total: u64 = repl.len() * repeats
+                total = rtb_add_str_len(heap, total, repl_total)?
+            }
+            rtb_check_str_budget(heap, total)?
+            let b: std.text.Builder = std.text.Builder.with_capacity(total)
+            std.text.Builder.push_str(mut b, repl)
+            for i in 0..chars.len() {
+                if (i & 1_023u64) == 0u64 {
+                    rtb_check_cancel()?
+                }
+                let _ = std.text.Builder.push_scalar(mut b, chars[i])
+                std.text.Builder.push_str(mut b, repl)
+            }
+            return .Ok(std.text.Builder.finish(move b))
+        }
+        let total: u64 = rtb_add_str_len(heap, s.len(), repl.len())?
+        rtb_check_str_budget(heap, total)?
+        let b: std.text.Builder = std.text.Builder.with_capacity(total)
+        std.text.Builder.push_str(mut b, repl)
+        std.text.Builder.push_str(mut b, s)
+        return .Ok(std.text.Builder.finish(move b))
+    }
+    let hay_b: Vec<u8> = std.bytes.of_str(s)
+    let needle_b: Vec<u8> = std.bytes.of_str(search)
+    let lps: Vec<u32> = rtb_kmp_lps_bytes(needle_b, heap)?
+    let search_len: u64 = search.len()
+    let mut_count: u64 = 0u64
+    let mut_scan: u64 = 0u64
+    let guard: u64 = 0u64
+    while guard <= s.len() + 1u64 {
+        if (guard & 1_023u64) == 0u64 {
+            rtb_check_cancel()?
+        }
+        let found: i64 = rtb_kmp_scan_bytes(hay_b, needle_b, lps, mut_scan)?
+        if found < 0i64 {
+            break
+        }
+        let idx: u64 = found.to_u64()
+        mut_count += 1u64
+        if !all {
+            break
+        }
+        let after: u64 = idx + search_len
+        if after > s.len() {
+            break
+        }
+        mut_scan = after
+        guard += 1u64
+    }
+    let total: u64 = s.len()
+    if repl.len() >= search.len() {
+        let delta: u64 = repl.len() - search.len()
+        if delta > 0u64 && mut_count > heap.limits.max_string_bytes / delta {
+            return .Err(js_fatal(.LimitExceeded, "chaîne trop longue"))
+        }
+        let extra: u64 = delta * mut_count
+        total = rtb_add_str_len(heap, total, extra)?
+    } else {
+        let delta: u64 = search.len() - repl.len()
+        let minus: u64 = delta * mut_count
+        if minus >= total {
+            total = 0u64
+        } else {
+            total -= minus
+        }
+    }
+    rtb_check_str_budget(heap, total)?
+    let b: std.text.Builder = std.text.Builder.with_capacity(total)
+    let last: u64 = 0u64
+    mut_scan = 0u64
+    let done: bool = false
+    let pos_guard: u64 = 0u64
+    while !done && pos_guard <= s.len() + 1u64 {
+        if (pos_guard & 1_023u64) == 0u64 {
+            rtb_check_cancel()?
+        }
+        let found: i64 = rtb_kmp_scan_bytes(hay_b, needle_b, lps, mut_scan)?
+        if found < 0i64 {
+            break
+        }
+        let idx: u64 = found.to_u64()
+        if idx < last {
+            break
+        }
+        std.text.Builder.push_str_range(mut b, s, last, idx - last)
+        std.text.Builder.push_str(mut b, repl)
+        last = idx + search_len
+        mut_scan = last
+        if !all {
+            done = true
+        }
+        pos_guard += 1u64
+    }
+    if last <= s.len() {
+        std.text.Builder.push_str_range(mut b, s, last, s.len() - last)
+    }
+    .Ok(std.text.Builder.finish(move b))
+}
+
+priv fn rtb_string_split(mut heap: Heap, s: str, sep: str, has_limit: bool, limit: i64) -> Result<JsVal, JsError> needs { JsHost } {
+    let has_cap: bool = has_limit && limit >= 0i64
+    let cap: u64 = if has_cap { limit.to_u64() } else { heap.limits.max_collection_len }
+    if has_cap && cap == 0u64 {
+        let ah: Handle = arr_from(mut heap, [])?
+        return .Ok(.Obj { h: ah })
+    }
+    let out: Vec<JsVal> = []
+    if sep.is_empty() {
+        let mut_n: u64 = 0u64
+        for c: u32 in s.chars() {
+            if has_cap && out.len() >= cap {
+                break
+            }
+            if out.len() >= heap.limits.max_collection_len {
+                return .Err(js_fatal(.LimitExceeded, "plafond de collection atteint"))
+            }
+            if (mut_n & 1_023u64) == 0u64 {
+                rtb_check_cancel()?
+            }
+            out.push(.Str { v: std.text.from_scalar(c) })
+            mut_n += 1u64
+        }
+        let ah: Handle = arr_from(mut heap, move out)?
+        return .Ok(.Obj { h: ah })
+    }
+    if s.is_empty() {
+        if has_cap && cap == 0u64 {
+            let ah: Handle = arr_from(mut heap, [])?
+            return .Ok(.Obj { h: ah })
+        }
+        out.push(.Str { v: "".clone() })
+        let ah: Handle = arr_from(mut heap, move out)?
+        return .Ok(.Obj { h: ah })
+    }
+    let hay_b: Vec<u8> = std.bytes.of_str(s)
+    let sep_b: Vec<u8> = std.bytes.of_str(sep)
+    let lps: Vec<u32> = rtb_kmp_lps_bytes(sep_b, heap)?
+    let sep_len: u64 = sep.len()
+    let last: u64 = 0u64
+    let scan: u64 = 0u64
+    let guard: u64 = 0u64
+    let finished: bool = false
+    while !finished && guard <= s.len() + 2u64 {
+        if has_cap && out.len() >= cap {
+            break
+        }
+        if (guard & 255u64) == 0u64 {
+            rtb_check_cancel()?
+        }
+        let found: i64 = rtb_kmp_scan_bytes(hay_b, sep_b, lps, scan)?
+        if found < 0i64 {
+            if out.len() >= heap.limits.max_collection_len {
+                return .Err(js_fatal(.LimitExceeded, "plafond de collection atteint"))
+            }
+            out.push(.Str { v: s[last..].clone() })
+            finished = true
+            break
+        }
+        let idx: u64 = found.to_u64()
+        if out.len() >= heap.limits.max_collection_len {
+            return .Err(js_fatal(.LimitExceeded, "plafond de collection atteint"))
+        }
+        out.push(.Str { v: s[last..idx].clone() })
+        last = idx + sep_len
+        scan = last
+        guard += 1u64
+    }
+    let ah: Handle = arr_from(mut heap, move out)?
+    .Ok(.Obj { h: ah })
+}
+
+priv fn rtb_string_call(mut heap: Heap, name: str, this_val: JsVal, args: Vec<JsVal>) -> Result<JsVal, JsError> needs { JsHost } {
+    let s: str = rtb_this_string(heap, this_val)?
+    let key: str = std.text.strip_prefix(name, "String.prototype.") ?? ""
+    let chars: Vec<u32> = rtb_str_chars(s)
+    let clen: u64 = chars.len()
+    if key == "slice" {
+        let start_i: i64 = rtb_arg_i64(args, 0u64, 0i64)
+        let end_i: i64 = rtb_arg_i64(args, 1u64, clen.to_i64())
+        let mut_st: i64 = if start_i < 0i64 { clen.to_i64() + start_i } else { start_i }
+        let mut_en: i64 = if end_i < 0i64 { clen.to_i64() + end_i } else { end_i }
+        if mut_st < 0i64 {
+            mut_st = 0i64
+        }
+        if mut_en < 0i64 {
+            mut_en = 0i64
+        }
+        if mut_st > clen.to_i64() {
+            mut_st = clen.to_i64()
+        }
+        if mut_en > clen.to_i64() {
+            mut_en = clen.to_i64()
+        }
+        if mut_en < mut_st {
+            return .Ok(.Str { v: "".clone() })
+        }
+        let out: str = rtb_str_from_chars(chars, mut_st.to_u64(), mut_en.to_u64())?
+        return .Ok(.Str { v: out })
+    }
+    if key == "substring" {
+        let mut_st: i64 = rtb_arg_i64(args, 0u64, 0i64)
+        let mut_en: i64 = rtb_arg_i64(args, 1u64, clen.to_i64())
+        if mut_st < 0i64 {
+            mut_st = 0i64
+        }
+        if mut_en < 0i64 {
+            mut_en = 0i64
+        }
+        if mut_st > clen.to_i64() {
+            mut_st = clen.to_i64()
+        }
+        if mut_en > clen.to_i64() {
+            mut_en = clen.to_i64()
+        }
+        if mut_st > mut_en {
+            let tmp: i64 = mut_st
+            mut_st = mut_en
+            mut_en = tmp
+        }
+        let out: str = rtb_str_from_chars(chars, mut_st.to_u64(), mut_en.to_u64())?
+        return .Ok(.Str { v: out })
+    }
+    if key == "indexOf" || key == "includes" {
+        let needle_s: str = match rtb_arg(args, 0u64) {
+            .Undefined => "undefined".clone(),
+            .Str { v: x } => x,
+            other => rtb_value_to_string(heap, other)?,
+        }
+        let from_i: i64 = rtb_arg_i64(args, 1u64, 0i64)
+        let from_u: u64 = if from_i < 0i64 { 0u64 } else if from_i > clen.to_i64() { clen } else { from_i.to_u64() }
+        let needle: Vec<u32> = rtb_str_chars(needle_s)
+        let pos: i64 = rtb_kmp_find_chars(chars, needle, from_u, heap)?
+        if key == "includes" {
+            return .Ok(.Bool { v: pos >= 0i64 })
+        }
+        return .Ok(.Num { v: pos.to_f64() })
+    }
+    if key == "lastIndexOf" {
+        let needle_s: str = match rtb_arg(args, 0u64) {
+            .Undefined => "undefined".clone(),
+            .Str { v: x } => x,
+            other => rtb_value_to_string(heap, other)?,
+        }
+        let needle: Vec<u32> = rtb_str_chars(needle_s)
+        let default_from: i64 = clen.to_i64()
+        let from_i: i64 = rtb_arg_i64(args, 1u64, default_from)
+        let mut_from: i64 = if from_i < 0i64 { clen.to_i64() + from_i } else if from_i > clen.to_i64() { clen.to_i64() } else { from_i }
+        if mut_from < 0i64 {
+            return .Ok(.Num { v: -1.0 })
+        }
+        if needle.is_empty() {
+            let cap: u64 = if mut_from.to_u64() > clen { clen } else { mut_from.to_u64() }
+            return .Ok(.Num { v: cap.to_f64() })
+        }
+        let found: i64 = rtb_kmp_last_chars(chars, needle, mut_from.to_u64(), heap)?
+        return .Ok(.Num { v: found.to_f64() })
+    }
+    if key == "startsWith" || key == "endsWith" {
+        let needle_s: str = match rtb_arg(args, 0u64) {
+            .Undefined => "undefined".clone(),
+            .Str { v: x } => x,
+            other => rtb_value_to_string(heap, other)?,
+        }
+        let needle: Vec<u32> = rtb_str_chars(needle_s)
+        if key == "startsWith" {
+            let pos_i: i64 = rtb_arg_i64(args, 1u64, 0i64)
+            if pos_i < 0i64 || pos_i > clen.to_i64() {
+                return .Ok(.Bool { v: false })
+            }
+            let pos: u64 = pos_i.to_u64()
+            let ok: bool = rtb_chars_match_at(chars, needle, pos)?
+            return .Ok(.Bool { v: ok })
+        }
+        let end_i: i64 = rtb_arg_i64(args, 1u64, clen.to_i64())
+        let end_u: u64 = if end_i < 0i64 { 0u64 } else if end_i > clen.to_i64() { clen } else { end_i.to_u64() }
+        if needle.len() > end_u {
+            return .Ok(.Bool { v: false })
+        }
+        let start: u64 = end_u - needle.len()
+        let ok: bool = rtb_chars_match_at(chars, needle, start)?
+        return .Ok(.Bool { v: ok })
+    }
+    if key == "trim" {
+        return .Ok(.Str { v: std.text.trim(s) })
+    }
+    if key == "trimStart" {
+        return .Ok(.Str { v: std.text.trim_start(s) })
+    }
+    if key == "trimEnd" {
+        return .Ok(.Str { v: std.text.trim_end(s) })
+    }
+    if key == "toLowerCase" {
+        return .Ok(.Str { v: std.text.lower(s) })
+    }
+    if key == "toUpperCase" {
+        return .Ok(.Str { v: std.text.upper(s) })
+    }
+    if key == "split" {
+        let sep_val: JsVal = rtb_arg(args, 0u64)
+        if sep_val is .Undefined {
+            let out: Vec<JsVal> = [.Str { v: s.clone() }]
+            let ah: Handle = arr_from(mut heap, move out)?
+            return .Ok(.Obj { h: ah })
+        }
+        let sep: str = match sep_val {
+            .Str { v: x } => x,
+            other => rtb_value_to_string(heap, other)?,
+        }
+        let has_limit: bool = args.len() > 1u64 && !(rtb_arg(args, 1u64) is .Undefined)
+        let limit: i64 = rtb_arg_i64(args, 1u64, -1i64)
+        return rtb_string_split(mut heap, s, sep, has_limit, limit)
+    }
+    if key == "replace" || key == "replaceAll" {
+        let search: str = match rtb_arg(args, 0u64) {
+            .Undefined => "undefined".clone(),
+            .Str { v: x } => x,
+            other => rtb_value_to_string(heap, other)?,
+        }
+        let repl: str = match rtb_arg(args, 1u64) {
+            .Undefined => "undefined".clone(),
+            .Str { v: x } => x,
+            other => rtb_value_to_string(heap, other)?,
+        }
+        let out: str = rtb_string_replace_part(heap, s, search, repl, key == "replaceAll")?
+        return .Ok(.Str { v: out })
+    }
+    if key == "repeat" {
+        let nf: f64 = to_number(rtb_arg(args, 0u64))
+        if std.f64.is_nan(nf) {
+            return .Ok(.Str { v: "".clone() })
+        }
+        if nf < 0.0 || std.f64.is_infinite(nf) {
+            return .Err(js_err(.RangeError, "compteur de répétition invalide"))
+        }
+        if nf > heap.limits.max_string_bytes.to_f64() {
+            return .Err(js_fatal(.LimitExceeded, "chaîne répétée trop longue"))
+        }
+        let n: u64 = std.f64.trunc(nf).to_u64()
+        let out: str = checked_str_repeat(heap, s, n)?
+        return .Ok(.Str { v: out })
+    }
+    if key == "padStart" || key == "padEnd" {
+        let target_i: i64 = rtb_clamped_index(to_number(rtb_arg(args, 0u64)), 0i64, 1_000_000_000i64)
+        let target: u64 = target_i.to_u64()
+        let pad_s: str = match rtb_arg(args, 1u64) {
+            .Undefined => " ".clone(),
+            .Str { v: x } => x,
+            other => rtb_value_to_string(heap, other)?,
+        }
+        if target <= clen || pad_s.is_empty() {
+            return .Ok(.Str { v: s.clone() })
+        }
+        let need: u64 = target - clen
+        let pad_chars: Vec<u32> = rtb_str_chars(pad_s)
+        if pad_chars.is_empty() {
+            return .Ok(.Str { v: s.clone() })
+        }
+        // Calcul de la taille en octets avant toute allocation.
+        let full_cycles: u64 = need / pad_chars.len()
+        let rem_chars: u64 = need % pad_chars.len()
+        let pad_bytes: u64 = 0u64
+        if full_cycles > 0u64 {
+            if pad_s.len() > heap.limits.max_string_bytes / full_cycles {
+                return .Err(js_fatal(.LimitExceeded, "chaîne trop longue"))
+            }
+            pad_bytes = pad_s.len() * full_cycles
+        }
+        let ri: u64 = 0u64
+        while ri < rem_chars {
+            let ch_s: str = std.text.from_scalar(pad_chars[ri])
+            pad_bytes = rtb_add_str_len(heap, pad_bytes, ch_s.len())?
+            ri += 1u64
+        }
+        let total: u64 = rtb_add_str_len(heap, s.len(), pad_bytes)?
+        rtb_check_str_budget(heap, total)?
+        let b: std.text.Builder = std.text.Builder.with_capacity(total)
+        if key == "padStart" {
+            let k: u64 = 0u64
+            while k < need {
+                if (k & 1_023u64) == 0u64 {
+                    rtb_check_cancel()?
+                }
+                let _ = std.text.Builder.push_scalar(mut b, pad_chars[k % pad_chars.len()])
+                k += 1u64
+            }
+            std.text.Builder.push_str(mut b, s)
+        } else {
+            std.text.Builder.push_str(mut b, s)
+            let k: u64 = 0u64
+            while k < need {
+                if (k & 1_023u64) == 0u64 {
+                    rtb_check_cancel()?
+                }
+                let _ = std.text.Builder.push_scalar(mut b, pad_chars[k % pad_chars.len()])
+                k += 1u64
+            }
+        }
+        return .Ok(.Str { v: std.text.Builder.finish(move b) })
+    }
+    if key == "charAt" {
+        let i: i64 = rtb_arg_i64(args, 0u64, 0i64)
+        if i < 0i64 || i >= clen.to_i64() {
+            return .Ok(.Str { v: "".clone() })
+        }
+        return .Ok(.Str { v: std.text.from_scalar(chars[i.to_u64()]) })
+    }
+    if key == "charCodeAt" {
+        let i: i64 = rtb_arg_i64(args, 0u64, 0i64)
+        if i < 0i64 || i >= clen.to_i64() {
+            return .Ok(.Num { v: std.f64.NAN })
+        }
+        return .Ok(.Num { v: rtb_char_at(chars, i.to_u64()).to_f64() })
+    }
+    if key == "at" {
+        let i: i64 = rtb_arg_i64(args, 0u64, 0i64)
+        let idx: i64 = if i < 0i64 { clen.to_i64() + i } else { i }
+        if idx < 0i64 || idx >= clen.to_i64() {
+            return .Ok(.Undefined)
+        }
+        return .Ok(.Str { v: std.text.from_scalar(chars[idx.to_u64()]) })
+    }
+    if key == "concat" {
+        let parts: Vec<str> = Vec.with_capacity<str>(args.len())
+        let total: u64 = s.len()
+        for i in 0..args.len() {
+            if (i & 1_023u64) == 0u64 {
+                rtb_check_cancel()?
+            }
+            let part: str = rtb_value_to_string(heap, rtb_arg(args, i))?
+            total = rtb_add_str_len(heap, total, part.len())?
+            parts.push(part)
+        }
+        rtb_check_str_budget(heap, total)?
+        let b: std.text.Builder = std.text.Builder.with_capacity(total)
+        std.text.Builder.push_str(mut b, s)
+        for i in 0..parts.len() {
+            std.text.Builder.push_str(mut b, parts[i].clone())
+        }
+        return .Ok(.Str { v: std.text.Builder.finish(move b) })
+    }
+    .Err(js_err(.TypeError, "méthode String inconnue"))
+}
+
+// ---------------------------------------------------------------------------
+// Tableaux (hors callbacks)
+// ---------------------------------------------------------------------------
+
+priv fn rtb_array_call(mut heap: Heap, name: str, this_val: JsVal, args: Vec<JsVal>) -> Result<JsVal, JsError> needs { JsHost } {
+    let key: str = std.text.strip_prefix(name, "Array.prototype.") ?? ""
+    let h: Handle = rtb_this_array(heap, this_val)?
+    let items: Vec<JsVal> = rtb_array_items(heap, h)?
+    if key == "push" {
+        let mut_new: Vec<JsVal> = items.clone()
+        for i in 0..args.len() {
+            if mut_new.len() >= heap.limits.max_collection_len {
+                return .Err(js_fatal(.LimitExceeded, "plafond de collection atteint"))
+            }
+            mut_new.push(rtb_arg(args, i))
+        }
+        rtb_array_store(mut heap, h, mut_new)?
+        return .Ok(.Num { v: rtb_array_items(heap, h)?.len().to_f64() })
+    }
+    if key == "pop" {
+        if items.is_empty() {
+            return .Ok(.Undefined)
+        }
+        let mut_new: Vec<JsVal> = items.clone()
+        let popped: JsVal = mut_new.pop() ?? .Undefined
+        rtb_array_store(mut heap, h, mut_new)?
+        return .Ok(popped)
+    }
+    if key == "shift" {
+        if items.is_empty() {
+            return .Ok(.Undefined)
+        }
+        let first: JsVal = items[0].clone()
+        let mut_new: Vec<JsVal> = []
+        for i in 1..items.len() {
+            mut_new.push(items[i].clone())
+        }
+        rtb_array_store(mut heap, h, mut_new)?
+        return .Ok(first)
+    }
+    if key == "unshift" {
+        if args.len() > heap.limits.max_collection_len - items.len() {
+            return .Err(js_fatal(.LimitExceeded, "plafond de collection atteint"))
+        }
+        let mut_new: Vec<JsVal> = Vec.with_capacity<JsVal>(args.len() + items.len())
+        for i in 0..args.len() {
+            if mut_new.len() >= heap.limits.max_collection_len {
+                return .Err(js_fatal(.LimitExceeded, "plafond de collection atteint"))
+            }
+            mut_new.push(rtb_arg(args, i))
+        }
+        for i in 0..items.len() {
+            if mut_new.len() >= heap.limits.max_collection_len {
+                return .Err(js_fatal(.LimitExceeded, "plafond de collection atteint"))
+            }
+            mut_new.push(items[i].clone())
+        }
+        rtb_array_store(mut heap, h, mut_new)?
+        return .Ok(.Num { v: rtb_array_items(heap, h)?.len().to_f64() })
+    }
+    if key == "slice" {
+        let len_i: i64 = items.len().to_i64()
+        let start_i: i64 = rtb_arg_i64(args, 0u64, 0i64)
+        let end_i: i64 = rtb_arg_i64(args, 1u64, len_i)
+        let mut_st: i64 = if start_i < 0i64 { len_i + start_i } else { start_i }
+        let mut_en: i64 = if end_i < 0i64 { len_i + end_i } else { end_i }
+        if mut_st < 0i64 {
+            mut_st = 0i64
+        }
+        if mut_en < 0i64 {
+            mut_en = 0i64
+        }
+        if mut_st > len_i {
+            mut_st = len_i
+        }
+        if mut_en > len_i {
+            mut_en = len_i
+        }
+        let out: Vec<JsVal> = []
+        if mut_en > mut_st {
+            let i: u64 = mut_st.to_u64()
+            while i < mut_en.to_u64() {
+                out.push(items[i].clone())
+                i += 1u64
+            }
+        }
+        let ah: Handle = arr_from(mut heap, move out)?
+        return .Ok(.Obj { h: ah })
+    }
+    if key == "splice" {
+        let len_i: i64 = items.len().to_i64()
+        let start_raw: i64 = rtb_arg_i64(args, 0u64, 0i64)
+        let mut_st: i64 = if start_raw < 0i64 { len_i + start_raw } else { start_raw }
+        if mut_st < 0i64 {
+            mut_st = 0i64
+        }
+        if mut_st > len_i {
+            mut_st = len_i
+        }
+        let del_raw: i64 = if args.len() > 1u64 {
+            match rtb_arg(args, 1u64) {
+                .Undefined => 0i64,
+                _ => rtb_arg_i64(args, 1u64, 0i64),
+            }
+        } else {
+            len_i - mut_st
+        }
+        let mut_del: i64 = if del_raw < 0i64 { 0i64 } else if del_raw > len_i - mut_st { len_i - mut_st } else { del_raw }
+        let st_u: u64 = mut_st.to_u64()
+        let del_u: u64 = mut_del.to_u64()
+        let inserted: u64 = if args.len() > 2u64 { args.len() - 2u64 } else { 0u64 }
+        let kept_after_del: u64 = items.len() - del_u
+        if inserted > heap.limits.max_collection_len - kept_after_del {
+            return .Err(js_fatal(.LimitExceeded, "plafond de collection atteint"))
+        }
+        let removed: Vec<JsVal> = Vec.with_capacity<JsVal>(del_u)
+        let mut_new: Vec<JsVal> = Vec.with_capacity<JsVal>(kept_after_del + inserted)
+        let i: u64 = 0u64
+        while i < st_u {
+            if mut_new.len() >= heap.limits.max_collection_len {
+                return .Err(js_fatal(.LimitExceeded, "plafond de collection atteint"))
+            }
+            mut_new.push(items[i].clone())
+            i += 1u64
+        }
+        let r: u64 = 0u64
+        while r < del_u {
+            removed.push(items[st_u + r].clone())
+            r += 1u64
+        }
+        if args.len() > 2u64 {
+            let a: u64 = 2u64
+            while a < args.len() {
+                if mut_new.len() >= heap.limits.max_collection_len {
+                    return .Err(js_fatal(.LimitExceeded, "plafond de collection atteint"))
+                }
+                mut_new.push(rtb_arg(args, a))
+                a += 1u64
+            }
+        }
+        let tail_i: u64 = st_u + del_u
+        let t: u64 = tail_i
+        while t < items.len() {
+            if mut_new.len() >= heap.limits.max_collection_len {
+                return .Err(js_fatal(.LimitExceeded, "plafond de collection atteint"))
+            }
+            mut_new.push(items[t].clone())
+            t += 1u64
+        }
+        rtb_array_store(mut heap, h, mut_new)?
+        let rh: Handle = arr_from(mut heap, move removed)?
+        return .Ok(.Obj { h: rh })
+    }
+    if key == "concat" {
+        let out: Vec<JsVal> = []
+        for i in 0..items.len() {
+            if out.len() >= heap.limits.max_collection_len {
+                return .Err(js_fatal(.LimitExceeded, "plafond de collection atteint"))
+            }
+            out.push(items[i].clone())
+        }
+        for ai in 0..args.len() {
+            if (ai & 1_023u64) == 0u64 {
+                rtb_check_cancel()?
+            }
+            let av: JsVal = rtb_arg(args, ai)
+            let is_arr: bool = match av {
+                .Obj { h: ah } => get_obj(heap, ah) is .Some(.Array { .. }),
+                _ => false,
+            }
+            if is_arr {
+                let .Obj { h: ah } = av else { continue }
+                let sub: Vec<JsVal> = rtb_array_items(heap, ah)?
+                for j in 0..sub.len() {
+                    if out.len() >= heap.limits.max_collection_len {
+                        return .Err(js_fatal(.LimitExceeded, "plafond de collection atteint"))
+                    }
+                    out.push(sub[j].clone())
+                }
+            } else {
+                if out.len() >= heap.limits.max_collection_len {
+                    return .Err(js_fatal(.LimitExceeded, "plafond de collection atteint"))
+                }
+                out.push(av)
+            }
+        }
+        let oh: Handle = arr_from(mut heap, move out)?
+        return .Ok(.Obj { h: oh })
+    }
+    if key == "join" {
+        let sep: str = match rtb_arg(args, 0u64) {
+            .Undefined => ",".clone(),
+            other => rtb_value_to_string(heap, other)?,
+        }
+        let pieces: Vec<str> = Vec.with_capacity<str>(items.len())
+        let total: u64 = 0u64
+        for i in 0..items.len() {
+            if (i & 1_023u64) == 0u64 {
+                rtb_check_cancel()?
+            }
+            let piece: str = match items[i].clone() {
+                .Undefined | .Null => "".clone(),
+                other => rtb_value_to_string(heap, other)?,
+            }
+            if i > 0u64 {
+                total = rtb_add_str_len(heap, total, sep.len())?
+            }
+            total = rtb_add_str_len(heap, total, piece.len())?
+            pieces.push(piece)
+        }
+        rtb_check_str_budget(heap, total)?
+        let b: std.text.Builder = std.text.Builder.with_capacity(total)
+        for i in 0..pieces.len() {
+            if i > 0u64 {
+                std.text.Builder.push_str(mut b, sep)
+            }
+            std.text.Builder.push_str(mut b, pieces[i].clone())
+        }
+        return .Ok(.Str { v: std.text.Builder.finish(move b) })
+    }
+    if key == "indexOf" || key == "includes" {
+        let needle: JsVal = rtb_arg(args, 0u64)
+        let len_i: i64 = items.len().to_i64()
+        let from_i: i64 = rtb_arg_i64(args, 1u64, 0i64)
+        let mut_from: i64 = if from_i < 0i64 { len_i + from_i } else { from_i }
+        if mut_from < 0i64 {
+            mut_from = 0i64
+        }
+        let mut_found: i64 = -1i64
+        let mut_i: u64 = mut_from.to_u64()
+        while mut_i < items.len() {
+            let same: bool = if key == "includes" {
+                match items[mut_i].clone() {
+                    .Num { v: x } => match needle.clone() {
+                        .Num { v: y } => (std.f64.is_nan(x) && std.f64.is_nan(y)) || x == y,
+                        other => strict_eq(.Num { v: x }, other),
+                    },
+                    other => strict_eq(other, needle.clone()),
+                }
+            } else {
+                strict_eq(items[mut_i].clone(), needle.clone())
+            }
+            if same {
+                mut_found = mut_i.to_i64()
+                break
+            }
+            mut_i += 1u64
+        }
+        if key == "includes" {
+            return .Ok(.Bool { v: mut_found >= 0i64 })
+        }
+        return .Ok(.Num { v: mut_found.to_f64() })
+    }
+    if key == "lastIndexOf" {
+        let needle: JsVal = rtb_arg(args, 0u64)
+        let len_i: i64 = items.len().to_i64()
+        let from_i: i64 = rtb_arg_i64(args, 1u64, len_i - 1i64)
+        let mut_from: i64 = if from_i < 0i64 { len_i + from_i } else if from_i >= len_i { len_i - 1i64 } else { from_i }
+        let mut_found: i64 = -1i64
+        let mut_i: i64 = mut_from
+        while mut_i >= 0i64 {
+            let same: bool = strict_eq(items[mut_i.to_u64()].clone(), needle.clone())
+            if same {
+                mut_found = mut_i
+                break
+            }
+            mut_i -= 1i64
+        }
+        return .Ok(.Num { v: mut_found.to_f64() })
+    }
+    if key == "reverse" {
+        let mut_new: Vec<JsVal> = []
+        let mut_i: i64 = items.len().to_i64() - 1i64
+        while mut_i >= 0i64 {
+            mut_new.push(items[mut_i.to_u64()].clone())
+            mut_i -= 1i64
+        }
+        rtb_array_store(mut heap, h, mut_new)?
+        return .Ok(.Obj { h: h })
+    }
+    if key == "flat" {
+        let depth_i: i64 = rtb_arg_i64(args, 0u64, 1i64)
+        let depth_u: u64 = if depth_i < 0i64 { 0u64 } else { depth_i.to_u64() }
+        let out: Vec<JsVal> = rtb_flatten(mut heap, items, depth_u)?
+        let oh: Handle = arr_from(mut heap, move out)?
+        return .Ok(.Obj { h: oh })
+    }
+    .Err(js_err(.TypeError, "méthode Array inconnue"))
+}
+
+priv fn rtb_flatten(mut heap: Heap, items: Vec<JsVal>, depth: u64) -> Result<Vec<JsVal>, JsError> needs { JsHost } {
+    let out: Vec<JsVal> = []
+    let work: Vec<(JsVal, u64)> = []
+    let path: Vec<Handle> = []
+    let init_i: i64 = items.len().to_i64() - 1i64
+    while init_i >= 0i64 {
+        work.push((items[init_i.to_u64()].clone(), depth))
+        init_i -= 1i64
+    }
+    let steps: u64 = 0u64
+    let max_work: u64 = heap.limits.max_collection_len * 4u64 + 4_096u64
+    while !work.is_empty() {
+        if (steps & 1_023u64) == 0u64 {
+            rtb_check_cancel()?
+        }
+        if steps > max_work || work.len() > max_work {
+            return .Err(js_fatal(.LimitExceeded, "cycle ou profondeur excessive dans Array.flat"))
+        }
+        steps += 1u64
+        let entry: (JsVal, u64) = work.pop() ?? (.Undefined, 0u64)
+        let v: JsVal = entry.0
+        let d: u64 = entry.1
+        if d == std.u64.MAX {
+            let _ = path.pop() ?? Handle { idx: 0u32, gen: 0u32 }
+            continue
+        }
+        let child_items: Vec<JsVal> = []
+        let is_arr: bool = false
+        let arr_h: Handle = Handle { idx: 0u32, gen: 0u32 }
+        if d > 0u64 {
+            match v.clone() {
+                .Obj { h } => match get_obj(heap, h) {
+                    .Some(.Array { items: sub }) => {
+                        is_arr = true
+                        arr_h = h
+                        child_items = sub.clone()
+                    }
+                    _ => (),
+                },
+                _ => (),
+            }
+        }
+        if is_arr {
+            let cycle: bool = false
+            for pi in 0..path.len() {
+                if path[pi].idx == arr_h.idx && path[pi].gen == arr_h.gen {
+                    cycle = true
+                    break
+                }
+            }
+            if cycle {
+                return .Err(js_fatal(.LimitExceeded, "cycle dans Array.flat"))
+            }
+            path.push(arr_h)
+            work.push((.Null, std.u64.MAX))
+            let ci: i64 = child_items.len().to_i64() - 1i64
+            while ci >= 0i64 {
+                if work.len() > max_work {
+                    return .Err(js_fatal(.LimitExceeded, "cycle ou profondeur excessive dans Array.flat"))
+                }
+                work.push((child_items[ci.to_u64()].clone(), d - 1u64))
+                ci -= 1i64
+            }
+        } else {
+            if out.len() >= heap.limits.max_collection_len {
+                return .Err(js_fatal(.LimitExceeded, "plafond de collection atteint"))
+            }
+            out.push(v)
+        }
+    }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Object / Array statiques
+// ---------------------------------------------------------------------------
+
+priv fn rtb_object_call(mut heap: Heap, name: str, args: Vec<JsVal>) -> Result<JsVal, JsError> {
+    if name == "Object.keys" {
+        return rtb_object_keys(mut heap, rtb_arg(args, 0u64))
+    }
+    if name == "Object.values" || name == "Object.entries" {
+        let entries: Vec<(str, JsVal)> = rtb_obj_entries_list(heap, rtb_arg(args, 0u64))?
+        let out: Vec<JsVal> = []
+        for i in 0..entries.len() {
+            if name == "Object.values" {
+                out.push(entries[i].1.clone())
+            } else {
+                let pair: Vec<JsVal> = [.Str { v: entries[i].0.clone() }, entries[i].1.clone()]
+                let ph: Handle = arr_from(mut heap, move pair)?
+                out.push(.Obj { h: ph })
+            }
+        }
+        let oh: Handle = arr_from(mut heap, move out)?
+        return .Ok(.Obj { h: oh })
+    }
+    if name == "Object.fromEntries" {
+        let src: JsVal = rtb_arg(args, 0u64)
+        let entries: Vec<(str, JsVal)> = rtb_obj_entries_list(heap, src)?
+        let oh: Handle = obj_new(mut heap)?
+        for i in 0..entries.len() {
+            let hh: Handle = match entries[i].0.clone() {
+                _ => oh,
+            }
+            let _ = hh
+        }
+        // fromEntries attend un tableau de paires [clé, valeur].
+        match src {
+            .Obj { h: sh } => match get_obj_cloned(heap, sh) {
+                .Some(.Array { items }) => {
+                    for i in 0..items.len() {
+                        match items[i].clone() {
+                            .Obj { h: ph } => match get_obj_cloned(heap, ph) {
+                                .Some(.Array { items: pair }) => {
+                                    if pair.len() >= 2u64 {
+                                        let k: str = rtb_to_property_key(heap, pair[0].clone())?
+                                        obj_set(mut heap, oh, k, pair[1].clone())?
+                                    }
+                                }
+                                _ => (),
+                            },
+                            _ => (),
+                        }
+                    }
+                }
+                .Some(.Object { data }) => {
+                    for i in 0..data.entries.len() {
+                        obj_set(mut heap, oh, data.entries[i].0.clone(), data.entries[i].1.clone())?
+                    }
+                }
+                _ => (),
+            },
+            _ => (),
+        }
+        return .Ok(.Obj { h: oh })
+    }
+    if name == "Object.assign" {
+        let target: JsVal = rtb_arg(args, 0u64)
+        if !(target is .Obj { h: _ }) {
+            return .Err(js_err(.TypeError, "cible Object.assign invalide"))
+        }
+        let .Obj { h: th } = target else {
+            return .Err(js_err(.TypeError, "cible Object.assign invalide"))
+        }
+        for ai in 1..args.len() {
+            let src: JsVal = rtb_arg(args, ai)
+            if src is .Null || src is .Undefined {
+                continue
+            }
+            let entries: Vec<(str, JsVal)> = rtb_obj_entries_list(heap, src)?
+            for i in 0..entries.len() {
+                match get_obj_cloned(heap, th) {
+                    .Some(.Object { .. }) => {
+                        obj_set(mut heap, th, entries[i].0.clone(), entries[i].1.clone())?
+                    }
+                    _ => {
+                        // Tableau cible : ignore les clés non indexables.
+                    }
+                }
+            }
+        }
+        return .Ok(target)
+    }
+    if name == "Object.hasOwn" {
+        let objv: JsVal = rtb_arg(args, 0u64)
+        let key: str = rtb_to_property_key(heap, rtb_arg(args, 1u64))?
+        match objv {
+            .Obj { h } => match get_obj_cloned(heap, h) {
+                .Some(.Object { data }) => {
+                    for i in 0..data.entries.len() {
+                        if data.entries[i].0 == key {
+                            return .Ok(.Bool { v: true })
+                        }
+                    }
+                    return .Ok(.Bool { v: false })
+                }
+                .Some(.Array { items }) => {
+                    if key == "length" {
+                        return .Ok(.Bool { v: true })
+                    }
+                    let idx_opt: Option<u64> = try {
+                        .Some(std.text.parse_u64(key)?)
+                    } catch {
+                        std.Malformed { .. } | std.Overflow { .. } => .None
+                    }
+                    match idx_opt {
+                        .Some(ii) => return .Ok(.Bool { v: ii < items.len() }),
+                        .None => return .Ok(.Bool { v: false }),
+                    }
+                }
+                .Some(.ErrorObj { .. }) => {
+                    return .Ok(.Bool { v: key == "name" || key == "message" })
+                }
+                _ => return .Ok(.Bool { v: false }),
+            },
+            _ => return .Ok(.Bool { v: false }),
+        }
+    }
+    if name == "Object.freeze" {
+        let objv: JsVal = rtb_arg(args, 0u64)
+        match objv {
+            .Obj { h } => {
+                match get_obj_cloned(heap, h) {
+                    .Some(.Object { data }) => {
+                        let mut_data: JsObjectData = data
+                        mut_data.frozen = true
+                        replace_obj(mut heap, h, .Object { data: mut_data })?
+                    }
+                    _ => (),
+                }
+                .Ok(objv)
+            }
+            _ => .Ok(objv),
+        }
+    } else {
+        .Err(js_err(.TypeError, "Object.* inconnu"))
+    }
+}
+
+priv fn rtb_array_static(mut heap: Heap, name: str, args: Vec<JsVal>) -> Result<JsVal, JsError> {
+    if name == "Array.isArray" {
+        let v: JsVal = rtb_arg(args, 0u64)
+        let yes: bool = match v {
+            .Obj { h } => get_obj(heap, h) is .Some(.Array { .. }),
+            _ => false,
+        }
+        return .Ok(.Bool { v: yes })
+    }
+    // Array.from
+    let src: JsVal = rtb_arg(args, 0u64)
+    let out: Vec<JsVal> = []
+    match src.clone() {
+        .Obj { h } => match get_obj_cloned(heap, h) {
+            .Some(.Array { items }) => {
+                for i in 0..items.len() {
+                    out.push(items[i].clone())
+                }
+            }
+            .Some(.Object { data }) => {
+                let len_v: JsVal = {
+                    let mut_found: JsVal = .Undefined
+                    for i in 0..data.entries.len() {
+                        if data.entries[i].0 == "length" {
+                            mut_found = data.entries[i].1.clone()
+                        }
+                    }
+                    mut_found
+                }
+                let len_n: i64 = rtb_clamped_index(to_number(len_v), 0i64, heap.limits.max_collection_len.to_i64())
+                let i: u64 = 0u64
+                while i < len_n.to_u64() {
+                    let key: str = "${i}"
+                    let val: JsVal = match get_obj_cloned(heap, h) {
+                        .Some(.Object { data: d2 }) => {
+                            let mut_found: JsVal = .Undefined
+                            for j in 0..d2.entries.len() {
+                                if d2.entries[j].0 == key {
+                                    mut_found = d2.entries[j].1.clone()
+                                }
+                            }
+                            mut_found
+                        }
+                        _ => .Undefined,
+                    }
+                    out.push(val)
+                    i += 1u64
+                }
+            }
+            _ => return .Err(js_err(.TypeError, "Array.from : source non itérable")),
+        },
+        .Str { v: s } => {
+            let chars: Vec<u32> = rtb_str_chars(s)
+            for i in 0..chars.len() {
+                out.push(.Str { v: std.text.from_scalar(chars[i]) })
+            }
+        }
+        .Null | .Undefined => return .Err(js_err(.TypeError, "Array.from : source non itérable")),
+        _ => (),
+    }
+    let ah: Handle = arr_from(mut heap, move out)?
+    .Ok(.Obj { h: ah })
+}
+
+// ---------------------------------------------------------------------------
+// Point d'entrée builtins purs
+// ---------------------------------------------------------------------------
+
+pub fn rtb_builtin_call(
+    mut heap: Heap,
+    name: str,
+    this_val: JsVal,
+    args: Vec<JsVal>,
+) -> Result<JsVal, JsError> needs { JsHost } {
+    if name == "value.toString" {
+        let s_out: str = rtb_value_to_string(heap, this_val)?
+        return .Ok(.Str { v: s_out })
+    }
+    if name == "value.valueOf" {
+        return .Ok(this_val.clone())
+    }
+    if name == "Number" {
+        if args.is_empty() {
+            return .Ok(.Num { v: 0.0 })
+        }
+        let v: JsVal = rtb_arg(args, 0u64)
+        return .Ok(.Num { v: to_number(v) })
+    }
+    if name == "String" {
+        if args.is_empty() {
+            return .Ok(.Str { v: "".clone() })
+        }
+        let s: str = rtb_value_to_string(heap, rtb_arg(args, 0u64))?
+        return .Ok(.Str { v: s })
+    }
+    if name == "Boolean" {
+        return .Ok(.Bool { v: is_truthy(rtb_arg(args, 0u64)) })
+    }
+    if name == "parseInt" {
+        let s_in: str = rtb_value_to_string(heap, rtb_arg(args, 0u64))?
+        let radix_in: i64 = if args.len() > 1u64 && !(rtb_arg(args, 1u64) is .Undefined) {
+            rtb_clamped_index(to_number(rtb_arg(args, 1u64)), -1_000_000i64, 1_000_000i64)
+        } else {
+            0i64
+        }
+        return .Ok(.Num { v: rtb_parse_int(heap, s_in, radix_in) })
+    }
+    if name == "parseFloat" || name == "Number.parseFloat" {
+        let s_in: str = rtb_value_to_string(heap, rtb_arg(args, 0u64))?
+        return .Ok(.Num { v: rtb_parse_float(s_in) })
+    }
+    if name == "Number.parseInt" {
+        let s_in: str = rtb_value_to_string(heap, rtb_arg(args, 0u64))?
+        let radix_in: i64 = if args.len() > 1u64 && !(rtb_arg(args, 1u64) is .Undefined) {
+            rtb_clamped_index(to_number(rtb_arg(args, 1u64)), -1_000_000i64, 1_000_000i64)
+        } else {
+            0i64
+        }
+        return .Ok(.Num { v: rtb_parse_int(heap, s_in, radix_in) })
+    }
+    if name == "isNaN" {
+        let n: f64 = to_number(rtb_arg(args, 0u64))
+        return .Ok(.Bool { v: std.f64.is_nan(n) })
+    }
+    if name == "isFinite" {
+        let n: f64 = to_number(rtb_arg(args, 0u64))
+        return .Ok(.Bool { v: std.f64.is_finite(n) })
+    }
+    if name == "Number.isInteger" {
+        let v: JsVal = rtb_arg(args, 0u64)
+        let yes: bool = match v {
+            .Num { v: n } => std.f64.is_finite(n) && std.f64.trunc(n) == n,
+            _ => false,
+        }
+        return .Ok(.Bool { v: yes })
+    }
+    if name == "Number.isNaN" {
+        let v: JsVal = rtb_arg(args, 0u64)
+        let yes: bool = match v {
+            .Num { v: n } => std.f64.is_nan(n),
+            _ => false,
+        }
+        return .Ok(.Bool { v: yes })
+    }
+    if name == "Number.isFinite" {
+        let v: JsVal = rtb_arg(args, 0u64)
+        let yes: bool = match v {
+            .Num { v: n } => std.f64.is_finite(n),
+            _ => false,
+        }
+        return .Ok(.Bool { v: yes })
+    }
+    if name == "Error" || name == "TypeError" || name == "RangeError" || name == "SyntaxError" {
+        let msg_val: JsVal = rtb_arg(args, 0u64)
+        let msg: str = match msg_val {
+            .Undefined => "".clone(),
+            other => rtb_value_to_string(heap, other)?,
+        }
+        let h: Handle = error_obj_new(mut heap, name, msg)?
+        return .Ok(.Obj { h: h })
+    }
+    if name.starts_with("Object.") {
+        return rtb_object_call(mut heap, name, args)
+    }
+    if name == "Array.isArray" || name == "Array.from" {
+        return rtb_array_static(mut heap, name, args)
+    }
+    if name.starts_with("Object.prototype.") {
+        return .Err(js_err(.TypeError, "méthode Object inconnue"))
+    }
+    if name.starts_with("Array.prototype.") {
+        return rtb_array_call(mut heap, name, this_val, args)
+    }
+    if name.starts_with("String.prototype.") || name == "String.fromCharCode" {
+        if name == "String.fromCharCode" {
+            let out: str = ""
+            for i in 0..args.len() {
+                let n: f64 = to_number(rtb_arg(args, i))
+                let code: u32 = to_uint32(n) & 0xffffu32
+                if code >= 0xd800u32 && code <= 0xdfffu32 {
+                    out.push("?")
+                } else {
+                    out.push(std.text.from_scalar(code))
+                }
+            }
+            return .Ok(.Str { v: out })
+        }
+        return rtb_string_call(mut heap, name, this_val, args)
+    }
+    if name.starts_with("Math.") {
+        if name == "Math.min" || name == "Math.max" {
+            if args.is_empty() {
+                return .Ok(.Num { v: if name == "Math.min" { std.f64.INFINITY } else { std.f64.NEG_INFINITY } })
+            }
+            let is_min: bool = name == "Math.min"
+            let best: f64 = to_number(rtb_arg(args, 0u64))
+            if std.f64.is_nan(best) {
+                return .Ok(.Num { v: std.f64.NAN })
+            }
+            let acc: f64 = best
+            for i in 1..args.len() {
+                let n: f64 = to_number(rtb_arg(args, i))
+                if std.f64.is_nan(n) {
+                    return .Ok(.Num { v: std.f64.NAN })
+                }
+                if is_min {
+                    if n < acc || (n == 0.0 && acc == 0.0 && n < acc) {
+                        acc = n
+                    }
+                } else {
+                    if n > acc {
+                        acc = n
+                    }
+                }
+            }
+            return .Ok(.Num { v: acc })
+        }
+        if name == "Math.pow" {
+            let a: f64 = to_number(rtb_arg(args, 0u64))
+            let b: f64 = to_number(rtb_arg(args, 1u64))
+            return .Ok(.Num { v: std.f64.pow(a, b) })
+        }
+        if name == "Math.random" {
+            return .Err(js_err(.RuntimeError, "Math.random requiert la VM"))
+        }
+        let x: f64 = to_number(rtb_arg(args, 0u64))
+        return .Ok(.Num { v: rtb_math_unary(name, x) })
+    }
+    if name == "JSON.parse" {
+        let text: str = rtb_value_to_string(heap, rtb_arg(args, 0u64))?
+        let v: JsVal = js_from_json_str(mut heap, text)?
+        return .Ok(v)
+    }
+    if name == "JSON.stringify" {
+        let val: JsVal = rtb_arg(args, 0u64)
+        if val is .Undefined {
+            return .Ok(.Undefined)
+        }
+        let out: str = js_to_json_str(heap, val)?
+        return .Ok(.Str { v: out })
+    }
+    if name.starts_with("Promise.") {
+        return .Err(js_err(.RuntimeError, "Promise requiert la VM"))
+    }
+    if name.starts_with("console.") {
+        return .Err(js_err(.RuntimeError, "console requiert la VM"))
+    }
+    .Err(js_err(.TypeError, "fonction intégrée inconnue : ${name}"))
+}
+
+// ---------------------------------------------------------------------------
+// PRNG déterministe xorshift64* (Math.random sans service Random)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn rtb_xorshift_next(state: u64) -> (u64, f64) {
+    let mut_s: u64 = if state == 0u64 { 0x9e3779b97f4a7c15u64 } else { state }
+    mut_s ^= mut_s >> 12u64
+    mut_s ^= mut_s << 25u64
+    mut_s ^= mut_s >> 27u64
+    let out: u64 = mut_s * 0x2545f4914f6cdd1du64
+    let unit: f64 = (out >> 11u64).to_f64() / 9_007_199_254_740_992.0
+    (mut_s, unit)
+}
+
+// ---------------------------------------------------------------------------
+// Environnement global
+// ---------------------------------------------------------------------------
+
+priv fn rtb_env_native(mut heap: Heap, env: Handle, binding: str, native_name: str) -> Result<JsVal, JsError> {
+    let h: Handle = native_new(mut heap, native_name)?
+    let val: JsVal = .Obj { h: h }
+    env_define(mut heap, env, binding, .Obj { h: h }, true)?
+    .Ok(val)
+}
+
+priv fn rtb_obj_add_native(mut heap: Heap, obj: Handle, key: str, native_name: str) -> Result<JsVal, JsError> {
+    let h: Handle = native_new(mut heap, native_name)?
+    let val: JsVal = .Obj { h: h }
+    obj_set(mut heap, obj, key, .Obj { h: h })?
+    .Ok(val)
+}
+
+priv fn rtb_obj_add_val(mut heap: Heap, obj: Handle, key: str, move val: JsVal) -> Result<(), JsError> {
+    obj_set(mut heap, obj, key, val)
+}
+
+pub fn global_env_init(mut heap: Heap) -> Result<Handle, JsError> {
+    let env: Handle = env_new(mut heap, .None)?
+    let gthis: Handle = obj_new(mut heap)?
+
+    // Constructeurs et fonctions globales.
+    let v_object: JsVal = rtb_env_native(mut heap, env, "Object", "Object")?
+    let v_array: JsVal = rtb_env_native(mut heap, env, "Array", "Array")?
+    let v_string: JsVal = rtb_env_native(mut heap, env, "String", "String")?
+    let v_number: JsVal = rtb_env_native(mut heap, env, "Number", "Number")?
+    let v_boolean: JsVal = rtb_env_native(mut heap, env, "Boolean", "Boolean")?
+    let v_promise: JsVal = rtb_env_native(mut heap, env, "Promise", "Promise")?
+    let v_error: JsVal = rtb_env_native(mut heap, env, "Error", "Error")?
+    let v_type_error: JsVal = rtb_env_native(mut heap, env, "TypeError", "TypeError")?
+    let v_range_error: JsVal = rtb_env_native(mut heap, env, "RangeError", "RangeError")?
+    let v_syntax_error: JsVal = rtb_env_native(mut heap, env, "SyntaxError", "SyntaxError")?
+    let v_parse_int: JsVal = rtb_env_native(mut heap, env, "parseInt", "parseInt")?
+    let v_parse_float: JsVal = rtb_env_native(mut heap, env, "parseFloat", "parseFloat")?
+    let v_is_nan: JsVal = rtb_env_native(mut heap, env, "isNaN", "isNaN")?
+    let v_is_finite: JsVal = rtb_env_native(mut heap, env, "isFinite", "isFinite")?
+
+    // Math.
+    let math_h: Handle = obj_new(mut heap)?
+    let _ = rtb_obj_add_native(mut heap, math_h, "floor", "Math.floor")?
+    let _ = rtb_obj_add_native(mut heap, math_h, "ceil", "Math.ceil")?
+    let _ = rtb_obj_add_native(mut heap, math_h, "round", "Math.round")?
+    let _ = rtb_obj_add_native(mut heap, math_h, "trunc", "Math.trunc")?
+    let _ = rtb_obj_add_native(mut heap, math_h, "abs", "Math.abs")?
+    let _ = rtb_obj_add_native(mut heap, math_h, "min", "Math.min")?
+    let _ = rtb_obj_add_native(mut heap, math_h, "max", "Math.max")?
+    let _ = rtb_obj_add_native(mut heap, math_h, "pow", "Math.pow")?
+    let _ = rtb_obj_add_native(mut heap, math_h, "sqrt", "Math.sqrt")?
+    let _ = rtb_obj_add_native(mut heap, math_h, "sign", "Math.sign")?
+    let _ = rtb_obj_add_native(mut heap, math_h, "random", "Math.random")?
+    rtb_obj_add_val(mut heap, math_h, "PI", .Num { v: 3.141592653589793 })?
+    rtb_obj_add_val(mut heap, math_h, "E", .Num { v: 2.718281828459045 })?
+    let v_math: JsVal = .Obj { h: math_h }
+    env_define(mut heap, env, "Math", .Obj { h: math_h }, true)?
+
+    // JSON.
+    let json_h: Handle = obj_new(mut heap)?
+    let _ = rtb_obj_add_native(mut heap, json_h, "parse", "JSON.parse")?
+    let _ = rtb_obj_add_native(mut heap, json_h, "stringify", "JSON.stringify")?
+    let v_json: JsVal = .Obj { h: json_h }
+    env_define(mut heap, env, "JSON", .Obj { h: json_h }, true)?
+
+    // console.
+    let console_h: Handle = obj_new(mut heap)?
+    let _ = rtb_obj_add_native(mut heap, console_h, "log", "console.log")?
+    let _ = rtb_obj_add_native(mut heap, console_h, "warn", "console.warn")?
+    let _ = rtb_obj_add_native(mut heap, console_h, "error", "console.error")?
+    let v_console: JsVal = .Obj { h: console_h }
+    env_define(mut heap, env, "console", .Obj { h: console_h }, true)?
+
+    // tools : proxy structuré vers JsHost.call.
+    let fs_h: Handle = obj_new(mut heap)?
+    let _ = rtb_obj_add_native(mut heap, fs_h, "read", "tools.fs.read")?
+    let _ = rtb_obj_add_native(mut heap, fs_h, "write", "tools.fs.write")?
+    let _ = rtb_obj_add_native(mut heap, fs_h, "edit", "tools.fs.edit")?
+    let _ = rtb_obj_add_native(mut heap, fs_h, "list", "tools.fs.list")?
+    let shell_h: Handle = obj_new(mut heap)?
+    let _ = rtb_obj_add_native(mut heap, shell_h, "exec", "tools.shell.exec")?
+    let tools_h: Handle = obj_new(mut heap)?
+    rtb_obj_add_val(mut heap, tools_h, "fs", .Obj { h: fs_h })?
+    rtb_obj_add_val(mut heap, tools_h, "shell", .Obj { h: shell_h })?
+    let _ = rtb_obj_add_native(mut heap, tools_h, "grep", "tools.grep")?
+    let _ = rtb_obj_add_native(mut heap, tools_h, "glob", "tools.glob")?
+    let _ = rtb_obj_add_native(mut heap, tools_h, "search", "tools.search")?
+    let v_tools: JsVal = .Obj { h: tools_h }
+    env_define(mut heap, env, "tools", .Obj { h: tools_h }, true)?
+
+    // Constantes globales.
+    env_define(mut heap, env, "undefined", .Undefined, true)?
+    env_define(mut heap, env, "NaN", .Num { v: std.f64.NAN }, true)?
+    env_define(mut heap, env, "Infinity", .Num { v: std.f64.INFINITY }, true)?
+
+    // globalThis expose tous les globaux (dont tools).
+    rtb_obj_add_val(mut heap, gthis, "Object", v_object.clone())?
+    rtb_obj_add_val(mut heap, gthis, "Array", v_array.clone())?
+    rtb_obj_add_val(mut heap, gthis, "String", v_string.clone())?
+    rtb_obj_add_val(mut heap, gthis, "Number", v_number.clone())?
+    rtb_obj_add_val(mut heap, gthis, "Boolean", v_boolean.clone())?
+    rtb_obj_add_val(mut heap, gthis, "Promise", v_promise.clone())?
+    rtb_obj_add_val(mut heap, gthis, "Error", v_error.clone())?
+    rtb_obj_add_val(mut heap, gthis, "TypeError", v_type_error.clone())?
+    rtb_obj_add_val(mut heap, gthis, "RangeError", v_range_error.clone())?
+    rtb_obj_add_val(mut heap, gthis, "SyntaxError", v_syntax_error.clone())?
+    rtb_obj_add_val(mut heap, gthis, "parseInt", v_parse_int.clone())?
+    rtb_obj_add_val(mut heap, gthis, "parseFloat", v_parse_float.clone())?
+    rtb_obj_add_val(mut heap, gthis, "isNaN", v_is_nan.clone())?
+    rtb_obj_add_val(mut heap, gthis, "isFinite", v_is_finite.clone())?
+    rtb_obj_add_val(mut heap, gthis, "Math", v_math)?
+    rtb_obj_add_val(mut heap, gthis, "JSON", v_json)?
+    rtb_obj_add_val(mut heap, gthis, "console", v_console)?
+    rtb_obj_add_val(mut heap, gthis, "tools", v_tools)?
+    rtb_obj_add_val(mut heap, gthis, "undefined", .Undefined)?
+    rtb_obj_add_val(mut heap, gthis, "NaN", .Num { v: std.f64.NAN })?
+    rtb_obj_add_val(mut heap, gthis, "Infinity", .Num { v: std.f64.INFINITY })?
+    rtb_obj_add_val(mut heap, gthis, "globalThis", .Obj { h: gthis })?
+    env_define(mut heap, env, "globalThis", .Obj { h: gthis }, true)?
+
+    // Constante cachée de this lexical pour les fonctions flèches.
+    let _ = RTB_HIDDEN_THIS
+    .Ok(env)
+}
