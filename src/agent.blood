@@ -121,6 +121,81 @@ pub layer SharedFlagCancelToken(cell: std.sync.Shared<std.sync.Mutex<bool>>): Ca
     }
 }
 
+/// Requête d'exécution d'un sous-agent (outil `task` ou appel direct du
+/// service [[SubagentRunner]]). Tous les champs sont possédés : la requête
+/// survit au tour parent (background, worktree, reprise via `session_id`).
+@derive(Eq, Show)
+pub struct SubagentRequest {
+    id: str
+    call_id: str
+    agent: str
+    description: str
+    prompt: str
+    parent_context: str
+    model: str
+    effort: str = ""
+    parent_model: str
+    workspace: str
+    session_id: str = ""
+    background: bool = false
+    worktree: bool = false
+    max_turns: u64 = 20u64
+}
+
+/// Résultat normalisé d'un sous-agent : digest court, fichiers modifiés,
+/// compteurs de tokens et coût estimé en micros-USD.
+@derive(Eq, Show)
+pub struct SubagentOutcome {
+    id: str
+    call_id: str
+    ok: bool
+    status: str
+    model: str
+    summary: str
+    files_modified: Vec<str> = []
+    prompt_tokens: u64 = 0u64
+    completion_tokens: u64 = 0u64
+    cached_tokens: u64 = 0u64
+    cost_micros: u64 = 0u64
+}
+
+/// Port d'exécution des sous-agents : la boucle agent ne dépend que de ce
+/// service (implémentations : [[InlineSubagentRunner]] pour les tours
+/// historiques/tests, `HttpSubagentRunner` côté hôte, [[NoSubagents]] et
+/// [[ScriptedSubagents]] pour les contextes sans sous-agents et les tests).
+pub service SubagentRunner {
+    fn run_one(req: SubagentRequest) -> SubagentOutcome fails { a1code.model.ModelError };
+    fn start_bg(req: SubagentRequest) -> SubagentOutcome fails { a1code.model.ModelError };
+    fn cancel(id: str) -> bool;
+    fn list_models(query: str, provider: str, limit: u64) -> str fails { a1code.model.ModelError };
+}
+
+/// Runner sans sous-agents : erreurs explicites et annulation toujours fausse.
+pub layer NoSubagents: SubagentRunner {
+    fn run_one(_req: SubagentRequest) -> SubagentOutcome fails { a1code.model.ModelError } {
+        let refused: Result<SubagentOutcome, a1code.model.ModelError> = .Err(a1code.model.ModelError.Unavailable { detail: "sous-agents indisponibles dans ce contexte" })
+        match refused {
+            .Ok(value) => value,
+            .Err(error) => fail error,
+        }
+    }
+    fn start_bg(_req: SubagentRequest) -> SubagentOutcome fails { a1code.model.ModelError } {
+        let refused: Result<SubagentOutcome, a1code.model.ModelError> = .Err(a1code.model.ModelError.Unavailable { detail: "sous-agents indisponibles dans ce contexte" })
+        match refused {
+            .Ok(value) => value,
+            .Err(error) => fail error,
+        }
+    }
+    fn cancel(_id: str) -> bool { false }
+    fn list_models(_query: str, _provider: str, _limit: u64) -> str fails { a1code.model.ModelError } {
+        let refused: Result<str, a1code.model.ModelError> = .Err(a1code.model.ModelError.Unavailable { detail: "sous-agents indisponibles dans ce contexte" })
+        match refused {
+            .Ok(value) => value,
+            .Err(error) => fail error,
+        }
+    }
+}
+
 /// Bornes de la boucle agent : au plus `max_turns` allers-retours modèle par prompt.
 @derive(Copy, Eq, Show)
 pub struct Limits {
@@ -343,6 +418,24 @@ priv struct TodoArgs {
 priv struct TaskArgs {
     prompt: str
     description: Option<str> = Option.None
+    agent: Option<str> = Option.None
+    model: Option<str> = Option.None
+    effort: Option<str> = Option.None
+    session_id: Option<str> = Option.None
+    background: Option<bool> = Option.None
+    worktree: Option<bool> = Option.None
+}
+
+@derive(std.Json)
+priv struct ListModelsArgs {
+    query: Option<str> = Option.None
+    provider: Option<str> = Option.None
+    limit: Option<u64> = Option.None
+}
+
+@derive(std.Json)
+priv struct SubagentCancelArgs {
+    id: str
 }
 
 @derive(std.Json)
@@ -840,6 +933,19 @@ priv fn parent_context_text(state: a1code.events.State) -> str {
         }
     }
     std.text.join(lines, "\n")
+}
+
+/// Fusionne le contexte parent et la mission du sous-agent en UN seul message
+/// `user` (plus de messages `user` consécutifs dans l'historique enfant).
+/// Pur : le contexte déjà formaté par [[parent_context_text]] est inséré en
+/// tête, la mission reste toujours présente.
+priv fn subagent_prompt_with_context(parent_context: str, prompt: str) -> str {
+    let ctx: str = parent_context.trim().clone()
+    if ctx.is_empty() {
+        prompt.clone()
+    } else {
+        "[contexte du tour parent]\n${ctx}\n\nMission :\n${prompt.clone()}"
+    }
 }
 
 /// Dernier texte assistant non vide d'un état, tronqué à `max` (digest
@@ -2165,15 +2271,455 @@ priv fn batch_read_eligible(calls: Vec<a1code.model.ToolCallReq>, hook_denies: V
     true
 }
 
-/// Tour parallèle avec processus persistants fournis par l'appelant (TUI/REPL).
-/// Sous-agent `task` : même pile de services que le tour parent (aucun
-/// `provide` intermédiaire), avec ses propres `SessionProcs` et une limite de
-/// tours dédiée. Appeler directement [[run_turn_core]] évite de spécialiser
-/// une copie supplémentaire de la boucle agent par parent.
-priv fn run_subagent(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
+/// Vrai si un appel `task` est un enfant synchrone valide (prompt non vide,
+/// background faux) : seuls ceux-là entrent dans un lot parallèle de tâches.
+priv fn task_args_sync_valid(args_json: str) -> bool {
+    try {
+        let kargs = std.json.decode<TaskArgs>(args_json)?
+        let bg: bool = kargs.background ?? false
+        !bg && !kargs.prompt.trim().is_empty()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// Vrai si tous les appels du reply sont des `task` synchrones non imbriqués
+/// (au moins deux, profondeur 0, sans hook deny/ask) : le lot peut lancer les
+/// sous-agents par tranches bornées (`subagent_max_parallel`).
+priv fn batch_task_eligible(calls: Vec<a1code.model.ToolCallReq>, hook_denies: Vec<Option<str>>, hook_forces: Vec<bool>, subagent_depth: u64) -> bool {
+    if subagent_depth >= 1u64 || calls.len() < 2u64 {
+        return false
+    }
+    for i in 0..calls.len() {
+        let c = calls[i].clone()
+        if c.name != "task" {
+            return false
+        }
+        if hook_denies[i].is_some() || hook_forces[i] {
+            return false
+        }
+        if !task_args_sync_valid(c.args_json.clone()) {
+            return false
+        }
+    }
+    true
+}
+
+/// Identifiant d'un nouveau sous-agent : dérivé du `call_id` assaini et
+/// dédupliqué contre les sous-agents déjà projetés dans l'état. Pur.
+priv fn next_subagent_id(state: a1code.events.State, call_id: str) -> str {
+    let sanitized: str = a1code.store.sanitize_subagent_id(call_id.clone())
+    let base_default: str = "sa"
+    let base: str = if sanitized.is_empty() || sanitized == "sub" { base_default } else { "sa-${sanitized}" }
+    let candidate: str = base.clone()
+    let n: u64 = 2u64
+    while subagent_id_taken(state.clone(), candidate.clone()) {
+        candidate = "${base}-${n}"
+        n += 1u64
+    }
+    candidate
+}
+
+priv fn subagent_id_taken(state: a1code.events.State, id: str) -> bool {
+    for i in 0..state.subagents.len() {
+        if state.subagents[i].id == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Construit la [[SubagentRequest]] d'un appel `task` : identifiant
+/// (reprise `session_id` assainie ou nouveau), agent (`general` par défaut,
+/// `explore` lecture seule), modèle résolu via le catalogue/config (tolérant
+/// hors-ligne si le catalogue est vide), effort validé si le modèle est connu,
+/// limites de tours (`10` pour `explore`, sinon `subagent_max_turns`) et
+/// contexte parentement transmis dans `parent_context`.
+priv fn prepare_subagent_request(state: a1code.events.State, call_id: str, args: TaskArgs, workspace: str) -> Result<SubagentRequest, str> needs { std.sys.Env, std.sys.Fs } {
+    let prompt_raw: str = args.prompt.clone()
+    if prompt_raw.trim().is_empty() {
+        return .Err("task : prompt requis")
+    }
+    let cfg_sub = a1code.config_file.load_subagent_config()
+    let (cfg_rt, _key) = a1code.config_file.resolve()
+    let agent_raw: str = match args.agent.clone() {
+        .Some(a_g) => std.text.lower(a_g.trim()),
+        .None => "",
+    }
+    let general_name: str = "general"
+    let explore_name: str = "explore"
+    let agent: str = if agent_raw.is_empty() || agent_raw == "general" {
+        general_name
+    } else if agent_raw == "explore" {
+        explore_name
+    } else {
+        return .Err("task : agent inconnu (general/explore) : ${agent_raw}")
+    }
+    let sid_raw: str = match args.session_id.clone() {
+        .Some(s_g) => s_g.trim().clone(),
+        .None => "",
+    }
+    let id: str = if !sid_raw.is_empty() {
+        a1code.store.sanitize_subagent_id(sid_raw.clone())
+    } else {
+        next_subagent_id(state.clone(), call_id.clone())
+    }
+    let desc_raw: str = match args.description.clone() {
+        .Some(d_g) => d_g.trim().clone(),
+        .None => "",
+    }
+    let description: str = if desc_raw.is_empty() {
+        truncate_chars(prompt_raw.trim().clone(), 80u64)
+    } else {
+        desc_raw.clone()
+    }
+    let requested_model: str = match args.model.clone() {
+        .Some(m_g) => m_g.trim().clone(),
+        .None => "",
+    }
+    let fallback_model: str = if !cfg_sub.default_model.is_empty() {
+        cfg_sub.default_model.clone()
+    } else if !state.model.is_empty() {
+        state.model.clone()
+    } else {
+        cfg_rt.model.trim().clone()
+    }
+    let target_model: str = if !requested_model.is_empty() {
+        requested_model.clone()
+    } else {
+        fallback_model.trim().clone()
+    }
+    let api_base: str = cfg_rt.api_base.clone()
+    let models: Vec<a1code.model_http.ModelInfo> = a1code.model_http.load_models_cache_for(api_base.clone())
+    let spec_opt: Option<a1code.model_http.ModelInfo> = if target_model.is_empty() {
+        Option.None
+    } else if !cfg_sub.allow_models.is_empty() && !cfg_sub.allow_models.contains(target_model.clone()) {
+        return .Err("modèle non autorisé pour les sous-agents : ${target_model}")
+    } else if models.is_empty() {
+        Option.None
+    } else {
+        match a1code.model_http.resolve_subagent_model(models.clone(), requested_model.clone(), fallback_model.clone(), api_base.clone(), cfg_sub.allow_models.clone()) {
+            .Ok(sp) => .Some(sp),
+            .Err(msg) => return .Err(msg),
+        }
+    }
+    let model: str = match spec_opt.clone() {
+        .Some(sp) => sp.id.clone(),
+        .None => target_model.clone(),
+    }
+    let effort_raw: str = match args.effort.clone() {
+        .Some(e_g) => e_g.trim().clone(),
+        .None => "",
+    }
+    let empty_effort: str = ""
+    let effort: str = if effort_raw.is_empty() {
+        empty_effort
+    } else {
+        match spec_opt.clone() {
+            .Some(sp) => match a1code.model_http.validate_subagent_effort(sp, effort_raw.clone()) {
+                .Ok(v_e) => v_e,
+                .Err(msg_e) => return .Err(msg_e),
+            },
+            .None => std.text.lower(effort_raw.clone()),
+        }
+    }
+    let background: bool = match args.background.clone() {
+        .Some(b_g) => b_g,
+        .None => false,
+    }
+    let worktree: bool = match args.worktree.clone() {
+        .Some(w_g) => w_g,
+        .None => false,
+    }
+    let max_turns: u64 = if agent == "explore" { 10u64 } else { cfg_sub.max_turns }
+    let parent_context: str = parent_context_text(state.clone())
+    let dot_ws: str = "."
+    let ws_owned: str = if workspace.is_empty() { dot_ws } else { workspace.clone() }
+    let parent_model: str = state.model.clone()
+    Result<SubagentRequest, str>.Ok(SubagentRequest {
+        id,
+        call_id: call_id.clone(),
+        agent,
+        description,
+        prompt: prompt_raw.clone(),
+        parent_context,
+        model,
+        effort,
+        parent_model,
+        workspace: ws_owned,
+        session_id: sid_raw,
+        background,
+        worktree,
+        max_turns,
+    })
+}
+
+/// Résumé texte rendu au modèle parent après un sous-agent (id, modèle,
+/// fichiers modifiés, statut, tokens/coût éventuels et réponse finale).
+priv fn format_subagent_outcome(out: SubagentOutcome) -> str {
+    let none_files: str = "(aucun)"
+    let files_s: str = if out.files_modified.is_empty() {
+        none_files
+    } else {
+        std.text.join(out.files_modified.clone(), ", ")
+    }
+    let no_tokens: str = ""
+    let tokens_note: str = if out.prompt_tokens > 0u64 || out.completion_tokens > 0u64 || out.cost_micros > 0u64 {
+        " · tokens ${out.prompt_tokens}/${out.completion_tokens} · coût ${out.cost_micros} µUSD"
+    } else {
+        no_tokens
+    }
+    "sous-agent ${out.id} · modèle ${out.model} · statut ${out.status} · fichiers modifiés : ${files_s}${tokens_note}\n${out.summary}"
+}
+
+/// Résumé JSON compact d'un démarrage en arrière-plan.
+priv fn format_subagent_running(out: SubagentOutcome) -> str {
+    "{\"id\":\"${json_escape(out.id)}\",\"status\":\"running\",\"model\":\"${json_escape(out.model)}\"}"
+}
+
+/// Outcome `running` immédiat d'un sous-agent lancé en arrière-plan.
+priv fn running_subagent_outcome(req: SubagentRequest) -> SubagentOutcome {
+    let model: str = if !req.model.is_empty() { req.model.clone() } else { req.parent_model.clone() }
+    let running_s: str = "running"
+    let empty_s: str = ""
+    SubagentOutcome {
+        id: req.id.clone(),
+        call_id: req.call_id.clone(),
+        ok: true,
+        status: running_s.clone(),
+        model,
+        summary: empty_s.clone(),
+        files_modified: [],
+        prompt_tokens: 0u64,
+        completion_tokens: 0u64,
+        cached_tokens: 0u64,
+        cost_micros: 0u64,
+    }
+}
+
+/// État du runner scripté déterministe hors-ligne (sorties consommées dans
+/// l'ordre, modèle texte statique, annulations mémorisées).
+priv struct ScriptedSubagentsState {
+    outcomes: Vec<SubagentOutcome>
+    next: u64
+    models_text: str
+    cancelled: Vec<str>
+}
+
+priv fn scripted_subagents_new(move outcomes: Vec<SubagentOutcome>, models_text: str) -> std.sync.Mutex<ScriptedSubagentsState> {
+    std.sync.Mutex.new<ScriptedSubagentsState>(ScriptedSubagentsState { outcomes, next: 0u64, models_text, cancelled: [] })
+}
+
+priv fn scripted_subagents_pop(mut st: ScriptedSubagentsState, id: str, call_id: str, model: str) -> Result<SubagentOutcome, a1code.model.ModelError> {
+    if st.next >= st.outcomes.len() {
+        return .Err(a1code.model.ModelError.Unavailable { detail: "script sous-agents épuisé : aucune sortie restante" })
+    }
+    let idx: u64 = st.next
+    st.next = idx + 1u64
+    let out: SubagentOutcome = st.outcomes[idx].clone()
+    if out.id.is_empty() {
+        out.id = id.clone()
+    }
+    if out.call_id.is_empty() {
+        out.call_id = call_id.clone()
+    }
+    if out.model.is_empty() {
+        out.model = model.clone()
+    }
+    .Ok(out)
+}
+
+priv fn scripted_subagents_cancel(mut st: ScriptedSubagentsState, id: str) -> bool {
+    if id.is_empty() {
+        return false
+    }
+    if st.cancelled.contains(id.clone()) {
+        return false
+    }
+    st.cancelled.push(id.clone())
+    true
+}
+
+/// Runner scripté déterministe pour tests unitaires hors-ligne : chaque
+/// `run_one` consomme l'outcome suivant (id/call_id/model vides complétés par
+/// la requête), `start_bg` rend immédiatement `running`, `list_models` rend
+/// `models_text`, `cancel` mémorise/accepte un id non vide.
+pub layer ScriptedSubagents(move outcomes: Vec<SubagentOutcome>, models_text: str): SubagentRunner {
+    let state: std.sync.Mutex<ScriptedSubagentsState> = scripted_subagents_new(move outcomes, models_text.clone())
+
+    fn run_one(req: SubagentRequest) -> SubagentOutcome fails { a1code.model.ModelError } {
+        let rid: str = req.id.clone()
+        let cid: str = req.call_id.clone()
+        let mdl: str = req.model.clone()
+        let resp = state.with(|mut st: ScriptedSubagentsState| -> Result<SubagentOutcome, a1code.model.ModelError> { scripted_subagents_pop(mut st, rid.clone(), cid.clone(), mdl.clone()) })
+        match resp {
+            .Ok(value) => value,
+            .Err(error) => fail error,
+        }
+    }
+
+    fn start_bg(req: SubagentRequest) -> SubagentOutcome fails { a1code.model.ModelError } {
+        running_subagent_outcome(req)
+    }
+
+    fn cancel(id: str) -> bool {
+        let id_owned: str = id.clone()
+        state.with(|mut st: ScriptedSubagentsState| -> bool { scripted_subagents_cancel(mut st, id_owned.clone()) })
+    }
+
+    fn list_models(_query: str, _provider: str, _limit: u64) -> str fails { a1code.model.ModelError } {
+        state.with(|mut st: ScriptedSubagentsState| -> str { st.models_text.clone() })
+    }
+}
+
+/// Enregistre la requête complète d'un appel de runner dans un vecteur de
+/// traçabilité (double de test).
+priv fn record_subagent_request(recorded: view std.sync.Mutex<Vec<str>>, kind: str, req: SubagentRequest) {
+    let line: str = "${kind};id=${req.id};call_id=${req.call_id};agent=${req.agent};description=${req.description};model=${req.model};effort=${req.effort};parent_model=${req.parent_model};workspace=${req.workspace};session_id=${req.session_id};background=${req.background};worktree=${req.worktree};max_turns=${req.max_turns};prompt=${req.prompt};parent_context=${req.parent_context}"
+    recorded.with(|mut v: Vec<str>| -> () { v.push(line.clone()) })
+}
+
+/// Variante de [[ScriptedSubagents]] qui journalise chaque requête reçue
+/// (`run_one`, `start_bg`, `cancel`, `list_models`) pour vérifier les champs
+/// exacts (effort, session_id, background, worktree, limites).
+priv layer RecordingScriptedSubagents(recorded: view std.sync.Mutex<Vec<str>>, move outcomes: Vec<SubagentOutcome>, models_text: str): SubagentRunner {
+    let state: std.sync.Mutex<ScriptedSubagentsState> = scripted_subagents_new(move outcomes, models_text.clone())
+
+    fn run_one(req: SubagentRequest) -> SubagentOutcome fails { a1code.model.ModelError } {
+        record_subagent_request(recorded, "run_one", req.clone())
+        let rid: str = req.id.clone()
+        let cid: str = req.call_id.clone()
+        let mdl: str = req.model.clone()
+        let resp = state.with(|mut st: ScriptedSubagentsState| -> Result<SubagentOutcome, a1code.model.ModelError> { scripted_subagents_pop(mut st, rid.clone(), cid.clone(), mdl.clone()) })
+        match resp {
+            .Ok(value) => value,
+            .Err(error) => fail error,
+        }
+    }
+
+    fn start_bg(req: SubagentRequest) -> SubagentOutcome fails { a1code.model.ModelError } {
+        record_subagent_request(recorded, "start_bg", req.clone())
+        running_subagent_outcome(req)
+    }
+
+    fn cancel(id: str) -> bool {
+        let line: str = "cancel;id=${id.clone()}"
+        recorded.with(|mut v: Vec<str>| -> () { v.push(line.clone()) })
+        let id_owned: str = id.clone()
+        state.with(|mut st: ScriptedSubagentsState| -> bool { scripted_subagents_cancel(mut st, id_owned.clone()) })
+    }
+
+    fn list_models(query: str, provider: str, limit: u64) -> str fails { a1code.model.ModelError } {
+        let line: str = "list_models;query=${query.clone()};provider=${provider.clone()};limit=${limit}"
+        recorded.with(|mut v: Vec<str>| -> () { v.push(line.clone()) })
+        state.with(|mut st: ScriptedSubagentsState| -> str { st.models_text.clone() })
+    }
+}
+
+/// Tour de sous-agent autonome : même boucle que [[run_turn_core]] avec ses
+/// propres `SessionProcs` refermés par defer et sans sous-agents imbriqués
+/// ([[NoSubagents]]). Réutilisé par [[InlineSubagentRunner]] et, côté hôte,
+/// par `HttpSubagentRunner`.
+pub fn run_subagent_turn(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let procs = new_session_procs()
     defer close_session_procs(move procs)
-    run_turn_core(move state, prompt, limits, [], mut procs)?
+    provide { a1code.agent.NoSubagents } {
+        run_turn_core(move state, prompt, limits, [], mut procs)?
+    }
+}
+
+/// Exécute un sous-agent sur la pile de services du parent (repli historique
+/// et tests) : workspace/worktree, mode plan pour `explore`, profondeur 1,
+/// prompt parent+mission fusionné en un seul message `user`, digest court,
+/// fichiers modifiés, tokens et coût estimé.
+priv fn run_subagent_inline(req: SubagentRequest) -> SubagentOutcome needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
+    let effective_model: str = if !req.model.is_empty() { req.model.clone() } else { req.parent_model.clone() }
+    let dot_ws: str = "."
+    let base_ws: str = if req.workspace.is_empty() { dot_ws } else { req.workspace.clone() }
+    let child_ws: str = base_ws.clone()
+    let no_prefix: str = ""
+    let summary_prefix: str = no_prefix.clone()
+    if req.worktree {
+        match a1code.tools.create_subagent_worktree(base_ws.clone(), req.id.clone()) {
+            .Ok(wt) => {
+                child_ws = wt.clone()
+                summary_prefix = "worktree : ${wt}\n"
+            }
+            .Err(msg) => {
+                let err_status: str = "error"
+                return SubagentOutcome {
+                    id: req.id.clone(),
+                    call_id: req.call_id.clone(),
+                    ok: false,
+                    status: err_status.clone(),
+                    model: effective_model.clone(),
+                    summary: msg,
+                    files_modified: [],
+                    prompt_tokens: 0u64,
+                    completion_tokens: 0u64,
+                    cached_tokens: 0u64,
+                    cost_micros: 0u64,
+                }
+            }
+        }
+    }
+    let child: a1code.events.State = a1code.events.initial()
+    child.workspace = child_ws.clone()
+    child.model = effective_model.clone()
+    let default_sid: str = "subagent"
+    child.session_id = if req.session_id.is_empty() { default_sid.clone() } else { req.session_id.clone() }
+    child.plan_mode = req.agent == "explore"
+    child.subagent_depth = 1u64
+    let combined_prompt: str = subagent_prompt_with_context(req.parent_context.clone(), req.prompt.clone())
+    let max_turns: u64 = if req.max_turns == 0u64 { 1u64 } else { req.max_turns }
+    let (done, child_emitted) = run_subagent_turn(move child, combined_prompt, Limits { max_turns })?
+    let digest_raw: str = last_assistant_text(done.clone(), 2000u64)
+    let empty_digest: str = "(sous-agent sans réponse texte)"
+    let digest: str = if digest_raw.is_empty() { empty_digest.clone() } else { digest_raw.clone() }
+    let files: Vec<str> = modified_files(child_emitted.clone())
+    let p_tok: u64 = done.tokens_prompt
+    let c_tok: u64 = done.tokens_completion
+    let cached_tok: u64 = done.tokens_cached
+    let cost: u64 = match a1code.model_http.spec_for_runtime(effective_model.clone()) {
+        .Some(spec) => a1code.model_http.estimate_usage_cost_micros(spec, p_tok, c_tok, cached_tok),
+        .None => 0u64,
+    }
+    let ok_status: str = "ok"
+    let summary: str = "${summary_prefix}${digest}"
+    SubagentOutcome {
+        id: req.id.clone(),
+        call_id: req.call_id.clone(),
+        ok: true,
+        status: ok_status.clone(),
+        model: effective_model.clone(),
+        summary,
+        files_modified: files,
+        prompt_tokens: p_tok,
+        completion_tokens: c_tok,
+        cached_tokens: cached_tok,
+        cost_micros: cost,
+    }
+}
+
+/// Runner de repli conservant 100 % la pile de services du parent (le
+/// `StreamingPull` du tour parent sert aussi au sous-agent). Utilisé
+/// implicitement par les entrées historiques [[run_turn]],
+/// [[run_turn_parallel]], [[run_turn_parallel_with_procs]] et
+/// [[run_turn_parallel_with_procs_images]].
+pub layer InlineSubagentRunner: SubagentRunner needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    fn run_one(req: SubagentRequest) -> SubagentOutcome fails { a1code.model.ModelError } {
+        run_subagent_inline(req)?
+    }
+
+    fn start_bg(req: SubagentRequest) -> SubagentOutcome fails { a1code.model.ModelError } {
+        running_subagent_outcome(req)
+    }
+
+    fn cancel(_id: str) -> bool { false }
+
+    fn list_models(query: str, provider: str, limit: u64) -> str fails { a1code.model.ModelError } {
+        a1code.model_http.format_models_list(a1code.model_http.load_models_cache(), query, provider, limit)
+    }
 }
 
 /// Retire les images de la mémoire inter-tours : elles ne vivent que pendant
@@ -2200,20 +2746,44 @@ priv fn strip_history_images(move state: a1code.events.State) -> a1code.events.S
 /// Variante de [[run_turn_parallel_with_procs]] avec pièces jointes images
 /// pour le message utilisateur courant. Les images restent attachées au
 /// message pendant tout le tour (outils, compaction), puis sont retirées de
-/// `state.history` avant de rendre la main.
+/// `state.history` avant de rendre la main. Signature historique inchangée :
+/// [[InlineSubagentRunner]] est fourni en interne pour les appels `task`.
 pub fn run_turn_parallel_with_procs_images(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
-    let (next, emitted) = run_turn_core(move state, prompt, limits, move images, mut procs)?
+    let (next, emitted) = provide { a1code.agent.InlineSubagentRunner } {
+        run_turn_core(move state, prompt, limits, move images, mut procs)?
+    }
     (strip_history_images(move next), emitted)
 }
 
 pub fn run_turn_parallel_with_procs(move state: a1code.events.State, prompt: str, limits: Limits, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
-    run_turn_core(move state, prompt, limits, [], mut procs)?
+    provide { a1code.agent.InlineSubagentRunner } {
+        run_turn_core(move state, prompt, limits, [], mut procs)?
+    }
 }
 
 pub fn run_turn_parallel(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let procs = new_session_procs()
     defer close_session_procs(move procs)
-    run_turn_core(move state, prompt, limits, [], mut procs)?
+    provide { a1code.agent.InlineSubagentRunner } {
+        run_turn_core(move state, prompt, limits, [], mut procs)?
+    }
+}
+
+/// Variante avec `SubagentRunner` explicite fourni par l'appelant (TUI/REPL) :
+/// les sous-agents `task` sont délégués au runner (HTTP en production), le pool
+/// de tâches restant celui de l'hôte.
+pub fn run_turn_parallel_with_procs_images_subagents(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.SubagentRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
+    run_turn_core(move state, prompt, limits, move images, mut procs)?
+}
+
+/// Entrée avec `SubagentRunner` explicite (tests ScriptedSubagents et hôte) :
+/// fournit `std.tasks.Tasks.Deterministic` (largeur 1) comme [[run_turn]].
+pub fn run_turn_with_subagents(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.SubagentRunner, std.sys.Fs, std.sys.Process, std.sys.Env } fails { a1code.model.ModelError } {
+    let procs = new_session_procs()
+    defer close_session_procs(move procs)
+    provide { std.tasks.Tasks.Deterministic } {
+        run_turn_core(move state, prompt, limits, [], mut procs)?
+    }
 }
 
 /// Entrée historique : fournit `std.tasks.Tasks.Deterministic` (largeur 1,
@@ -2229,7 +2799,9 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
 priv fn run_turn_inner(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let procs = new_session_procs()
     defer close_session_procs(move procs)
-    run_turn_core(move state, prompt, limits, [], mut procs)?
+    provide { a1code.agent.InlineSubagentRunner } {
+        run_turn_core(move state, prompt, limits, [], mut procs)?
+    }
 }
 
 @inline(never)
@@ -2250,7 +2822,7 @@ priv fn compacted_with_turn_images(head_msg: a1code.chat.ApiMessage, summary: st
     compacted
 }
 
-priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
+priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.SubagentRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let emitted: Vec<a1code.events.Event> = []
     // Répertoire de travail de la session (`/cd`, projeté dans l'état) :
     // policy, résolution des chemins d'outils, cwd bash par défaut et
@@ -2574,6 +3146,134 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
                     }
                     continue
                 }
+                if batch_task_eligible(exec_calls.clone(), hook_denies.clone(), hook_forces.clone(), state.subagent_depth) {
+                    if a1code.agent.CancelToken.cancelled() {
+                        state = emit(move state, .TurnFinished { reason: "annulé" }, mut emitted)
+                        return (state, emitted)
+                    }
+                    let n_calls: u64 = exec_calls.len()
+                    let reqs: Vec<Option<SubagentRequest>> = []
+                    let outcomes: Vec<Option<SubagentOutcome>> = []
+                    let errors: Vec<Option<str>> = []
+                    let none_req: Option<SubagentRequest> = .None
+                    let none_out: Option<SubagentOutcome> = .None
+                    let none_err: Option<str> = .None
+                    for _i in 0..n_calls {
+                        reqs.push(none_req.clone())
+                        outcomes.push(none_out.clone())
+                        errors.push(none_err.clone())
+                    }
+                    for i in 0..n_calls {
+                        let c_i = exec_calls[i].clone()
+                        state = emit(move state, .ToolRequested { call_id: c_i.id.clone(), tool: c_i.name.clone(), args_json: c_i.args_json.clone() }, mut emitted)
+                        let approved_k: bool = special_tool_approved(c_i.id.clone(), c_i.name.clone(), c_i.args_json.clone(), hook_forces[i])
+                        state = emit(move state, .ApprovalDecided { call_id: c_i.id.clone(), approved: approved_k }, mut emitted)
+                        if !approved_k {
+                            let denied_batch: str = "approbation refusée"
+                            errors[i] = .Some(denied_batch.clone())
+                            continue
+                        }
+                        let decoded_batch: Result<TaskArgs, str> = try {
+                            Result<TaskArgs, str>.Ok(std.json.decode<TaskArgs>(c_i.args_json.clone())?)
+                        } catch {
+                            std.json.Bad { .. } => Result<TaskArgs, str>.Err("arguments invalides pour task: ${c_i.args_json}"),
+                        }
+                        let req_res: Result<SubagentRequest, str> = match move decoded_batch {
+                            .Ok(kargs_b) => prepare_subagent_request(state.clone(), c_i.id.clone(), kargs_b, workspace.clone()),
+                            .Err(msg_dec_b) => Result<SubagentRequest, str>.Err(msg_dec_b),
+                        }
+                        match move req_res {
+                            .Ok(req_i) => {
+                                state = emit(move state, .SubagentSpawned { id: req_i.id.clone(), call_id: c_i.id.clone(), agent: req_i.agent.clone(), model: req_i.model.clone(), description: req_i.description.clone(), workspace: req_i.workspace.clone() }, mut emitted)
+                                reqs[i] = .Some(req_i)
+                            }
+                            .Err(msg_r) => {
+                                errors[i] = .Some(msg_r.clone())
+                            }
+                        }
+                    }
+                    let cfg_batch = a1code.config_file.load_subagent_config()
+                    let max_par: u64 = if cfg_batch.max_parallel < 1u64 { 1u64 } else { cfg_batch.max_parallel }
+                    let chunk_start: u64 = 0u64
+                    while chunk_start < n_calls {
+                        let chunk_end: u64 = if chunk_start + max_par > n_calls { n_calls } else { chunk_start + max_par }
+                        // Tranches bornées par `subagent_max_parallel`. Le port
+                        // SubagentRunner peut porter un état non shareable (Mutex
+                        // du runner scripté, client HTTP) : exécution séquentielle
+                        // déterministe dans la tranche, ordre préservé et échec
+                        // d'un appel isolé aux autres.
+                        for j in chunk_start..chunk_end {
+                            let req_opt: Option<SubagentRequest> = reqs[j].clone()
+                            match move req_opt {
+                                .Some(req_j) => {
+                                    let run_res: Result<SubagentOutcome, str> = try {
+                                        Result<SubagentOutcome, str>.Ok(a1code.agent.SubagentRunner.run_one(req_j)?)
+                                    } catch {
+                                        a1code.model.ModelError.Unavailable { detail } => Result<SubagentOutcome, str>.Err("subagent en échec : ${detail}"),
+                                        a1code.model.ModelError.BadResponse { detail } => Result<SubagentOutcome, str>.Err("subagent en échec : ${detail}"),
+                                    }
+                                    match move run_res {
+                                        .Ok(out_j) => outcomes[j] = .Some(out_j),
+                                        .Err(msg_j) => errors[j] = .Some(msg_j),
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        chunk_start = chunk_end
+                    }
+                    for i in 0..n_calls {
+                        let c_i = exec_calls[i].clone()
+                        match reqs[i].clone() {
+                            .Some(req_i) => {
+                                match outcomes[i].clone() {
+                                    .Some(out_i) => {
+                                        if out_i.status != "running" {
+                                            state = emit(move state, .SubagentFinished {
+                                                id: out_i.id.clone(),
+                                                call_id: out_i.call_id.clone(),
+                                                ok: out_i.ok,
+                                                summary: out_i.summary.clone(),
+                                                files_modified: out_i.files_modified.clone(),
+                                                prompt_tokens: out_i.prompt_tokens,
+                                                completion_tokens: out_i.completion_tokens,
+                                                cached_tokens: out_i.cached_tokens,
+                                                cost_micros: out_i.cost_micros,
+                                            }, mut emitted)
+                                        }
+                                        let summary_i: str = format_subagent_outcome(out_i.clone())
+                                        state = emit(move state, .ToolCompleted { call_id: c_i.id.clone(), ok: out_i.ok, summary: summary_i.clone() }, mut emitted)
+                                        messages.push(a1code.chat.tool_result(c_i.id.clone(), summary_i))
+                                    }
+                                    .None => {
+                                        let msg_def1: str = "sous-agent sans résultat"
+                                        let msg_i: str = (errors[i].clone() ?? msg_def1.clone())
+                                        state = emit(move state, .SubagentFinished {
+                                            id: req_i.id.clone(),
+                                            call_id: c_i.id.clone(),
+                                            ok: false,
+                                            summary: msg_i.clone(),
+                                            files_modified: [],
+                                            prompt_tokens: 0u64,
+                                            completion_tokens: 0u64,
+                                            cached_tokens: 0u64,
+                                            cost_micros: 0u64,
+                                        }, mut emitted)
+                                        state = emit(move state, .ToolCompleted { call_id: c_i.id.clone(), ok: false, summary: msg_i.clone() }, mut emitted)
+                                        messages.push(a1code.chat.tool_result(c_i.id.clone(), msg_i))
+                                    }
+                                }
+                            }
+                            .None => {
+                                let msg_def2: str = "sous-agent non démarré"
+                                let msg_i2: str = (errors[i].clone() ?? msg_def2.clone())
+                                state = emit(move state, .ToolCompleted { call_id: c_i.id.clone(), ok: false, summary: msg_i2.clone() }, mut emitted)
+                                messages.push(a1code.chat.tool_result(c_i.id.clone(), msg_i2))
+                            }
+                        }
+                    }
+                    continue
+                }
                 let call_idx: u64 = 0
                 for call in move exec_calls {
                     let hook_deny: Option<str> = hook_denies[call_idx].clone()
@@ -2688,6 +3388,84 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
                         }
                         continue
                     }
+                    if call.name == "list_models" {
+                        let approved_lm: bool = special_tool_approved(call.id.clone(), call.name.clone(), call.args_json.clone(), hook_force)
+                        state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved: approved_lm }, mut emitted)
+                        if !approved_lm {
+                            let denied_lm: str = "approbation refusée"
+                            state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok: false, summary: denied_lm.clone() }, mut emitted)
+                            messages.push(a1code.chat.tool_result(call.id, denied_lm))
+                            continue
+                        }
+                        let lm_outcome: Result<str, str> = try {
+                            let largs = std.json.decode<ListModelsArgs>(call.args_json.clone())?
+                            let empty_lm: str = ""
+                            let q_lm: str = match largs.query.clone() {
+                                .Some(q_g) => q_g.clone(),
+                                .None => empty_lm.clone(),
+                            }
+                            let p_lm: str = match largs.provider.clone() {
+                                .Some(p_g) => p_g.clone(),
+                                .None => empty_lm.clone(),
+                            }
+                            let lim_lm: u64 = largs.limit ?? 20u64
+                            Result<str, str>.Ok(a1code.agent.SubagentRunner.list_models(q_lm, p_lm, lim_lm)?)
+                        } catch {
+                            std.json.Bad { .. } => Result<str, str>.Err("arguments invalides pour list_models: ${call.args_json}"),
+                            a1code.model.ModelError.Unavailable { detail } => Result<str, str>.Err("list_models en échec : ${detail}"),
+                            a1code.model.ModelError.BadResponse { detail } => Result<str, str>.Err("list_models en échec : ${detail}"),
+                        }
+                        match move lm_outcome {
+                            .Ok(result_lm) => {
+                                state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok: true, summary: result_lm.clone() }, mut emitted)
+                                messages.push(a1code.chat.tool_result(call.id, result_lm))
+                            }
+                            .Err(msg_lm) => {
+                                state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok: false, summary: msg_lm.clone() }, mut emitted)
+                                messages.push(a1code.chat.tool_result(call.id, msg_lm))
+                            }
+                        }
+                        continue
+                    }
+                    if call.name == "subagent_cancel" {
+                        let approved_sc: bool = special_tool_approved(call.id.clone(), call.name.clone(), call.args_json.clone(), hook_force)
+                        state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved: approved_sc }, mut emitted)
+                        if !approved_sc {
+                            let denied_sc: str = "approbation refusée"
+                            state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok: false, summary: denied_sc.clone() }, mut emitted)
+                            messages.push(a1code.chat.tool_result(call.id, denied_sc))
+                            continue
+                        }
+                        let sc_outcome: Result<(str, bool), str> = try {
+                            let cargs = std.json.decode<SubagentCancelArgs>(call.args_json.clone())?
+                            let id_sc: str = cargs.id.trim().clone()
+                            if id_sc.is_empty() {
+                                Result<(str, bool), str>.Err("subagent_cancel : id requis")
+                            } else {
+                                let did_sc: bool = a1code.agent.SubagentRunner.cancel(id_sc.clone())
+                                Result<(str, bool), str>.Ok((id_sc, did_sc))
+                            }
+                        } catch {
+                            std.json.Bad { .. } => Result<(str, bool), str>.Err("arguments invalides pour subagent_cancel: ${call.args_json}"),
+                        }
+                        match move sc_outcome {
+                            .Ok(pair_sc) => {
+                                let (id_sc, did_sc) = pair_sc
+                                let msg_sc: str = if did_sc {
+                                    "sous-agent ${id_sc} annulé"
+                                } else {
+                                    "sous-agent ${id_sc} introuvable ou déjà terminé"
+                                }
+                                state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok: did_sc, summary: msg_sc.clone() }, mut emitted)
+                                messages.push(a1code.chat.tool_result(call.id, msg_sc))
+                            }
+                            .Err(msg_sc2) => {
+                                state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok: false, summary: msg_sc2.clone() }, mut emitted)
+                                messages.push(a1code.chat.tool_result(call.id, msg_sc2))
+                            }
+                        }
+                        continue
+                    }
                     if call.name == "task" {
                         let approved_k: bool = special_tool_approved(call.id.clone(), call.name.clone(), call.args_json.clone(), hook_force)
                         state = emit(move state, .ApprovalDecided { call_id: call.id.clone(), approved: approved_k }, mut emitted)
@@ -2703,39 +3481,94 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
                             messages.push(a1code.chat.tool_result(call.id, blocked_t))
                             continue
                         }
-                        let task_outcome: Result<(bool, str), str> = try {
-                            let kargs = std.json.decode<TaskArgs>(call.args_json.clone())?
-                            if kargs.prompt.trim().is_empty() {
-                                Result<(bool, str), str>.Err("task : prompt requis")
-                            } else {
-                                let child_s = a1code.events.initial()
-                                child_s.workspace = state.workspace.clone()
-                                child_s.model = state.model.clone()
-                                child_s.session_id = "subagent"
-                                child_s.plan_mode = true
-                                child_s.subagent_depth = 1u64
-                                let seed_t: str = parent_context_text(state.clone())
-                                if !seed_t.is_empty() {
-                                    child_s.history.push(a1code.chat.text("user", "[contexte du tour parent]\n${seed_t}"))
-                                }
-                                let (child_done, _child_emitted) = run_subagent(move child_s, kargs.prompt.clone(), Limits { max_turns: 8u64 })?
-                                let digest_t: str = last_assistant_text(child_done, 2000u64)
-                                Result<(bool, str), str>.Ok((true, if digest_t.is_empty() { "(sous-agent sans réponse texte)" } else { digest_t }))
-                            }
+                        let decoded_task: Result<TaskArgs, str> = try {
+                            Result<TaskArgs, str>.Ok(std.json.decode<TaskArgs>(call.args_json.clone())?)
                         } catch {
-                            std.json.Bad { .. } => Result<(bool, str), str>.Err("arguments invalides pour task: ${call.args_json}"),
-                            a1code.model.ModelError.Unavailable { detail } => Result<(bool, str), str>.Err("subagent en échec : ${detail}"),
-                            a1code.model.ModelError.BadResponse { detail } => Result<(bool, str), str>.Err("subagent en échec : ${detail}"),
+                            std.json.Bad { .. } => Result<TaskArgs, str>.Err("arguments invalides pour task: ${call.args_json}"),
                         }
-                        match move task_outcome {
-                            .Ok(pair_k) => {
-                                let (ok_k, result_k) = pair_k
-                                state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok: ok_k, summary: result_k.clone() }, mut emitted)
-                                messages.push(a1code.chat.tool_result(call.id, result_k))
-                            }
+                        let task_built: Result<SubagentRequest, str> = match move decoded_task {
+                            .Ok(kargs_d) => prepare_subagent_request(state.clone(), call.id.clone(), kargs_d, workspace.clone()),
+                            .Err(msg_dec) => Result<SubagentRequest, str>.Err(msg_dec),
+                        }
+                        match move task_built {
                             .Err(msg_k) => {
                                 state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok: false, summary: msg_k.clone() }, mut emitted)
                                 messages.push(a1code.chat.tool_result(call.id, msg_k))
+                            }
+                            .Ok(req_k) => {
+                                state = emit(move state, .SubagentSpawned { id: req_k.id.clone(), call_id: call.id.clone(), agent: req_k.agent.clone(), model: req_k.model.clone(), description: req_k.description.clone(), workspace: req_k.workspace.clone() }, mut emitted)
+                                if req_k.background {
+                                    let bg_res: Result<SubagentOutcome, str> = try {
+                                        Result<SubagentOutcome, str>.Ok(a1code.agent.SubagentRunner.start_bg(req_k.clone())?)
+                                    } catch {
+                                        a1code.model.ModelError.Unavailable { detail } => Result<SubagentOutcome, str>.Err("subagent en échec : ${detail}"),
+                                        a1code.model.ModelError.BadResponse { detail } => Result<SubagentOutcome, str>.Err("subagent en échec : ${detail}"),
+                                    }
+                                    match move bg_res {
+                                        .Ok(out_bg) => {
+                                            let summary_bg: str = format_subagent_running(out_bg.clone())
+                                            state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok: true, summary: summary_bg.clone() }, mut emitted)
+                                            messages.push(a1code.chat.tool_result(call.id, summary_bg))
+                                        }
+                                        .Err(msg_bg) => {
+                                            state = emit(move state, .SubagentFinished {
+                                                id: req_k.id.clone(),
+                                                call_id: call.id.clone(),
+                                                ok: false,
+                                                summary: msg_bg.clone(),
+                                                files_modified: [],
+                                                prompt_tokens: 0u64,
+                                                completion_tokens: 0u64,
+                                                cached_tokens: 0u64,
+                                                cost_micros: 0u64,
+                                            }, mut emitted)
+                                            state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok: false, summary: msg_bg.clone() }, mut emitted)
+                                            messages.push(a1code.chat.tool_result(call.id, msg_bg))
+                                        }
+                                    }
+                                } else {
+                                    let run_res: Result<SubagentOutcome, str> = try {
+                                        Result<SubagentOutcome, str>.Ok(a1code.agent.SubagentRunner.run_one(req_k.clone())?)
+                                    } catch {
+                                        a1code.model.ModelError.Unavailable { detail } => Result<SubagentOutcome, str>.Err("subagent en échec : ${detail}"),
+                                        a1code.model.ModelError.BadResponse { detail } => Result<SubagentOutcome, str>.Err("subagent en échec : ${detail}"),
+                                    }
+                                    match move run_res {
+                                        .Ok(out_k) => {
+                                            if out_k.status != "running" {
+                                                state = emit(move state, .SubagentFinished {
+                                                    id: out_k.id.clone(),
+                                                    call_id: out_k.call_id.clone(),
+                                                    ok: out_k.ok,
+                                                    summary: out_k.summary.clone(),
+                                                    files_modified: out_k.files_modified.clone(),
+                                                    prompt_tokens: out_k.prompt_tokens,
+                                                    completion_tokens: out_k.completion_tokens,
+                                                    cached_tokens: out_k.cached_tokens,
+                                                    cost_micros: out_k.cost_micros,
+                                                }, mut emitted)
+                                            }
+                                            let summary_k: str = format_subagent_outcome(out_k.clone())
+                                            state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok: out_k.ok, summary: summary_k.clone() }, mut emitted)
+                                            messages.push(a1code.chat.tool_result(call.id, summary_k))
+                                        }
+                                        .Err(msg_k2) => {
+                                            state = emit(move state, .SubagentFinished {
+                                                id: req_k.id.clone(),
+                                                call_id: call.id.clone(),
+                                                ok: false,
+                                                summary: msg_k2.clone(),
+                                                files_modified: [],
+                                                prompt_tokens: 0u64,
+                                                completion_tokens: 0u64,
+                                                cached_tokens: 0u64,
+                                                cost_micros: 0u64,
+                                            }, mut emitted)
+                                            state = emit(move state, .ToolCompleted { call_id: call.id.clone(), ok: false, summary: msg_k2.clone() }, mut emitted)
+                                            messages.push(a1code.chat.tool_result(call.id, msg_k2))
+                                        }
+                                    }
+                                }
                             }
                         }
                         continue
@@ -4397,4 +5230,215 @@ test "agent: images retirées de l'historique après le tour et réinjectées ap
     let already = compacted_with_turn_images(head, "résumé", tail_img, [img.clone()], "q")
     assert already.len() == 3u64
     assert already[2u64].images.len() == 1u64
+}
+
+test "agent: list_models délègue au SubagentRunner et pousse le résultat" {
+    let no_outcomes: Vec<SubagentOutcome> = []
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "lm1", name: "list_models", args_json: "{\"query\":\"gpt\",\"provider\":\"openai\",\"limit\":5}" }] },
+        .Text { text: "fini" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, a1code.agent.ScriptedSubagents(no_outcomes, "CATALOGUE_LM_MARKER"), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let (s, emitted) = run_turn_with_subagents(move a1code.events.initial(), "liste les modèles", default_limits())?
+        assert transcript_has(s, "CATALOGUE_LM_MARKER")
+        let done_ok: bool = false
+        for ev in move emitted {
+            match move ev {
+                .ToolCompleted { call_id, ok, summary } => {
+                    if call_id == "lm1" && ok && summary.contains("CATALOGUE_LM_MARKER") {
+                        done_ok = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert done_ok
+    }
+}
+
+test "agent: subagent_cancel appelle SubagentRunner.cancel et rend le résultat" {
+    let no_outcomes_sc: Vec<SubagentOutcome> = []
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "sc1", name: "subagent_cancel", args_json: "{\"id\":\"sa1\"}" }] },
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "sc2", name: "subagent_cancel", args_json: "{\"id\":\"sa1\"}" }] },
+        .Text { text: "fini" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, a1code.agent.ScriptedSubagents(no_outcomes_sc, ""), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let (s, emitted) = run_turn_with_subagents(move a1code.events.initial(), "annule sa1", default_limits())?
+        assert transcript_has(s, "sous-agent sa1 annulé")
+        assert transcript_has(s, "sous-agent sa1 introuvable ou déjà terminé")
+        let ok1: bool = false
+        let ok2: bool = true
+        for ev in move emitted {
+            match move ev {
+                .ToolCompleted { call_id, ok, .. } => {
+                    if call_id == "sc1" {
+                        ok1 = ok
+                    }
+                    if call_id == "sc2" {
+                        ok2 = ok
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert ok1
+        assert !ok2
+    }
+}
+
+test "agent: task general transmet agent, model, effort, session_id, background et worktree" {
+    let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer { let _reqs: Vec<str> = std.sync.Mutex.into_inner(move recorded) }
+    let no_outcomes_bg: Vec<SubagentOutcome> = []
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "kbg", name: "task", args_json: "{\"prompt\":\"analyse en fond\",\"description\":\"desc-bg\",\"agent\":\"general\",\"model\":\"openai/gpt-5\",\"effort\":\"High\",\"session_id\":\"sess-1\",\"background\":true,\"worktree\":true}" }] },
+        .Text { text: "lancé" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, RecordingScriptedSubagents(recorded, no_outcomes_bg, ""), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let (s, emitted) = run_turn_with_subagents(move a1code.events.initial(), "délègue en fond", default_limits())?
+        assert transcript_has(s, "running")
+        let spawn_ok: bool = false
+        let finished_n: u64 = 0u64
+        let running_ok: bool = false
+        for ev in move emitted {
+            match move ev {
+                .SubagentSpawned { id, agent, model, description, workspace, .. } => {
+                    if id == "sess-1" && agent == "general" && model == "openai/gpt-5" && description == "desc-bg" && workspace == "." {
+                        spawn_ok = true
+                    }
+                }
+                .SubagentFinished { .. } => finished_n += 1u64,
+                .ToolCompleted { call_id, ok, summary } => {
+                    if call_id == "kbg" && ok && summary.contains("\"status\":\"running\"") && summary.contains("\"id\":\"sess-1\"") && summary.contains("\"model\":\"openai/gpt-5\"") {
+                        running_ok = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert spawn_ok
+        assert finished_n == 0u64
+        assert running_ok
+    }
+    let reqs: Vec<str> = recorded.with(|mut v: Vec<str>| -> Vec<str> { v.clone() })
+    assert reqs.len() == 1u64
+    assert reqs[0].contains("start_bg;")
+    assert reqs[0].contains("id=sess-1;")
+    assert reqs[0].contains("agent=general;")
+    assert reqs[0].contains("model=openai/gpt-5;")
+    assert reqs[0].contains("effort=high;")
+    assert reqs[0].contains("session_id=sess-1;")
+    assert reqs[0].contains("background=true;")
+    assert reqs[0].contains("worktree=true;")
+    assert reqs[0].contains("description=desc-bg;")
+    assert reqs[0].contains("max_turns=20;")
+}
+
+test "agent: lot de 3 task multi-modèles — ordre, échec isolé, spawn/finish, tokens et coût" {
+    let outcomes: Vec<SubagentOutcome> = [
+        SubagentOutcome { id: "", call_id: "", ok: true, status: "ok", model: "m1", summary: "résultat un", files_modified: ["a.blood"], prompt_tokens: 10u64, completion_tokens: 5u64, cached_tokens: 2u64, cost_micros: 100u64 },
+        SubagentOutcome { id: "", call_id: "", ok: false, status: "error", model: "m2", summary: "échec isolé", files_modified: [], prompt_tokens: 20u64, completion_tokens: 7u64, cached_tokens: 0u64, cost_micros: 50u64 },
+        SubagentOutcome { id: "", call_id: "", ok: true, status: "ok", model: "m3", summary: "résultat trois", files_modified: ["b.blood", "c.blood"], prompt_tokens: 30u64, completion_tokens: 9u64, cached_tokens: 1u64, cost_micros: 25u64 },
+    ]
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [
+            a1code.model.ToolCallReq { id: "c1", name: "task", args_json: "{\"prompt\":\"un\",\"description\":\"d1\",\"model\":\"m1\"}" },
+            a1code.model.ToolCallReq { id: "c2", name: "task", args_json: "{\"prompt\":\"deux\",\"description\":\"d2\",\"model\":\"m2\"}" },
+            a1code.model.ToolCallReq { id: "c3", name: "task", args_json: "{\"prompt\":\"trois\",\"description\":\"d3\",\"model\":\"m3\"}" },
+        ] },
+        .Text { text: "final parent" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, a1code.agent.ScriptedSubagents(outcomes, ""), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let (s, emitted) = run_turn_with_subagents(move a1code.events.initial(), "lot de trois", default_limits())?
+        assert transcript_has(s, "final parent")
+        assert s.subagents.len() == 3u64
+        assert s.tokens_prompt == 60u64
+        assert s.tokens_completion == 21u64
+        assert s.tokens_cached == 3u64
+        assert s.subagent_cost_micros == 175u64
+        let spawns: Vec<str> = []
+        let finishes: Vec<str> = []
+        let completed: Vec<str> = []
+        for ev in move emitted {
+            match move ev {
+                .SubagentSpawned { model, .. } => spawns.push(model.clone()),
+                .SubagentFinished { ok, summary, .. } => {
+                    finishes.push(if ok { "ok:${summary}" } else { "err:${summary}" })
+                }
+                .ToolCompleted { call_id, ok, summary } => {
+                    completed.push("${call_id}:${ok}:${summary}")
+                }
+                _ => {}
+            }
+        }
+        assert spawns == ["m1", "m2", "m3"]
+        assert finishes == ["ok:résultat un", "err:échec isolé", "ok:résultat trois"]
+        assert completed.len() == 3u64
+        assert completed[0].starts_with("c1:true:")
+        assert completed[0].contains("a.blood")
+        assert completed[0].contains("résultat un")
+        assert completed[1].starts_with("c2:false:")
+        assert completed[1].contains("échec isolé")
+        assert completed[2].starts_with("c3:true:")
+        assert completed[2].contains("b.blood, c.blood")
+        assert completed[2].contains("résultat trois")
+    }
+}
+
+test "agent: task inline remonte fichiers, tokens et coût et fusionne contexte+mission en un seul user" {
+    let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer { let _sent: Vec<str> = std.sync.Mutex.into_inner(move recorded) }
+    provide { RecordingChunkedPull(recorded, [
+        [],
+        [],
+        ["<<USAGE:1000000,500000>>", "fait enfant"],
+        ["final parent"],
+    ], [
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "k1", name: "task", args_json: "{\"prompt\":\"mission enfant\",\"model\":\"test/cheap\"}" }] },
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"a.txt\",\"content\":\"hello\"}" }] },
+        .Text { text: "fait enfant" },
+        .Text { text: "final parent" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let spec = a1code.model_http.ModelInfo {
+            id: "test/cheap",
+            name: "Cheap",
+            context_tokens: 128_000u64,
+            catalog_base: "https://openrouter.ai/api/v1",
+            input_usd_micros_per_mtok: 1_000_000u64,
+            output_usd_micros_per_mtok: 2_000_000u64,
+        }
+        let catalog: Vec<a1code.model_http.ModelInfo> = [spec.clone()]
+        std.sys.Fs.make_dir_all(".a1code")?
+        std.sys.write_text(".a1code/models_cache.json", std.json.encode(catalog))?
+        let (s, emitted) = run_turn(move a1code.events.initial(), "délègue", default_limits())?
+        assert transcript_has(s, "final parent")
+        assert transcript_has(s, "fait enfant")
+        assert s.tokens_prompt == 1_000_000u64
+        assert s.tokens_completion == 500_000u64
+        assert s.subagent_cost_micros == 2_000_000u64
+        assert s.subagents.len() == 1u64
+        assert s.subagents[0].files_modified == ["a.txt"]
+        assert s.subagents[0].cost_micros == 2_000_000u64
+        let wrote: bool = try { a1code.tools.read_file("a.txt", 1, 10)? == "hello" } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+        assert wrote
+        let _ = emitted
+    }
+    let sent: Vec<str> = recorded.with(|mut v: Vec<str>| -> Vec<str> { v.clone() })
+    let has_child_user: bool = false
+    let consecutive_users: bool = false
+    let prev_was_user: bool = false
+    for i in 0..sent.len() {
+        if sent[i] == "open" {
+            prev_was_user = false
+        } else if sent[i].starts_with("user|") {
+            if prev_was_user {
+                consecutive_users = true
+            }
+            if sent[i].contains("[contexte du tour parent]") && sent[i].contains("Mission :") && sent[i].contains("mission enfant") {
+                has_child_user = true
+            }
+            prev_was_user = true
+        } else {
+            prev_was_user = false
+        }
+    }
+    assert has_child_user
+    assert !consecutive_users
 }
