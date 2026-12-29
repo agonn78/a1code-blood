@@ -152,6 +152,33 @@ priv enum RowKind {
     CodeDel
     CodeFoot
     Thinking
+    CompactionHeader { index: u64, expanded: bool }
+    CompactionBody
+    CompactionFooter { index: u64 }
+}
+
+/// Cible cliquable d'une zone de l'écran (souris : clic gauche).
+priv enum HitTarget {
+    ToggleCompaction { index: u64 }
+    ToggleTools
+    OpenSubagent { id: str }
+    OpenSubagentsMenu
+    CloseSubagentView
+    CancelSubagentView { id: str }
+    ApprovalChoice { choice: u8 }
+    QuestionOption { index: u64 }
+    MenuSelect { index: u64 }
+    CloseHelp
+    RunSlash { cmd: str }
+    CloseQueue
+}
+
+/// Zone cliquable 0-based exacte (ligne et colonnes terminal absolues).
+priv struct HitZone {
+    row: u64
+    col_start: u64
+    col_end: u64
+    target: HitTarget
 }
 
 priv struct RenderRow {
@@ -292,6 +319,10 @@ pub struct App {
     git_branch: str
     // Groupes d'outils : compactés par défaut, Ctrl+O / /details déplie
     tools_expanded: bool
+    /// Blocs de compaction dépliés (indices 0-based des entrées de compaction).
+    expanded_compactions: Vec<u64>
+    /// Zones cliquables exactes de l'écran courant, recalculées à chaque draw.
+    hit_zones: Vec<HitZone>
 
     // Cache incrémental des rangées settled (invalidé sur session/largeur)
     cache_gen: u64
@@ -303,6 +334,7 @@ pub struct App {
     cache_rows_ws: str
     cache_rows_ok: bool
     cache_rows_expanded: bool
+    cache_rows_compactions: Vec<u64>
     cache_rows: Vec<RenderRow>
     cache_live_len: u64
     cache_live_w: u64
@@ -402,6 +434,8 @@ pub fn new_app(move session: a1code.events.State, cfg: AppConfig) -> App {
         display_cwd: init_cwd,
         git_branch: "",
         tools_expanded: false,
+        expanded_compactions: [],
+        hit_zones: [],
         cache_gen: 0u64,
         cache_rows_gen: 0u64,
         cache_rows_w: 0u64,
@@ -411,6 +445,7 @@ pub fn new_app(move session: a1code.events.State, cfg: AppConfig) -> App {
         cache_rows_ws: "",
         cache_rows_ok: false,
         cache_rows_expanded: false,
+        cache_rows_compactions: [],
         cache_rows: [],
         cache_live_len: 0u64,
         cache_live_w: 0u64,
@@ -477,6 +512,8 @@ priv fn switch_session_context(mut app: App, move s: a1code.events.State) -> u64
     app.selected_image = .None
     app.subagents_live = []
     app.subagent_view = .None
+    app.expanded_compactions = []
+    app.hit_zones = []
     reset_thinking_ephemeral(mut app)
     set_session(mut app, s)
     dropped
@@ -1274,6 +1311,41 @@ priv fn find_subagent_summary(app: App, id: str) -> Option<a1code.events.Subagen
         }
     }
     .None
+}
+
+/// Résout l'identifiant public d'un sous-agent depuis le `call_id` d'un
+/// appel d'outil `task` (`.None` si inconnu).
+priv fn subagent_id_for_call(session: a1code.events.State, call_id: str) -> Option<str> {
+    for i in 0..session.subagents.len() {
+        if session.subagents[i].call_id == call_id {
+            return .Some(session.subagents[i].id.clone())
+        }
+    }
+    .None
+}
+
+/// Extrait l'id d'une ligne de transcript `subagent <id> [...]` ou
+/// `sous-agent <id> <statut>: ...` (`.None` sinon).
+priv fn parse_subagent_line_id(entry: str) -> Option<str> {
+    let rest: str = if entry.starts_with("subagent ") {
+        entry["subagent ".len()..entry.len()].clone()
+    } else if entry.starts_with("sous-agent ") {
+        entry["sous-agent ".len()..entry.len()].clone()
+    } else {
+        return .None
+    }
+    let end: u64 = 0u64
+    while end < rest.len() {
+        let b: u8 = rest.byte(end)
+        if b == ' ' || b == '[' || b == ':' {
+            break
+        }
+        end += 1u64
+    }
+    if end == 0u64 {
+        return .None
+    }
+    .Some(rest[0..end].clone())
 }
 
 priv fn push_live_log(mut live: SubagentLive, line: str) {
@@ -2656,6 +2728,133 @@ priv fn push_blank(mut out: Vec<RenderRow>) {
     }
 }
 
+/// Insère une règle horizontale discrète pleine largeur entre deux sections,
+/// sans jamais empiler deux règles consécutives (un blanc de fin est remplacé
+/// par la règle pour garder une hauteur sobre).
+priv fn push_section_divider(mut out: Vec<RenderRow>, width: u64) {
+    if out.is_empty() {
+        return
+    }
+    let last_kind: RowKind = out[out.len() - 1u64].kind
+    if last_kind == .Rule {
+        return
+    }
+    if last_kind == .Blank {
+        let _removed: Option<RenderRow> = try { .Some(out.pop()?) } catch {
+            std.NotFound { .. } => .None,
+        }
+    }
+    let w: u64 = if width == 0u64 { 1u64 } else { width }
+    out.push(RenderRow { kind: .Rule, text: repeat_str("─", w), spans: [], first: true })
+}
+
+/// Espacement avant un bloc de contenu : un blanc sauf si une règle sépare
+/// déjà (évite les lignes vides redondantes après un divider).
+priv fn push_block_gap(mut out: Vec<RenderRow>) {
+    if !out.is_empty() && out[out.len() - 1u64].kind != .Rule {
+        push_blank(mut out)
+    }
+}
+
+priv fn vec_u64_contains(v: Vec<u64>, x: u64) -> bool {
+    for i in 0..v.len() {
+        if v[i] == x {
+            return true
+        }
+    }
+    false
+}
+
+priv fn u64_lists_equal(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn token_word(n: u64) -> str {
+    if n > 1u64 { "tokens" } else { "token" }
+}
+
+/// `1200 tokens IN / 350 tokens out` (pluriel au-delà de 1) ; vide si 0/0.
+priv fn format_compaction_label(tokens_in: u64, tokens_out: u64) -> str {
+    if tokens_in == 0u64 && tokens_out == 0u64 {
+        return ""
+    }
+    "${tokens_in} ${token_word(tokens_in)} IN / ${tokens_out} ${token_word(tokens_out)} out"
+}
+
+priv fn compaction_header_text(tokens_in: u64, tokens_out: u64, expanded: bool) -> str {
+    let stats: str = format_compaction_label(tokens_in, tokens_out)
+    if expanded {
+        if stats.is_empty() {
+            "▾ Compacté (cliquer pour replier)"
+        } else {
+            "▾ Compacté (${stats} · cliquer pour replier)"
+        }
+    } else if stats.is_empty() {
+        "▸ Compacté (cliquer pour afficher)"
+    } else {
+        "▸ Compacté (${stats})"
+    }
+}
+
+/// Rend le résumé Markdown d'une compaction dans un bloc continu à rail
+/// `│ ` et fond subtil `#141418` (rangées `.CompactionBody`).
+priv fn push_compaction_body(mut out: Vec<RenderRow>, summary: str, width: u64) {
+    let inner_w: u64 = if width > 2u64 { width - 2u64 } else { 1u64 }
+    let tmp: Vec<RenderRow> = []
+    push_markdown_block(mut tmp, summary, inner_w, false)
+    if tmp.is_empty() {
+        out.push(RenderRow { kind: .CompactionBody, text: "", spans: [], first: true })
+        return
+    }
+    for ti in 0..tmp.len() {
+        let r = tmp[ti].clone()
+        if !r.spans.is_empty() {
+            out.push(RenderRow { kind: .CompactionBody, text: "", spans: r.spans.clone(), first: r.first })
+        } else {
+            let plain: str = if r.kind == .CodeHead {
+                if r.text.is_empty() { "╭─" } else { "╭─ ${r.text}" }
+            } else if r.kind == .CodeFoot {
+                "╰─"
+            } else {
+                r.text.clone()
+            }
+            if plain.is_empty() {
+                out.push(RenderRow { kind: .CompactionBody, text: "", spans: [], first: r.first })
+            } else {
+                let spts: Vec<a1code.tui_style.Span> = [a1code.tui_style.Span { text: plain, tone: .Plain }]
+                out.push(RenderRow { kind: .CompactionBody, text: "", spans: spts, first: r.first })
+            }
+        }
+    }
+}
+
+priv fn toggle_compaction(mut app: App, index: u64) -> tui.Action {
+    let next: Vec<u64> = []
+    let found: bool = false
+    for i in 0..app.expanded_compactions.len() {
+        let idx: u64 = app.expanded_compactions[i]
+        if idx == index {
+            found = true
+        } else {
+            next.push(idx)
+        }
+    }
+    if !found {
+        next.push(index)
+    }
+    app.expanded_compactions = next
+    bump_cache(mut app)
+    tui.Action.Redraw
+}
+
 priv fn push_wrapped_text(mut out: Vec<RenderRow>, kind: RowKind, text: str, width: u64) {
     let w: u64 = if width == 0u64 { 1u64 } else { width }
     let lines = text.lines()
@@ -2856,6 +3055,7 @@ priv struct PendingBranch {
     args: str
     path: str
     diff: DiffSummary
+    subagent_id: str = ""
 }
 
 priv fn branch_has_card(br: PendingBranch) -> bool {
@@ -2897,7 +3097,7 @@ priv fn flush_tool_group(mut out: Vec<RenderRow>, mut tools: Vec<str>, mut branc
         added_total += branches[i].diff.added
         removed_total += branches[i].diff.removed
     }
-    push_blank(mut out)
+    push_section_divider(mut out, width)
     let head: str = group_summary_text(tools, fails, has_edit, added_total, removed_total)
     let hint: str = if expanded { " · ctrl+o replier" } else { " · ctrl+o" }
     let head_line: str = "${head}${hint}"
@@ -2915,7 +3115,7 @@ priv fn flush_tool_group(mut out: Vec<RenderRow>, mut tools: Vec<str>, mut branc
             }
             err_seen += 1u64
             let mark: str = if err_seen == fails { "└ " } else { "├ " }
-            out.push(RenderRow { kind: .ToolError, text: "  ${mark}${truncate_chars(br.label, branch_w)}", spans: [], first: true })
+            out.push(RenderRow { kind: .ToolError, text: "  ${mark}${truncate_chars(br.label, branch_w)}", spans: [], first: true, meta: br.subagent_id.clone() })
         }
         for i in 0..total {
             let br = branches[i].clone()
@@ -2951,12 +3151,13 @@ priv fn flush_tool_group(mut out: Vec<RenderRow>, mut tools: Vec<str>, mut branc
             let stats_inner: str = diff_stats_text(br.diff.added, br.diff.removed)
             let stats: str = if stats_inner.is_empty() { "" } else { "  (${stats_inner})" }
             let full_label: str = "${br.label}${stats}"
-            out.push(RenderRow { kind, text: "  ${mark}${truncate_chars(full_label, branch_w)}", spans: [], first: true })
+            out.push(RenderRow { kind, text: "  ${mark}${truncate_chars(full_label, branch_w)}", spans: [], first: true, meta: br.subagent_id.clone() })
         }
         if total > shown {
             out.push(RenderRow { kind: .ToolBranch, text: "  └ … (+${total - shown} de plus)", spans: [], first: true })
         }
     }
+    push_section_divider(mut out, width)
     tools.clear()
     branches.clear()
 }
@@ -2977,7 +3178,13 @@ priv fn transcript_has_visible(session: a1code.events.State) -> bool {
 
 priv fn build_settled_rows(session: a1code.events.State, width: u64, expanded: bool, display_cwd: str) -> Vec<RenderRow> {
     let out: Vec<RenderRow> = []
-    append_settled_entries(mut out, session, width, 0u64, expanded, display_cwd)
+    append_settled_entries(mut out, session, width, 0u64, expanded, display_cwd, [])
+    out
+}
+
+priv fn build_settled_rows_compactions(session: a1code.events.State, width: u64, expanded: bool, display_cwd: str, expanded_compactions: Vec<u64>) -> Vec<RenderRow> {
+    let out: Vec<RenderRow> = []
+    append_settled_entries(mut out, session, width, 0u64, expanded, display_cwd, expanded_compactions)
     out
 }
 
@@ -2985,8 +3192,16 @@ priv fn build_settled_rows(session: a1code.events.State, width: u64, expanded: b
 /// (appelé avec `start=0` pour un rebuild complet, ou `start=cache_rows_tlen`
 /// pour un append incrémental : les groupes d'outils ne traversent pas les
 /// tours, la fermeture de fin de plage reste identique).
-priv fn append_settled_entries(mut out: Vec<RenderRow>, session: a1code.events.State, width: u64, start: u64, expanded: bool, display_cwd: str) {
+priv fn append_settled_entries(mut out: Vec<RenderRow>, session: a1code.events.State, width: u64, start: u64, expanded: bool, display_cwd: str, expanded_compactions: Vec<u64>) {
     let w: u64 = if width == 0u64 { 1u64 } else { width }
+    let compaction_base: u64 = 0u64
+    for ci in 0..start {
+        match a1code.tui_style.parse_compaction_entry(session.transcript[ci].clone()) {
+            .Some(_) => compaction_base += 1u64,
+            .None => {}
+        }
+    }
+    let compaction_idx: u64 = compaction_base
     let table: Vec<CallInfo> = []
     for i in start..session.transcript.len() {
         match a1code.tui_style.parse_tool_line(session.transcript[i].clone()) {
@@ -3034,8 +3249,13 @@ priv fn append_settled_entries(mut out: Vec<RenderRow>, session: a1code.events.S
                     let exact_path: str = extract_json_path(targs.clone())
                     let src_path: str = if !exact_path.is_empty() { exact_path } else { diff_info.path.clone() }
                     let shown_path: str = if !src_path.is_empty() { shorten_cwd_text(src_path, display_cwd) } else { "" }
+                    let subagent_id: str = if tname == "task" {
+                        subagent_id_for_call(session.clone(), cid.clone()) ?? ""
+                    } else {
+                        ""
+                    }
                     grp_tools.push(if tname.is_empty() { "outil" } else { tname.clone() })
-                    grp_branches.push(PendingBranch { label, ok, tool: tname, args: targs, path: shown_path, diff: diff_info })
+                    grp_branches.push(PendingBranch { label, ok, tool: tname, args: targs, path: shown_path, diff: diff_info, subagent_id })
                     continue
                 }
                 .None => {
@@ -3045,23 +3265,56 @@ priv fn append_settled_entries(mut out: Vec<RenderRow>, session: a1code.events.S
             }
         }
         flush_tool_group(mut out, mut grp_tools, mut grp_branches, w, expanded)
+        match a1code.tui_style.parse_compaction_entry(entry.clone()) {
+            .Some(pack) => {
+                let (_covered, tokens_in, tokens_out, summary) = pack
+                let is_expanded: bool = vec_u64_contains(expanded_compactions.clone(), compaction_idx)
+                push_section_divider(mut out, w)
+                out.push(RenderRow {
+                    kind: .CompactionHeader { index: compaction_idx, expanded: is_expanded },
+                    text: compaction_header_text(tokens_in, tokens_out, is_expanded),
+                    spans: [],
+                    first: true,
+                })
+                if is_expanded {
+                    push_compaction_body(mut out, summary, w)
+                    out.push(RenderRow { kind: .CompactionFooter { index: compaction_idx }, text: "", spans: [], first: true })
+                }
+                push_section_divider(mut out, w)
+                compaction_idx += 1u64
+                continue
+            }
+            .None => {}
+        }
         if entry.starts_with("user: ") {
-            push_blank(mut out)
+            push_block_gap(mut out)
             let body = a1code.tui_style.strip_entry_prefix(entry).1
             push_wrapped_text(mut out, .Prompt, body, if w > 2u64 { w - 2u64 } else { 1u64 })
             continue
         }
         if entry.starts_with("assistant: ") {
-            push_blank(mut out)
+            push_block_gap(mut out)
             push_markdown_block(mut out, entry, w, true)
             continue
         }
         if entry.starts_with("shell: ") {
-            push_blank(mut out)
+            push_block_gap(mut out)
             push_wrapped_text(mut out, .Shell, entry[7u64..entry.len()].clone(), w)
             continue
         }
-        push_blank(mut out)
+        match parse_subagent_line_id(entry.clone()) {
+            .Some(sid) => {
+                push_block_gap(mut out)
+                let before_n: u64 = out.len()
+                push_wrapped_text(mut out, .NoticeInfo, entry, w)
+                for ri in before_n..out.len() {
+                    out[ri].meta = sid.clone()
+                }
+                continue
+            }
+            .None => {}
+        }
+        push_block_gap(mut out)
         push_markdown_block(mut out, entry, w, false)
     }
     flush_tool_group(mut out, mut grp_tools, mut grp_branches, w, expanded)
@@ -3072,18 +3325,19 @@ priv fn ensure_settled_cache(mut app: App, width: u64) {
     let sid = app.session.session_id.clone()
     let ws = app.session.workspace.clone()
     let exp = app.tools_expanded
+    let exp_c: Vec<u64> = app.expanded_compactions.clone()
     let cwd = app.display_cwd.clone()
-    if app.cache_rows_ok && app.cache_rows_w == width && app.cache_rows_sid == sid && app.cache_rows_ws == ws && app.cache_rows_expanded == exp && app.cache_rows_tlen <= tlen {
+    if app.cache_rows_ok && app.cache_rows_w == width && app.cache_rows_sid == sid && app.cache_rows_ws == ws && app.cache_rows_expanded == exp && u64_lists_equal(app.cache_rows_compactions.clone(), exp_c.clone()) && app.cache_rows_tlen <= tlen {
         if app.cache_rows_tlen < tlen {
             let session_snap = app.session.clone()
             let start_row = app.cache_rows_tlen
-            append_settled_entries(mut app.cache_rows, session_snap, width, start_row, exp, cwd)
+            append_settled_entries(mut app.cache_rows, session_snap, width, start_row, exp, cwd, exp_c)
             app.cache_rows_tlen = tlen
             app.cache_rows_hlen = app.session.history.len()
         }
         return
     }
-    let rows = build_settled_rows(app.session, width, exp, cwd)
+    let rows = build_settled_rows_compactions(app.session, width, exp, cwd, exp_c.clone())
     app.cache_rows = rows
     app.cache_rows_gen = app.cache_gen
     app.cache_rows_w = width
@@ -3092,6 +3346,7 @@ priv fn ensure_settled_cache(mut app: App, width: u64) {
     app.cache_rows_sid = sid
     app.cache_rows_ws = ws
     app.cache_rows_expanded = exp
+    app.cache_rows_compactions = exp_c
     app.cache_rows_ok = true
 }
 
@@ -4157,7 +4412,7 @@ priv fn subagent_run_one_impl(req: a1code.agent.SubagentRequest, api_base: str, 
     } else {
         "[contexte du tour parent]\n${ctx}\n\nMission :\n${req.prompt.clone()}"
     }
-    let max_turns: u64 = if req.max_turns == 0u64 { 1u64 } else { req.max_turns }
+    let max_turns: u64 = req.max_turns
     let run_res: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = try {
         .Ok(provide {
             a1code.model_http.HttpModel(move cfg_child, api_key.clone()),
@@ -6000,6 +6255,36 @@ priv fn subagent_view_key(mut app: App, code: u32, mods: u8) -> tui.Action needs
     tui.Action.None
 }
 
+priv fn find_hit_target(app: App, row: u64, col: u64) -> Option<HitTarget> {
+    for i in 0..app.hit_zones.len() {
+        let z = app.hit_zones[i].clone()
+        if z.row == row && col >= z.col_start && col < z.col_end {
+            return .Some(z.target.clone())
+        }
+    }
+    .None
+}
+
+priv fn close_help_view(mut app: App) {
+    app.help_open = false
+    if app.help_restore_input {
+        app.input = a1code.tui_input.set_text(move app.input, app.help_saved_input.clone())
+        app.help_restore_input = false
+    }
+    app.help_saved_input = ""
+}
+
+priv fn cancel_subagent_from_view(mut app: App, id: str) -> tui.Action needs { a1code.tui.SubagentControl } {
+    let did: bool = a1code.tui.SubagentControl.cancel(id.clone())
+    if did {
+        app.notice = "annulation demandée : ${id}"
+        subagent_mark_cancel_requested(mut app, id.clone())
+    } else {
+        app.notice = "sous-agent inconnu ou déjà terminé : ${id}"
+    }
+    tui.Action.Redraw
+}
+
 priv fn handle_paste(mut app: App, text: str) -> tui.Action {
     if app.pending || text.is_empty() {
         return tui.Action.None
@@ -6074,12 +6359,7 @@ priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: st
         }
         if app.help_open {
             if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER || code == 'q' || code == 'Q' {
-                app.help_open = false
-                if app.help_restore_input {
-                    app.input = a1code.tui_input.set_text(move app.input, app.help_saved_input)
-                    app.help_restore_input = false
-                }
-                app.help_saved_input = ""
+                close_help_view(mut app)
                 return tui.Action.Redraw
             }
             return tui.Action.None
@@ -6244,6 +6524,20 @@ priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: st
                 subagent_view_scroll(mut app, false, 3u64)
                 return tui.Action.Redraw
             }
+            if kind == terminal.MOUSE_PRESS && button == 0u8 {
+                let click_col: u64 = col.to_u64()
+                let click_row: u64 = row.to_u64()
+                match find_hit_target(app, click_row, click_col) {
+                    .Some(.CloseSubagentView) => {
+                        app.subagent_view = .None
+                        return tui.Action.Redraw
+                    }
+                    .Some(.CancelSubagentView { id }) => {
+                        return cancel_subagent_from_view(mut app, id)
+                    }
+                    _ => {}
+                }
+            }
             return tui.Action.None
         }
         if kind == terminal.MOUSE_SCROLL_UP || button == 4u8 {
@@ -6254,25 +6548,103 @@ priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: st
             app.scroll_back = if app.scroll_back > 3u64 { app.scroll_back - 3u64 } else { 0u64 }
             return tui.Action.Redraw
         }
-        // Clic gauche sur la barre de pièces jointes. Les coordonnées de
-        // `terminal.Event.Mouse` sont 0-based (SGR 1006, 1-based, décrémenté
-        // par le décodeur — vérifié via `tui.TestApp.feed_bytes`).
-        if kind == terminal.MOUSE_PRESS && button == 0u8
-            && !app.pending && !app.question_open && !app.help_open && !app.key_mode
-            && app.menu.kind == .None && !app.images.is_empty() {
+        if kind == terminal.MOUSE_PRESS && button == 0u8 {
             let click_col: u64 = col.to_u64()
             let click_row: u64 = row.to_u64()
-            if app.attach_row is .Some(attach_line_row)
-                && click_row == attach_line_row
-                && click_col >= app.attach_pad_x {
-                match a1code.image_input.chip_hit_at(app.images.clone(), click_col - app.attach_pad_x, app.attach_max_w) {
-                    .Remove(idx) => return remove_attached_image(mut app, idx),
-                    .Select(idx) => {
-                        app.selected_image = .Some(idx)
+            // Priorité modale : aide → approbation → question → menu → chips → hit_zones.
+            if app.help_open {
+                close_help_view(mut app)
+                return tui.Action.Redraw
+            }
+            if app.pending {
+                match find_hit_target(app, click_row, click_col) {
+                    .Some(.ApprovalChoice { choice }) => {
+                        let actual: u8 = if choice == 3u8 { 0u8 } else { choice }
+                        return approval_choice_send(mut app, actual, answer_sink)
+                    }
+                    _ => return tui.Action.None,
+                }
+            }
+            if app.question_open {
+                match find_hit_target(app, click_row, click_col) {
+                    .Some(.QuestionOption { index }) => {
+                        let opts = question_option_lines(app.question_text.clone())
+                        if index < opts.len() {
+                            let ans_txt: str = opts[index].clone()
+                            send_question_answer(question_cell, ans_txt)
+                            app.question_open = false
+                            app.question_buffer = ""
+                            return tui.Action.Redraw
+                        }
+                    }
+                    _ => {}
+                }
+                return tui.Action.None
+            }
+            if app.key_mode {
+                return tui.Action.None
+            }
+            if app.menu.kind != .None {
+                match find_hit_target(app, click_row, click_col) {
+                    .Some(.MenuSelect { index }) => {
+                        app.menu.sel = index
+                        app.delete_armed = false
+                        let act: tui.Action = menu_activate(mut app, prompt_sink, credits_sink, clipboard_sink, clipboard_cancel_cell)
+                        if act == tui.Action.Quit {
+                            return act
+                        }
+                        if !app.queue.is_empty() && !app.busy {
+                            let drained: tui.Action = drain_queue_loop(mut app, prompt_sink, clipboard_sink, clipboard_cancel_cell)
+                            if drained == tui.Action.Quit {
+                                return drained
+                            }
+                        }
+                        return act
+                    }
+                    _ => {
+                        close_menu(mut app)
                         return tui.Action.Redraw
                     }
-                    .None => {}
                 }
+            }
+            // Clic gauche sur la barre de pièces jointes. Les coordonnées de
+            // `terminal.Event.Mouse` sont 0-based (SGR 1006, 1-based, décrémenté
+            // par le décodeur — vérifié via `tui.TestApp.feed_bytes`).
+            if !app.images.is_empty() {
+                if app.attach_row is .Some(attach_line_row)
+                    && click_row == attach_line_row
+                    && click_col >= app.attach_pad_x {
+                    match a1code.image_input.chip_hit_at(app.images.clone(), click_col - app.attach_pad_x, app.attach_max_w) {
+                        .Remove(idx) => return remove_attached_image(mut app, idx),
+                        .Select(idx) => {
+                            app.selected_image = .Some(idx)
+                            return tui.Action.Redraw
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            match find_hit_target(app, click_row, click_col) {
+                .Some(.ToggleCompaction { index }) => return toggle_compaction(mut app, index),
+                .Some(.ToggleTools) => return toggle_tools_expanded(mut app),
+                .Some(.OpenSubagent { id }) => return open_subagent_view(mut app, id),
+                .Some(.OpenSubagentsMenu) => return open_subagents_menu(mut app),
+                .Some(.RunSlash { cmd }) => {
+                    let act: tui.Action = dispatch_submit(mut app, cmd, prompt_sink, clipboard_sink, clipboard_cancel_cell, false)
+                    if act == tui.Action.Quit {
+                        return act
+                    }
+                    if !app.queue.is_empty() && !app.busy {
+                        let drained: tui.Action = drain_queue_loop(mut app, prompt_sink, clipboard_sink, clipboard_cancel_cell)
+                        if drained == tui.Action.Quit {
+                            return drained
+                        }
+                    }
+                    return act
+                }
+                .Some(.CloseQueue) => return process_queue_command(mut app, "/queue"),
+                .Some(_) => {}
+                .None => {}
             }
         }
         tui.Action.None
@@ -6762,6 +7134,46 @@ priv fn draw_render_row(mut v: tui.View<Msg>, row: RenderRow, pal: tui.Theme, te
         .Thinking => {
             v.text_untrusted(row.text, .{ foreground: dim, wrap: false, width: .Fill })
         }
+        .CompactionHeader { index: _, expanded: _ } => {
+            let bg: tui.Color = tui.Color.hex(0x141418)
+            let clean: str = sanitize_display(row.text.clone())
+            let shown: str = truncate_display(clean, term_w)
+            let used: u64 = display_width(shown.clone())
+            let pad: u64 = if term_w > used { term_w - used } else { 0u64 }
+            v.rich(.{ wrap: false, width: .Fill, background: bg }) { v =>
+                v.span(shown.clone(), tui.Style { foreground: pal.accent.foreground, background: bg, bold: true })
+                if pad > 0u64 {
+                    v.span(spaces_str(pad), tui.Style { background: bg })
+                }
+            }
+        }
+        .CompactionBody => {
+            let bg: tui.Color = tui.Color.hex(0x141418)
+            let used: u64 = 2u64
+            for sp in row.spans.clone() {
+                used += display_width(sp.text.clone())
+            }
+            let pad: u64 = if term_w > used { term_w - used } else { 0u64 }
+            v.rich(.{ wrap: false, width: .Fill, background: bg }) { v =>
+                v.span("│ ", tui.Style { foreground: pal.quiet.foreground, background: bg })
+                for sp in row.spans {
+                    v.span(sp.text, code_tone_style(sp.tone, pal, bg))
+                }
+                if pad > 0u64 {
+                    v.span(spaces_str(pad), tui.Style { background: bg })
+                }
+            }
+        }
+        .CompactionFooter { index: _ } => {
+            let bg: tui.Color = tui.Color.hex(0x141418)
+            let dashes: str = if term_w > 2u64 { repeat_str("─", term_w - 2u64) } else { "" }
+            v.rich(.{ wrap: false, width: .Fill, background: bg }) { v =>
+                v.span("╰─", tui.Style { foreground: pal.faint.foreground, background: bg })
+                if !dashes.is_empty() {
+                    v.span(dashes.clone(), tui.Style { foreground: pal.faint.foreground, background: bg })
+                }
+            }
+        }
         .CodeFoot => {
             v.rich(.{ wrap: false, width: .Fill, background: pal.raised }) { v =>
                 v.span("╰─", tui.Style { foreground: dim, background: pal.raised })
@@ -6955,6 +7367,31 @@ priv fn credits_metric_text(credits_label: str) -> str {
 /// crédits …`. `cache` et les crédits sont toujours présents ; on tronque
 /// d'abord la notice, puis on omet `ctx`/coût (optionnels), puis on
 /// raccourcit le dossier si le terminal est très étroit.
+/// Pilule cliquable discrète du footer (raccourci vers une commande slash).
+priv struct StatusPill {
+    label: str
+    cmd: str
+    start: u64
+}
+
+priv fn status_pill_candidates(app: App) -> Vec<StatusPill> {
+    let out: Vec<StatusPill> = []
+    out.push(StatusPill { label: "modèle", cmd: "/models", start: 0u64 })
+    let effort_lbl: str = if app.effort.is_empty() { "effort" } else { "effort ${app.effort}" }
+    out.push(StatusPill { label: effort_lbl, cmd: "/effort", start: 0u64 })
+    let sa_count: u64 = if !app.subagents_live.is_empty() { app.subagents_live.len() } else { app.session.subagents.len() }
+    let sa_lbl: str = if sa_count > 0u64 { "subagents ${sa_count}" } else { "subagents" }
+    out.push(StatusPill { label: sa_lbl, cmd: "/subagents", start: 0u64 })
+    let th_lbl: str = if app.show_thinking { "thinking on" } else { "thinking" }
+    out.push(StatusPill { label: th_lbl, cmd: "/thinking", start: 0u64 })
+    let web_lbl: str = if app.web_tools { "web on" } else { "web" }
+    out.push(StatusPill { label: web_lbl, cmd: "/web", start: 0u64 })
+    let queue_lbl: str = if app.queue.is_empty() { "file" } else { "file ${app.queue.len()}" }
+    out.push(StatusPill { label: queue_lbl, cmd: "/queue", start: 0u64 })
+    out.push(StatusPill { label: "?", cmd: "/help", start: 0u64 })
+    out
+}
+
 priv struct StatusBarLayout {
     left_base: str
     branch_part: str
@@ -6965,6 +7402,7 @@ priv struct StatusBarLayout {
     right_text: str
     gap: u64
     show_right: bool
+    pills: Vec<StatusPill>
 }
 
 priv fn status_bar_layout(app: App, term_w: u64) -> StatusBarLayout {
@@ -6990,6 +7428,7 @@ priv fn status_bar_layout(app: App, term_w: u64) -> StatusBarLayout {
             right_text: fit_mandatory_metrics(cache_txt, credits_txt, term_w),
             gap: 0u64,
             show_right: true,
+            pills: [],
         }
     }
     let core_disp: str = left_core.clone()
@@ -7045,6 +7484,23 @@ priv fn status_bar_layout(app: App, term_w: u64) -> StatusBarLayout {
     // notice/ctx/coût) garantissent déjà `term_w >= left_w + right_w + 1u64` ;
     // un repli à `1u64` dépasserait au lieu de contenir si un calcul dérivait.
     let gap: u64 = if term_w > left_w + right_w { term_w - left_w - right_w } else { 0u64 }
+    // Pilules cliquables discrètes, placées uniquement dans l'espace libre
+    // entre le bloc gauche et `cache · crédits` : l'invariant des métriques
+    // obligatoires à droite reste strictement préservé.
+    let pills: Vec<StatusPill> = []
+    let max_end: u64 = if right_w > 0u64 && term_w > right_w + 1u64 { term_w - right_w - 1u64 } else { term_w }
+    let cur: u64 = left_w + (if left_w > 0u64 { 1u64 } else { 0u64 })
+    let cands = status_pill_candidates(app)
+    for i in 0..cands.len() {
+        let cand = cands[i].clone()
+        let pw: u64 = display_width(cand.label.clone())
+        let sep: u64 = if pills.is_empty() { 0u64 } else { 1u64 }
+        if cur + sep + pw <= max_end {
+            cur += sep
+            pills.push(StatusPill { label: cand.label.clone(), cmd: cand.cmd.clone(), start: cur })
+            cur += pw
+        }
+    }
     StatusBarLayout {
         left_base,
         branch_part,
@@ -7055,6 +7511,7 @@ priv fn status_bar_layout(app: App, term_w: u64) -> StatusBarLayout {
         right_text,
         gap,
         show_right: true,
+        pills,
     }
 }
 
@@ -7066,30 +7523,80 @@ priv fn draw_status_bar(mut v: tui.View<Msg>, app: App, term_w: u64, pal: tui.Th
     let layout = status_bar_layout(app, term_w)
     let notice_err: bool = !app.notice.is_empty() && is_error_notice(app.notice.clone())
     let notice_col: tui.Color = if notice_err { tui.Color.hex(0xFF5F5F) } else { pal.accent.foreground }
+    let right_w: u64 = display_width(layout.right_text.clone())
     v.rich(.{ wrap: false, width: .Fill }) { v =>
         if layout.left_truncated {
-            v.span(layout.left_core, tui.Style { foreground: pal.quiet.foreground })
+            v.span(layout.left_core.clone(), tui.Style { foreground: pal.quiet.foreground })
         } else {
             if !layout.left_base.is_empty() {
-                v.span(layout.left_base, tui.Style { foreground: pal.quiet.foreground })
+                v.span(layout.left_base.clone(), tui.Style { foreground: pal.quiet.foreground })
             }
             if !layout.branch_part.is_empty() {
-                v.span(layout.branch_part, tui.Style { foreground: pal.danger.foreground })
+                v.span(layout.branch_part.clone(), tui.Style { foreground: pal.danger.foreground })
             }
             if !layout.plan_part.is_empty() {
-                v.span(layout.plan_part, tui.Style { foreground: pal.accent.foreground })
+                v.span(layout.plan_part.clone(), tui.Style { foreground: pal.accent.foreground })
             }
         }
         if !layout.notice_part.is_empty() {
-            v.span(layout.notice_part, tui.Style { foreground: notice_col })
+            v.span(layout.notice_part.clone(), tui.Style { foreground: notice_col })
         }
-        if layout.show_right && !layout.right_text.is_empty() {
+        let left_w: u64 = display_width(layout.left_core.clone()) + display_width(layout.notice_part.clone())
+        if !layout.pills.is_empty() {
+            let drawn_col: u64 = left_w
+            let mut_col: u64 = drawn_col
+            for i in 0..layout.pills.len() {
+                let p = layout.pills[i].clone()
+                if p.start > mut_col {
+                    v.span(spaces_str(p.start - mut_col), tui.Style {})
+                    mut_col = p.start
+                }
+                v.span(p.label.clone(), tui.Style { foreground: pal.quiet.foreground, background: pal.raised })
+                mut_col += display_width(p.label.clone())
+            }
+            let right_start: u64 = if term_w > right_w { term_w - right_w } else { 0u64 }
+            if right_start > mut_col {
+                v.span(spaces_str(right_start - mut_col), tui.Style {})
+            }
+            if layout.show_right && !layout.right_text.is_empty() {
+                v.span(layout.right_text.clone(), tui.Style { foreground: pal.accent.foreground })
+            }
+        } else if layout.show_right && !layout.right_text.is_empty() {
             if layout.gap > 0u64 {
                 v.span(spaces_str(layout.gap), tui.Style {})
             }
             v.span(layout.right_text, tui.Style { foreground: pal.accent.foreground })
         }
     }
+}
+
+/// Options cliquables éventuelles d'une question (`ask_user_question`) :
+/// première ligne = question, lignes suivantes non vides = options.
+priv fn question_option_lines(question: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = question.split("\n")
+    if lines.len() <= 1u64 {
+        return out
+    }
+    for i in 1..lines.len() {
+        let t: str = lines[i].trim().clone()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn question_title_line(question: str) -> str {
+    let lines = question.split("\n")
+    if lines.is_empty() {
+        return ""
+    }
+    lines[0u64].clone()
+}
+
+priv fn question_footer_h(app: App) -> u64 {
+    4u64 + question_option_lines(app.question_text.clone()).len()
 }
 
 /// Placeholder de la saisie vide (ligne 0).
@@ -7177,7 +7684,13 @@ priv fn draw_composer_and_footer(mut v: tui.View<Msg>, app: App, input_rows: Vec
     if app.pending {
         draw_approval(mut v, app, term_w, pal)
     } else if app.question_open {
-        v.text_untrusted(truncate_chars(app.question_text.clone(), term_w), .{ foreground: pal.accent.foreground, wrap: false, width: .Fill })
+        let qtitle: str = sanitize_display(question_title_line(app.question_text.clone()))
+        v.text_untrusted(truncate_chars(qtitle, term_w), .{ foreground: pal.accent.foreground, wrap: false, width: .Fill })
+        let qopts = question_option_lines(app.question_text.clone())
+        for oi in 0..qopts.len() {
+            let lbl: str = truncate_display(sanitize_display(qopts[oi].clone()), if term_w > 2u64 { term_w - 2u64 } else { 1u64 })
+            v.text_untrusted("  ${lbl}", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+        }
         let qbuf: str = app.question_buffer.clone()
         draw_input_line(mut v, qbuf, true, count_chars(qbuf), "", pal)
         v.text(rule, .{ foreground: pal.border, wrap: false, width: .Fill })
@@ -7211,18 +7724,40 @@ priv fn running_subagent_indices(app: App) -> Vec<u64> {
     out
 }
 
-/// Hauteur exacte du bandeau live sous le spinner : une ligne par
-/// sous-agent actif (3 visibles max) + une ligne `(+N autres)` au-delà.
-priv fn subagent_strip_h(app: App) -> u64 {
-    if !app.busy || app.pending {
+priv const MAX_STRIP_ROWS: u64 = 8u64;
+
+/// Plafond de lignes du bandeau selon la hauteur intérieure du terminal :
+/// jusqu'à 8 lignes sur un terminal normal, au moins 3 dès 16 lignes.
+priv fn max_strip_rows(term_h: u64) -> u64 {
+    if term_h >= 16u64 {
+        MAX_STRIP_ROWS
+    } else if term_h >= 10u64 {
+        3u64
+    } else {
+        1u64
+    }
+}
+
+/// Hauteur exacte du bandeau live sous le spinner : une ligne dédiée par
+/// sous-agent en cours (jusqu'à `max_strip_rows`) + une ligne
+/// `(+N autres sous-agents · cliquer)` cliquable au-delà. Affiché aussi pour
+/// les sous-agents d'arrière-plan même quand `!app.busy`, tant que
+/// `!app.pending`.
+priv fn subagent_strip_h_for(app: App, term_h: u64) -> u64 {
+    if app.pending {
         return 0u64
     }
     let n: u64 = running_subagent_indices(app).len()
     if n == 0u64 {
         return 0u64
     }
-    let shown: u64 = if n > 3u64 { 3u64 } else { n }
-    shown + (if n > 3u64 { 1u64 } else { 0u64 })
+    let max_rows: u64 = max_strip_rows(term_h)
+    let shown: u64 = if n > max_rows { max_rows } else { n }
+    shown + (if n > max_rows { 1u64 } else { 0u64 })
+}
+
+priv fn subagent_strip_h(app: App) -> u64 {
+    subagent_strip_h_for(app, 24u64)
 }
 
 priv fn suffix_chars(s: str, max: u64) -> str {
@@ -7270,10 +7805,11 @@ priv fn subagent_activity_text(lv: SubagentLive) -> str {
     "en cours…"
 }
 
-priv fn draw_subagent_strip(mut v: tui.View<Msg>, app: App, term_w: u64, pal: tui.Theme, now_ns: u64) {
+priv fn draw_subagent_strip(mut v: tui.View<Msg>, app: App, term_h: u64, term_w: u64, pal: tui.Theme, now_ns: u64) {
     let idxs = running_subagent_indices(app)
     let n: u64 = idxs.len()
-    let shown: u64 = if n > 3u64 { 3u64 } else { n }
+    let max_rows: u64 = max_strip_rows(term_h)
+    let shown: u64 = if n > max_rows { max_rows } else { n }
     for k in 0..shown {
         let lv = app.subagents_live[idxs[k]].clone()
         let agent_s: str = if lv.agent.is_empty() { "?" } else { sanitize_display(lv.agent.clone()) }
@@ -7284,8 +7820,8 @@ priv fn draw_subagent_strip(mut v: tui.View<Msg>, app: App, term_w: u64, pal: tu
         let line: str = "  ↳ [${agent_s} · ${model_s}] ${act} · ${elapsed_txt} · /subagents"
         v.text_untrusted(truncate_display(sanitize_display(line), term_w), .{ foreground: pal.accent.foreground, wrap: false, width: .Fill })
     }
-    if n > 3u64 {
-        let more: str = "  ↳ (+${n - 3u64} autres sous-agents)"
+    if n > max_rows {
+        let more: str = "  ↳ (+${n - max_rows} autres sous-agents · cliquer)"
         v.text_untrusted(truncate_display(more, term_w), .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
     }
 }
@@ -7376,6 +7912,48 @@ priv fn build_subagent_live_rows(app: App, id: str, width: u64) -> Vec<RenderRow
     out
 }
 
+/// Ajoute les zones cliquables du footer (approbation, question, menu ou
+/// barre de statut/pilules) à la ligne absolue `footer_top`.
+priv fn add_footer_hit_zones(mut app: App, footer_top: u64, pad_x: u64, term_w: u64) {
+    if app.pending {
+        let card_h: u64 = approval_card_height(app.pending_diff.clone(), 8u64)
+        let opts_top: u64 = footer_top + 1u64 + card_h
+        for oi in 0..3u64 {
+            let choice: u8 = if oi == 0u64 { 1u8 } else if oi == 1u64 { 2u8 } else { 3u8 }
+            app.hit_zones.push(HitZone { row: opts_top + oi, col_start: pad_x, col_end: pad_x + term_w, target: .ApprovalChoice { choice } })
+        }
+        return
+    }
+    if app.question_open {
+        let opts = question_option_lines(app.question_text.clone())
+        for oi in 0..opts.len() {
+            app.hit_zones.push(HitZone { row: footer_top + 1u64 + oi, col_start: pad_x, col_end: pad_x + term_w, target: .QuestionOption { index: oi } })
+        }
+        return
+    }
+    if app.menu.kind != .None {
+        let idxs = menu_filtered_indices(app.menu)
+        if !idxs.is_empty() {
+            let (start, end) = visible_range(idxs.len(), app.menu.sel, app.menu.max_rows)
+            for i in start..end {
+                app.hit_zones.push(HitZone { row: footer_top + 2u64 + (i - start), col_start: pad_x, col_end: pad_x + term_w, target: .MenuSelect { index: i } })
+            }
+        }
+        return
+    }
+    let layout = status_bar_layout(app, term_w)
+    for i in 0..layout.pills.len() {
+        let p = layout.pills[i].clone()
+        let pw: u64 = display_width(p.label.clone())
+        app.hit_zones.push(HitZone { row: footer_top, col_start: pad_x + p.start, col_end: pad_x + p.start + pw, target: .RunSlash { cmd: p.cmd.clone() } })
+    }
+    if !app.queue.is_empty() && !layout.notice_part.is_empty() {
+        let nx: u64 = display_width(layout.left_core.clone())
+        let nw: u64 = display_width(layout.notice_part.clone())
+        app.hit_zones.push(HitZone { row: footer_top, col_start: pad_x + nx, col_end: pad_x + nx + nw, target: .CloseQueue })
+    }
+}
+
 /// Vue plein écran d'un sous-agent en lecture seule : header + transcript
 /// persisté (markdown/outils/diffs via `draw_render_row`) ou lignes live.
 priv fn draw_subagent_view(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme, term_w: u64, term_h: u64, pad: tui.Insets) {
@@ -7399,7 +7977,7 @@ priv fn draw_subagent_view(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme, t
             } else {
                 rows = build_subagent_live_rows(app, view.id.clone(), term_w)
             }
-            let content_h: u64 = if term_h > 2u64 { term_h - 2u64 } else { 1u64 }
+            let content_h: u64 = if term_h > 3u64 { term_h - 3u64 } else { 1u64 }
             let total: u64 = rows.len()
             let max_scroll: u64 = if total > content_h { total - content_h } else { 0u64 }
             let scroll: u64 = if view.scroll > max_scroll { max_scroll } else { view.scroll }
@@ -7411,6 +7989,13 @@ priv fn draw_subagent_view(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme, t
             let end: u64 = if scroll + content_h > total { total } else { scroll + content_h }
             v.col(width: .Fill, height: .Fill, background: pal.base, padding: pad, clip: true) { v =>
                 v.text_untrusted(header_shown, .{ foreground: pal.title.foreground, bold: true, wrap: false, width: .Fill })
+                v.rich(.{ wrap: false, width: .Fill }) { v =>
+                    v.span("[← Retour (Échap)]", tui.Style { foreground: pal.accent.foreground, bold: true })
+                    if running {
+                        v.span("  ", tui.Style {})
+                        v.span("[Annuler]", tui.Style { foreground: pal.danger.foreground, bold: true })
+                    }
+                }
                 v.text("", .{ wrap: false, width: .Fill })
                 for i in scroll..end {
                     draw_render_row(mut v, rows[i].clone(), pal, term_w)
@@ -7434,8 +8019,10 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
     app.attach_pad_x = pad_x.to_u64()
     app.attach_max_w = term_w
     app.attach_row = .None
+    app.hit_zones = []
 
     if app.help_open {
+        app.hit_zones.push(HitZone { row: 0u64, col_start: 0u64, col_end: raw_w, target: .CloseHelp })
         let hlines = help_text().lines()
         v.col(width: .Fill, height: .Fill, background: pal.base, padding: pad, clip: true) { v =>
             v.rich(.{ wrap: false, width: .Fill }) { v =>
@@ -7454,7 +8041,18 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
         return
     }
 
-    if app.subagent_view is .Some(_) {
+    if app.subagent_view is .Some(view_info) {
+        let (_, _, status_s) = subagent_view_meta(app, view_info.clone())
+        let running: bool = status_s == "running"
+        let px_u: u64 = pad_x.to_u64()
+        let bar_row: u64 = pad_y.to_u64() + 1u64
+        let back_w: u64 = display_width("[← Retour (Échap)]".clone())
+        app.hit_zones.push(HitZone { row: bar_row, col_start: px_u, col_end: px_u + back_w, target: .CloseSubagentView })
+        if running {
+            let cancel_start: u64 = px_u + back_w + 2u64
+            let cancel_w: u64 = display_width("[Annuler]".clone())
+            app.hit_zones.push(HitZone { row: bar_row, col_start: cancel_start, col_end: cancel_start + cancel_w, target: .CancelSubagentView { id: view_info.id.clone() } })
+        }
         draw_subagent_view(mut app, mut v, pal, term_w, term_h, pad)
         return
     }
@@ -7477,7 +8075,7 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
     let footer_h: u64 = if app.pending {
         approval_card_height(app.pending_diff.clone(), 8u64) + 6u64
     } else if app.question_open {
-        4u64
+        question_footer_h(app)
     } else if app.menu.kind != .None {
         menu_height(app.menu)
     } else {
@@ -7485,10 +8083,11 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
     }
 
     let spinner_h: u64 = if app.busy && !app.pending { 2u64 } else { 0u64 }
+    let strip_h: u64 = subagent_strip_h_for(app, term_h)
     let hero_n: u64 = hero_height(term_w, term_h)
     let show_logo: bool = hero_show_logo(term_w, term_h)
     let has_conv: bool = transcript_has_visible(app.session.clone())
-    let home_mode: bool = !has_conv && !app.busy && app.pending_echo.is_empty() && app.live.is_empty()
+    let home_mode: bool = !has_conv && !app.busy && app.pending_echo.is_empty() && app.live.is_empty() && strip_h == 0u64
     let home_total: u64 = hero_n + 2u64 + input_h + attach_h + 1u64 + footer_h
     let home_fit: bool = home_mode && home_total <= term_h
 
@@ -7502,6 +8101,8 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
         if !app.images.is_empty() {
             app.attach_row = .Some(pad_y.to_u64() + hero_n + 2u64 + input_h)
         }
+        let home_footer_top: u64 = pad_y.to_u64() + hero_n + 3u64 + input_h + attach_h
+        add_footer_hit_zones(mut app, home_footer_top, pad_x.to_u64(), term_w)
         v.col(width: .Fill, height: .Fill, background: pal.base, padding: pad, clip: true) { v =>
             draw_hero_header(mut v, app, term_w, term_h, pal)
             v.text("", .{ wrap: false, width: .Fill })
@@ -7510,7 +8111,6 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
         return
     }
 
-    let strip_h: u64 = subagent_strip_h(app)
     let reserved: u64 = 1u64 + input_h + attach_h + 1u64 + footer_h + spinner_h + strip_h
     let conv_h: u64 = if term_h > reserved { term_h - reserved } else { 1u64 }
     if !app.images.is_empty() {
@@ -7580,6 +8180,79 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
     }
     let end = total - app.scroll_back
     let start = if end > conv_h { end - conv_h } else { 0u64 }
+    let pad_x_u: u64 = pad_x.to_u64()
+    let pad_y_u: u64 = pad_y.to_u64()
+
+    // Hitboxes exactes du transcript visible (compaction, groupes d'outils,
+    // lignes/branches de sous-agents).
+    for i in start..end {
+        if i <= hero_n {
+            continue
+        }
+        let j: u64 = i - hero_total
+        let row_opt: Option<RenderRow> = if has_cache_insert {
+            if j < cache_insert {
+                if j < base_len { .Some(app.cache_rows[j].clone()) } else { .None }
+            } else if j < cache_insert + settled_extra_len {
+                .Some(settled_thinking[j - cache_insert].clone())
+            } else {
+                let after: u64 = j - settled_extra_len
+                if after < base_len {
+                    .Some(app.cache_rows[after].clone())
+                } else if after - base_len < extra_rows.len() {
+                    .Some(extra_rows[after - base_len].clone())
+                } else {
+                    .None
+                }
+            }
+        } else if j < base_len {
+            .Some(app.cache_rows[j].clone())
+        } else if j - base_len < extra_rows.len() {
+            .Some(extra_rows[j - base_len].clone())
+        } else {
+            .None
+        }
+        match row_opt {
+            .Some(row) => {
+                let abs_row: u64 = pad_y_u + (i - start)
+                match row.kind {
+                    .CompactionHeader { index, expanded: _ } => {
+                        app.hit_zones.push(HitZone { row: abs_row, col_start: pad_x_u, col_end: pad_x_u + term_w, target: .ToggleCompaction { index } })
+                    }
+                    .CompactionFooter { index } => {
+                        app.hit_zones.push(HitZone { row: abs_row, col_start: pad_x_u, col_end: pad_x_u + term_w, target: .ToggleCompaction { index } })
+                    }
+                    .GroupHead => {
+                        app.hit_zones.push(HitZone { row: abs_row, col_start: pad_x_u, col_end: pad_x_u + term_w, target: .ToggleTools })
+                    }
+                    _ => {
+                        if !row.meta.is_empty() {
+                            app.hit_zones.push(HitZone { row: abs_row, col_start: pad_x_u, col_end: pad_x_u + term_w, target: .OpenSubagent { id: row.meta.clone() } })
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+
+    // Hitboxes du bandeau sous-agents (une ligne cliquable par sous-agent).
+    if strip_h > 0u64 {
+        let idxs = running_subagent_indices(app)
+        let max_rows: u64 = max_strip_rows(term_h)
+        let shown: u64 = if idxs.len() > max_rows { max_rows } else { idxs.len() }
+        let strip_top: u64 = pad_y_u + conv_h + spinner_h
+        for k in 0..shown {
+            let lv_id: str = app.subagents_live[idxs[k]].id.clone()
+            app.hit_zones.push(HitZone { row: strip_top + k, col_start: pad_x_u, col_end: pad_x_u + term_w, target: .OpenSubagent { id: lv_id } })
+        }
+        if idxs.len() > max_rows {
+            app.hit_zones.push(HitZone { row: strip_top + shown, col_start: pad_x_u, col_end: pad_x_u + term_w, target: .OpenSubagentsMenu })
+        }
+    }
+
+    let conv_footer_top: u64 = pad_y_u + conv_h + spinner_h + strip_h + 2u64 + input_h + attach_h
+    add_footer_hit_zones(mut app, conv_footer_top, pad_x_u, term_w)
 
     v.col(width: .Fill, height: .Fill, background: pal.base, padding: pad, clip: true) { v =>
         // Zone transcript (hero en tête, défile naturellement)
@@ -7622,9 +8295,9 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
                 v.span(dot, tui.Style { foreground: pal.danger.foreground, bold: true })
                 v.span(" ${spin_word} (${format_elapsed_ns(elapsed_ns)})", tui.Style { foreground: pal.accent.foreground })
             }
-            if strip_h > 0u64 {
-                draw_subagent_strip(mut v, app, term_w, pal, app.last_now_ns)
-            }
+        }
+        if strip_h > 0u64 {
+            draw_subagent_strip(mut v, app, term_h, term_w, pal, app.last_now_ns)
         }
 
         draw_composer_and_footer(mut v, app, input_rows, cur_row, cur_col, term_w, pal)
@@ -9978,17 +10651,28 @@ test "tui: SubagentProgress — suivi live borné, barre sous spinner (assainie)
     t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
     assert !t.contains("↳ [explore")
     assert app.attach_row == Option.Some(20u64)
-    // Plus de 3 sous-agents actifs : 3 lignes + (+N autres), hauteur bornée.
+    // Sous-agents multiples : une ligne dédiée par sous-agent (plafond 8).
     app.busy = true
     for i in 1..=5u64 {
         apply_subagent_progress(mut app, "sa_multi_${i}", "mission ${i}", "agent${i}", "m${i}", "start", ".")
     }
-    assert subagent_strip_h(app) == 4u64
+    assert subagent_strip_h(app) == 5u64
     t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
     assert t.contains("[agent1 · m1]")
     assert t.contains("[agent3 · m3]")
-    assert !t.contains("[agent4 · m4]")
-    assert t.contains("(+2 autres sous-agents)")
+    assert t.contains("[agent4 · m4]")
+    assert t.contains("[agent5 · m5]")
+    assert !t.contains("autres sous-agents")
+    assert app.attach_row == Option.Some(20u64)
+    // Au-delà de 8 : 8 lignes + ligne cliquable (+N autres · cliquer).
+    for i in 6..=9u64 {
+        apply_subagent_progress(mut app, "sa_multi_${i}", "mission ${i}", "agent${i}", "m${i}", "start", ".")
+    }
+    assert subagent_strip_h(app) == 9u64
+    t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+    assert t.contains("[agent8 · m8]")
+    assert !t.contains("[agent9 · m9]")
+    assert t.contains("(+1 autres sous-agents · cliquer)")
 }
 
 test "tui: vue session sous-agent — live, clavier (échap/q/c) et transcript persisté" {
@@ -11017,4 +11701,400 @@ test "tui: ThinkingDelta masqué/visible gris, assaini, borné ; indicateur Thou
         std.sync.Shared.release_mutex<u64>(move clip_cancel)
         std.sync.Shared.release_mutex<Vec<(str, bool)>>(move ctl_reg)
     }
+}
+
+test "tui: souris — compaction repliable et raccourcis footer cliquables" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    let ans_ch: std.sync.Channel<ApprovalEvent> = std.sync.Channel.new<ApprovalEvent>(4u64)
+    let ans_sink = ans_ch.sink()
+    let prompt_ch: std.sync.Channel<TurnRequest> = std.sync.Channel.new<TurnRequest>(4u64)
+    let prompt_sink = prompt_ch.sink()
+    let credits_ch: std.sync.Channel<CreditsRequest> = std.sync.Channel.new<CreditsRequest>(4u64)
+    let credits_sink = credits_ch.sink()
+    let clip_ch: std.sync.Channel<ClipboardRequest> = std.sync.Channel.new<ClipboardRequest>(4u64)
+    let clip_sink = clip_ch.sink()
+    let clip_cancel: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let cancel_cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let question_cell: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>> = std.sync.Shared.new_mutex<Option<std.sync.Sink<str>>>(.None)
+    let ctl_reg: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>> = std.sync.Shared.new_mutex<Vec<(str, bool)>>([])
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Null, a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]), a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, TuiSubagentControl(ctl_reg) } {
+        let session = empty_session()
+        session.transcript = [
+            "user: avant",
+            "compacté jusqu'à 42 (in=1200, out=350): résumé\nligne 2",
+            "assistant: après",
+        ]
+        let app = new_app(session, AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        app.display_cwd = "/tmp/demo"
+        app.credits_label = "crédits $1.00"
+        // Divider discret au-dessus et en dessous du bloc de compaction.
+        let built = build_settled_rows(app.session.clone(), 80u64, false, ".")
+        let hidx: u64 = 999u64
+        for ri in 0..built.len() {
+            match built[ri].kind {
+                .CompactionHeader { index: _, expanded: _ } => { hidx = ri },
+                _ => {}
+            }
+        }
+        assert hidx > 0u64 && hidx + 1u64 < built.len()
+        assert built[hidx - 1u64].kind == .Rule
+        assert built[hidx + 1u64].kind == .Rule
+        let t = tui.TestApp.new<Msg>(100, 30)
+        t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert t.contains("▸ Compacté (1200 tokens IN / 350 tokens out)")
+        assert !t.contains("ligne 2")
+        let click_row: u32 = 999u32
+        for ri in 0..30u64 {
+            if t.row(ri).contains("Compacté (1200 tokens") {
+                click_row = ri.to_u32()
+            }
+        }
+        assert click_row != 999u32
+        let click1 = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: 5u32, row: click_row, mods: 0u8 }
+        let act1 = handle_key_cancellable(mut app, click1, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act1 == tui.Action.Redraw
+        assert app.expanded_compactions == [0u64]
+        assert !app.cache_rows_ok
+        t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert t.contains("▾ Compacté (1200 tokens IN / 350 tokens out · cliquer pour replier)")
+        assert t.contains("│ résumé")
+        assert t.contains("ligne 2")
+        let click_row2: u32 = 999u32
+        for ri in 0..30u64 {
+            if t.row(ri).contains("▾ Compacté (1200 tokens") {
+                click_row2 = ri.to_u32()
+            }
+        }
+        assert click_row2 != 999u32
+        let click2 = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: 5u32, row: click_row2, mods: 0u8 }
+        let act2 = handle_key_cancellable(mut app, click2, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act2 == tui.Action.Redraw
+        assert app.expanded_compactions.is_empty()
+        t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert t.contains("▸ Compacté (1200 tokens IN / 350 tokens out)")
+        assert !t.contains("ligne 2")
+        // Raccourci footer « ? » : ouvre l'aide, un clic n'importe où la referme.
+        let help_row: u64 = 9999u64
+        let help_col: u64 = 0u64
+        for hi in 0..app.hit_zones.len() {
+            let hz = app.hit_zones[hi].clone()
+            match hz.target {
+                .RunSlash { cmd } => {
+                    if cmd == "/help" {
+                        help_row = hz.row
+                        help_col = hz.col_start
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert help_row != 9999u64
+        let click_help = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: help_col.to_u32(), row: help_row.to_u32(), mods: 0u8 }
+        let act_help = handle_key_cancellable(mut app, click_help, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_help == tui.Action.Redraw
+        assert app.help_open
+        let click_close_help = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: 5u32, row: 5u32, mods: 0u8 }
+        let act_close_help = handle_key_cancellable(mut app, click_close_help, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_close_help == tui.Action.Redraw
+        assert !app.help_open
+        // Raccourci footer « thinking » : bascule l'option sans toucher au brouillon.
+        t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        let th_row: u64 = 9999u64
+        let th_col: u64 = 0u64
+        for hi in 0..app.hit_zones.len() {
+            let hz = app.hit_zones[hi].clone()
+            match hz.target {
+                .RunSlash { cmd } => {
+                    if cmd == "/thinking" {
+                        th_row = hz.row
+                        th_col = hz.col_start
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert th_row != 9999u64
+        let click_th = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: th_col.to_u32(), row: th_row.to_u32(), mods: 0u8 }
+        let act_th = handle_key_cancellable(mut app, click_th, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_th == tui.Action.Redraw
+        assert app.show_thinking
+        assert app.notice.contains("thinking")
+    }
+    std.sync.Sink.release(move ans_sink)
+    drain_approval_channel(move ans_ch)
+    std.sync.Sink.release(move prompt_sink)
+    prompt_ch.close()
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    std.sync.Sink.release(move credits_sink)
+    credits_ch.close()
+    let _ = std.sync.Channel.into_vec(move credits_ch)
+    std.sync.Sink.release(move clip_sink)
+    clip_ch.close()
+    let _ = std.sync.Channel.into_vec(move clip_ch)
+    std.sync.Shared.release_mutex<u64>(move clip_cancel)
+    std.sync.Shared.release_mutex<u64>(move cancel_cell)
+    release_question_cell(move question_cell)
+    std.sync.Shared.release_mutex<Vec<(str, bool)>>(move ctl_reg)
+}
+
+test "tui: souris — sous-agents, groupes d'outils, approbation et menus" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    let ans_ch: std.sync.Channel<ApprovalEvent> = std.sync.Channel.new<ApprovalEvent>(4u64)
+    let ans_sink = ans_ch.sink()
+    let prompt_ch: std.sync.Channel<TurnRequest> = std.sync.Channel.new<TurnRequest>(4u64)
+    let prompt_sink = prompt_ch.sink()
+    let credits_ch: std.sync.Channel<CreditsRequest> = std.sync.Channel.new<CreditsRequest>(4u64)
+    let credits_sink = credits_ch.sink()
+    let clip_ch: std.sync.Channel<ClipboardRequest> = std.sync.Channel.new<ClipboardRequest>(4u64)
+    let clip_sink = clip_ch.sink()
+    let clip_cancel: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let cancel_cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let question_cell: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>> = std.sync.Shared.new_mutex<Option<std.sync.Sink<str>>>(.None)
+    let ctl_reg: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>> = std.sync.Shared.new_mutex<Vec<(str, bool)>>([("sa1", false), ("sa2", false), ("sa3", false), ("sa4", false), ("sa5", false)])
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Null, a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]), a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, TuiSubagentControl(ctl_reg) } {
+        // 1. Bandeau multi-lignes même hors tour (sous-agents de fond).
+        let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        app.last_now_ns = 1_000_000_000u64
+        for i in 1..=5u64 {
+            apply_subagent_progress(mut app, "sa${i}", "mission ${i}", "agent${i}", "m${i}", "start", ".")
+        }
+        assert !app.busy
+        assert subagent_strip_h(app) == 5u64
+        let t = tui.TestApp.new<Msg>(100, 30)
+        t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert t.contains("[agent2 · m2]")
+        let sa_row: u64 = 9999u64
+        let sa_col: u64 = 0u64
+        for hi in 0..app.hit_zones.len() {
+            let hz = app.hit_zones[hi].clone()
+            match hz.target {
+                .OpenSubagent { id } => {
+                    if id == "sa2" {
+                        sa_row = hz.row
+                        sa_col = hz.col_start
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert sa_row != 9999u64
+        let click_sa = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: (sa_col + 2u64).to_u32(), row: sa_row.to_u32(), mods: 0u8 }
+        let act_sa = handle_key_cancellable(mut app, click_sa, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_sa == tui.Action.Redraw
+        match app.subagent_view.clone() {
+            .Some(v) => assert v.id == "sa2",
+            .None => assert false,
+        }
+        t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert t.contains("[← Retour (Échap)]")
+        assert t.contains("[Annuler]")
+        let back_row: u64 = 9999u64
+        let back_col: u64 = 0u64
+        for hi in 0..app.hit_zones.len() {
+            let hz = app.hit_zones[hi].clone()
+            match hz.target {
+                .CloseSubagentView => {
+                    back_row = hz.row
+                    back_col = hz.col_start
+                }
+                _ => {}
+            }
+        }
+        assert back_row != 9999u64
+        let click_back = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: back_col.to_u32(), row: back_row.to_u32(), mods: 0u8 }
+        let act_back = handle_key_cancellable(mut app, click_back, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_back == tui.Action.Redraw
+        assert app.subagent_view is .None
+
+        // 2. Ligne/branche task dans le transcript → clic ouvre la vue.
+        let sess_task = empty_session()
+        sess_task.transcript = [
+            "user: délègue",
+            "tool task (ct1): {\"prompt\":\"audit\"}",
+            "résultat ct1 ok=true: fait",
+            "assistant: ok",
+        ]
+        sess_task.subagents.push(a1code.events.SubagentSummary { id: "sa_task", call_id: "ct1", agent: "explore", model: "m1", description: "audit", status: "ok" })
+        let app_task = new_app(sess_task, AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        app_task.tools_expanded = true
+        let tt = tui.TestApp.new<Msg>(100, 30)
+        tt.draw { mut v => draw_app(mut app_task, mut v, theme_palette()) }
+        let task_row: u64 = 9999u64
+        let task_col: u64 = 0u64
+        for hi in 0..app_task.hit_zones.len() {
+            let hz = app_task.hit_zones[hi].clone()
+            match hz.target {
+                .OpenSubagent { id } => {
+                    if id == "sa_task" {
+                        task_row = hz.row
+                        task_col = hz.col_start
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert task_row != 9999u64
+        let click_task = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: (task_col + 3u64).to_u32(), row: task_row.to_u32(), mods: 0u8 }
+        let act_task = handle_key_cancellable(mut app_task, click_task, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_task == tui.Action.Redraw
+        match app_task.subagent_view.clone() {
+            .Some(v) => assert v.id == "sa_task",
+            .None => assert false,
+        }
+
+        // 3. Entête de groupe d'outils → bascule tools_expanded.
+        let sess_g = empty_session()
+        sess_g.transcript = [
+            "user: lis",
+            "tool read_file (r1): {\"path\":\"a.txt\"}",
+            "résultat r1 ok=true: contenu",
+            "assistant: fait",
+        ]
+        let app_g = new_app(sess_g, AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        let tg = tui.TestApp.new<Msg>(100, 30)
+        tg.draw { mut v => draw_app(mut app_g, mut v, theme_palette()) }
+        let gh_row: u64 = 9999u64
+        let gh_col: u64 = 0u64
+        for hi in 0..app_g.hit_zones.len() {
+            let hz = app_g.hit_zones[hi].clone()
+            match hz.target {
+                .ToggleTools => {
+                    gh_row = hz.row
+                    gh_col = hz.col_start
+                }
+                _ => {}
+            }
+        }
+        assert gh_row != 9999u64
+        let click_gh = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: (gh_col + 3u64).to_u32(), row: gh_row.to_u32(), mods: 0u8 }
+        let act_gh = handle_key_cancellable(mut app_g, click_gh, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_gh == tui.Action.Redraw
+        assert app_g.tools_expanded
+        assert !app_g.cache_rows_ok
+        tg.draw { mut v => draw_app(mut app_g, mut v, theme_palette()) }
+        assert tg.contains("Read")
+        assert tg.contains("a.txt")
+
+        // 4. Choix d'approbation cliquable (2 = Toujours).
+        let app_p = new_app(sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        app_p.pending = true
+        app_p.pending_call_id = "c1"
+        app_p.pending_tool = "edit"
+        app_p.pending_args = "{\"path\":\"a.txt\"}"
+        app_p.pending_diff = "--- a.txt\n+++ a.txt\n- old\n+ new"
+        app_p.approval_queue.push(PendingApproval { call_id: "c1", tool: "edit", args_json: "{\"path\":\"a.txt\"}", diff_preview: "--- a.txt\n+++ a.txt\n- old\n+ new", label: "", path: "a.txt" })
+        let tp = tui.TestApp.new<Msg>(100, 30)
+        tp.draw { mut v => draw_app(mut app_p, mut v, theme_palette()) }
+        let ap_row: u64 = 9999u64
+        let ap_col: u64 = 0u64
+        for hi in 0..app_p.hit_zones.len() {
+            let hz = app_p.hit_zones[hi].clone()
+            match hz.target {
+                .ApprovalChoice { choice } => {
+                    if choice == 2u8 {
+                        ap_row = hz.row
+                        ap_col = hz.col_start
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert ap_row != 9999u64
+        let click_ap = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: (ap_col + 3u64).to_u32(), row: ap_row.to_u32(), mods: 0u8 }
+        let act_ap = handle_key_cancellable(mut app_p, click_ap, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_ap == tui.Action.Redraw
+        assert !app_p.pending
+        assert app_p.notice.contains("autorisation de session")
+        match ans_ch.try_recv() {
+            .Ok(ev) => {
+                match move ev {
+                    .Reply { call_id, choice } => {
+                        assert call_id == "c1"
+                        assert choice == 2u8
+                    }
+                    .Register { call_id: _, sink } => {
+                        std.sync.Sink.release(move sink)
+                        assert false
+                    }
+                }
+            }
+            .Err(_) => assert false,
+        }
+
+        // 5. Menu slash cliquable (/help) + clic hors menu ferme le menu.
+        let app_m = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        open_slash_menu(mut app_m, false)
+        app_m.menu.filter = "help".clone()
+        let tm = tui.TestApp.new<Msg>(100, 30)
+        tm.draw { mut v => draw_app(mut app_m, mut v, theme_palette()) }
+        assert tm.contains("/help")
+        let m_row: u64 = 9999u64
+        let m_col: u64 = 0u64
+        for hi in 0..app_m.hit_zones.len() {
+            let hz = app_m.hit_zones[hi].clone()
+            match hz.target {
+                .MenuSelect { index: _ } => {
+                    m_row = hz.row
+                    m_col = hz.col_start
+                }
+                _ => {}
+            }
+        }
+        assert m_row != 9999u64
+        let click_m = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: (m_col + 2u64).to_u32(), row: m_row.to_u32(), mods: 0u8 }
+        let act_m = handle_key_cancellable(mut app_m, click_m, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_m == tui.Action.Redraw
+        assert app_m.help_open
+        assert app_m.menu.kind == .None
+        close_help_view(mut app_m)
+        open_slash_menu(mut app_m, false)
+        app_m.menu.filter = "help".clone()
+        tm.draw { mut v => draw_app(mut app_m, mut v, theme_palette()) }
+        let click_out = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: 4u32, row: 3u32, mods: 0u8 }
+        let act_out = handle_key_cancellable(mut app_m, click_out, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_out == tui.Action.Redraw
+        assert app_m.menu.kind == .None
+        // Menu /subagents : clic sur une ligne ouvre la vue du sous-agent.
+        let app_sm = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        app_sm.session.subagents.push(a1code.events.SubagentSummary { id: "sa1", call_id: "c1", agent: "general", model: "meta/m", description: "audit", status: "ok" })
+        let _ = process_subagents_command(mut app_sm, "")
+        assert app_sm.menu.kind == .Subagents
+        let tsm = tui.TestApp.new<Msg>(100, 30)
+        tsm.draw { mut v => draw_app(mut app_sm, mut v, theme_palette()) }
+        let sm_row: u64 = 9999u64
+        let sm_col: u64 = 0u64
+        for hi in 0..app_sm.hit_zones.len() {
+            let hz = app_sm.hit_zones[hi].clone()
+            match hz.target {
+                .MenuSelect { index: _ } => {
+                    sm_row = hz.row
+                    sm_col = hz.col_start
+                }
+                _ => {}
+            }
+        }
+        assert sm_row != 9999u64
+        let click_sm = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: (sm_col + 2u64).to_u32(), row: sm_row.to_u32(), mods: 0u8 }
+        let act_sm = handle_key_cancellable(mut app_sm, click_sm, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_sm == tui.Action.Redraw
+        match app_sm.subagent_view.clone() {
+            .Some(v) => assert v.id == "sa1",
+            .None => assert false,
+        }
+    }
+    std.sync.Sink.release(move ans_sink)
+    drain_approval_channel(move ans_ch)
+    std.sync.Sink.release(move prompt_sink)
+    prompt_ch.close()
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    std.sync.Sink.release(move credits_sink)
+    credits_ch.close()
+    let _ = std.sync.Channel.into_vec(move credits_ch)
+    std.sync.Sink.release(move clip_sink)
+    clip_ch.close()
+    let _ = std.sync.Channel.into_vec(move clip_ch)
+    std.sync.Shared.release_mutex<u64>(move clip_cancel)
+    std.sync.Shared.release_mutex<u64>(move cancel_cell)
+    release_question_cell(move question_cell)
+    std.sync.Shared.release_mutex<Vec<(str, bool)>>(move ctl_reg)
 }

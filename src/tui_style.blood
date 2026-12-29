@@ -3836,6 +3836,116 @@ pub fn parse_result_line(entry: str) -> Option<(str, bool, str)> {
     .Some((rest[0..n].clone(), ok, summary))
 }
 
+/// Parse un entier décimal strict (aucun signe, aucun espace interne).
+priv fn parse_compaction_u64(s: str) -> Option<u64> {
+    let trimmed: str = s.trim().clone()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        i += 1u64
+    }
+    let res: Result<u64, str> = try { Result<u64, str>.Ok(std.num.parse_u64(trimmed)?) } catch {
+        std.Malformed { .. } => Result<u64, str>.Err(""),
+        std.Overflow { .. } => Result<u64, str>.Err(""),
+    }
+    match res {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Parse une ligne de compaction du transcript :
+/// `compacté jusqu'à <N> (in=<IN>, out=<OUT>): <summary>` (format récent)
+/// ou `compacté jusqu'à <N>: <summary>` (anciens journaux / usage absent).
+/// Retourne `(covered_up_to, tokens_in, tokens_out, summary)` ; le résumé
+/// peut être multiligne. `.None` pour toute autre entrée.
+pub fn parse_compaction_entry(entry: str) -> Option<(u64, u64, u64, str)> {
+    let prefix: str = "compacté jusqu'à "
+    if !entry.starts_with(prefix) {
+        return .None
+    }
+    let rest: str = entry[prefix.len()..entry.len()].clone()
+    let n_end: u64 = 0u64
+    while n_end < rest.len() {
+        let b: u8 = rest.byte(n_end)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        n_end += 1u64
+    }
+    if n_end == 0u64 || n_end >= rest.len() {
+        return .None
+    }
+    let covered: u64 = match parse_compaction_u64(rest[0..n_end].clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let tail: str = rest[n_end..rest.len()].clone()
+    if tail.starts_with(" (in=") {
+        let after_in: str = tail[5u64..tail.len()].clone()
+        let p: u64 = 0u64
+        let found_sep: bool = false
+        while p + 6u64 <= after_in.len() {
+            if after_in.byte(p) == ',' && after_in.byte(p + 1u64) == ' ' && after_in.byte(p + 2u64) == 'o' && after_in.byte(p + 3u64) == 'u' && after_in.byte(p + 4u64) == 't' && after_in.byte(p + 5u64) == '=' {
+                found_sep = true
+                break
+            }
+            p += 1u64
+        }
+        if !found_sep {
+            return .None
+        }
+        let in_txt: str = after_in[0..p].clone()
+        let after_out: str = after_in[p + 6u64..after_in.len()].clone()
+        let q: u64 = 0u64
+        let found_close: bool = false
+        while q < after_out.len() {
+            if after_out.byte(q) == ')' {
+                found_close = true
+                break
+            }
+            q += 1u64
+        }
+        if !found_close {
+            return .None
+        }
+        let out_txt: str = after_out[0..q].clone()
+        let after_par: str = after_out[q + 1u64..after_out.len()].clone()
+        if !after_par.starts_with(":") {
+            return .None
+        }
+        let summary: str = if after_par.starts_with(": ") {
+            after_par[2u64..after_par.len()].clone()
+        } else {
+            after_par[1u64..after_par.len()].clone()
+        }
+        let tokens_in: u64 = match parse_compaction_u64(in_txt) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let tokens_out: u64 = match parse_compaction_u64(out_txt) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        return .Some((covered, tokens_in, tokens_out, summary))
+    }
+    if tail.starts_with(":") {
+        let summary: str = if tail.starts_with(": ") {
+            tail[2u64..tail.len()].clone()
+        } else {
+            tail[1u64..tail.len()].clone()
+        }
+        return .Some((covered, 0u64, 0u64, summary))
+    }
+    .None
+}
+
 /// Entrée résultat reformulée complète : `✓ <outil> — <1re ligne tronquée>`
 /// (ou `✗ …` si échec ; outil vide => `✓ — …`), lignes suivantes du résumé
 /// conservées telles quelles. Le suffixe d'affichage d'écriture
@@ -5267,4 +5377,44 @@ test "tui_style: largeur en cellules terminal CJK, emoji, combinants (wrap, tabl
     for row in rail_pair {
         assert str_cells(plain_concat(row.clone())) <= 10u64
     }
+}
+
+test "tui_style: parse_compaction_entry — avec/sans in/out, multiligne, non-compaction" {
+    let with_usage = parse_compaction_entry("compacté jusqu'à 42 (in=1200, out=350): résumé court")
+    match with_usage {
+        .Some(p) => {
+            let (covered, tin, tout, summary) = p
+            assert covered == 42u64
+            assert tin == 1200u64
+            assert tout == 350u64
+            assert summary == "résumé court"
+        }
+        .None => assert false,
+    }
+    let without_usage = parse_compaction_entry("compacté jusqu'à 28: contexte tronqué (v1)")
+    match without_usage {
+        .Some(p) => {
+            let (covered, tin, tout, summary) = p
+            assert covered == 28u64
+            assert tin == 0u64
+            assert tout == 0u64
+            assert summary == "contexte tronqué (v1)"
+        }
+        .None => assert false,
+    }
+    let multiline = parse_compaction_entry("compacté jusqu'à 7 (in=10, out=2): ligne 1\nligne 2\n\nligne 4")
+    match multiline {
+        .Some(p) => {
+            let (covered, tin, tout, summary) = p
+            assert covered == 7u64
+            assert tin == 10u64
+            assert tout == 2u64
+            assert summary == "ligne 1\nligne 2\n\nligne 4"
+        }
+        .None => assert false,
+    }
+    assert parse_compaction_entry("assistant: bonjour") is .None
+    assert parse_compaction_entry("compacté jusqu'à : sans nombre") is .None
+    assert parse_compaction_entry("compacté jusqu'à 12 (in=1, out=2) sans deux-points") is .None
+    assert parse_compaction_entry("compacté jusqu'à 12 (in=x, out=2): mauvais") is .None
 }
