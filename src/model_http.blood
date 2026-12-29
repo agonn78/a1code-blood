@@ -2257,6 +2257,230 @@ pub fn spec_for_runtime_from(id: str, api_base: str) -> Option<ModelInfo> needs 
     spec_in_catalog(load_models_cache(), id, api_base)
 }
 
+/// Charge le catalogue en cache pour `api_base`, sinon le télécharge via
+/// [[fetch_models]], le persiste au mieux (`models_cache.json`) et le rend
+/// étiqueté avec sa base API normalisée.
+pub fn load_or_fetch_models_for(api_base: str, api_key: str) -> Result<Vec<ModelInfo>, a1code.model.ModelError> needs { std.sys.Env, std.sys.Fs, a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } {
+    let cached: Vec<ModelInfo> = load_models_cache_for(api_base.clone())
+    if !cached.is_empty() {
+        return .Ok(cached)
+    }
+    let fetched: Vec<ModelInfo> = fetch_models(api_base.clone(), api_key)?
+    let needs_tag: bool = !fetched.is_empty() && fetched[0u64].catalog_base.is_empty()
+    let models: Vec<ModelInfo> = if needs_tag {
+        tag_catalog_base(fetched, api_base.clone())
+    } else {
+        fetched
+    }
+    let _ = save_models_cache(models.clone())
+    .Ok(models)
+}
+
+/// Vrai si `s` contient un octet de contrôle ASCII (`< 32` ou `127`).
+priv fn model_name_has_control(s: str) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Jusqu'à `max_count` identifiants de modèles contenant `target` (sous-chaîne
+/// insensible à la casse), dans l'ordre du catalogue, sans doublon.
+priv fn subagent_model_suggestions(models: Vec<ModelInfo>, target: str, max_count: u64) -> Vec<str> {
+    let low: str = std.text.lower(target.clone())
+    let out: Vec<str> = []
+    for m in models {
+        if out.len() >= max_count {
+            break
+        }
+        let id_low: str = std.text.lower(m.id.clone())
+        let name_low: str = std.text.lower(m.name.clone())
+        if id_low.contains(low) || name_low.contains(low) {
+            if !out.contains(m.id.clone()) {
+                out.push(m.id.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Résout le modèle d'un sous-agent : `requested` explicite s'il est non vide,
+/// sinon `fallback` (modèle parent par défaut). Rejette les noms vides, trop
+/// longs ou porteurs de caractères de contrôle, applique `allow_models` s'il
+/// est non vide, puis cherche dans `models` pour `api_base` via
+/// [[spec_in_catalog]]. Un choix explicite inconnu échoue avec jusqu'à trois
+/// suggestions ou l'invite à lancer `list_models` / `/models refresh` ; un
+/// modèle parent absent du catalogue est accepté tel quel (fiche minimale).
+pub fn resolve_subagent_model(models: Vec<ModelInfo>, requested: str, fallback: str, api_base: str, allow_models: Vec<str>) -> Result<ModelInfo, str> {
+    let req_trim: str = requested.trim().clone()
+    let target: str = if !req_trim.is_empty() { req_trim.clone() } else { fallback.trim().clone() }
+    if target.is_empty() {
+        return .Err("modèle de sous-agent vide : indiquez un modèle ou configurez un défaut")
+    }
+    if target.len() > 160u64 {
+        return .Err("nom de modèle trop long (> 160 caractères)")
+    }
+    if model_name_has_control(target.clone()) {
+        return .Err("nom de modèle invalide : caractère de contrôle interdit")
+    }
+    if !allow_models.is_empty() && !allow_models.contains(target.clone()) {
+        return .Err("modèle non autorisé pour les sous-agents : ${target}")
+    }
+    let explicit: bool = !req_trim.is_empty()
+    match spec_in_catalog(models.clone(), target.clone(), api_base.clone()) {
+        .Some(sp) => .Ok(sp),
+        .None => {
+            if explicit {
+                let suggestions: Vec<str> = subagent_model_suggestions(models.clone(), target.clone(), 3u64)
+                if suggestions.is_empty() {
+                    .Err("modèle inconnu : ${target} — lancez list_models ou /models refresh")
+                } else {
+                    .Err("modèle inconnu : ${target} — suggestions : ${std.text.join(suggestions, ", ")}")
+                }
+            } else {
+                .Ok(ModelInfo { id: target.clone(), name: target.clone(), catalog_base: normalize_api_base(api_base) })
+            }
+        }
+    }
+}
+
+/// Valide un niveau d'effort pour un sous-agent : vide => défaut (`Ok("")`),
+/// sinon niveau trimé en minuscules vérifié contre les métadonnées reasoning
+/// du modèle (`reasoning_known`, `reasoning_selectable`, `reasoning_mandatory`,
+/// `reasoning_efforts`/`reasoning_all_efforts` via [[reasoning_accepts_effort]]).
+pub fn validate_subagent_effort(spec: ModelInfo, effort: str) -> Result<str, str> {
+    let lv: str = std.text.lower(effort.trim())
+    if lv.is_empty() {
+        return .Ok("")
+    }
+    if !spec.reasoning_known {
+        return .Err("effort impossible à valider : métadonnées reasoning inconnues — lancez /models refresh")
+    }
+    if !spec.reasoning_selectable {
+        return .Err("effort non exposé par ce modèle : ${spec.id}")
+    }
+    if spec.reasoning_mandatory && lv == "none" {
+        return .Err("effort « none » refusé : le raisonnement est obligatoire pour ${spec.id}")
+    }
+    if !reasoning_accepts_effort(spec.clone(), lv.clone()) {
+        let choices: Vec<str> = reasoning_efforts(spec.clone())
+        if choices.is_empty() {
+            return .Err("aucun effort proposé par ce modèle : ${spec.id}")
+        }
+        return .Err("effort non supporté : ${lv} — choix : ${std.text.join(choices, ", ")}")
+    }
+    .Ok(lv)
+}
+
+/// Tarif compact `$N`/`$N.NN` à partir de micros-USD par million de tokens.
+priv fn format_mtok_price_short(micros: u64) -> str {
+    let sym: str = std.text.from_scalar(36u32)
+    let dollars: u64 = micros / 1_000_000u64
+    let rem: u64 = micros % 1_000_000u64
+    let cents: u64 = (rem + 5_000u64) / 10_000u64
+    if cents >= 100u64 {
+        "${sym}${dollars + 1u64}"
+    } else if cents == 0u64 {
+        "${sym}${dollars}"
+    } else if cents < 10u64 {
+        "${sym}${dollars}.0${cents}"
+    } else {
+        "${sym}${dollars}.${cents}"
+    }
+}
+
+/// Liste textuelle compacte du catalogue : `limit` borné à `1..=50` (défaut
+/// 20 si `0`), filtrage insensible à la casse par `query` (sous-chaîne dans
+/// `id` ou `name`) et `provider` (préfixe `provider/` ou segment avant `/` de
+/// `id`). Chaque ligne affiche `id | contexte | [img] | $in/$out par Mtok |
+/// efforts` ; l'en-tête indique affichés/total/restants, ou un message clair
+/// si le résultat est vide.
+pub fn format_models_list(models: Vec<ModelInfo>, query: str, provider: str, limit: u64) -> str {
+    let lim: u64 = if limit == 0u64 { 20u64 } else if limit > 50u64 { 50u64 } else { limit }
+    let q: str = std.text.lower(query.trim())
+    let prov: str = std.text.lower(provider.trim())
+    let matched: Vec<ModelInfo> = []
+    for m in models {
+        let id_low: str = std.text.lower(m.id.clone())
+        let name_low: str = std.text.lower(m.name.clone())
+        let query_ok: bool = q.is_empty() || id_low.contains(q) || name_low.contains(q)
+        let provider_ok: bool = if prov.is_empty() {
+            true
+        } else {
+            let slash_pos: Option<u64> = try { .Some(m.id.find("/")?) } catch { std.NotFound { .. } => .None }
+            let head: str = match slash_pos {
+                .Some(pos) => std.text.lower(m.id[0u64..pos].clone()),
+                .None => id_low.clone(),
+            }
+            head == prov || id_low.starts_with("${prov}/")
+        }
+        if query_ok && provider_ok {
+            matched.push(m.clone())
+        }
+    }
+    let total: u64 = matched.len()
+    if total == 0u64 {
+        if q.is_empty() && prov.is_empty() {
+            return "catalogue de modèles vide"
+        }
+        return "aucun modèle ne correspond aux filtres"
+    }
+    let shown: u64 = if total > lim { lim } else { total }
+    let remaining: u64 = total - shown
+    let out: str = if remaining > 0u64 {
+        "${shown} modèle(s) affiché(s) / ${total} au total (${remaining} restant(s))"
+    } else {
+        "${total} modèle(s)"
+    }
+    for i in 0..shown {
+        let m: ModelInfo = matched[i].clone()
+        let img: str = if m.supports_image { "[img]" } else { "-" }
+        let price: str = "${format_mtok_price_short(m.input_usd_micros_per_mtok)}/${format_mtok_price_short(m.output_usd_micros_per_mtok)}"
+        let efforts: str = if m.reasoning_selectable {
+            let choices: Vec<str> = reasoning_efforts(m.clone())
+            if choices.is_empty() { "-" } else { std.text.join(choices, ",") }
+        } else {
+            "-"
+        }
+        out.push("\n")
+        out.push("${m.id} | ${m.context_tokens} | ${img} | ${price} par Mtok | efforts ${efforts}")
+    }
+    out
+}
+
+/// Coût estimé en micros-USD pour `prompt_tokens` (dont `cached_tokens` lus au
+/// tarif cache, repli tarif d'entrée si non renseigné) et `completion_tokens`,
+/// calculé exactement sans débordement intermédiaire via
+/// `std.u64.mul_wide`/`std.u64.div_rem_wide`.
+pub fn estimate_usage_cost_micros(spec: ModelInfo, prompt_tokens: u64, completion_tokens: u64, cached_tokens: u64) -> u64 {
+    let uncached: u64 = if prompt_tokens > cached_tokens { prompt_tokens - cached_tokens } else { 0u64 }
+    let cached_rate: u64 = if spec.cached_usd_micros_per_mtok > 0u64 { spec.cached_usd_micros_per_mtok } else { spec.input_usd_micros_per_mtok }
+    let w1: std.u64.Wide = std.u64.mul_wide(uncached, spec.input_usd_micros_per_mtok)
+    let w2: std.u64.Wide = std.u64.mul_wide(cached_tokens, cached_rate)
+    let w3: std.u64.Wide = std.u64.mul_wide(completion_tokens, spec.output_usd_micros_per_mtok)
+    let lo12: u64 = w1.lo.wrapping_add(w2.lo)
+    let carry12: u64 = if lo12 < w1.lo { 1u64 } else { 0u64 }
+    let hi12: u64 = w1.hi.wrapping_add(w2.hi).wrapping_add(carry12)
+    let lo_total: u64 = lo12.wrapping_add(w3.lo)
+    let carry3: u64 = if lo_total < lo12 { 1u64 } else { 0u64 }
+    let hi_total: u64 = hi12.wrapping_add(w3.hi).wrapping_add(carry3)
+    let total: std.u64.Wide = std.u64.Wide { hi: hi_total, lo: lo_total }
+    let divided: Option<(u64, u64)> = try { .Some(std.u64.div_rem_wide(total, 1_000_000u64)?) } catch {
+        std.DivByZero {} => .None,
+        std.Overflow {} => .None,
+    }
+    match divided {
+        .Some(pair) => {
+            let (quotient, _rem) = pair
+            quotient
+        }
+        .None => std.u64.MAX,
+    }
+}
+
 /// Renseigne les capacités/tarifs effectifs du modèle dans `cfg` depuis le
 /// cache du catalogue (`/models`) : fenêtre, plafond de sortie, tools, tarifs.
 pub fn config_with_spec(move cfg: a1code.config.Config) -> a1code.config.Config needs { std.sys.Env, std.sys.Fs } {
