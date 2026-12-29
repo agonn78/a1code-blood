@@ -3340,11 +3340,14 @@ priv fn approval_broker_loop(ch: std.sync.Channel<ApprovalEvent>) -> () {
     approval_broker_release_all(move pending)
 }
 
+/// Approbation interactive TUI. Le choix « Toujours » (2u8) pose le wildcard
+/// de session `"*"` (mémoire UI uniquement, jamais persisté) : toutes les
+/// demandes suivantes passent sans re-prompter. Les `Deny` sensibles restent
+/// bloqués en amont par `policy.decide_with_config` avant cet appel.
 priv layer TuiApprovals(req_sink: std.sync.Sink<Msg>, broker_sink: std.sync.Sink<ApprovalEvent>, waker: terminal.Waker, grants: std.sync.Shared<std.sync.Mutex<Vec<str>>>): a1code.agent.Approvals needs { terminal.TermWakeSys } {
     fn approve(call_id: str, tool: str, path: str, args_json: str, diff_preview: str) -> bool {
-        let key: str = a1code.agent.grant_key(tool, path, args_json)
-        let known: bool = std.sync.Shared.with_mutex<Vec<str>, bool>(grants, |mut v: Vec<str>| -> bool { v.contains(key.clone()) })
-        if known {
+        let wildcard: bool = std.sync.Shared.with_mutex<Vec<str>, bool>(grants, |mut v: Vec<str>| -> bool { v.contains("*") })
+        if wildcard {
             return true
         }
         let reply_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(1u64)
@@ -3359,7 +3362,11 @@ priv layer TuiApprovals(req_sink: std.sync.Sink<Msg>, broker_sink: std.sync.Sink
         let ans: u8 = try { reply_ch.recv()? } catch { std.sync.ChannelClosed { .. } => 0u8 }
         let _ = std.sync.Channel.into_vec(move reply_ch)
         if ans == 2u8 {
-            std.sync.Shared.with_mutex<Vec<str>, ()>(grants, |mut v: Vec<str>| -> () { v.push(key.clone()) })
+            std.sync.Shared.with_mutex<Vec<str>, ()>(grants, |mut v: Vec<str>| -> () {
+                if !v.contains("*") {
+                    v.push("*")
+                }
+            })
         }
         ans == 1u8 || ans == 2u8
     }
@@ -4738,6 +4745,9 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<ApprovalEv
                 let call_id: str = app.pending_call_id.clone()
                 let _sent: bool = send_approval_event(answer_sink, .Reply { call_id, choice })
             }
+            if choice == 2u8 {
+                app.notice = "autorisation de session activée (hors écritures sensibles)"
+            }
             app.pending = false
             app.pending_path = ""
             app.pending_tool = ""
@@ -5009,6 +5019,9 @@ priv fn approval_choice_send(mut app: App, choice: u8, answer_sink: std.sync.Sin
     if app.pending && !app.pending_call_id.is_empty() {
         let call_id: str = app.pending_call_id.clone()
         let _sent: bool = send_approval_event(answer_sink, .Reply { call_id, choice })
+    }
+    if choice == 2u8 {
+        app.notice = "autorisation de session activée (hors écritures sensibles)"
     }
     if !app.approval_queue.is_empty() {
         let _removed: Option<PendingApproval> = try { .Some(app.approval_queue.remove(0u64)?) } catch {
@@ -5930,7 +5943,6 @@ priv fn draw_menu(mut v: tui.View<Msg>, menu: Menu, term_w: u64, pal: tui.Theme)
 
 priv fn draw_approval(mut v: tui.View<Msg>, app: App, term_w: u64, pal: tui.Theme) {
     let rule = repeat_str("─", if term_w > 0u64 { term_w } else { 1u64 })
-    let scope_lbl: str = a1code.agent.grant_scope_label(app.pending_tool.clone(), app.pending_path.clone(), app.pending_args.clone())
     let label_raw: str = sanitize_display(app.pending_label.clone())
     let label_budget: u64 = if term_w > 20u64 { term_w - 20u64 } else { 1u64 }
     let label_disp: str = truncate_display(label_raw, label_budget)
@@ -5958,7 +5970,7 @@ priv fn draw_approval(mut v: tui.View<Msg>, app: App, term_w: u64, pal: tui.Them
     for ci in 0..card_rows.len() {
         draw_render_row(mut v, card_rows[ci].clone(), pal, term_w)
     }
-    let opt_always: str = "2  Toujours (session : ${scope_lbl})"
+    let opt_always: str = "2  Toujours (session : tout autoriser hors sensibles)"
     let opts: [str; 3] = ["1  Oui (une fois)", opt_always, "3  Non"]
     for oi in 0..3u64 {
         let lbl = truncate_display(sanitize_display(opts[oi].clone()), term_w)
@@ -7275,7 +7287,7 @@ test "tui: approbation inline sans modale encadrée" {
     t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
     assert t.contains("autoriser edit")
     assert t.contains("1  Oui (une fois)")
-    assert t.contains("2  Toujours (session : edit a.txt)")
+    assert t.contains("2  Toujours (session : tout autoriser hors sensibles)")
     assert t.contains("3  Non")
     assert t.contains("1–3 choisir")
     assert t.contains("───")
@@ -7289,7 +7301,7 @@ test "tui: approbation — libellé tronqué en cellules terminal (CJK)" {
     app.pending_args = "{\"path\":\"日本語日本語日本語日本語日本語\"}"
     let t = tui.TestApp.new<Msg>(40, 24)
     t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
-    assert t.contains("2  Toujours (session : edit")
+    assert t.contains("2  Toujours (session : tout")
     // Une ligne d'option ne dépasse jamais la largeur intérieure (36 cellules)
     // plus les deux colonnes du padding global ; le libellé est tronqué en
     // cellules, pas en points de code.
@@ -7411,7 +7423,7 @@ test "tui: padding global (2, 1) laisse des marges vides et cale les règles à 
     assert th.row(1u64).starts_with("  a1code")
 }
 
-test "tui: TuiApprovals réutilise un grant « toujours » (2u8) dans la même session" {
+test "tui: TuiApprovals — choix 2 (Toujours) pose le wildcard session \"*\" pour toutes les commandes" {
     provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
         let inbox: std.sync.Channel<Msg> = std.sync.Channel.new<Msg>(8u64)
         let broker_ch: std.sync.Channel<ApprovalEvent> = std.sync.Channel.new<ApprovalEvent>(4u64)
@@ -7421,9 +7433,9 @@ test "tui: TuiApprovals réutilise un grant « toujours » (2u8) dans la même s
         let req_sink: std.sync.Sink<Msg> = inbox.sink()
         let broker_sink: std.sync.Sink<ApprovalEvent> = broker_ch.sink()
         // Répond « toujours » (2u8) au premier canal enregistré auprès du
-        // courtier ; le second appel doit être couvert par le grant sans
-        // nouvelle demande ni nouvelle réponse.
-        let ok_pair: bool = scope {
+        // courtier ; tous les appels suivants, même totalement différents,
+        // doivent être couverts par le wildcard "*" sans nouvelle demande.
+        let ok_all: bool = scope {
             let responder = fork {
                 let got: Result<ApprovalEvent, str> = try { .Ok(broker_ch.recv()?) } catch {
                     std.sync.ChannelClosed { .. } => .Err("closed"),
@@ -7441,16 +7453,24 @@ test "tui: TuiApprovals réutilise un grant « toujours » (2u8) dans la même s
                     .Err(_) => {}
                 }
             }
-            let pair: bool = provide { TuiApprovals(req_sink, broker_sink, waker, grants) } {
-                let a1: bool = a1code.agent.Approvals.approve("c1", "bash", "", "{\"argv\":[\"git\",\"status\"]}", "")
-                let a2: bool = a1code.agent.Approvals.approve("c2", "bash", "", "{\"argv\":[\"git\",\"status\",\"-s\"]}", "")
-                a1 && a2
+            let all: bool = provide { TuiApprovals(req_sink, broker_sink, waker, grants) } {
+                let a1: bool = a1code.agent.Approvals.approve("c1", "bash", "", "{\"argv\":[\"ls\"]}", "")
+                let a2: bool = a1code.agent.Approvals.approve("c2", "bash", "", "{\"argv\":[],\"shell\":true,\"command\":\"rm -rf build\"}", "")
+                let a3: bool = a1code.agent.Approvals.approve("c3", "bash", "", "{\"argv\":[\"python3\",\"x.py\"]}", "")
+                let a4: bool = a1code.agent.Approvals.approve("c4", "bash", "", "{\"argv\":[\"curl\",\"https://example.com\"]}", "")
+                let a5: bool = a1code.agent.Approvals.approve("c5", "read_file", "autre.txt", "{\"path\":\"autre.txt\"}", "")
+                let a6: bool = a1code.agent.Approvals.approve("c6", "edit", "src/autre.blood", "{\"path\":\"src/autre.blood\"}", "")
+                let a7: bool = a1code.agent.Approvals.approve("c7", "grep", "src", "{\"path\":\"src\",\"needle\":\"x\"}", "")
+                let a8: bool = a1code.agent.Approvals.approve("c8", "glob", "", "{\"pattern\":\"*.md\"}", "")
+                a1 && a2 && a3 && a4 && a5 && a6 && a7 && a8
             }
             std.sync.Sink.release(move broker_sink)
             let _ = std.tasks.Task.join(move responder)
-            pair
+            all
         }
-        assert ok_pair
+        assert ok_all
+        let has_wildcard: bool = std.sync.Shared.with_mutex<Vec<str>, bool>(grants, |mut v: Vec<str>| -> bool { v.contains("*") })
+        assert has_wildcard
         std.sync.Sink.release(move req_sink)
         inbox.close()
         let msgs: Vec<Msg> = std.sync.Channel.into_vec(move inbox)
@@ -7460,6 +7480,49 @@ test "tui: TuiApprovals réutilise un grant « toujours » (2u8) dans la même s
         std.sync.Shared.release_mutex<Vec<str>>(move grants)
         terminal.WakeChannel.close(move wch)
     }
+}
+
+test "tui: wildcard session ne contourne pas Deny sensible (écriture .env)" {
+    let rules: Vec<a1code.policy.PermissionRule> = [
+        a1code.policy.PermissionRule { tool: "write_file", pattern: "*", action: "allow" },
+        a1code.policy.PermissionRule { tool: "edit", pattern: "*", action: "allow" },
+    ]
+    let cfg_allow = a1code.policy.PolicyConfig { profile: .AutoEdit, rules }
+    assert a1code.policy.decide_with_config(.Write, "write_file", ".env", ".env", ".", cfg_allow.clone()) is .Deny { .. }
+    assert a1code.policy.decide_with_config(.Write, "edit", ".env.local", ".env.local", ".", cfg_allow.clone()) is .Deny { .. }
+    assert a1code.policy.decide_with_config(.Write, "write_file", ".ssh/config", ".ssh/config", ".", cfg_allow) is .Deny { .. }
+    // Une écriture ordinaire hors règle reste Ask (donc soumise au wildcard).
+    let cfg_default = a1code.policy.PolicyConfig { profile: .Default, rules: [] }
+    assert a1code.policy.decide_with_config(.Write, "write_file", "src/a.blood", "src/a.blood", ".", cfg_default) == .Ask
+}
+
+test "tui: choix 2 (Toujours) — notice honnête d'autorisation de session (hors écritures sensibles)" {
+    let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+    app.pending = true
+    app.pending_call_id = "c1"
+    let answer_ch: std.sync.Channel<ApprovalEvent> = std.sync.Channel.new<ApprovalEvent>(4u64)
+    let answer_sink: std.sync.Sink<ApprovalEvent> = answer_ch.sink()
+    let act = approval_choice_send(mut app, 2u8, answer_sink)
+    assert act == tui.Action.Redraw
+    assert app.notice == "autorisation de session activée (hors écritures sensibles)"
+    match answer_ch.try_recv() {
+        .Ok(ev) => {
+            match ev {
+                .Reply { call_id, choice } => {
+                    assert call_id == "c1"
+                    assert choice == 2u8
+                }
+                .Register { sink } => {
+                    std.sync.Sink.release(move sink)
+                    assert false
+                }
+            }
+        }
+        .Err(_) => assert false,
+    }
+    std.sync.Sink.release(move answer_sink)
+    answer_ch.close()
+    drain_approval_channel(move answer_ch)
 }
 
 test "tui: menu unique minimaliste entre deux règles" {
