@@ -2216,6 +2216,34 @@ priv fn run_read_tool_one(call: a1code.model.ToolCallReq, workspace: str) -> (bo
     read_tool_exec_pure(call.name, call.args_json, workspace)
 }
 
+/// Exécuteur du lot de lectures pures. Le tour parent garde le lot parallèle
+/// (`par_map`) ; un sous-agent utilise la variante séquentielle pour que la
+/// borne `ServiceShareable` du worker ne se propage pas à travers la récursion
+/// `InlineSubagentRunner` → `run_subagent_turn` → `run_turn_core` jusqu'aux
+/// layers fournis par les tests (`RecordingApprovals`, `Scripted`, etc.).
+priv service ReadBatchRunner {
+    fn run(chunk: Vec<a1code.model.ToolCallReq>, workspace: str) -> Vec<(bool, str)>;
+}
+
+priv layer ParallelReadBatch: ReadBatchRunner needs { std.tasks.Tasks, std.sys.Fs } {
+    fn run(chunk: Vec<a1code.model.ToolCallReq>, workspace: str) -> Vec<(bool, str)> {
+        std.tasks.par_map(chunk, |call_b: a1code.model.ToolCallReq| -> (bool, str) { run_read_tool_one(call_b, workspace) })
+    }
+}
+
+/// Variante séquentielle pour les sous-agents (un seul worker logique) :
+/// le worker `par_map` du parent ne doit pas se propager à travers la
+/// récursion `InlineSubagentRunner` → `run_subagent_turn` → `run_turn_core`.
+priv layer SequentialReadBatch: ReadBatchRunner needs { std.sys.Fs } {
+    fn run(chunk: Vec<a1code.model.ToolCallReq>, workspace: str) -> Vec<(bool, str)> {
+        let out: Vec<(bool, str)> = []
+        for c in chunk {
+            out.push(run_read_tool_one(c.clone(), workspace))
+        }
+        out
+    }
+}
+
 /// Vrai si l'appel `bash` demande explicitement un shell (`shell: true`) :
 /// toujours soumis à approbation, jamais allowlisté ni prouvé lecture-seule.
 priv fn bash_shell_requested(args_json: str) -> bool {
@@ -2623,7 +2651,7 @@ priv layer RecordingScriptedSubagents(recorded: view std.sync.Mutex<Vec<str>>, m
 pub fn run_subagent_turn(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let procs = new_session_procs()
     defer close_session_procs(move procs)
-    provide { a1code.agent.NoSubagents } {
+    provide { a1code.agent.NoSubagents, a1code.agent.SequentialReadBatch } {
         run_turn_core(move state, prompt, limits, [], mut procs)?
     }
 }
@@ -2749,14 +2777,14 @@ priv fn strip_history_images(move state: a1code.events.State) -> a1code.events.S
 /// `state.history` avant de rendre la main. Signature historique inchangée :
 /// [[InlineSubagentRunner]] est fourni en interne pour les appels `task`.
 pub fn run_turn_parallel_with_procs_images(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
-    let (next, emitted) = provide { a1code.agent.InlineSubagentRunner } {
+    let (next, emitted) = provide { a1code.agent.InlineSubagentRunner, a1code.agent.ParallelReadBatch } {
         run_turn_core(move state, prompt, limits, move images, mut procs)?
     }
     (strip_history_images(move next), emitted)
 }
 
 pub fn run_turn_parallel_with_procs(move state: a1code.events.State, prompt: str, limits: Limits, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
-    provide { a1code.agent.InlineSubagentRunner } {
+    provide { a1code.agent.InlineSubagentRunner, a1code.agent.ParallelReadBatch } {
         run_turn_core(move state, prompt, limits, [], mut procs)?
     }
 }
@@ -2764,7 +2792,7 @@ pub fn run_turn_parallel_with_procs(move state: a1code.events.State, prompt: str
 pub fn run_turn_parallel(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let procs = new_session_procs()
     defer close_session_procs(move procs)
-    provide { a1code.agent.InlineSubagentRunner } {
+    provide { a1code.agent.InlineSubagentRunner, a1code.agent.ParallelReadBatch } {
         run_turn_core(move state, prompt, limits, [], mut procs)?
     }
 }
@@ -2773,7 +2801,9 @@ pub fn run_turn_parallel(move state: a1code.events.State, prompt: str, limits: L
 /// les sous-agents `task` sont délégués au runner (HTTP en production), le pool
 /// de tâches restant celui de l'hôte.
 pub fn run_turn_parallel_with_procs_images_subagents(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.SubagentRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
-    run_turn_core(move state, prompt, limits, move images, mut procs)?
+    provide { a1code.agent.ParallelReadBatch } {
+        run_turn_core(move state, prompt, limits, move images, mut procs)?
+    }
 }
 
 /// Entrée avec `SubagentRunner` explicite (tests ScriptedSubagents et hôte) :
@@ -2782,7 +2812,7 @@ pub fn run_turn_with_subagents(move state: a1code.events.State, prompt: str, lim
     let procs = new_session_procs()
     defer close_session_procs(move procs)
     provide { std.tasks.Tasks.Deterministic } {
-        run_turn_core(move state, prompt, limits, [], mut procs)?
+        run_turn_parallel_with_procs_images_subagents(move state, prompt, limits, [], mut procs)?
     }
 }
 
@@ -2799,7 +2829,7 @@ pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) ->
 priv fn run_turn_inner(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let procs = new_session_procs()
     defer close_session_procs(move procs)
-    provide { a1code.agent.InlineSubagentRunner } {
+    provide { a1code.agent.InlineSubagentRunner, a1code.agent.ParallelReadBatch } {
         run_turn_core(move state, prompt, limits, [], mut procs)?
     }
 }
@@ -2822,7 +2852,7 @@ priv fn compacted_with_turn_images(head_msg: a1code.chat.ApiMessage, summary: st
     compacted
 }
 
-priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.SubagentRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
+priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.SubagentRunner, a1code.agent.ReadBatchRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let emitted: Vec<a1code.events.Event> = []
     // Répertoire de travail de la session (`/cd`, projeté dans l'état) :
     // policy, résolution des chemins d'outils, cwd bash par défaut et
@@ -3088,7 +3118,7 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
                             for k in batch_start..batch_end {
                                 chunk.push(approved_calls[k].clone())
                             }
-                            let batch_out: Vec<(bool, str)> = std.tasks.par_map(chunk, |call_b: a1code.model.ToolCallReq| -> (bool, str) { run_read_tool_one(call_b, ws_for_batch) })
+                            let batch_out: Vec<(bool, str)> = ReadBatchRunner.run(chunk, ws_for_batch)
                             for j in 0..batch_out.len() {
                                 results[approved_idx[batch_start + j]] = batch_out[j].clone()
                             }
