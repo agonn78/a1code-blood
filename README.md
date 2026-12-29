@@ -11,7 +11,7 @@ Boucle agent en streaming, outils fichiers/shell sous permissions, journal de se
 un seul binaire natif autonome, sans bibliothèque à embarquer — seul `curl` est requis à l'exécution pour le transport HTTP.
 
 [![CI](https://github.com/agonn78/a1code-blood/actions/workflows/ci.yml/badge.svg)](https://github.com/agonn78/a1code-blood/actions/workflows/ci.yml)
-![Blood](https://img.shields.io/badge/Blood-0.0.22-8b0000)
+![Blood](https://img.shields.io/badge/Blood-0.0.26-8b0000)
 ![License](https://img.shields.io/badge/License-Apache--2.0-blue)
 
 </div>
@@ -72,9 +72,9 @@ capture en PNG ; sur Linux natif, installez `wl-clipboard` (`wl-paste`, Wayland)
 # Dépendances système (clients Blood + linkeur + outils de test/smoke)
 sudo apt-get update && sudo apt-get install -y clang lld curl xz-utils python3 openssl
 
-# Compilateur Blood 0.0.22 (archive vérifiée SHA-256, installée dans ~/.blood)
+# Compilateur Blood 0.0.26 (archive vérifiée SHA-256, installée dans ~/.blood)
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-sh install.sh --version 0.0.22
+sh install.sh --version 0.0.26
 export PATH="$HOME/.blood/bin:$PATH"
 
 # Projet
@@ -217,7 +217,7 @@ blood lint                 # gate bloquant (warnings) ; les advice restent affic
 blood build a1code.main -o a1code --release --opt=z --lto=full
 ```
 
-La CI (GitHub Actions, Ubuntu + Clang/lld + Blood 0.0.22 épinglé) exécute
+La CI (GitHub Actions, Ubuntu + Clang/lld + Blood 0.0.26 épinglé) exécute
 `pkg lock`, les tests, le check, le lint (bloquant sur les warnings) et un
 build+smoke à chaque push et pull request. Un seul build Blood produit le binaire
 brut (smokes) et le packé (`--version`) via
@@ -245,7 +245,7 @@ chaque tag `v*`.
 - la sandbox `bwrap` coupe le réseau et rend le système en lecture seule mais ne masque
   pas encore les secrets utilisateur dans `$HOME` ;
 - le transcript projeté reste entièrement en mémoire (le rendu TUI est incrémental) ;
-- l'agent reste pré-alpha : Blood 0.0.22, le binaire `curl` système et `xz-utils` ne sont pas audités ;
+- l'agent reste pré-alpha : Blood 0.0.26, le binaire `curl` système et `xz-utils` ne sont pas audités ;
 
 ## Licence
 
