@@ -101,6 +101,8 @@ class Screen:
         self.csi = bytearray()
         self.osc_esc = False
         self.pending = bytearray()
+        self.scroll_top = 0
+        self.scroll_bottom = rows - 1
 
     def feed(self, data):
         for b in data:
@@ -277,6 +279,35 @@ class Screen:
             self.saved = (self.row, self.col)
         elif final == "u":
             self.row, self.col = self.saved
+        elif final == "r" and not private:
+            if not nums or nums[0] == 0:
+                self.scroll_top = 0
+                self.scroll_bottom = self.rows - 1
+            else:
+                top = max(0, min(self.rows - 1, nums[0] - 1))
+                bottom = self.rows - 1
+                if len(nums) > 1 and nums[1] > 0:
+                    bottom = max(0, min(self.rows - 1, nums[1] - 1))
+                if bottom < top:
+                    top, bottom = bottom, top
+                self.scroll_top = top
+                self.scroll_bottom = bottom
+        elif final in ("S", "T"):
+            n = min(arg(), self.scroll_bottom - self.scroll_top + 1)
+            if final == "S":
+                for r in range(self.scroll_top, self.scroll_bottom + 1):
+                    src = r + n
+                    if src <= self.scroll_bottom:
+                        self.grid[r] = self.grid[src]
+                    else:
+                        self.grid[r] = [" "] * self.cols
+            else:
+                for r in range(self.scroll_bottom, self.scroll_top - 1, -1):
+                    src = r - n
+                    if src >= self.scroll_top:
+                        self.grid[r] = self.grid[src]
+                    else:
+                        self.grid[r] = [" "] * self.cols
 
 
 def reset_backend(mode="ok", gated_hits=(), turn_gate=None, turn_started=None, credits_gate=None):
@@ -1044,6 +1075,89 @@ def image_file_and_journal_scenario(root, bindir, clip_file):
         t.send("/exit\r")
         if not t.wait_exit(2.0):
             raise AssertionError("image: /exit bloqué")
+    finally:
+        t.close()
+
+
+def remove_image_keyboard_mouse_scenario(root, bindir, clip_file):
+    """Deux images jointes : retrait au clavier (↓, →, Suppr), vérification que
+    l'autre passe en `Image 1`, puis retrait de la restante par clic souris SGR
+    sur son `×` (coordonnées lues sur l'écran capturé) ; aucun POST."""
+    os.makedirs(root)
+    for name in ("capture1.png", "capture2.png"):
+        with open(os.path.join(root, name), "wb") as f:
+            f.write(PNG_BYTES)
+    with open(clip_file, "wb") as f:
+        f.write(PNG_BYTES)
+    reset_backend()
+    t = Tui(root, image_env(root, bindir, clip_file))
+    try:
+        t.send("/models refresh\r")
+        if not wait_until(lambda: STATE["models_hits"] >= 1, 2.0, t):
+            raise AssertionError("retrait image: GET /models non reçu")
+        if not wait_until(lambda: state_has_model_cache(root), 2.0, t):
+            raise AssertionError("retrait image: cache modèles non écrit")
+        t.buf = b""
+        t.send("\x1b")
+        if not wait_home(t, 2.0):
+            raise AssertionError("retrait image: retour accueil absent")
+        t.buf = b""
+        t.send("/image capture1.png\r")
+        if not t.wait_for(lambda b: "[Image 1 · PNG ·".encode() in b and "image jointe".encode() in b, 2.0):
+            raise AssertionError("retrait image: première image non jointe")
+        t.buf = b""
+        t.send("/image capture2.png\r")
+        if not wait_until(lambda: "[Image 2 · PNG ·" in t.screen_text(), 2.0, t):
+            raise AssertionError("retrait image: seconde image non jointe")
+        if STATE["hits"] != 0:
+            raise AssertionError("retrait image: POST prématuré après /image")
+        # Focus clavier : ↓ (dernière ligne), → vers l'image 2, Suppr.
+        t.buf = b""
+        t.send(b"\x1b[B")
+        if not wait_until(lambda: "choisir" in t.screen_text(), 2.0, t):
+            raise AssertionError("retrait image: ↓ n'ouvre pas la sélection")
+        t.buf = b""
+        t.send(b"\x1b[C\x1b[3~")
+        if not wait_until(
+            lambda: "[Image 2" not in t.screen_text()
+            and "[Image 1 · PNG ·" in t.screen_text()
+            and "image retirée" in t.screen_text(),
+            2.0,
+            t,
+        ):
+            raise AssertionError("retrait image: Suppr clavier n'a pas retiré l'image 2 (%r)" % (t.screen_text(),))
+        if STATE["hits"] != 0:
+            raise AssertionError("retrait image: POST après retrait clavier")
+        # Coordonnées exactes du × de la chip restante sur l'écran capturé.
+        row_idx = None
+        x_col = None
+        for r in range(t.screen.rows):
+            line = "".join(t.screen.grid[r])
+            pos = line.find("[Image 1 · PNG ·")
+            if pos >= 0:
+                xpos = line.find("×", pos)
+                if xpos >= 0:
+                    row_idx = r
+                    x_col = xpos
+                    break
+        if row_idx is None or x_col is None:
+            raise AssertionError("retrait image: × introuvable sur l'écran (%r)" % (t.screen_text(),))
+        # SGR 1006 est 1-based (col+1, row+1) ; Blood le décode en 0-based.
+        t.buf = b""
+        t.send(("\x1b[<0;%d;%dM\x1b[<0;%d;%dm" % (x_col + 1, row_idx + 1, x_col + 1, row_idx + 1)).encode())
+        if not wait_until(
+            lambda: "[Image 1" not in t.screen_text()
+            and "↓ choisir" not in t.screen_text()
+            and "images retirées" in t.screen_text(),
+            2.0,
+            t,
+        ):
+            raise AssertionError("retrait image: clic souris × n'a pas retiré la dernière image (%r)" % (t.screen_text(),))
+        if STATE["hits"] != 0:
+            raise AssertionError("retrait image: un POST est parti après suppression des images")
+        t.send("/exit\r")
+        if not t.wait_exit(2.0):
+            raise AssertionError("retrait image: /exit bloqué")
     finally:
         t.close()
 
@@ -2227,6 +2341,7 @@ def main():
             bindir = make_fake_powershell(tmp_root)
             clip_file = os.path.join(tmp_root, "clipboard.png")
             image_file_and_journal_scenario(os.path.join(tmp_root, "images-file"), bindir, clip_file)
+            remove_image_keyboard_mouse_scenario(os.path.join(tmp_root, "images-remove"), bindir, clip_file)
             clipboard_async_queue_scenario(os.path.join(tmp_root, "images-async"), bindir, clip_file)
             image_model_block_scenario(os.path.join(tmp_root, "images-block"), bindir, clip_file)
             drain_during_clipboard_scenario(os.path.join(tmp_root, "drain-capture"), bindir, clip_file)
@@ -2246,7 +2361,7 @@ def main():
             clipboard_independent_credits_scenario(os.path.join(tmp_root, "clip-credits"), bindir, clip_file)
             bases_same_model_capabilities_scenario(os.path.join(tmp_root, "bases"), bindir, clip_file)
             subagents_scenario(os.path.join(tmp_root, "subagents"))
-        print("ok: TUI (/copy, !cmd, approbation, interruption, BLOOD_THREADS=1, /effort, crédits lents, images/presse-papiers, 2x4 Mio, file/capture, commandes locales, file/session, /queue pop, /connect+file, /connect échec/file, /web, plafond capture, arrêt capture, palette, bases, sous-agents)")
+        print("ok: TUI (/copy, !cmd, approbation, interruption, BLOOD_THREADS=1, /effort, crédits lents, images/presse-papiers, retrait clavier/souris, 2x4 Mio, file/capture, commandes locales, file/session, /queue pop, /connect+file, /connect échec/file, /web, plafond capture, arrêt capture, palette, bases, sous-agents)")
         return 0
     finally:
         srv.shutdown()
