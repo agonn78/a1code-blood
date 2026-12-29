@@ -475,7 +475,8 @@ pub layer NoSubagents: SubagentRunner {
     }
 }
 
-/// Bornes de la boucle agent : au plus `max_turns` allers-retours modèle par prompt.
+/// Bornes de la boucle agent : au plus `max_turns` allers-retours modèle par
+/// prompt (`0` = illimité, borné par l'anti-boucle et l'annulation).
 @derive(Copy, Eq, Show)
 pub struct Limits {
     max_turns: u64
@@ -1846,10 +1847,11 @@ priv fn bash_readonly(name: str, args_json: str, workspace: str) -> bool {
 /// Issue d'une tentative de résumé de compaction : le résumé du modèle, un repli
 /// troncature, ou la réponse consommée réutilisée comme réponse du tour courant
 /// (le modèle a répondu par des tool-calls plutôt que par un texte de résumé).
+/// `tokens_in`/`tokens_out` rapportent l'usage du résumé (0 si absent).
 priv enum SummaryOutcome {
-    Summarized { summary: str }
-    Fallback
-    UsesReply { reply: a1code.model.Reply }
+    Summarized { summary: str, tokens_in: u64, tokens_out: u64 }
+    Fallback { tokens_in: u64, tokens_out: u64 }
+    UsesReply { reply: a1code.model.Reply, tokens_in: u64, tokens_out: u64 }
     Cancelled
 }
 
@@ -1927,14 +1929,17 @@ Règles :
 - Écris « aucun » si une section est vide.
 - Ne recopie ni le contenu des fichiers ni les longues sorties.
 - N'écris jamais de clé, jeton ou mot de passe : indique seulement où les trouver.
-- Coupe tout ce qui ne sert pas à la reprise. Vise moins de 1 500 tokens ;
-  les consignes et les erreurs passent avant la concision.
+- Coupe tout ce qui ne sert pas à la reprise. But : un résumé aussi concis que
+  possible mais complet, sans limite de tokens — les consignes, faits vérifiés,
+  l'environnement et les erreurs passent avant la concision.
 - Aucun appel d'outil.
 """
     let prompt_msgs: Vec<a1code.chat.ApiMessage> = [
         a1code.chat.ApiMessage { role: "system", content: compaction_prompt },
         a1code.chat.ApiMessage { role: "user", content: user_text },
     ]
+    let tokens_in: u64 = 0u64
+    let tokens_out: u64 = 0u64
     let outcome: Result<SummaryOutcome, a1code.model.ModelError> = try {
         let id: u64 = a1code.model.StreamingPull.open(prompt_msgs)?
         loop {
@@ -1949,7 +1954,14 @@ Règles :
                 .Text { .. } => {}
                 .Thinking => {}
                 .ThinkingText { .. } => {}
-                .Usage { .. } => {}
+                .Usage { prompt_tokens, completion_tokens, .. } => {
+                    if prompt_tokens > 0u64 {
+                        tokens_in = prompt_tokens
+                    }
+                    if completion_tokens > 0u64 {
+                        tokens_out = completion_tokens
+                    }
+                }
                 .Cancelled => {
                     let _closed: Result<(), a1code.model.ModelError> = try { a1code.model.StreamingPull.close(id)?; .Ok(()) } catch { e => .Err(e) }
                     return .Cancelled
@@ -1958,15 +1970,15 @@ Règles :
             }
         }
         match a1code.model.StreamingPull.finish(id)? {
-            .Text { text } => Result<SummaryOutcome, a1code.model.ModelError>.Ok(.Summarized { summary: truncate_chars(text, 2000) }),
-            .ToolCalls { calls } => Result<SummaryOutcome, a1code.model.ModelError>.Ok(.UsesReply { reply: .ToolCalls { calls } }),
+            .Text { text } => Result<SummaryOutcome, a1code.model.ModelError>.Ok(.Summarized { summary: text, tokens_in: tokens_in, tokens_out: tokens_out }),
+            .ToolCalls { calls } => Result<SummaryOutcome, a1code.model.ModelError>.Ok(.UsesReply { reply: .ToolCalls { calls }, tokens_in: tokens_in, tokens_out: tokens_out }),
         }
     } catch {
         e => Result<SummaryOutcome, a1code.model.ModelError>.Err(e),
     }
     match outcome {
         .Ok(o) => o,
-        .Err(_) => .Fallback,
+        .Err(_) => .Fallback { tokens_in: tokens_in, tokens_out: tokens_out },
     }
 }
 
@@ -1983,12 +1995,12 @@ pub fn manual_compact(move state: a1code.events.State, focus: str) -> (a1code.ev
     }
     let todos_text: str = format_todos(state.todos.clone())
     match summarize_with(state.history.clone(), focus.clone(), todos_text) {
-        .Summarized { summary } => {
-            let next = emit(move state, .ContextCompacted { summary: summary.clone(), covered_up_to: 0u64 }, mut emitted)
+        .Summarized { summary, tokens_in, tokens_out } => {
+            let next = emit(move state, .ContextCompacted { summary: summary.clone(), covered_up_to: 0u64, tokens_in, tokens_out }, mut emitted)
             (next, emitted)
         }
-        .Fallback => {
-            let next = emit(move state, .ContextCompacted { summary: "contexte tronqué (compaction manuelle)", covered_up_to: 0u64 }, mut emitted)
+        .Fallback { tokens_in, tokens_out } => {
+            let next = emit(move state, .ContextCompacted { summary: "contexte tronqué (compaction manuelle)", covered_up_to: 0u64, tokens_in, tokens_out }, mut emitted)
             (next, emitted)
         }
         .UsesReply { .. } => (state, emitted),
@@ -2668,8 +2680,9 @@ priv fn subagent_id_taken(state: a1code.events.State, id: str) -> bool {
 /// (reprise `session_id` assainie ou nouveau), agent (`general` par défaut,
 /// `explore` lecture seule), modèle résolu via le catalogue/config (tolérant
 /// hors-ligne si le catalogue est vide), effort validé si le modèle est connu,
-/// limites de tours (`10` pour `explore`, sinon `subagent_max_turns`) et
-/// contexte parentement transmis dans `parent_context`.
+/// limites de tours (`subagent_max_turns`, `0` = illimité pour tous les
+/// sous-agents y compris `explore`) et contexte parentement transmis dans
+/// `parent_context`.
 priv fn prepare_subagent_request(state: a1code.events.State, call_id: str, args: TaskArgs, workspace: str) -> Result<SubagentRequest, str> needs { std.sys.Env, std.sys.Fs } {
     let prompt_raw: str = args.prompt.clone()
     if prompt_raw.trim().is_empty() {
@@ -2766,7 +2779,7 @@ priv fn prepare_subagent_request(state: a1code.events.State, call_id: str, args:
         .Some(w_g) => w_g,
         .None => false,
     }
-    let max_turns: u64 = if agent == "explore" { 10u64 } else { cfg_sub.max_turns }
+    let max_turns: u64 = cfg_sub.max_turns
     let parent_context: str = parent_context_text(state.clone())
     let dot_ws: str = "."
     let ws_owned: str = if workspace.is_empty() { dot_ws } else { workspace.clone() }
@@ -3006,7 +3019,7 @@ priv fn run_subagent_inline(req: SubagentRequest) -> SubagentOutcome needs { a1c
     child.plan_mode = req.agent == "explore"
     child.subagent_depth = 1u64
     let combined_prompt: str = subagent_prompt_with_context(req.parent_context.clone(), req.prompt.clone())
-    let max_turns: u64 = if req.max_turns == 0u64 { 1u64 } else { req.max_turns }
+    let max_turns: u64 = req.max_turns
     let (done, child_emitted) = provide { a1code.agent.NullSubagentProgress } {
         run_subagent_turn(move child, combined_prompt, Limits { max_turns })?
     }
@@ -3220,7 +3233,7 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
         .None => context_limits(state.model.clone()),
     }
     let (hook_pre, hook_post): (Vec<str>, Vec<str>) = a1code.config_file.load_hooks()
-    while turn < limits.max_turns {
+    while limits.max_turns == 0u64 || turn < limits.max_turns {
         turn += 1
         // Annulation demandée entre deux itérations (Échap TUI) : le tour
         // s'arrête sans nouvel appel modèle.
@@ -3243,21 +3256,21 @@ priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limi
             let safe_tail: Vec<a1code.chat.ApiMessage> = compact_safe_tail(messages)
             let head_msg = messages[0].clone()
             match summarize_with(messages.clone(), "", format_todos(state.todos.clone())) {
-                .Summarized { summary } => {
+                .Summarized { summary, tokens_in, tokens_out } => {
                     let full_summary: str = "${summary}${seg_note}"
-                    state = emit(move state, .ContextCompacted { summary: full_summary.clone(), covered_up_to: emitted.len() }, mut emitted)
+                    state = emit(move state, .ContextCompacted { summary: full_summary.clone(), covered_up_to: emitted.len(), tokens_in, tokens_out }, mut emitted)
                     last_prompt_tokens = 0u64
                     messages = compacted_with_turn_images(head_msg, full_summary.clone(), safe_tail, images, expanded_prompt)
                 }
-                .Fallback => {
+                .Fallback { tokens_in, tokens_out } => {
                     let fallback_summary: str = "contexte tronqué (v1)${seg_note}"
-                    state = emit(move state, .ContextCompacted { summary: fallback_summary.clone(), covered_up_to: emitted.len() }, mut emitted)
+                    state = emit(move state, .ContextCompacted { summary: fallback_summary.clone(), covered_up_to: emitted.len(), tokens_in, tokens_out }, mut emitted)
                     last_prompt_tokens = 0u64
                     messages = compacted_with_turn_images(head_msg, fallback_summary.clone(), safe_tail, images, expanded_prompt)
                 }
-                .UsesReply { reply } => {
+                .UsesReply { reply, tokens_in, tokens_out } => {
                     let fallback_summary: str = "contexte tronqué (v1)${seg_note}"
-                    state = emit(move state, .ContextCompacted { summary: fallback_summary.clone(), covered_up_to: emitted.len() }, mut emitted)
+                    state = emit(move state, .ContextCompacted { summary: fallback_summary.clone(), covered_up_to: emitted.len(), tokens_in, tokens_out }, mut emitted)
                     last_prompt_tokens = 0u64
                     messages = compacted_with_turn_images(head_msg, fallback_summary.clone(), safe_tail, images, expanded_prompt)
                     // Ne réutilise que les réponses texte (jamais des tool-calls générés contre le prompt de résumé).
@@ -5107,7 +5120,8 @@ test "agent: prompt de compaction structuré en 8 sections avec règles anti-dé
         assert prompt.contains("8. Prochaine étape immédiate")
         assert prompt.contains("Règles :")
         assert prompt.contains("Écris « aucun » si une section est vide.")
-        assert prompt.contains("Vise moins de 1 500 tokens ;")
+        assert !prompt.contains("1 500 tokens")
+        assert prompt.contains("sans limite de tokens")
         assert prompt.contains("- Aucun appel d'outil.")
     }
 }
@@ -5900,7 +5914,7 @@ test "agent: task general transmet agent, model, effort, session_id, background 
     assert reqs[0].contains("background=true;")
     assert reqs[0].contains("worktree=true;")
     assert reqs[0].contains("description=desc-bg;")
-    assert reqs[0].contains("max_turns=20;")
+    assert reqs[0].contains("max_turns=0;")
 }
 
 test "agent: lot de 3 task multi-modèles — ordre, échec isolé, spawn/finish, tokens et coût" {
@@ -6014,4 +6028,107 @@ test "agent: task inline remonte fichiers, tokens et coût et fusionne contexte+
     }
     assert has_child_user
     assert !consecutive_users
+}
+
+test "agent: summarize_with préserve intégralement un résumé de plus de 2 000 caractères" {
+    let pieces: Vec<str> = []
+    let i: u64 = 0
+    while i < 450 {
+        i += 1
+        pieces.push("0123456789")
+    }
+    let long_summary: str = std.text.join(pieces, "")
+    assert long_summary.len() == 4500u64
+    provide { ChunkedPull([[]], [.Text { text: long_summary.clone() }]), a1code.agent.NeverCancelled } {
+        let messages: Vec<a1code.chat.ApiMessage> = [
+            a1code.chat.ApiMessage { role: "user", content: "salut" },
+        ]
+        match summarize_with(messages, "", "") {
+            .Summarized { summary, tokens_in, tokens_out } => {
+                assert summary.len() == 4500u64
+                assert summary == long_summary
+                assert tokens_in == 0u64
+                assert tokens_out == 0u64
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "agent: manual_compact propage tokens_in/tokens_out dans ContextCompacted et le transcript" {
+    let st = a1code.events.initial()
+    st.history = [
+        a1code.chat.ApiMessage { role: "user", content: "q1" },
+        a1code.chat.ApiMessage { role: "assistant", content: "a1" },
+        a1code.chat.ApiMessage { role: "user", content: "q2" },
+    ]
+    provide { ChunkedPull([["<<USAGE:1200,300>>"]], [.Text { text: "résumé manuel" }]), a1code.agent.NeverCancelled } {
+        let (next, emitted) = manual_compact(move st, "")
+        assert transcript_has(next, "compacté jusqu'à 0 (in=1200, out=300): résumé manuel")
+        let found: bool = false
+        for ev in move emitted {
+            match move ev {
+                .ContextCompacted { summary, covered_up_to, tokens_in, tokens_out } => {
+                    if summary == "résumé manuel" && covered_up_to == 0u64 && tokens_in == 1200u64 && tokens_out == 300u64 {
+                        found = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert found
+    }
+}
+
+test "agent: compaction automatique de run_turn_core propage tokens_in/tokens_out sur ContextCompacted et le transcript" {
+    let st = a1code.events.initial()
+    st.history = [
+        a1code.chat.ApiMessage { role: "user", content: "q1" },
+        a1code.chat.ApiMessage { role: "assistant", content: "a1" },
+        a1code.chat.ApiMessage { role: "user", content: "q2" },
+        a1code.chat.ApiMessage { role: "assistant", content: "a2" },
+    ]
+    st.last_prompt_tokens = 30_000u64
+    provide { ChunkedPull([["<<USAGE:777,88>>"], []], [.Text { text: "résumé avec usage" }, .Text { text: "réponse finale" }]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let (s, emitted) = run_turn(move st, "prompt suivant", default_limits())?
+        assert transcript_has(s, "compacté jusqu'à 1 (in=777, out=88): résumé avec usage")
+        assert transcript_has(s, "assistant: réponse finale")
+        let found: bool = false
+        for ev in move emitted {
+            match move ev {
+                .ContextCompacted { tokens_in, tokens_out, .. } => {
+                    if tokens_in == 777u64 && tokens_out == 88u64 {
+                        found = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert found
+    }
+}
+
+test "agent: run_subagent_turn avec max_turns=0 exécute plus de 25 tours puis termine proprement" {
+    let script: Vec<a1code.model.Reply> = []
+    let i: u64 = 0
+    while i < 30 {
+        i += 1
+        script.push(a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "t${i}", name: "read_file", args_json: "{\"path\":\"f.txt\",\"offset\":1,\"limit\":${i}}" }] })
+    }
+    script.push(a1code.model.Reply.Text { text: "fini illimité" })
+    provide { a1code.model.Scripted(move script), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, a1code.agent.NullSubagentProgress, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        std.sys.write_text("f.txt", "ligne\n")?
+        let (s, emitted) = run_subagent_turn(move a1code.events.initial(), "trente outils", Limits { max_turns: 0u64 })?
+        assert transcript_has(s, "assistant: fini illimité")
+        assert !transcript_has(s, "tour terminé (budget)")
+        assert s.turns == 1u64
+        let completed: u64 = 0u64
+        for ev in move emitted {
+            match move ev {
+                .ToolCompleted { .. } => completed += 1u64,
+                _ => {}
+            }
+        }
+        assert completed == 30u64
+    }
 }
