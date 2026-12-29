@@ -358,6 +358,19 @@ priv fn is_details_shortcut(code: u32, mods: u8) -> bool {
     code == 15u32 || ((mods & terminal.MOD_CTRL) != 0u8 && (code == 'o' || code == 'O'))
 }
 
+/// Raccourci de saut de ligne du composer : Shift+Enter / Alt+Enter, LF
+/// (`code == 10`, émis par Ctrl+J et certains terminaux pour Shift+Enter) et
+/// Ctrl+J en CSI u. Pur.
+priv fn is_newline_shortcut(code: u32, mods: u8) -> bool {
+    if code == terminal.KEY_ENTER && (mods & (terminal.MOD_SHIFT | terminal.MOD_ALT)) != 0u8 {
+        return true
+    }
+    if code == 10u32 {
+        return true
+    }
+    (mods & terminal.MOD_CTRL) != 0u8 && (code == 'j' || code == 'J')
+}
+
 /// Bascule l'affichage détaillé des groupes d'outils et invalide le cache.
 priv fn toggle_tools_expanded(mut app: App) -> tui.Action {
     app.tools_expanded = !app.tools_expanded
@@ -1390,6 +1403,7 @@ commandes :
 
 raccourcis :
   entrée             envoyer (ou mettre en file pendant un tour)
+  shift+enter        insérer un saut de ligne (repli : alt+enter, ctrl+j)
   tab                compléter @fichier ou /commande
   alt+v              coller l'image du presse-papiers (pendant un tour aussi)
   ctrl+p             ouvrir le menu des commandes
@@ -5059,6 +5073,11 @@ priv fn key_mode_key(mut app: App, code: u32, mods: u8) -> tui.Action needs { st
 
 priv fn menu_key(mut app: App, code: u32, mods: u8, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks, a1code.tui.SubagentControl } {
     let idxs = menu_filtered_indices(app.menu)
+    if app.menu.kind == .Slash && app.menu_auto && is_newline_shortcut(code, mods) {
+        close_menu(mut app)
+        app.input = a1code.tui_input.apply_key(move app.input, .Enter)
+        return tui.Action.Redraw
+    }
     if code == terminal.KEY_ESCAPE {
         close_menu(mut app)
         return tui.Action.Redraw
@@ -5077,7 +5096,7 @@ priv fn menu_key(mut app: App, code: u32, mods: u8, prompt_sink: std.sync.Sink<T
         app.delete_armed = false
         return tui.Action.Redraw
     }
-    if code == terminal.KEY_ENTER {
+    if code == terminal.KEY_ENTER && mods == 0u8 {
         let act: tui.Action = menu_activate(mut app, prompt_sink, credits_sink, clipboard_sink, clipboard_cancel_cell)
         if act == tui.Action.Quit {
             return act
@@ -5194,6 +5213,28 @@ priv fn handle_paste(mut app: App, text: str) -> tui.Action {
     tui.Action.Redraw
 }
 
+/// Vrai si le tampon brut contient un LF (`0x0A`) sans CR (`0x0D`).
+/// `terminal.decode` normalise LF en `KEY_ENTER` sans modificateur, identique
+/// à CR : ce test ciblé permet de rétablir le code 10 du saut de ligne.
+priv fn raw_is_bare_lf(buf: [u8]) -> bool {
+    let saw_lf: bool = false
+    for i in 0..buf.len() {
+        let b: u8 = buf[i]
+        if b == 13u8 { return false }
+        if b == 10u8 { saw_lf = true }
+    }
+    saw_lf
+}
+
+priv fn normalize_key_event(ev: terminal.Event, buf: [u8]) -> terminal.Event {
+    if ev is terminal.Event.Key { code, mods, kind, key: _, us_key: _ } {
+        if code == terminal.KEY_ENTER && mods == 0u8 && kind == terminal.KEY_PRESS && raw_is_bare_lf(buf) {
+            return terminal.Event.Key { code: 10u32, mods: 0u8, kind: terminal.KEY_PRESS }
+        }
+    }
+    ev
+}
+
 priv fn handle_event(mut app: App, ev: terminal.Event, buf: [u8], prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, answer_sink: std.sync.Sink<ApprovalEvent>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks, a1code.tui.SubagentControl } {
     if ev is terminal.Event.Paste { span } {
         let start = span.off.to_u64()
@@ -5206,7 +5247,8 @@ priv fn handle_event(mut app: App, ev: terminal.Event, buf: [u8], prompt_sink: s
         }
         return handle_paste(mut app, text)
     }
-    handle_key_cancellable(mut app, ev, prompt_sink, credits_sink, clipboard_sink, clipboard_cancel_cell, answer_sink, cancel_cell, question_cell)
+    let key_ev = normalize_key_event(ev, buf)
+    handle_key_cancellable(mut app, key_ev, prompt_sink, credits_sink, clipboard_sink, clipboard_cancel_cell, answer_sink, cancel_cell, question_cell)
 }
 
 priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, answer_sink: std.sync.Sink<ApprovalEvent>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks, a1code.tui.SubagentControl } {
@@ -5316,11 +5358,11 @@ priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: st
             app.notice = "appuyez encore sur ctrl+c pour quitter"
             return tui.Action.Redraw
         }
+        if is_newline_shortcut(code, mods) {
+            app.input = a1code.tui_input.apply_key(move app.input, .Enter)
+            return tui.Action.Redraw
+        }
         if code == terminal.KEY_ENTER {
-            if (mods & terminal.MOD_SHIFT) != 0u8 || (mods & terminal.MOD_ALT) != 0u8 {
-                app.input = a1code.tui_input.apply_key(move app.input, .Enter)
-                return tui.Action.Redraw
-            }
             if app.busy {
                 return queue_prompt(mut app, clipboard_sink, clipboard_cancel_cell)
             }
@@ -8528,4 +8570,206 @@ test "tui: Msg.SubagentDone persiste SubagentFinished et met à jour statut/coû
         std.sync.Shared.release_mutex<u64>(move clip_cancel)
         std.sync.Shared.release_mutex<Vec<(str, bool)>>(move ctl_reg)
     }
+}
+
+test "tui: saut de ligne — is_newline_shortcut et normalisation LF brut" {
+    assert is_newline_shortcut(terminal.KEY_ENTER, terminal.MOD_SHIFT)
+    assert is_newline_shortcut(terminal.KEY_ENTER, terminal.MOD_ALT)
+    assert is_newline_shortcut(terminal.KEY_ENTER, terminal.MOD_SHIFT | terminal.MOD_ALT)
+    assert is_newline_shortcut(10u32, 0u8)
+    assert is_newline_shortcut('j', terminal.MOD_CTRL)
+    assert is_newline_shortcut('J', terminal.MOD_CTRL)
+    assert !is_newline_shortcut(terminal.KEY_ENTER, 0u8)
+    assert !is_newline_shortcut(terminal.KEY_ENTER, terminal.MOD_CTRL)
+    assert !is_newline_shortcut('j', 0u8)
+    assert !is_newline_shortcut('a', terminal.MOD_CTRL)
+    let enter_plain = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }
+    let lf_ev = normalize_key_event(enter_plain, [10u8])
+    if lf_ev is terminal.Event.Key { code, mods, kind, key: _, us_key: _ } {
+        assert code == 10u32 && mods == 0u8 && kind == terminal.KEY_PRESS
+    } else {
+        assert false
+    }
+    let cr_ev = normalize_key_event(enter_plain, [13u8])
+    if cr_ev is terminal.Event.Key { code, mods, kind, key: _, us_key: _ } {
+        assert code == terminal.KEY_ENTER && mods == 0u8 && kind == terminal.KEY_PRESS
+    } else {
+        assert false
+    }
+    let chunk_lf = normalize_key_event(enter_plain, [97u8, 10u8])
+    if chunk_lf is terminal.Event.Key { code, mods, kind, key: _, us_key: _ } {
+        assert code == 10u32 && mods == 0u8 && kind == terminal.KEY_PRESS
+    } else {
+        assert false
+    }
+    let mixed = normalize_key_event(enter_plain, [10u8, 13u8])
+    if mixed is terminal.Event.Key { code, mods, kind, key: _, us_key: _ } {
+        assert code == terminal.KEY_ENTER && mods == 0u8 && kind == terminal.KEY_PRESS
+    } else {
+        assert false
+    }
+    let shift_ev = terminal.Event.Key { code: terminal.KEY_ENTER, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS }
+    let shift_lf = normalize_key_event(shift_ev, [10u8])
+    if shift_lf is terminal.Event.Key { code, mods, kind, key: _, us_key: _ } {
+        assert code == terminal.KEY_ENTER && mods == terminal.MOD_SHIFT && kind == terminal.KEY_PRESS
+    } else {
+        assert false
+    }
+    assert help_text().contains("shift+enter        insérer un saut de ligne (repli : alt+enter, ctrl+j)")
+}
+
+test "tui: rendu multi-ligne — composer, curseur et transcript" {
+    let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+    app.input = a1code.tui_input.set_text(move app.input, "ligne1\nligne2")
+    let rows = a1code.tui_input.visual_rows(app.input, 74u64)
+    assert rows.len() == 2u64
+    assert rows[0u64] == "ligne1" && rows[1u64] == "ligne2"
+    let (r_end, c_end) = cursor_pos(app.input, 74u64)
+    assert r_end == 1u64 && c_end == 6u64
+    app.input = a1code.tui_input.apply_key(move app.input, .Up)
+    let (r_up, c_up) = cursor_pos(app.input, 74u64)
+    assert r_up == 0u64 && c_up == 6u64
+    let t = tui.TestApp.new<Msg>(80, 24)
+    t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+    assert t.contains("> ligne1")
+    assert t.contains("> ligne2")
+    // Saut de ligne en début, milieu et fin.
+    let ta_start = a1code.tui_input.apply_key(a1code.tui_input.new(), .Enter)
+    assert a1code.tui_input.text(ta_start) == "\n"
+    let (rs, cs) = cursor_pos(ta_start, 74u64)
+    assert rs == 1u64 && cs == 0u64
+    let ta_mid0 = a1code.tui_input.set_text(a1code.tui_input.new(), "ab")
+    let ta_mid1 = a1code.tui_input.apply_key(move ta_mid0, .Left)
+    let ta_mid = a1code.tui_input.apply_key(move ta_mid1, .Enter)
+    assert a1code.tui_input.text(ta_mid) == "a\nb"
+    let (rm, cm) = cursor_pos(ta_mid, 74u64)
+    assert rm == 1u64 && cm == 0u64
+    let ta_end = a1code.tui_input.apply_key(a1code.tui_input.set_text(a1code.tui_input.new(), "ab"), .Enter)
+    assert a1code.tui_input.text(ta_end) == "ab\n"
+    let (re, ce) = cursor_pos(ta_end, 74u64)
+    assert re == 1u64 && ce == 0u64
+    // Trois lignes en accueil.
+    let app3 = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+    app3.input = a1code.tui_input.set_text(move app3.input, "a\nb\nc")
+    let t3 = tui.TestApp.new<Msg>(80, 24)
+    t3.draw { mut v => draw_app(mut app3, mut v, theme_palette()) }
+    assert t3.contains("> a")
+    assert t3.contains("> b")
+    assert t3.contains("> c")
+    // Transcript .Prompt multi-ligne.
+    let sess = empty_session()
+    sess.transcript = ["user: ligne1\nligne2"]
+    let app_t = new_app(sess, AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+    let tt = tui.TestApp.new<Msg>(80, 24)
+    tt.draw { mut v => draw_app(mut app_t, mut v, theme_palette()) }
+    assert tt.contains("> ligne1")
+    assert tt.contains("> ligne2")
+}
+
+test "tui: saut de ligne — raccourcis, menu auto, file et soumission" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    let prompt_ch: std.sync.Channel<TurnRequest> = std.sync.Channel.new<TurnRequest>(8u64)
+    let prompt_sink = prompt_ch.sink()
+    let credits_ch: std.sync.Channel<CreditsRequest> = std.sync.Channel.new<CreditsRequest>(4u64)
+    let credits_sink = credits_ch.sink()
+    let clip_ch: std.sync.Channel<ClipboardRequest> = std.sync.Channel.new<ClipboardRequest>(4u64)
+    let clip_sink = clip_ch.sink()
+    let clip_cancel: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let ans_ch: std.sync.Channel<ApprovalEvent> = std.sync.Channel.new<ApprovalEvent>(4u64)
+    let ans_sink = ans_ch.sink()
+    let cancel_cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let question_cell: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>> = std.sync.Shared.new_mutex<Option<std.sync.Sink<str>>>(Option.None)
+    let ctl_reg: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>> = std.sync.Shared.new_mutex<Vec<(str, bool)>>([])
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Null, a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]), a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, TuiSubagentControl(ctl_reg) } {
+        let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        let no_bytes: [u8] = []
+        let act_shift = handle_event(mut app, terminal.Event.Key { code: terminal.KEY_ENTER, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS }, no_bytes, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_shift == tui.Action.Redraw
+        assert a1code.tui_input.text(app.input) == "\n"
+        let act_alt = handle_event(mut app, terminal.Event.Key { code: terminal.KEY_ENTER, mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS }, no_bytes, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_alt == tui.Action.Redraw
+        assert a1code.tui_input.text(app.input) == "\n\n"
+        let act_ctrlj = handle_event(mut app, terminal.Event.Key { code: 'j', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, no_bytes, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_ctrlj == tui.Action.Redraw
+        assert a1code.tui_input.text(app.input) == "\n\n\n"
+        let act_lf = handle_event(mut app, terminal.Event.Key { code: 10u32, mods: 0u8, kind: terminal.KEY_PRESS }, no_bytes, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_lf == tui.Action.Redraw
+        assert a1code.tui_input.text(app.input) == "\n\n\n\n"
+        // LF brut : terminal.decode l'a normalisé en KEY_ENTER sans mods.
+        app.input = a1code.tui_input.clear(move app.input)
+        let act_raw_lf = handle_event(mut app, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, [10u8], prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_raw_lf == tui.Action.Redraw
+        assert a1code.tui_input.text(app.input) == "\n"
+        assert app.queue.is_empty()
+        match prompt_ch.try_recv() { .Ok(_) => assert false, .Err(_) => {} }
+        // Pendant un tour, Shift+Enter n'empile rien dans la file.
+        app.busy = true
+        app.input = a1code.tui_input.set_text(move app.input, "brouillon")
+        let act_busy = handle_event(mut app, terminal.Event.Key { code: terminal.KEY_ENTER, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS }, no_bytes, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_busy == tui.Action.Redraw
+        assert a1code.tui_input.text(app.input) == "brouillon\n"
+        assert app.queue.is_empty()
+        match prompt_ch.try_recv() { .Ok(_) => assert false, .Err(_) => {} }
+        // Entrée nue pendant un tour met toujours en file.
+        app.input = a1code.tui_input.set_text(move app.input, "suite")
+        let act_enter_busy = handle_event(mut app, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, [13u8], prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act_enter_busy == tui.Action.Redraw
+        assert app.queue.len() == 1u64
+        assert app.queue[0u64].text == "suite"
+        app.queue = []
+        app.busy = false
+        // Menu slash auto + Shift+Enter : ferme le menu et insère un saut de ligne.
+        let app_menu = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        app_menu.input = a1code.tui_input.set_text(move app_menu.input, "/he")
+        open_slash_menu(mut app_menu, true)
+        assert app_menu.menu.kind == .Slash && app_menu.menu_auto
+        let act_menu = menu_key(mut app_menu, terminal.KEY_ENTER, terminal.MOD_SHIFT, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert act_menu == tui.Action.Redraw
+        assert app_menu.menu.kind == .None
+        assert !app_menu.menu_auto
+        assert a1code.tui_input.text(app_menu.input) == "/he\n"
+        match prompt_ch.try_recv() { .Ok(_) => assert false, .Err(_) => {} }
+        // Menu non auto : Shift+Enter n'active pas l'entrée.
+        app_menu.input = a1code.tui_input.set_text(move app_menu.input, "/help")
+        open_slash_menu(mut app_menu, false)
+        let act_menu2 = menu_key(mut app_menu, terminal.KEY_ENTER, terminal.MOD_SHIFT, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert act_menu2 == tui.Action.None
+        assert app_menu.menu.kind == .Slash
+        assert a1code.tui_input.text(app_menu.input) == "/help"
+        close_menu(mut app_menu)
+        // Soumission : le saut de ligne est préservé.
+        let app_sub = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        app_sub.input = a1code.tui_input.set_text(move app_sub.input, "ligne1\nligne2")
+        let act_sub = submit(mut app_sub, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert act_sub == tui.Action.Redraw
+        assert app_sub.busy
+        assert a1code.tui_input.text(app_sub.input).is_empty()
+        match prompt_ch.try_recv() {
+            .Ok(req) => assert req.prompt == "ligne1\nligne2",
+            .Err(_) => assert false,
+        }
+        // Soumission d'un "\n" seul refusée.
+        let app_nl = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        app_nl.input = a1code.tui_input.set_text(move app_nl.input, "\n")
+        let act_nl = submit(mut app_nl, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert act_nl == tui.Action.Redraw
+        assert !app_nl.busy
+        assert a1code.tui_input.text(app_nl.input) == "\n"
+        match prompt_ch.try_recv() { .Ok(_) => assert false, .Err(_) => {} }
+    }
+    release_question_cell(move question_cell)
+    std.sync.Sink.release(move ans_sink)
+    drain_approval_channel(move ans_ch)
+    std.sync.Sink.release(move prompt_sink)
+    prompt_ch.close()
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    std.sync.Sink.release(move credits_sink)
+    credits_ch.close()
+    let _ = std.sync.Channel.into_vec(move credits_ch)
+    std.sync.Sink.release(move clip_sink)
+    clip_ch.close()
+    let _ = std.sync.Channel.into_vec(move clip_ch)
+    std.sync.Shared.release_mutex<u64>(move clip_cancel)
+    std.sync.Shared.release_mutex<u64>(move cancel_cell)
+    std.sync.Shared.release_mutex<Vec<(str, bool)>>(move ctl_reg)
 }
