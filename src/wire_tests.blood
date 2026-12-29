@@ -6,6 +6,7 @@ namespace a1code.wire
 
 pub service StubCtrl {
     fn on_post(path: str, status: u16, body: str)
+    fn add_response_header(name: str, value: str)
     fn set_chunk_size(bytes: u64)
     fn requests() -> Vec<ClientRequest>
     fn request_count() -> u64
@@ -23,6 +24,7 @@ priv struct StubState {
     priv route_path: str
     priv route_status: u16
     priv route_body: str
+    priv route_headers: Vec<Header>
     priv has_route: bool
     priv chunk_size: u64
     priv recorded: Vec<ClientRequest>
@@ -32,7 +34,7 @@ priv struct StubState {
 }
 
 priv fn stub_state_new() -> StubState {
-    StubState { route_path: "", route_status: 200u16, route_body: "", has_route: false, chunk_size: 0u64, recorded: [], bodies: [], next_slot: 0u32, open_count: 0u64 }
+    StubState { route_path: "", route_status: 200u16, route_body: "", route_headers: [], has_route: false, chunk_size: 0u64, recorded: [], bodies: [], next_slot: 0u32, open_count: 0u64 }
 }
 
 priv fn stub_on_post(store: std.sync.Shared<std.sync.Mutex<StubState>>, path: str, status: u16, body: str) {
@@ -40,7 +42,14 @@ priv fn stub_on_post(store: std.sync.Shared<std.sync.Mutex<StubState>>, path: st
         st.route_path = path.clone()
         st.route_status = status
         st.route_body = body.clone()
+        st.route_headers = []
         st.has_route = true
+    })
+}
+
+priv fn stub_add_response_header(store: std.sync.Shared<std.sync.Mutex<StubState>>, name: str, value: str) {
+    std.sync.Shared.with_mutex<StubState, ()>(store, |mut st: StubState| {
+        st.route_headers.push(Header { name: name.clone(), value: value.clone() })
     })
 }
 
@@ -58,7 +67,13 @@ priv fn stub_open(store: std.sync.Shared<std.sync.Mutex<StubState>>, req: Client
         st.bodies.push(StubBody { slot: id, gen: 1u32, data: std.bytes.of_str(body), pos: 0u64 })
         st.open_count += 1u64
         let headers: Headers = Headers { items: [] }
-        headers.add("Content-Type", "text/event-stream")
+        for i in 0..st.route_headers.len() {
+            let h: Header = st.route_headers[i].clone()
+            headers.add(h.name, h.value)
+        }
+        if headers.get("Content-Type").is_none() {
+            headers.add("Content-Type", "text/event-stream")
+        }
         let handle: BodyHandle = BodyHandle { slot: id, gen: 1u32 }
         .Ok(OpenedResponse.new(status, headers, handle))
     })
@@ -122,6 +137,10 @@ pub layer StubClient: Client, StubCtrl {
 
     fn on_post(path: str, status: u16, body: str) {
         stub_on_post(store, path, status, body)
+    }
+
+    fn add_response_header(name: str, value: str) {
+        stub_add_response_header(store, name, value)
     }
 
     fn set_chunk_size(bytes: u64) {
@@ -290,6 +309,70 @@ test "wire : curl_config refuse un corps non JSON trop gros et fragmente un gros
     let (rebuilt_a, directives_a) = reassemble_json_directives(cfg_a)
     assert directives_a == 2u64
     assert rebuilt_a == at_json
+}
+
+test "wire : X-Should-Retry et X-RateLimit-* (casse, espaces, invalides)" {
+    let empty: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    assert a1code.wire.should_retry_from_headers(empty) == .None
+
+    let h_false: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    h_false.add("X-Should-Retry", "false")
+    assert a1code.wire.should_retry_from_headers(h_false) == .Some(false)
+
+    let h_upper: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    h_upper.add("x-should-retry", "FALSE")
+    assert a1code.wire.should_retry_from_headers(h_upper) == .Some(false)
+
+    let h_zero: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    h_zero.add("X-Should-Retry", " 0 ")
+    assert a1code.wire.should_retry_from_headers(h_zero) == .Some(false)
+
+    let h_true: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    h_true.add("X-Should-Retry", "true")
+    assert a1code.wire.should_retry_from_headers(h_true) == .Some(true)
+
+    let h_one: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    h_one.add("X-Should-Retry", "1")
+    assert a1code.wire.should_retry_from_headers(h_one) == .Some(true)
+
+    let h_maybe: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    h_maybe.add("X-Should-Retry", "maybe")
+    assert a1code.wire.should_retry_from_headers(h_maybe) == .None
+
+    let full: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    full.add("X-RateLimit-Limit", "50")
+    full.add("X-RateLimit-Remaining", "0")
+    full.add("X-RateLimit-Reset", "1730000000000")
+    let info = a1code.wire.rate_limit_from_headers(full)
+    assert info.limit == .Some(50u64)
+    assert info.remaining == .Some(0u64)
+    assert info.reset_ms == .Some(1_730_000_000_000u64)
+
+    let partial: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    partial.add("X-RateLimit-Remaining", " 12 ")
+    partial.add("X-RateLimit-Reset", "pas-un-nombre")
+    let pinfo = a1code.wire.rate_limit_from_headers(partial)
+    assert pinfo.limit == .None
+    assert pinfo.remaining == .Some(12u64)
+    assert pinfo.reset_ms == .None
+
+    let invalid: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    invalid.add("X-RateLimit-Limit", "-5")
+    invalid.add("X-RateLimit-Remaining", "")
+    invalid.add("X-RateLimit-Reset", "12.5")
+    let iinfo = a1code.wire.rate_limit_from_headers(invalid)
+    assert iinfo.limit == .None
+    assert iinfo.remaining == .None
+    assert iinfo.reset_ms == .None
+
+    let lower: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    lower.add("x-ratelimit-limit", "20")
+    lower.add("x-ratelimit-remaining", "3")
+    lower.add("x-ratelimit-reset", "1730000005000")
+    let linfo = a1code.wire.rate_limit_from_headers(lower)
+    assert linfo.limit == .Some(20u64)
+    assert linfo.remaining == .Some(3u64)
+    assert linfo.reset_ms == .Some(1_730_000_005_000u64)
 }
 
 test "wire : retry_after, statuts retryables, url_path et describe_exit" {
