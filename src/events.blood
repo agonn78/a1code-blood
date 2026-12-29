@@ -213,6 +213,44 @@ pub fn format_subagent_notice(name: str, ok: bool, duration_ms: u64) -> str {
     }
 }
 
+/// Calcule l'historique compacté : `[premier message, assistant(résumé),
+/// queue sûre]`. Cas limites sans trap ni doublon : histoire vide -> vide,
+/// 1 message -> `[premier, assistant(résumé)]`, 2 messages ->
+/// `[premier, assistant(résumé)]` + second s'il n'est pas `tool`. Au-delà,
+/// garde les 2 derniers messages en remontant au-delà des messages `tool`
+/// pour ne jamais laisser un résultat `tool` orphelin sans son message
+/// assistant `tool_calls` ; si le premier de la queue est encore `tool`
+/// (orphelin préexistant), la queue est abandonnée. Partagé par la
+/// compaction de l'agent et la projection du journal pour une parité exacte.
+pub fn compacted_history(history: Vec<a1code.chat.ApiMessage>, summary: str) -> Vec<a1code.chat.ApiMessage> {
+    if history.is_empty() {
+        return []
+    }
+    if history.len() == 1u64 {
+        return [history[0].clone(), a1code.chat.ApiMessage { role: "assistant", content: summary.clone() }]
+    }
+    if history.len() == 2u64 {
+        let tail: Vec<a1code.chat.ApiMessage> = [history[0].clone(), a1code.chat.ApiMessage { role: "assistant", content: summary.clone() }]
+        if history[1].role != "tool" {
+            tail.push(history[1].clone())
+        }
+        return tail
+    }
+    let n = history.len()
+    let keep_start: u64 = n - 2u64
+    // Ne pas couper une paire assistant(tool_calls) / tool.
+    while keep_start > 1u64 && history[keep_start].role == "tool" {
+        keep_start -= 1u64
+    }
+    let next_hist: Vec<a1code.chat.ApiMessage> = [history[0].clone(), a1code.chat.ApiMessage { role: "assistant", content: summary.clone() }]
+    if history[keep_start].role != "tool" {
+        for idx in keep_start..n {
+            next_hist.push(history[idx].clone())
+        }
+    }
+    next_hist
+}
+
 /// Applique un événement à l'état projeté. Fonction totale : tout événement
 /// est accepté, les transitions illégales sont le travail de la machine à états (H3).
 /// `AssistantDelta` est coalescé : si l'événement précédent projeté était déjà
@@ -347,28 +385,8 @@ pub fn apply(move s: State, rec: Record) -> State {
             s.last_cached_tokens = 0
             // Tronque à [premier, assistant(résumé), queue sûre], sans jamais
             // laisser de message `role: "tool"` orphelin en tête de queue.
-            if s.history.len() == 1 {
-                s.history = [s.history[0].clone(), a1code.chat.ApiMessage { role: "assistant", content: summary.clone() }]
-            } else if s.history.len() == 2 {
-                let tail: Vec<a1code.chat.ApiMessage> = [s.history[0].clone(), a1code.chat.ApiMessage { role: "assistant", content: summary.clone() }]
-                if s.history[1].role != "tool" {
-                    tail.push(s.history[1].clone())
-                }
-                s.history = tail
-            } else if s.history.len() > 2 {
-                let n = s.history.len()
-                let keep_start: u64 = n - 2
-                // Ne pas couper une paire assistant(tool_calls) / tool.
-                while keep_start > 1 && s.history[keep_start].role == "tool" {
-                    keep_start -= 1
-                }
-                let next_hist: Vec<a1code.chat.ApiMessage> = [s.history[0].clone(), a1code.chat.ApiMessage { role: "assistant", content: summary.clone() }]
-                let start_eff: u64 = if s.history[keep_start].role == "tool" { n } else { keep_start }
-                for idx in start_eff..n {
-                    next_hist.push(s.history[idx].clone())
-                }
-                s.history = next_hist
-            }
+            // Même helper que la compaction de l'agent (parité exacte).
+            s.history = compacted_history(s.history.clone(), summary.clone())
             if tokens_in > 0u64 || tokens_out > 0u64 {
                 s.transcript.push("compacté jusqu'à ${covered_up_to} (in=${tokens_in}, out=${tokens_out}): ${summary}")
             } else {
@@ -999,4 +1017,27 @@ test "subagents: ancien JSON sans duration_ms → terminé sans durée" {
     s = apply(move s, std.json.decode<Record>(legacy_fin)?)
     assert s.subagents[0].duration_ms == 0u64
     assert s.transcript[s.transcript.len() - 1u64] == "✓ deepseek-coder · terminé"
+}
+
+test "events: prose pré-outil AssistantDelta avant ToolRequested — history conservée, last_delta remis à faux" {
+    let s = initial()
+    s = apply(move s, Record { seq: 1, event: .UserPrompt { text: "q" } })
+    s = apply(move s, Record { seq: 2, event: .AssistantDelta { text: "je" } })
+    s = apply(move s, Record { seq: 3, event: .AssistantDelta { text: " vérifie" } })
+    assert s.last_delta
+    s = apply(move s, Record { seq: 4, event: .ToolRequested { call_id: "c1", tool: "read_file", args_json: "{\"path\":\"a\"}" } })
+    assert !s.last_delta
+    s = apply(move s, Record { seq: 5, event: .ToolCompleted { call_id: "c1", ok: true, summary: "A" } })
+    s = apply(move s, Record { seq: 6, event: .AssistantDelta { text: "fini" } })
+    assert s.history.len() == 5u64
+    assert s.history[0].role == "user"
+    assert s.history[1].role == "assistant"
+    assert s.history[1].content == "je vérifie"
+    assert s.history[2].role == "assistant"
+    assert s.history[2].content == ""
+    assert s.history[2].tool_calls is .Some(_)
+    assert s.history[3].role == "tool"
+    assert s.history[4].role == "assistant"
+    assert s.history[4].content == "fini"
+    assert s.transcript[1] == "assistant: je vérifie"
 }
