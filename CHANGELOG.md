@@ -3,6 +3,37 @@
 Toutes les modifications notables de **a1code** sont documentées dans ce fichier.
 Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
+## [0.1.3-patch3] - 2026-12-29
+
+### Prompt de compaction structuré en 8 sections (`d56bc0d`)
+- `summarize_with` annonce que le résumé remplacera l'historique et demande une réponse dans la langue de l'utilisateur, uniquement avec ces 8 sections : `1. Objectif courant`, `2. Consignes et interdictions de l'utilisateur (citées mot pour mot)`, `3. Fichiers lus/modifiés et faits vérifiés (chemins, nature des changements)`, `4. Fait / reste à faire`, `5. Décisions et leurs raisons`, `6. Erreurs et essais échoués (message exact, à ne pas répéter)`, `7. Environnement et outils : chemins absolus, commandes exactes (build, tests), versions, variables nécessaires, pièges connus, recopiés à l'identique`, `8. Prochaine étape immédiate`.
+- Règles anti-dérive et anti-hallucination : si un résumé précédent existe, le mettre à jour sans perdre ses consignes ni les informations d'environnement encore valables ; `N'invente rien ; signale ce qui n'est pas vérifié.` ; `Écris « aucun » si une section est vide.` ; `Ne recopie ni le contenu des fichiers ni les longues sorties.` ; ne jamais écrire de clé, jeton ou mot de passe (indiquer seulement où les trouver) ; `Aucun appel d'outil.`.
+
+### Correction du bug de troncature (`4. F`) & suppression de la limite de tokens
+- Le résumé de compaction n'est plus tronqué à 2 000 caractères : retrait de `truncate_chars(text, 2000)` dans `summarize_with` ; un résumé long (test de 4 500 caractères) est conservé intégralement, sans coupure en `4. F`.
+- Retrait de l'objectif `1 500 tokens` du prompt de compaction, remplacé par un objectif de concision sans troncature ni limite de tokens (`sans limite de tokens`) : les consignes, faits vérifiés, l'environnement et les erreurs passent avant la concision.
+- Capture `tokens_in`/`tokens_out` depuis `PullChunk.Usage` du résumé et propagation sur `Event.ContextCompacted` (transcript `compacté jusqu'à N (in=…, out=…): …`, sinon format historique inchangé), rétrocompatible avec les anciens `session.jsonl` (champs absents décodés à 0, ancien format toujours lu par la TUI).
+
+### Bloc de compaction repliable & dividers HR
+- Section séparée `▸ Compacté (xxx tokens IN / xx tokens out)` repliée par défaut (sans usage : `▸ Compacté (cliquer pour afficher)`), dépliable/repliable au clic ; le résumé Markdown complet (8 sections) s'affiche dans son propre bloc continu à rail `│ ` et fond subtil `#141418`, avec entête/pied cliquables et repli au clic.
+- Séparateurs horizontaux discrets (`─`) pleine largeur pour aérer la compaction et les groupes d'actions (`edit`, `write_file`, lectures, `bash`, `task`), sans empiler deux règles consécutives ; les règles de fin d'un groupe d'outils et le démarrage de la compaction sont dédoublonnés.
+
+### Sous-agents à tours illimités
+- `subagent_max_turns = 0` par défaut et conservé tel quel (plus de clamp `1..=50`) ; `explore` n'est plus plafonné à 10 tours : `max_turns = 0` s'applique à tous les sous-agents et la boucle tourne tant que `max_turns == 0 || turn < max_turns`, façon Claude Code / OpenCode.
+- Protection conservée par l'anti-boucle (3 échecs identiques), `CancelToken`/Échap et l'auto-compaction (pas de nouvel appel modèle après annulation) ; `run_subagent_inline` ne force plus `1` tour quand `max_turns == 0`.
+
+### Sous-agents multi-lignes cliquables
+- Bandeau live sous le spinner : 1 ligne par sous-agent (agent, modèle, activité, durée, `/subagents`), plafond relevé à 8 lignes (`MAX_STRIP_ROWS`, adapté à la hauteur du terminal) puis ligne `(+N autres sous-agents · cliquer)` cliquable ouvrant le menu `/subagents` ; affiché aussi pour les sous-agents d'arrière-plan même hors tour (`!app.busy`), tant que `!app.pending`.
+- Lignes et branches `task` du transcript cliquables (clic ouvre la vue session lecture seule du sous-agent), comme les lignes du bandeau ; dans la vue session, boutons `[← Retour]` et `[Annuler]` (si en cours) cliquables en plus des raccourcis clavier, défilement molette conservé.
+
+### TUI mouse-friendly partout
+- Clic gauche SGR (coordonnées 0-based) priorisé aide → approbation → question → menu → pièces jointes → zones cliquables du transcript/footer, les raccourcis clavier restant tous disponibles : entête/pied du bloc de compaction (repli/dépli), entête de groupes d'outils (`Ctrl+O` conservé), lignes/branches et bandeau des sous-agents, `[← Retour]`/`[Annuler]` de la vue sous-agent.
+- Choix d'approbation (`1/2/3`, dont `2` = Toujours session `*`) cliquables ; options de `ask_user_question` cliquables ; items de menus (`/models`, `/effort`, `/sessions`, `/subagents`, palette slash) cliquables avec fermeture d'un clic hors menu ; aide `/help` fermée par un clic n'importe où ; pilules du footer (`modèle` `/models`, `effort` `/effort`, `subagents` `/subagents`, `thinking` `/thinking`, `web` `/web`, `file` `/queue`, `?` `/help`) cliquables dans l'espace libre sans toucher à l'invariant `cache` + `crédits` ; pièces jointes existantes (`✕` retire, corps sélectionne) conservées.
+
+### Tests & CI
+- Suite complète : **555 tests** ; `blood check` et `blood lint` (0 warning, 0 `unwired_export`) verts ; `tools/tui_smoke.py` (dont `clickable_footer_scenario`) et `tools/proxy_smoke.py` OK.
+- Compression : `xz --x86 --lzma2=preset=9e,dict=4MiB,pb=0,lc=4,mf=bt3,nice=112`. Mesure informative de la release : **1 108 771 octets** packés (payload xz 1 108 420, brut **3 496 800**).
+
 ## [0.1.3-patch2] - 2026-12-29
 
 ### Approbation « Toujours » = wildcard de session `*` ([PR #6](https://github.com/agonn78/a1code-blood/pull/6))
