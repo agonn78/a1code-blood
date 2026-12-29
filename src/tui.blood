@@ -3,7 +3,7 @@ namespace a1code.tui
 /// Message échangé entre le worker de tour et la boucle `tui.run`.
 /// `Answer.choice` : 0 = refus, 1 = approuver une fois, 2 = toujours (session).
 pub enum Msg {
-    ApprovalAsked { call_id: str, tool: str, args_json: str, diff_preview: str, label: str }
+    ApprovalAsked { call_id: str, tool: str, path: str, args_json: str, diff_preview: str, label: str }
     QuestionAsked { call_id: str, question: str }
     Answer { choice: u8 }
     SubagentDone { outcome: a1code.agent.SubagentOutcome }
@@ -32,6 +32,7 @@ priv struct PendingApproval {
     args_json: str
     diff_preview: str
     label: str = ""
+    path: str = ""
 }
 
 /// Service d'annulation des sous-agents consulté par l'UI (`/subagents cancel`).
@@ -184,6 +185,7 @@ pub struct App {
     pending: bool
     pending_call_id: str
     pending_tool: str
+    pending_path: str
     pending_args: str
     pending_diff: str
     pending_label: str
@@ -294,6 +296,7 @@ pub fn new_app(move session: a1code.events.State, cfg: AppConfig) -> App {
         pending: false,
         pending_call_id: "",
         pending_tool: "",
+        pending_path: "",
         pending_args: "",
         pending_diff: "",
         pending_label: "",
@@ -570,6 +573,18 @@ priv fn repeat_str(s: str, n: u64) -> str {
 
 priv fn count_chars(s: str) -> u64 {
     std.text.char_count(s)
+}
+
+/// Neutralise les séquences ANSI/C0/C1/BiDi et les octets UTF-8 invalides
+/// avant affichage (titre d'outil, résumé, diff, options). Fast-path sans
+/// allocation si `s` est sain ; sinon concaténation sur une ligne.
+priv fn sanitize_display(s: str) -> str {
+    if !terminal.has_term_hazard(s.clone()) {
+        return s.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    terminal.push_sanitized(mut out, s, false)
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// Largeur en cellules terminal (CJK/emoji larges = 2, combinants = 0) :
@@ -2454,10 +2469,16 @@ priv fn approval_card_rows(diff_preview: str, tool: str, args_json: str, display
     if summary.lines.is_empty() {
         return out
     }
+    for i in 0..summary.lines.len() {
+        let dl: DiffLine = summary.lines[i].clone()
+        summary.lines[i].content = sanitize_display(dl.content.clone())
+        summary.lines[i].line_no = sanitize_display(dl.line_no.clone())
+    }
     let raw_path: str = extract_json_path(args_json)
     let src_path: str = if !raw_path.is_empty() { raw_path } else { summary.path.clone() }
-    let shown_path: str = if !src_path.is_empty() { shorten_cwd_text(src_path.clone(), display_cwd) } else { "" }
-    let badge: str = mod_card_badge(tool, summary.is_new)
+    let shown_raw: str = if !src_path.is_empty() { shorten_cwd_text(src_path.clone(), display_cwd) } else { "" }
+    let shown_path: str = sanitize_display(shown_raw)
+    let badge: str = sanitize_display(mod_card_badge(tool, summary.is_new))
     let lang = a1code.tui_style.lang_from_path(src_path)
     push_diff_card(mut out, summary, shown_path, badge, lang, term_w, max_lines, false, false)
     out
@@ -3242,7 +3263,7 @@ priv layer TuiApprovals(req_sink: std.sync.Sink<Msg>, broker_sink: std.sync.Sink
             let _ = std.sync.Channel.into_vec(move reply_ch)
             return false
         }
-        let _ = req_sink.send(.ApprovalAsked { call_id: call_id.clone(), tool: tool.clone(), args_json: args_json.clone(), diff_preview: diff_preview.clone(), label: "" })
+        let _ = req_sink.send(.ApprovalAsked { call_id: call_id.clone(), tool: tool.clone(), path: path.clone(), args_json: args_json.clone(), diff_preview: diff_preview.clone(), label: "" })
         let _ = waker.wake()
         let ans: u8 = try { reply_ch.recv()? } catch { std.sync.ChannelClosed { .. } => 0u8 }
         let _ = std.sync.Channel.into_vec(move reply_ch)
@@ -4604,8 +4625,8 @@ priv fn apply_subagent_done(mut app: App, outcome: a1code.agent.SubagentOutcome)
 
 pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<ApprovalEvent>, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks, a1code.tui.SubagentControl } {
     match move msg {
-        .ApprovalAsked { call_id, tool, args_json, diff_preview, label } => {
-            app.approval_queue.push(PendingApproval { call_id, tool, args_json, diff_preview, label })
+        .ApprovalAsked { call_id, tool, path, args_json, diff_preview, label } => {
+            app.approval_queue.push(PendingApproval { call_id, tool, args_json, diff_preview, label, path })
             if !app.pending {
                 load_pending_head(mut app)
             }
@@ -4625,6 +4646,9 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<ApprovalEv
                 let _sent: bool = send_approval_event(answer_sink, .Reply { call_id, choice })
             }
             app.pending = false
+            app.pending_path = ""
+            app.pending_tool = ""
+            app.pending_args = ""
             app.pending_diff = ""
             load_pending_head(mut app)
             tui.Action.Redraw
@@ -4660,6 +4684,9 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<ApprovalEv
             app.busy = false
             app.thinking = false
             app.pending = false
+            app.pending_path = ""
+            app.pending_tool = ""
+            app.pending_args = ""
             app.live = ""
             app.cache_live_len = 0u64
             app.cache_live_rows = []
@@ -4693,6 +4720,9 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<ApprovalEv
             app.busy = false
             app.thinking = false
             app.pending = false
+            app.pending_path = ""
+            app.pending_tool = ""
+            app.pending_args = ""
             app.live = ""
             app.cache_live_len = 0u64
             app.cache_live_rows = []
@@ -4708,6 +4738,9 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<ApprovalEv
             app.busy = false
             app.thinking = false
             app.pending = false
+            app.pending_path = ""
+            app.pending_tool = ""
+            app.pending_args = ""
             app.live = ""
             app.cache_live_len = 0u64
             app.cache_live_rows = []
@@ -4861,6 +4894,7 @@ priv fn load_pending_head(mut app: App) {
         app.pending = false
         app.pending_call_id = ""
         app.pending_tool = ""
+        app.pending_path = ""
         app.pending_args = ""
         app.pending_diff = ""
         app.pending_label = ""
@@ -4870,6 +4904,7 @@ priv fn load_pending_head(mut app: App) {
         app.pending = true
         app.pending_call_id = p.call_id.clone()
         app.pending_tool = p.tool.clone()
+        app.pending_path = p.path.clone()
         app.pending_args = p.args_json.clone()
         app.pending_diff = p.diff_preview.clone()
         app.pending_label = p.label.clone()
@@ -5684,7 +5719,7 @@ priv fn draw_menu(mut v: tui.View<Msg>, menu: Menu, term_w: u64, pal: tui.Theme)
     v.text_untrusted(title, .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
     v.text("", .{ wrap: false, width: .Fill })
     if idxs.is_empty() {
-        v.text("  aucun résultat", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+        v.text("aucun résultat", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
     } else {
         let name_w: u64 = 0u64
         let about_w: u64 = 0u64
@@ -5697,7 +5732,7 @@ priv fn draw_menu(mut v: tui.View<Msg>, menu: Menu, term_w: u64, pal: tui.Theme)
         }
         for i in start..end {
             let it = menu.items[idxs[i]].clone()
-            let line: str = "  ${it.name}${spaces_str(name_w - count_chars(it.name))}"
+            let line: str = "${it.name}${spaces_str(name_w - count_chars(it.name))}"
             if about_w > 0u64 {
                 line.push("   ${it.about}${spaces_str(about_w - count_chars(it.about))}")
             }
@@ -5719,15 +5754,26 @@ priv fn draw_menu(mut v: tui.View<Msg>, menu: Menu, term_w: u64, pal: tui.Theme)
 
 priv fn draw_approval(mut v: tui.View<Msg>, app: App, term_w: u64, pal: tui.Theme) {
     let rule = repeat_str("─", if term_w > 0u64 { term_w } else { 1u64 })
+    let scope_lbl: str = a1code.agent.grant_scope_label(app.pending_tool.clone(), app.pending_path.clone(), app.pending_args.clone())
+    let label_raw: str = sanitize_display(app.pending_label.clone())
+    let label_budget: u64 = if term_w > 20u64 { term_w - 20u64 } else { 1u64 }
+    let label_disp: str = truncate_display(label_raw, label_budget)
+    let label_prefix: str = if !label_disp.is_empty() { "  [${label_disp}] " } else { "  " }
+    let prefix_w: u64 = display_width(label_prefix.clone())
+    let tool_budget: u64 = if term_w > prefix_w + 10u64 { term_w - prefix_w - 10u64 } else { 0u64 }
+    let tool_disp: str = truncate_display(sanitize_display(app.pending_tool.clone()), tool_budget)
+    let head_w: u64 = prefix_w + display_width("autoriser ") + display_width(tool_disp.clone()) + 1u64
+    let summary_budget: u64 = if term_w > head_w { term_w - head_w } else { 0u64 }
+    let summary_raw: str = sanitize_display(a1code.tui_style.tool_args_summary(app.pending_tool.clone(), app.pending_args.clone()))
+    let summary = truncate_display(summary_raw, summary_budget)
     v.rich(.{ wrap: false, width: .Fill }) { v =>
-        if !app.pending_label.is_empty() {
-            v.span("  [${app.pending_label}] ", tui.Style { foreground: pal.accent.foreground })
+        if !label_disp.is_empty() {
+            v.span(label_prefix, tui.Style { foreground: pal.accent.foreground })
         } else {
             v.span("  ", tui.Style { foreground: pal.accent.foreground })
         }
         v.span("autoriser ", tui.Style { foreground: pal.accent.foreground })
-        v.span(app.pending_tool, tui.Style { foreground: pal.title.foreground, bold: true })
-        let summary = truncate_chars(a1code.tui_style.tool_args_summary(app.pending_tool, app.pending_args), if term_w > 20u64 { term_w - 20u64 } else { 1u64 })
+        v.span(tool_disp, tui.Style { foreground: pal.title.foreground, bold: true })
         if !summary.is_empty() {
             v.span(" ${summary}", tui.Style { foreground: pal.quiet.foreground })
         }
@@ -5736,18 +5782,19 @@ priv fn draw_approval(mut v: tui.View<Msg>, app: App, term_w: u64, pal: tui.Them
     for ci in 0..card_rows.len() {
         draw_render_row(mut v, card_rows[ci].clone(), pal, term_w)
     }
-    let opts: [str; 3] = ["1  Oui (une fois)", "2  Toujours (session)", "3  Non"]
+    let opt_always: str = "2  Toujours (session : ${scope_lbl})"
+    let opts: [str; 3] = ["1  Oui (une fois)", opt_always, "3  Non"]
     for oi in 0..3u64 {
-        let lbl = "  ${opts[oi]}"
+        let lbl = truncate_display(sanitize_display(opts[oi].clone()), term_w)
         if oi == app.approval_sel {
-            let fill = spaces_str(if term_w > count_chars(lbl) { term_w - count_chars(lbl) } else { 0u64 })
-            v.text("${lbl}${fill}", .{ foreground: pal.title.foreground, background: pal.selected, bold: true, wrap: false, width: .Fill })
+            let fill = spaces_str(if term_w > display_width(lbl.clone()) { term_w - display_width(lbl.clone()) } else { 0u64 })
+            v.text_untrusted("${lbl}${fill}", .{ foreground: pal.title.foreground, background: pal.selected, bold: true, wrap: false, width: .Fill })
         } else {
-            v.text(lbl, .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+            v.text_untrusted(lbl, .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
         }
     }
     v.text(rule, .{ foreground: pal.border, wrap: false, width: .Fill })
-    v.text("  1–3 choisir · ↑↓ entrée · y/a/n · échap annuler", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+    v.text("1–3 choisir · ↑↓ entrée · y/a/n · échap annuler", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
 }
 
 /// Mini-scorpion pixel (5 lignes × 12 colonnes) de l'en-tête d'accueil :
@@ -5861,7 +5908,7 @@ priv struct StatusBarLayout {
 
 priv fn status_bar_layout(app: App, term_w: u64) -> StatusBarLayout {
     let base_name: str = if app.display_cwd.is_empty() { "." } else { dir_basename(app.display_cwd.clone()) }
-    let left_base: str = " ${base_name}"
+    let left_base: str = base_name
     let branch_part: str = if app.git_branch.is_empty() { "" } else { " (${app.git_branch})" }
     let plan_part: str = if app.session.plan_mode { " · plan" } else { "" }
     let left_core: str = "${left_base}${branch_part}${plan_part}"
@@ -5933,7 +5980,10 @@ priv fn status_bar_layout(app: App, term_w: u64) -> StatusBarLayout {
         }
     }
     let right_w: u64 = display_width(right_text.clone())
-    let gap: u64 = if term_w > left_w + right_w + 1u64 { term_w - left_w - right_w - 1u64 } else { 1u64 }
+    // Les gardes amont (repli pathologique, troncature du dossier, sélection
+    // notice/ctx/coût) garantissent déjà `term_w >= left_w + right_w + 1u64` ;
+    // un repli à `1u64` dépasserait au lieu de contenir si un calcul dérivait.
+    let gap: u64 = if term_w > left_w + right_w { term_w - left_w - right_w } else { 0u64 }
     StatusBarLayout {
         left_base,
         branch_part,
@@ -5949,7 +5999,7 @@ priv fn status_bar_layout(app: App, term_w: u64) -> StatusBarLayout {
 
 priv fn draw_status_bar(mut v: tui.View<Msg>, app: App, term_w: u64, pal: tui.Theme) {
     if app.ctrl_c_armed {
-        v.text(" appuyez encore sur ctrl+c pour quitter", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+        v.text("appuyez encore sur ctrl+c pour quitter", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
         return
     }
     let layout = status_bar_layout(app, term_w)
@@ -5977,9 +6027,6 @@ priv fn draw_status_bar(mut v: tui.View<Msg>, app: App, term_w: u64, pal: tui.Th
                 v.span(spaces_str(layout.gap), tui.Style {})
             }
             v.span(layout.right_text, tui.Style { foreground: pal.accent.foreground })
-            if layout.gap > 0u64 {
-                v.span(" ", tui.Style {})
-            }
         }
     }
 }
@@ -6020,17 +6067,17 @@ priv fn draw_composer_and_footer(mut v: tui.View<Msg>, app: App, input_rows: Vec
     }
     let attach_line = a1code.image_input.format_line(app.images)
     if !attach_line.is_empty() {
-        v.text_untrusted(truncate_chars("  ${attach_line}", term_w), .{ foreground: pal.accent.foreground, wrap: false, width: .Fill })
+        v.text_untrusted(truncate_chars(attach_line, term_w), .{ foreground: pal.accent.foreground, wrap: false, width: .Fill })
     }
     v.text(rule, .{ foreground: pal.border, wrap: false, width: .Fill })
     if app.pending {
         draw_approval(mut v, app, term_w, pal)
     } else if app.question_open {
-        v.text_untrusted("  ${app.question_text}", .{ foreground: pal.accent.foreground, wrap: false, width: .Fill })
+        v.text_untrusted(truncate_chars(app.question_text.clone(), term_w), .{ foreground: pal.accent.foreground, wrap: false, width: .Fill })
         let qbuf: str = app.question_buffer.clone()
         draw_input_line(mut v, qbuf, true, count_chars(qbuf), "", pal)
         v.text(rule, .{ foreground: pal.border, wrap: false, width: .Fill })
-        v.text("  entrée répondre · échap ignorer", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
+        v.text("entrée répondre · échap ignorer", .{ foreground: pal.quiet.foreground, wrap: false, width: .Fill })
     } else if app.menu.kind != .None {
         draw_menu(mut v, app.menu, term_w, pal)
     } else {
@@ -6038,14 +6085,32 @@ priv fn draw_composer_and_footer(mut v: tui.View<Msg>, app: App, input_rows: Vec
     }
 }
 
+priv const UI_PAD_X: u8 = 2u8
+priv const UI_PAD_Y: u8 = 1u8
+
+/// Padding global du rendu : 2 colonnes et 1 ligne, replié à zéro sur un
+/// terminal trop petit (< 24 colonnes ou < 10 lignes) pour ne pas perdre de
+/// contenu utile. Le rendu travaille ensuite dans les dimensions intérieures.
+priv fn ui_padding(term_w: u64, term_h: u64) -> (u8, u8) {
+    let px: u8 = if term_w >= 24u64 { UI_PAD_X } else { 0u8 }
+    let py: u8 = if term_h >= 10u64 { UI_PAD_Y } else { 0u8 }
+    (px, py)
+}
+
 pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
     app.last_now_ns = v.now()
-    let term_w = v.width().to_u64()
-    let term_h = v.height().to_u64()
+    let raw_w = v.width().to_u64()
+    let raw_h = v.height().to_u64()
+    let (pad_x, pad_y) = ui_padding(raw_w, raw_h)
+    let pad = tui.Insets.xy(pad_x, pad_y)
+    let px_total: u64 = pad_x.to_u64() * 2u64
+    let py_total: u64 = pad_y.to_u64() * 2u64
+    let term_w: u64 = if raw_w > px_total { raw_w - px_total } else { 1u64 }
+    let term_h: u64 = if raw_h > py_total { raw_h - py_total } else { 1u64 }
 
     if app.help_open {
         let hlines = help_text().lines()
-        v.col(width: .Fill, height: .Fill, background: pal.base, clip: true) { v =>
+        v.col(width: .Fill, height: .Fill, background: pal.base, padding: pad, clip: true) { v =>
             v.rich(.{ wrap: false, width: .Fill }) { v =>
                 v.span("a1code", tui.Style { foreground: pal.title.foreground, bold: true })
                 v.span(" aide · échap fermer", tui.Style { foreground: pal.quiet.foreground })
@@ -6102,7 +6167,7 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
 
     // Accueil : hero + composer ancrés en haut, le reste de l'écran vide.
     if home_fit {
-        v.col(width: .Fill, height: .Fill, background: pal.base, clip: true) { v =>
+        v.col(width: .Fill, height: .Fill, background: pal.base, padding: pad, clip: true) { v =>
             draw_hero_header(mut v, app, term_w, term_h, pal)
             v.text("", .{ wrap: false, width: .Fill })
             draw_composer_and_footer(mut v, app, input_rows, cur_row, cur_col, term_w, pal)
@@ -6137,7 +6202,7 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
     let end = total - app.scroll_back
     let start = if end > conv_h { end - conv_h } else { 0u64 }
 
-    v.col(width: .Fill, height: .Fill, background: pal.base, clip: true) { v =>
+    v.col(width: .Fill, height: .Fill, background: pal.base, padding: pad, clip: true) { v =>
         // Zone transcript (hero en tête, défile naturellement)
         v.col_keyed("conv", width: .Fill, height: .fixed(conv_h.to_u16()), background: pal.base, clip: true) { v =>
             for i in start..end {
@@ -6395,7 +6460,7 @@ test "tui: accueil — mini-scorpion, hero, composer entre règles, footer dossi
     assert t.contains("/Users/demo/projet")
     assert t.contains("> ")
     assert t.contains("───")
-    assert t.contains(" projet (main)")
+    assert t.contains("projet (main)")
     assert t.contains("cache —")
     assert t.contains("crédits —")
 }
@@ -6427,7 +6492,7 @@ test "tui: accueil petit terminal — sans logo, hero texte seul, pas de panic" 
     assert t.contains("a1code v${a1code.VERSION}")
     assert !t.contains("██")
     assert t.contains("> ")
-    assert t.contains("projet (main)")
+    assert t.contains("projet")
     assert t.contains("cache —")
     assert t.contains("crédits —")
 }
@@ -6577,7 +6642,7 @@ test "tui: groupes d'outils compactés — erreur toujours visible, diff propre 
     let app = new_app(s.clone(), AppConfig { model: "m-test", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
     app.display_cwd = "/home/u/proj"
     app.tools_expanded = true
-    let t = tui.TestApp.new<Msg>(80, 24)
+    let t = tui.TestApp.new<Msg>(80, 30)
     t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
     assert t.contains("╭─ New  dist/index.html")
     assert t.contains("│  1 + │ <!DOCTYPE html>")
@@ -6975,15 +7040,198 @@ test "tui: approbation inline sans modale encadrée" {
     let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
     app.pending = true
     app.pending_tool = "edit"
+    app.pending_path = "a.txt"
     app.pending_args = "{\"path\":\"a.txt\"}"
     app.pending_diff = "--- a.txt\n+++ a.txt\n- old\n+ new"
     let t = tui.TestApp.new<Msg>(80, 24)
     t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
     assert t.contains("autoriser edit")
     assert t.contains("1  Oui (une fois)")
-    assert t.contains("2  Toujours (session)")
+    assert t.contains("2  Toujours (session : edit a.txt)")
     assert t.contains("3  Non")
+    assert t.contains("1–3 choisir")
     assert t.contains("───")
+}
+
+test "tui: approbation — libellé tronqué en cellules terminal (CJK)" {
+    let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+    app.pending = true
+    app.pending_tool = "edit"
+    app.pending_path = "日本語日本語日本語日本語日本語"
+    app.pending_args = "{\"path\":\"日本語日本語日本語日本語日本語\"}"
+    let t = tui.TestApp.new<Msg>(40, 24)
+    t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+    assert t.contains("2  Toujours (session : edit")
+    // Une ligne d'option ne dépasse jamais la largeur intérieure (36 cellules)
+    // plus les deux colonnes du padding global ; le libellé est tronqué en
+    // cellules, pas en points de code.
+    let seen_always: bool = false
+    for r in t.text().lines() {
+        if r.contains("Toujours") {
+            seen_always = true
+            assert !r.contains("日本語日本語")
+            assert display_width(r.clone()) <= 38u64
+        }
+        if r.contains("Oui (une fois)") {
+            assert display_width(r.clone()) <= 38u64
+        }
+    }
+    assert seen_always
+}
+
+test "tui: approbation — assainissement ANSI/C1/BiDi et outil long" {
+    let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+    app.pending = true
+    app.pending_tool = "edit\u{1b}[31m"
+    app.pending_path = "a\u{009b}2J.txt"
+    app.pending_args = "{\"path\":\"a\u{202e}.txt\"}"
+    app.pending_diff = "--- a.txt\n+++ a.txt\n- \u{1b}[31mold\u{1b}[0m\n+ \u{202e}new\u{009b}2J"
+    let t = tui.TestApp.new<Msg>(80, 24)
+    t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+    let rendered = t.text()
+    for cp in rendered.chars() {
+        assert cp == 10u32 || !terminal.is_term_hazard(cp)
+    }
+    assert rendered.contains("autoriser edit")
+    assert rendered.contains("old")
+    assert rendered.contains("new")
+
+    // Outil très long : la ligne « autoriser » reste dans les 30 cellules.
+    let app_long = new_app(empty_session(), AppConfig { model: "m-test", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+    app_long.pending = true
+    app_long.pending_tool = repeat_str("outil_tres_long_", 20u64)
+    app_long.pending_path = "a.txt"
+    app_long.pending_args = "{}"
+    let tl = tui.TestApp.new<Msg>(30, 24)
+    tl.draw { mut v => draw_app(mut app_long, mut v, theme_palette()) }
+    let seen_autoriser: bool = false
+    for r in tl.text().lines() {
+        if r.contains("autoriser") {
+            seen_autoriser = true
+            assert r.contains("…")
+            assert display_width(r.clone()) <= 30u64
+        }
+    }
+    assert seen_autoriser
+
+    // Réponse d'approbation : tous les champs pending_* sont remis à zéro.
+    app.pending_call_id = "c1"
+    let answer_ch: std.sync.Channel<ApprovalEvent> = std.sync.Channel.new<ApprovalEvent>(4u64)
+    let answer_sink: std.sync.Sink<ApprovalEvent> = answer_ch.sink()
+    let act = approval_choice_send(mut app, 1u8, answer_sink)
+    assert act == tui.Action.Redraw
+    assert !app.pending
+    assert app.pending_call_id.is_empty()
+    assert app.pending_path.is_empty()
+    assert app.pending_tool.is_empty()
+    assert app.pending_args.is_empty()
+    assert app.pending_diff.is_empty()
+    match answer_ch.try_recv() {
+        .Ok(ev) => {
+            match ev {
+                .Reply { call_id, choice } => {
+                    assert call_id == "c1"
+                    assert choice == 1u8
+                }
+                .Register { sink } => {
+                    std.sync.Sink.release(move sink)
+                    assert false
+                }
+            }
+        }
+        .Err(_) => assert false,
+    }
+    std.sync.Sink.release(move answer_sink)
+    answer_ch.close()
+    drain_approval_channel(move answer_ch)
+}
+
+test "tui: padding global (2, 1) laisse des marges vides et cale les règles à inner_w" {
+    let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+    let t = tui.TestApp.new<Msg>(80, 24)
+    t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+    // Marges haut/bas d'une ligne, gauche/droite de deux colonnes.
+    assert t.row(0u64) == ""
+    assert t.row(23u64) == ""
+    assert t.row(1u64).starts_with("    ██")
+    let rules = repeat_str("─", 76u64)
+    assert t.contains(rules)
+    assert !t.contains(repeat_str("─", 80u64))
+    // Bornes exactes : repli indépendant par axe.
+    assert ui_padding(24u64, 10u64) == (2u8, 1u8)
+    assert ui_padding(23u64, 10u64) == (0u8, 1u8)
+    assert ui_padding(24u64, 9u64) == (2u8, 0u8)
+    // Terminal trop petit (< 24 colonnes ou < 10 lignes) : padding replié.
+    let tn = tui.TestApp.new<Msg>(20, 8)
+    tn.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+    assert tn.row(0u64).starts_with("a1code")
+    // Mode conversation : mêmes marges et règles intérieures.
+    let app_conv = new_app(sample_session(), AppConfig { model: "m-test", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+    let tc = tui.TestApp.new<Msg>(80, 24)
+    tc.draw { mut v => draw_app(mut app_conv, mut v, theme_palette()) }
+    assert tc.row(0u64) == ""
+    assert tc.row(23u64) == ""
+    assert tc.contains(rules)
+    assert !tc.contains(repeat_str("─", 80u64))
+    // Mode aide : padding appliqué au conteneur racine.
+    let app_help = new_app(empty_session(), AppConfig { model: "m-test", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
+    app_help.help_open = true
+    let th = tui.TestApp.new<Msg>(80, 24)
+    th.draw { mut v => draw_app(mut app_help, mut v, theme_palette()) }
+    assert th.row(0u64) == ""
+    assert th.row(23u64) == ""
+    assert th.row(1u64).starts_with("  a1code")
+}
+
+test "tui: TuiApprovals réutilise un grant « toujours » (2u8) dans la même session" {
+    provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let inbox: std.sync.Channel<Msg> = std.sync.Channel.new<Msg>(8u64)
+        let broker_ch: std.sync.Channel<ApprovalEvent> = std.sync.Channel.new<ApprovalEvent>(4u64)
+        let grants: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+        let wch: terminal.WakeChannel = terminal.WakeChannel.open()
+        let waker: terminal.Waker = wch.waker()
+        let req_sink: std.sync.Sink<Msg> = inbox.sink()
+        let broker_sink: std.sync.Sink<ApprovalEvent> = broker_ch.sink()
+        // Répond « toujours » (2u8) au premier canal enregistré auprès du
+        // courtier ; le second appel doit être couvert par le grant sans
+        // nouvelle demande ni nouvelle réponse.
+        let ok_pair: bool = scope {
+            let responder = fork {
+                let got: Result<ApprovalEvent, str> = try { .Ok(broker_ch.recv()?) } catch {
+                    std.sync.ChannelClosed { .. } => .Err("closed"),
+                }
+                match move got {
+                    .Ok(ev) => {
+                        match move ev {
+                            .Register { call_id: _cid, sink } => {
+                                let _ = sink.send(2u8)
+                                std.sync.Sink.release(move sink)
+                            }
+                            .Reply { .. } => {}
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+            let pair: bool = provide { TuiApprovals(req_sink, broker_sink, waker, grants) } {
+                let a1: bool = a1code.agent.Approvals.approve("c1", "bash", "", "{\"argv\":[\"git\",\"status\"]}", "")
+                let a2: bool = a1code.agent.Approvals.approve("c2", "bash", "", "{\"argv\":[\"git\",\"status\",\"-s\"]}", "")
+                a1 && a2
+            }
+            std.sync.Sink.release(move broker_sink)
+            let _ = std.tasks.Task.join(move responder)
+            pair
+        }
+        assert ok_pair
+        std.sync.Sink.release(move req_sink)
+        inbox.close()
+        let msgs: Vec<Msg> = std.sync.Channel.into_vec(move inbox)
+        assert msgs.len() == 1u64
+        broker_ch.close()
+        drain_approval_channel(move broker_ch)
+        std.sync.Shared.release_mutex<Vec<str>>(move grants)
+        terminal.WakeChannel.close(move wch)
+    }
 }
 
 test "tui: menu unique minimaliste entre deux règles" {
@@ -7078,7 +7326,7 @@ test "tui: footer affiche le solde crédits quand connu" {
     t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
     assert t.contains("crédits $12.34")
     assert t.contains("cache —")
-    assert t.contains(" projet")
+    assert t.contains("projet")
 }
 
 // ---------------------------------------------------------------------------
@@ -7568,6 +7816,45 @@ test "tui: footer — mesure en cellules (CJK) et troncature séparée cache/cr�
     let l4 = status_bar_layout(app, 4u64)
     assert l4.right_text == "…·c…"
     assert display_width(l4.right_text.clone()) == 4u64
+    // Jamais de collage gauche/droite : sur toutes les largeurs, un espace
+    // sépare les deux blocs dès que la partie gauche est présente.
+    let iw: u64 = 22u64
+    while iw <= 80u64 {
+        let lw = status_bar_layout(app, iw)
+        let left_w: u64 = display_width(lw.left_core.clone()) + display_width(lw.notice_part.clone())
+        let right_w: u64 = display_width(lw.right_text.clone())
+        if left_w > 0u64 {
+            assert lw.gap >= 1u64
+            assert left_w + lw.gap + right_w <= iw
+        }
+        iw += 1u64
+    }
+    // Second passage avec notice tronquée et extras ctx + coût actifs.
+    let s2 = empty_session()
+    s2.last_prompt_tokens = 1000u64
+    s2.last_cached_tokens = 500u64
+    s2.tokens_prompt = 1_000_000u64
+    s2.tokens_completion = 500_000u64
+    s2.tokens_cached = 500_000u64
+    let spec2 = a1code.model_http.ModelInfo { id: "m", name: "m", context_tokens: 1000u64, max_output_tokens: 10u64, input_usd_micros_per_mtok: 2_000_000u64, cached_usd_micros_per_mtok: 1_000_000u64, output_usd_micros_per_mtok: 4_000_000u64 }
+    let app2 = new_app(s2.clone(), AppConfig { model: "m-test", api_base: "https://openrouter.ai/api/v1", api_key: "or-key", configured: true, model_spec: .Some(spec2) })
+    app2.notice = "notice assez longue pour tronquer"
+    app2.credits_label = "crédits $12.34"
+    let l80 = status_bar_layout(app2, 80u64)
+    assert l80.right_text.contains("ctx 125%")
+    let l90 = status_bar_layout(app2, 90u64)
+    assert l90.right_text.contains("$3.50")
+    let iw2: u64 = 22u64
+    while iw2 <= 80u64 {
+        let lw2 = status_bar_layout(app2, iw2)
+        let left_w2: u64 = display_width(lw2.left_core.clone()) + display_width(lw2.notice_part.clone())
+        let right_w2: u64 = display_width(lw2.right_text.clone())
+        if left_w2 > 0u64 {
+            assert lw2.gap >= 1u64
+            assert left_w2 + lw2.gap + right_w2 <= iw2
+        }
+        iw2 += 1u64
+    }
 }
 
 test "tui: crédits asynchrones — demande différée, génération et réponses obsolètes ignorées" {
