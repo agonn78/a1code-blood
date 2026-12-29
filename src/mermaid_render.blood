@@ -1,0 +1,749 @@
+namespace a1code.mermaid_render
+
+// Rendu texte pur de diagrammes Mermaid courants (aucune entrée/sortie) :
+// - flowchart / graph : nœuds en boîtes et flèches `-->` ;
+// - stateDiagram / stateDiagram-v2 : états en boîtes et transitions `-->` ;
+// - sequenceDiagram : participants et messages `->>` / `-->>` ;
+// - pie : barres proportionnelles en blocs `█`.
+// Type inconnu ou entrée illisible : repli sur le texte source tronqué.
+// Invariant : quelle que soit l'entrée, la sortie ne dépasse jamais
+// `max_width` points de code par ligne ni un plafond fixe de lignes.
+
+priv struct FlowNode {
+    id: str
+    label: str
+}
+
+priv struct FlowEdge {
+    from: str
+    label: str
+    to: str
+}
+
+priv struct SeqMsg {
+    from: str
+    arrow: str
+    to: str
+    text: str
+}
+
+priv struct PieSlice {
+    label: str
+    value: f64
+}
+
+priv fn cp_len(s: str) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if d.len == 0u64 {
+            break
+        }
+        i += d.len
+        n += 1u64
+    }
+    n
+}
+
+priv fn take_cp(s: str, max: u64) -> str {
+    let out: str = ""
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() && n < max {
+        let d = std.text.decode_char(s, i)
+        if d.len == 0u64 {
+            break
+        }
+        out.push(s[i..i + d.len].clone())
+        i += d.len
+        n += 1u64
+    }
+    out
+}
+
+priv fn fit(s: str, max: u64) -> str {
+    if max == 0u64 {
+        return ""
+    }
+    if cp_len(s.clone()) <= max {
+        return s.clone()
+    }
+    if max == 1u64 {
+        return "…"
+    }
+    let head = take_cp(s, max - 1u64)
+    "${head}…"
+}
+
+priv fn pad_end(s: str, width: u64) -> str {
+    let n = cp_len(s.clone())
+    if n >= width {
+        return s.clone()
+    }
+    "${s}${std.text.repeat(" ", width - n)}"
+}
+
+priv fn pad_start(s: str, width: u64) -> str {
+    let n = cp_len(s.clone())
+    if n >= width {
+        return s.clone()
+    }
+    "${std.text.repeat(" ", width - n)}${s}"
+}
+
+priv fn find_opt(s: str, needle: str) -> Option<u64> {
+    let r: Option<u64> = try {
+        .Some(s.find(needle)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    r
+}
+
+priv fn first_word(line: str) -> str {
+    let t = line.trim()
+    let end: u64 = t.len()
+    let found: bool = false
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if !found && (b == ' ' || b == '\t') {
+            end = i
+            found = true
+        }
+    }
+    t[0..end].clone()
+}
+
+priv fn strip_trailing_semicolon(s: str) -> str {
+    let t = s.trim().clone()
+    if t.ends_with(";") && t.len() > 0u64 {
+        return t[0..t.len() - 1u64].trim().clone()
+    }
+    t
+}
+
+/// Lignes utiles du diagramme : sans lignes vides, commentaires `%%` ni
+/// clôtures de bloc Markdown, chaque ligne trimée.
+priv fn collect_lines(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in src.split("\n") {
+        let line: str = if raw.ends_with("\r") && raw.len() > 0u64 {
+            raw[0..raw.len() - 1u64].clone()
+        } else {
+            raw.clone()
+        }
+        let t: str = line.trim().clone()
+        if t.is_empty() {
+            continue
+        }
+        if t.starts_with("```") {
+            continue
+        }
+        if t.starts_with("%%") {
+            continue
+        }
+        out.push(t)
+        if out.len() >= 600u64 {
+            break
+        }
+    }
+    out
+}
+
+priv fn is_directive(line: str) -> bool {
+    let w = first_word(line)
+    w == "subgraph" || w == "end" || w == "classDef" || w == "class" || w == "style" || w == "linkStyle" || w == "click" || w == "direction" || w == "accTitle" || w == "accDescr"
+}
+
+priv fn strip_decor(s: str) -> str {
+    let t = s.trim().clone()
+    let start: u64 = 0u64
+    while start < t.len() {
+        let b = t.byte(start)
+        if b == '[' || b == '(' || b == '{' || b == '>' || b == '"' || b == '\'' {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    let end: u64 = t.len()
+    while end > start {
+        let b = t.byte(end - 1u64)
+        if b == ']' || b == ')' || b == '}' || b == '<' || b == '"' || b == '\'' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    t[start..end].trim().clone()
+}
+
+priv fn parse_flow_node(raw: str) -> FlowNode {
+    let t = strip_trailing_semicolon(raw)
+    if t == "[*]" {
+        return FlowNode { id: "[*]", label: "[*]" }
+    }
+    let open: Option<u64> = first_delimiter(t.clone())
+    match open {
+        .Some(pos) => {
+            let id = t[0..pos].trim().clone()
+            let label = strip_decor(t[pos..t.len()].clone())
+            let final_id: str = if id.is_empty() { label.clone() } else { id }
+            let final_label: str = if label.is_empty() { final_id.clone() } else { label }
+            FlowNode { id: final_id, label: final_label }
+        }
+        .None => {
+            let id = strip_decor(t)
+            FlowNode { id: id.clone(), label: id }
+        }
+    }
+}
+
+priv fn first_delimiter(s: str) -> Option<u64> {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '[' || b == '(' || b == '{' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn upsert_node(mut nodes: Vec<FlowNode>, id: str, label: str) {
+    if id.is_empty() || nodes.len() >= 24u64 {
+        return
+    }
+    for i in 0..nodes.len() {
+        if nodes[i].id == id {
+            if !label.is_empty() && (nodes[i].label == nodes[i].id || nodes[i].label.is_empty()) {
+                nodes[i].label = label.clone()
+            }
+            return
+        }
+    }
+    let lab: str = if label.is_empty() { id.clone() } else { label.clone() }
+    nodes.push(FlowNode { id: id.clone(), label: lab })
+}
+
+priv fn node_display(node: FlowNode) -> str {
+    if node.label.is_empty() || node.label == node.id {
+        node.id.clone()
+    } else {
+        "${node.id}: ${node.label}"
+    }
+}
+
+priv fn node_short(nodes: Vec<FlowNode>, id: str) -> str {
+    for i in 0..nodes.len() {
+        if nodes[i].id == id {
+            return node_display(nodes[i].clone())
+        }
+    }
+    id.clone()
+}
+
+priv fn push_line(mut out: str, line: str) {
+    if !out.is_empty() {
+        out.push("\n")
+    }
+    out.push(line)
+}
+
+priv fn render_graph(nodes: Vec<FlowNode>, edges: Vec<FlowEdge>, title: str, state_style: bool, max_width: u64) -> str {
+    let out: str = ""
+    push_line(mut out, "── ${title} ──")
+    if nodes.is_empty() {
+        push_line(mut out, "(aucun nœud)")
+        return out
+    }
+    let avail: u64 = if max_width > 4u64 { max_width - 4u64 } else { 1u64 }
+    let inner: u64 = 1u64
+    let max_inner: u64 = if avail < 1u64 { 1u64 } else { avail }
+    for i in 0..nodes.len() {
+        let d = fit(graph_display(nodes[i].clone()), max_inner)
+        let w = cp_len(d)
+        if w > inner && w <= max_inner {
+            inner = w
+        }
+    }
+    if inner > max_inner {
+        inner = max_inner
+    }
+    let bar = std.text.repeat("─", inner + 2u64)
+    for i in 0..nodes.len() {
+        let content = fit(graph_display(nodes[i].clone()), inner)
+        push_line(mut out, "┌${bar}┐")
+        push_line(mut out, "│ ${pad_end(content, inner)} │")
+        push_line(mut out, "└${bar}┘")
+    }
+    if !edges.is_empty() {
+        push_line(mut out, "")
+        for i in 0..edges.len() {
+            let e = edges[i].clone()
+            let a = node_short(nodes, e.from.clone())
+            let b = node_short(nodes, e.to.clone())
+            if state_style {
+                if e.label.is_empty() {
+                    push_line(mut out, "  ${a} ──▶ ${b}")
+                } else {
+                    push_line(mut out, "  ${a} ──▶ ${b} : ${e.label}")
+                }
+            } else if e.label.is_empty() {
+                push_line(mut out, "  ${a} ──▶ ${b}")
+            } else {
+                push_line(mut out, "  ${a} ──[${e.label}]──▶ ${b}")
+            }
+        }
+    }
+    out
+}
+
+priv fn graph_display(node: FlowNode) -> str {
+    node_display(node)
+}
+
+priv fn parse_flowchart(lines: Vec<str>, max_width: u64) -> str {
+    let nodes: Vec<FlowNode> = []
+    let edges: Vec<FlowEdge> = []
+    let lim: u64 = if lines.len() > 500u64 { 500u64 } else { lines.len() }
+    for i in 1..lim {
+        let line = lines[i].clone()
+        if is_directive(line.clone()) {
+            continue
+        }
+        match find_opt(line.clone(), "-->") {
+            .Some(pos) => {
+                let left = line[0..pos].trim().clone()
+                let right_orig = line[pos + 3u64..line.len()].trim().clone()
+                let right = right_orig
+                let elabel: str = ""
+                if right.starts_with("|") && right.len() > 1u64 {
+                    let tail = right[1u64..right.len()].clone()
+                    match find_opt(tail, "|") {
+                        .Some(rel) => {
+                            elabel = right[1u64..1u64 + rel].trim().clone()
+                            right = right[1u64 + rel + 1u64..right.len()].trim().clone()
+                        }
+                        .None => {}
+                    }
+                }
+                if left.is_empty() || right.is_empty() {
+                    continue
+                }
+                let src = parse_flow_node(left)
+                let dst = parse_flow_node(right)
+                upsert_node(mut nodes, src.id.clone(), src.label.clone())
+                upsert_node(mut nodes, dst.id.clone(), dst.label.clone())
+                if edges.len() < 48u64 && !src.id.is_empty() && !dst.id.is_empty() {
+                    edges.push(FlowEdge { from: src.id.clone(), label: elabel, to: dst.id.clone() })
+                }
+            }
+            .None => {
+                let node = parse_flow_node(line)
+                if !node.id.is_empty() {
+                    upsert_node(mut nodes, node.id.clone(), node.label.clone())
+                }
+            }
+        }
+    }
+    render_graph(nodes, edges, "flowchart", false, max_width)
+}
+
+priv fn parse_state(lines: Vec<str>, max_width: u64) -> str {
+    let nodes: Vec<FlowNode> = []
+    let edges: Vec<FlowEdge> = []
+    let lim: u64 = if lines.len() > 500u64 { 500u64 } else { lines.len() }
+    for i in 1..lim {
+        let line = lines[i].clone()
+        if line.starts_with("state ") {
+            let rest = line[6u64..line.len()].trim().clone()
+            match find_opt(rest.clone(), " as ") {
+                .Some(p) => {
+                    let desc = strip_decor(rest[0..p].trim().clone())
+                    let id = rest[p + 4u64..rest.len()].trim().clone()
+                    upsert_node(mut nodes, id, desc)
+                }
+                .None => {
+                    let id = strip_trailing_semicolon(rest)
+                    upsert_node(mut nodes, id.clone(), id)
+                }
+            }
+            continue
+        }
+        if is_directive(line.clone()) || first_word(line.clone()) == "note" {
+            continue
+        }
+        match find_opt(line.clone(), "-->") {
+            .Some(pos) => {
+                let left = line[0..pos].trim().clone()
+                let right_orig = line[pos + 3u64..line.len()].trim().clone()
+                let right = right_orig
+                let elabel: str = ""
+                match find_opt(right.clone(), " : ") {
+                    .Some(c) => {
+                        elabel = right[c + 3u64..right.len()].trim().clone()
+                        right = right[0..c].trim().clone()
+                    }
+                    .None => {}
+                }
+                right = strip_trailing_semicolon(right)
+                if left.is_empty() || right.is_empty() {
+                    continue
+                }
+                let src = parse_flow_node(left)
+                let dst = parse_flow_node(right)
+                upsert_node(mut nodes, src.id.clone(), src.label.clone())
+                upsert_node(mut nodes, dst.id.clone(), dst.label.clone())
+                if edges.len() < 48u64 && !src.id.is_empty() && !dst.id.is_empty() {
+                    edges.push(FlowEdge { from: src.id.clone(), label: elabel, to: dst.id.clone() })
+                }
+            }
+            .None => {}
+        }
+    }
+    render_graph(nodes, edges, "stateDiagram", true, max_width)
+}
+
+priv fn find_seq_arrow(line: str) -> Option<(u64, str)> {
+    match find_opt(line.clone(), "-->>") {
+        .Some(p) => return .Some((p, "-->>")),
+        .None => {}
+    }
+    match find_opt(line.clone(), "->>") {
+        .Some(p) => return .Some((p, "->>")),
+        .None => {}
+    }
+    .None
+}
+
+priv fn seq_display(node: FlowNode) -> str {
+    if node.label.is_empty() || node.label == node.id {
+        node.id.clone()
+    } else {
+        node.label.clone()
+    }
+}
+
+priv fn seq_name(nodes: Vec<FlowNode>, id: str) -> str {
+    for i in 0..nodes.len() {
+        if nodes[i].id == id {
+            return seq_display(nodes[i].clone())
+        }
+    }
+    id.clone()
+}
+
+priv fn parse_sequence(lines: Vec<str>) -> str {
+    let participants: Vec<FlowNode> = []
+    let msgs: Vec<SeqMsg> = []
+    let lim: u64 = if lines.len() > 500u64 { 500u64 } else { lines.len() }
+    for i in 1..lim {
+        let line = lines[i].clone()
+        if line.starts_with("participant ") || line.starts_with("actor ") {
+            let kw_len: u64 = if line.starts_with("participant ") { 12u64 } else { 6u64 }
+            let rest = line[kw_len..line.len()].trim().clone()
+            match find_opt(rest.clone(), " as ") {
+                .Some(p) => {
+                    let id = rest[0..p].trim().clone()
+                    let alias = rest[p + 4u64..rest.len()].trim().clone()
+                    upsert_node(mut participants, id, alias)
+                }
+                .None => {
+                    upsert_node(mut participants, rest.clone(), "")
+                }
+            }
+            continue
+        }
+        if first_word(line.clone()) == "note" || first_word(line.clone()) == "Note" {
+            continue
+        }
+        match find_seq_arrow(line.clone()) {
+            .Some((pos, arrow)) => {
+                let left = line[0..pos].trim().clone()
+                let rest = line[pos + arrow.len()..line.len()].trim().clone()
+                let to = rest.clone()
+                let text: str = ""
+                match find_opt(rest.clone(), ":") {
+                    .Some(c) => {
+                        to = rest[0..c].trim().clone()
+                        text = rest[c + 1u64..rest.len()].trim().clone()
+                    }
+                    .None => {}
+                }
+                if !left.is_empty() && !to.is_empty() {
+                    upsert_node(mut participants, left.clone(), "")
+                    upsert_node(mut participants, to.clone(), "")
+                    if msgs.len() < 80u64 {
+                        msgs.push(SeqMsg { from: left.clone(), arrow: arrow.clone(), to: to.clone(), text: text.clone() })
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    let out: str = ""
+    push_line(mut out, "── sequenceDiagram ──")
+    if !participants.is_empty() {
+        let names: str = ""
+        for i in 0..participants.len() {
+            let d = seq_display(participants[i].clone())
+            if i > 0u64 {
+                names.push(", ")
+            }
+            names.push(d)
+        }
+        push_line(mut out, "participants : ${names}")
+    }
+    if msgs.is_empty() {
+        push_line(mut out, "(aucun message)")
+        return out
+    }
+    for i in 0..msgs.len() {
+        let m = msgs[i].clone()
+        let a = seq_name(participants.clone(), m.from.clone())
+        let b = seq_name(participants.clone(), m.to.clone())
+        let gl: str = if m.arrow == "-->>" { "┄┄▶" } else { "──▶" }
+        if m.text.is_empty() {
+            push_line(mut out, "  ${a} ${gl} ${b}")
+        } else {
+            push_line(mut out, "  ${a} ${gl} ${b} : ${m.text}")
+        }
+    }
+    out
+}
+
+priv fn parse_pie(lines: Vec<str>, max_width: u64) -> str {
+    let slices: Vec<PieSlice> = []
+    let title: str = ""
+    let head = lines[0].clone()
+    if head.starts_with("pie title ") {
+        title = head[10u64..head.len()].trim().clone()
+    }
+    let lim: u64 = if lines.len() > 200u64 { 200u64 } else { lines.len() }
+    for i in 1..lim {
+        let line = lines[i].clone()
+        if line.starts_with("title ") {
+            title = line[6u64..line.len()].trim().clone()
+            continue
+        }
+        if line.starts_with("showData") {
+            continue
+        }
+        let label: str = ""
+        let val_raw: str = ""
+        if line.starts_with("\"") && line.len() > 2u64 {
+            let tail = line[1u64..line.len()].clone()
+            match find_opt(tail, "\"") {
+                .Some(rel) => {
+                    label = line[1u64..1u64 + rel].clone()
+                    let after = line[1u64 + rel + 1u64..line.len()].trim().clone()
+                    if after.starts_with(":") {
+                        val_raw = after[1u64..after.len()].trim().clone()
+                    }
+                }
+                .None => {}
+            }
+        } else {
+            match find_opt(line.clone(), ":") {
+                .Some(c) => {
+                    label = line[0..c].trim().clone()
+                    val_raw = line[c + 1u64..line.len()].trim().clone()
+                }
+                .None => {}
+            }
+        }
+        if label.is_empty() || val_raw.is_empty() {
+            continue
+        }
+        let parsed: f64 = try { std.num.parse_f64(val_raw)? } catch {
+            std.Malformed { .. } => 0.0,
+        }
+        if parsed > 0.0 && slices.len() < 24u64 {
+            slices.push(PieSlice { label: label.clone(), value: parsed })
+        }
+    }
+    let out: str = ""
+    if !title.is_empty() {
+        push_line(mut out, "── pie : ${title} ──")
+    } else {
+        push_line(mut out, "── pie ──")
+    }
+    if slices.is_empty() {
+        push_line(mut out, "(aucune donnée)")
+        return out
+    }
+    let total: f64 = 0.0
+    let max_label: u64 = 4u64
+    for i in 0..slices.len() {
+        total += slices[i].value
+        let lw = cp_len(slices[i].label.clone())
+        if lw > max_label {
+            max_label = lw
+        }
+    }
+    if total <= 0.0 {
+        push_line(mut out, "(aucune donnée)")
+        return out
+    }
+    let label_w: u64 = if max_label > 16u64 { 16u64 } else { max_label }
+    let bar_max: u64 = 4u64
+    if max_width > label_w + 8u64 {
+        bar_max = max_width - label_w - 8u64
+    }
+    if bar_max > 40u64 {
+        bar_max = 40u64
+    }
+    if bar_max < 4u64 {
+        bar_max = 4u64
+    }
+    for i in 0..slices.len() {
+        let sl = slices[i].clone()
+        let bar_len: u64 = ((sl.value / total) * bar_max.to_f64()).to_u64()
+        if bar_len == 0u64 {
+            bar_len = 1u64
+        }
+        if bar_len > bar_max {
+            bar_len = bar_max
+        }
+        let pct: u64 = ((sl.value * 100.0) / total).to_u64()
+        let lab = pad_end(fit(sl.label.clone(), label_w), label_w)
+        let bar = std.text.repeat("█", bar_len)
+        push_line(mut out, "${lab}  ${bar} ${pct}%")
+    }
+    out
+}
+
+priv fn render_fallback(lines: Vec<str>) -> str {
+    let lim: u64 = if lines.len() > 60u64 { 60u64 } else { lines.len() }
+    let slice = lines.slice(0u64, lim)
+    std.text.join(slice, "\n")
+}
+
+priv fn bound_lines(text: str, max_width: u64, max_lines: u64) -> str {
+    if max_width == 0u64 {
+        return ""
+    }
+    let out: str = ""
+    let n: u64 = 0u64
+    for line in text.split("\n") {
+        if n >= max_lines {
+            if !out.is_empty() {
+                out.push("\n")
+            }
+            out.push("…")
+            break
+        }
+        if n > 0u64 {
+            out.push("\n")
+        }
+        out.push(fit(line.clone(), max_width))
+        n += 1u64
+    }
+    out
+}
+
+/// Rend un diagramme Mermaid en texte borné à `max_width` colonnes.
+/// `max_width == 0` rend une chaîne vide ; aucun type reconnu ne panique.
+pub fn render_mermaid(src: str, max_width: u64) -> str {
+    if max_width == 0u64 {
+        return ""
+    }
+    let lines = collect_lines(src)
+    if lines.is_empty() {
+        return ""
+    }
+    let kind = first_word(lines[0].clone())
+    let rendered: str = if kind == "flowchart" || kind == "graph" {
+        parse_flowchart(lines, max_width)
+    } else if kind == "stateDiagram" || kind == "stateDiagram-v2" {
+        parse_state(lines, max_width)
+    } else if kind == "sequenceDiagram" {
+        parse_sequence(lines)
+    } else if kind == "pie" {
+        parse_pie(lines, max_width)
+    } else {
+        render_fallback(lines)
+    }
+    bound_lines(rendered, max_width, 120u64)
+}
+
+test "mermaid: flowchart en boîtes et flèches, largeur bornée" {
+    let src: str = "flowchart TD\n  A[Départ] --> B{Choix}\n  B -->|oui| C[Fin]\n"
+    let out = render_mermaid(src, 60u64)
+    assert out.contains("Départ")
+    assert out.contains("Choix")
+    assert out.contains("Fin")
+    assert out.contains("┌")
+    assert out.contains("▶")
+    assert out.contains("[oui]")
+    for line in out.split("\n") {
+        assert cp_len(line.clone()) <= 60u64
+    }
+}
+
+test "mermaid: graph et stateDiagram avec descriptions et transitions" {
+    let g = render_mermaid("graph LR\nA(Start) --> B(Stop)", 50u64)
+    assert g.contains("Start") && g.contains("Stop") && g.contains("▶")
+    let st = render_mermaid("stateDiagram-v2\n  state \"En attente\" as Idle\n  [*] --> Idle\n  Idle --> Running : start\n  Running --> [*]\n", 70u64)
+    assert st.contains("En attente")
+    assert st.contains("Running")
+    assert st.contains("──▶ Running : start")
+    for line in st.split("\n") {
+        assert cp_len(line.clone()) <= 70u64
+    }
+}
+
+test "mermaid: sequenceDiagram participants, messages pleins et pointillés" {
+    let src: str = "sequenceDiagram\nparticipant A as Alice\nparticipant B as Bob\nA->>B: Bonjour\nB-->>A: Réponse\n"
+    let out = render_mermaid(src, 60u64)
+    assert out.contains("participants : Alice, Bob")
+    assert out.contains("Alice ──▶ Bob : Bonjour")
+    assert out.contains("Bob ┄┄▶ Alice : Réponse")
+    for line in out.split("\n") {
+        assert cp_len(line.clone()) <= 60u64
+    }
+}
+
+test "mermaid: pie en barres proportionnelles de blocs" {
+    let src: str = "pie title Répartition\n\"A\" : 75\n\"B\" : 25\n"
+    let out = render_mermaid(src, 60u64)
+    assert out.contains("Répartition")
+    assert out.contains("█")
+    assert out.contains("75%")
+    assert out.contains("25%")
+    let bar_a: u64 = 0u64
+    let bar_b: u64 = 0u64
+    for line in out.split("\n") {
+        if line.starts_with("A ") {
+            bar_a = line.split("█").len()
+        }
+        if line.starts_with("B ") {
+            bar_b = line.split("█").len()
+        }
+    }
+    assert bar_a > bar_b
+    for line in out.split("\n") {
+        assert cp_len(line.clone()) <= 60u64
+    }
+}
+
+test "mermaid: type inconnu replié sur source tronquée et largeur nulle" {
+    let src: str = "gantt\n  title Plan\n  section S\n  Tâche :a1, 2024-01-01, 3d\n"
+    let out = render_mermaid(src, 16u64)
+    assert out.contains("gantt")
+    for line in out.split("\n") {
+        assert cp_len(line.clone()) <= 16u64
+    }
+    assert render_mermaid("flowchart TD\nA --> B", 0u64) == ""
+    assert render_mermaid("", 40u64) == ""
+}
+
+test "mermaid: sortie bornée en nombre de lignes sur entrée énorme" {
+    let src: str = "flowchart TD\n${std.text.repeat("A --> B\n", 600u64)}"
+    let out = render_mermaid(src, 40u64)
+    assert out.split("\n").len() <= 121u64
+    for line in out.split("\n") {
+        assert cp_len(line.clone()) <= 40u64
+    }
+}

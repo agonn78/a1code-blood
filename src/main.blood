@@ -9,6 +9,8 @@ commandes :
   chat <prompt…>    pose une question au modèle (clé API : A1CODE_API_KEY)
   ask [--last|-c] [--new] [--approve] [--json] [--code-mode] <prompt…>|"-"   tour one-shot en session, stdout = réponse finale
   read <fichier>    affiche un fichier via l'outil read_file (phase 0)
+  diff-view [--side-by-side] [--width <N>] [--diff <chemin>]   diff unifié ou côte à côte (défaut : git diff HEAD)
+  render-diagram [--width <N>] <chemin>   rend un diagramme Mermaid (flowchart, états, séquence, pie)
   tui               interface terminal plein écran (tty requis ; modèle optionnel au lancement)
   --help            cette aide
   --version         version du programme
@@ -1354,6 +1356,192 @@ pub fn model_supported(info: a1code.model_http.ModelInfo) -> bool {
     !info.id.is_empty()
 }
 
+/// Arguments parsés de `a1code diff-view` (voir [[parse_diff_view_args]]).
+priv struct DiffViewArgsParsed {
+    side_by_side: bool
+    width: u64
+    diff_path: str
+    valid: bool
+}
+
+/// Parse les arguments de `a1code diff-view` : `--side-by-side`,
+/// `--width <N>` (défaut 80 ; porté à 120 avec `--side-by-side` si absent),
+/// `--diff <chemin>` (sinon `git diff HEAD`). Tout argument inconnu ou valeur
+/// manquante rend `valid=false`. Pur.
+priv fn parse_diff_view_args(args: Vec<str>) -> DiffViewArgsParsed {
+    let side_by_side: bool = false
+    let width: u64 = 80u64
+    let width_set: bool = false
+    let diff_path: str = ""
+    let valid: bool = true
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "--side-by-side" {
+            side_by_side = true
+            i += 1u64
+        } else if arg == "--width" {
+            if i + 1u64 < args.len() {
+                let parsed_w: Option<u64> = try {
+                    .Some(std.num.parse_u64(args[i + 1u64].clone())?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                    std.Overflow { .. } => .None,
+                }
+                match parsed_w {
+                    .Some(w) => {
+                        width = w
+                        width_set = true
+                    }
+                    .None => {
+                        valid = false
+                    }
+                }
+                i += 2u64
+            } else {
+                valid = false
+                i += 1u64
+            }
+        } else if arg == "--diff" {
+            if i + 1u64 < args.len() {
+                diff_path = args[i + 1u64].clone()
+                i += 2u64
+            } else {
+                valid = false
+                i += 1u64
+            }
+        } else {
+            valid = false
+            i += 1u64
+        }
+    }
+    if side_by_side && !width_set && width < 120u64 {
+        width = 120u64
+    }
+    DiffViewArgsParsed { side_by_side, width, diff_path, valid }
+}
+
+/// Arguments parsés de `a1code render-diagram` (voir [[parse_render_diagram_args]]).
+priv struct DiagramArgsParsed {
+    width: u64
+    path: str
+    valid: bool
+}
+
+/// Parse `a1code render-diagram [--width <N>] <chemin>` : largeur par défaut
+/// 80, un seul chemin positionnel, aucun argument inconnu. Pur.
+priv fn parse_render_diagram_args(args: Vec<str>) -> DiagramArgsParsed {
+    let width: u64 = 80u64
+    let path: str = ""
+    let have_path: bool = false
+    let valid: bool = true
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "--width" {
+            if i + 1u64 < args.len() {
+                let parsed_w: Option<u64> = try {
+                    .Some(std.num.parse_u64(args[i + 1u64].clone())?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                    std.Overflow { .. } => .None,
+                }
+                match parsed_w {
+                    .Some(w) => {
+                        width = w
+                    }
+                    .None => {
+                        valid = false
+                    }
+                }
+                i += 2u64
+            } else {
+                valid = false
+                i += 1u64
+            }
+        } else if arg.starts_with("-") {
+            valid = false
+            i += 1u64
+        } else if !have_path {
+            path = arg
+            have_path = true
+            i += 1u64
+        } else {
+            valid = false
+            i += 1u64
+        }
+    }
+    if !have_path {
+        valid = false
+    }
+    DiagramArgsParsed { width, path, valid }
+}
+
+/// Exécute `a1code diff-view` : lit le diff depuis `--diff` ou via
+/// `git diff HEAD` durci (`core.fsmonitor=` neutralisé, pas de pager, ni
+/// diff externe ni textconv, lecture seule), puis rend le diff. Rend
+/// `(code de sortie, stdout, stderr)`.
+priv fn run_diff_view(args: Vec<str>) -> (u8, str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let parsed = parse_diff_view_args(args)
+    if !parsed.valid {
+        return (2, "", "usage : a1code diff-view [--side-by-side] [--width <N>] [--diff <chemin>]")
+    }
+    let diff: str = if !parsed.diff_path.is_empty() {
+        let loaded: Option<str> = try {
+            .Some(std.sys.Fs.read_text(parsed.diff_path.clone())?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        match loaded {
+            .Some(d) => d,
+            .None => return (1, "", "erreur : lecture impossible : ${parsed.diff_path}"),
+        }
+    } else {
+        let argv: Vec<str> = ["git", "-c", "core.fsmonitor=", "--no-optional-locks", "--no-pager", "diff", "--no-ext-diff", "--no-textconv", "HEAD"]
+        let run: Option<a1code.tools.BashResult> = try {
+            .Some(a1code.tools.bash(argv, "", 15u64)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match run {
+            .Some(result) if result.ok => result.stdout,
+            _ => return (1, "", "erreur : git diff indisponible"),
+        }
+    }
+    let rendered = a1code.diff_viewer.render_diff(diff, parsed.side_by_side, parsed.width)
+    if rendered.is_empty() {
+        return (0, "(aucune modification)\n", "")
+    }
+    (0, "${rendered}\n", "")
+}
+
+/// Exécute `a1code render-diagram` : lit le fichier `chemin` et rend le
+/// diagramme Mermaid borné à la largeur demandée.
+priv fn run_render_diagram(args: Vec<str>) -> (u8, str, str) needs { std.sys.Fs } {
+    let parsed = parse_render_diagram_args(args)
+    if !parsed.valid {
+        return (2, "", "usage : a1code render-diagram [--width <N>] <chemin>")
+    }
+    let loaded: Option<str> = try {
+        .Some(std.sys.Fs.read_text(parsed.path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    match loaded {
+        .Some(src) => {
+            let rendered = a1code.mermaid_render.render_mermaid(src, parsed.width)
+            if rendered.is_empty() {
+                (0, "", "")
+            } else {
+                (0, "${rendered}\n", "")
+            }
+        }
+        .None => (1, "", "erreur : lecture impossible : ${parsed.path}"),
+    }
+}
+
 fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, a1code.wire.Client, a1code.wire.Cancel, std.sys.Process, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys, terminal.HostSys, std.os.ExitCleanup, std.tasks.Tasks , std.sys.Clock} fails { std.sys.IoError, std.Malformed, a1code.model.ModelError } {
     let args = std.os.args()
     if args.len() == 0 {
@@ -1416,6 +1604,26 @@ fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, a1code.wire.Clien
         let text = a1code.tools.read_file(args[1].clone(), 1, a1code.tools.DEFAULT_LINE_LIMIT)?
         std.sys.Stdio.write_out("${text}\n")?
         return 0
+    }
+    if cmd == "diff-view" {
+        let (code, out, err) = run_diff_view(args.slice(1, args.len()))
+        if !out.is_empty() {
+            std.sys.Stdio.write_out(out)?
+        }
+        if !err.is_empty() {
+            std.sys.Stdio.eprintln(err)
+        }
+        return code
+    }
+    if cmd == "render-diagram" {
+        let (code, out, err) = run_render_diagram(args.slice(1, args.len()))
+        if !out.is_empty() {
+            std.sys.Stdio.write_out(out)?
+        }
+        if !err.is_empty() {
+            std.sys.Stdio.eprintln(err)
+        }
+        return code
     }
     if cmd == "run" {
         std.sys.Stdio.eprintln("erreur : la commande run (REPL) a été retirée — utilisez la TUI (`a1code` ou `a1code tui`) ou `a1code ask`")
@@ -2233,5 +2441,32 @@ test "execute: même call_id parent sur deux tours -> checkpoints distincts et d
         assert restored2 == [write_cids[0].clone()]
         assert failed2.is_empty()
         assert !std.sys.Fs.exists("col.txt")?
+    }
+}
+
+test "diff-view et render-diagram : parseurs et handlers CLI sur MemFs" {
+    let p = parse_diff_view_args(["--side-by-side", "--width", "140", "--diff", "x.diff"])
+    assert p.valid && p.side_by_side && p.width == 140u64 && p.diff_path == "x.diff"
+    let p_def = parse_diff_view_args(["--side-by-side"])
+    assert p_def.valid && p_def.width == 120u64 && p_def.diff_path == ""
+    assert !parse_diff_view_args(["--width", "abc"]).valid
+    assert !parse_diff_view_args(["--bogus"]).valid
+    let d = parse_render_diagram_args(["--width", "60", "diag.mmd"])
+    assert d.valid && d.width == 60u64 && d.path == "diag.mmd"
+    assert !parse_render_diagram_args(["--bogus"]).valid
+    assert !parse_render_diagram_args([]).valid
+    assert USAGE.contains("diff-view [--side-by-side] [--width <N>] [--diff <chemin>]")
+    assert USAGE.contains("render-diagram [--width <N>] <chemin>")
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        std.sys.write_text("x.diff", "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-ancien\n+nouveau\n")?
+        let (code, out, err) = run_diff_view(["--diff", "x.diff", "--width", "80"])
+        assert code == 0 && err == ""
+        assert out.contains("a.txt") && out.contains("ancien") && out.contains("nouveau") && out.contains("│")
+        std.sys.write_text("d.mmd", "flowchart TD\nA[Depart] --> B[Fin]\n")?
+        let (code2, out2, err2) = run_render_diagram(["d.mmd"])
+        assert code2 == 0 && err2 == ""
+        assert out2.contains("Depart") && out2.contains("Fin")
+        let (code3, _o3, e3) = run_render_diagram(["absent.mmd"])
+        assert code3 == 1 && e3.contains("lecture impossible")
     }
 }
