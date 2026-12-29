@@ -1,0 +1,297 @@
+namespace a1code.usage_ledger
+
+// Registre d'usage persistant : une `UsageEntry` JSON par ligne dans un fichier
+// JSONL, lu de façon incrémentale via un curseur d'octets.
+
+/// Chemin par défaut du registre d'usage (relatif au répertoire courant).
+pub const USAGE_LEDGER_PATH: str = ".a1code/usage.jsonl"
+
+/// Entrée d'usage d'un tour (ou d'un sous-agent) : tokens, coût en micros-USD
+/// et provenance du coût (`"estimated"`, `"billed"` ou `"unknown"`).
+@derive(std.Json, Eq, Show)
+pub struct UsageEntry {
+    model: str
+    prompt_tokens: u64
+    completion_tokens: u64
+    cached_tokens: u64
+    cost_micros: u64
+    basis: str
+}
+
+/// Curseur de lecture incrémentale du registre : `offset` est l'offset d'octet
+/// du prochain enregistrement à lire, les totaux cumulent les entrées déjà
+/// consommées.
+@derive(Eq, Show)
+pub struct LedgerCursor {
+    offset: u64
+    total_cost_micros: u64
+    total_prompt: u64
+    total_completion: u64
+    total_cached: u64
+    entries: u64
+}
+
+/// État du budget de coût par rapport à une limite en micros-USD.
+@derive(Eq, Show)
+pub enum BudgetStatus {
+    Ok
+    Warning80
+    Exceeded
+}
+
+/// Convertit un montant USD décimal strict (`"1.5"`, `"0.25"`, `"2"`) en
+/// micros-USD sans passer par un flottant. Refuse le vide, les signes, les
+/// espaces, plus de 6 décimales et tout débordement. `None` sinon.
+pub fn parse_usd_to_micros(raw: str) -> Option<u64> {
+    if raw.is_empty() {
+        return .None
+    }
+    let int_val: u64 = 0
+    let frac_val: u64 = 0
+    let int_digits: u64 = 0
+    let frac_digits: u64 = 0
+    let seen_dot: bool = false
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == '.' {
+            if seen_dot || int_digits == 0u64 {
+                return .None
+            }
+            seen_dot = true
+            continue
+        }
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d: u64 = (b - '0').to_u64()
+        if !seen_dot {
+            if int_val > (std.u64.MAX - d) / 10u64 {
+                return .None
+            }
+            int_val = int_val * 10u64 + d
+            int_digits += 1u64
+        } else {
+            if frac_digits >= 6u64 {
+                return .None
+            }
+            frac_val = frac_val * 10u64 + d
+            frac_digits += 1u64
+        }
+    }
+    if seen_dot && frac_digits == 0u64 {
+        return .None
+    }
+    let digits = frac_digits
+    let frac = frac_val
+    while digits < 6u64 {
+        frac = frac * 10u64
+        digits += 1u64
+    }
+    if int_val > (std.u64.MAX - frac) / 1_000_000u64 {
+        return .None
+    }
+    .Some(int_val * 1_000_000u64 + frac)
+}
+
+/// Classe le total cumulé face à `limit_micros` : `limit == 0` désactive le
+/// budget (`Ok`) ; `total >= limit` est `Exceeded` ; au moins 80 % de la
+/// limite (`total * 5 >= limit * 4`, calculé sans débordement) est
+/// `Warning80` ; sinon `Ok`.
+pub fn check_budget(total_micros: u64, limit_micros: u64) -> BudgetStatus {
+    if limit_micros == 0u64 {
+        return .Ok
+    }
+    if total_micros >= limit_micros {
+        return .Exceeded
+    }
+    let threshold: u64 = limit_micros - limit_micros / 5u64
+    if total_micros >= threshold {
+        return .Warning80
+    }
+    .Ok
+}
+
+/// Ajoute `entry` au registre `path` (une ligne JSONL terminée par `\n`),
+/// en créant le répertoire parent s'il est absent.
+pub fn append_entry(path: str, entry: UsageEntry) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent: Option<str> = try { .Some(std.path.parent(path.clone())?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    match parent {
+        .Some(p) => if !p.is_empty() {
+            std.sys.Fs.make_dir_all(p)?
+        },
+        .None => {},
+    }
+    let line: str = std.json.encode(entry)
+    let payload: str = "${line}\n"
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(payload))?
+}
+
+/// Relit le registre `path` à partir de `cur.offset` et cumule les entrées
+/// complètes (lignes terminées par `\n`). Une ligne JSON corrompue ou non
+/// UTF-8 est ignorée individuellement ; une dernière ligne sans `\n` n'est
+/// pas consommée ; si le fichier a rétréci sous `cur.offset`, le curseur est
+/// réinitialisé et relu depuis le début. Fichier absent : curseur inchangé.
+pub fn refresh_cursor(path: str, mut cur: LedgerCursor) -> LedgerCursor needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        return cur
+    }
+    let bytes: Vec<u8> = std.sys.Fs.read(path)?
+    if bytes.len() < cur.offset {
+        cur.offset = 0u64
+        cur.total_cost_micros = 0u64
+        cur.total_prompt = 0u64
+        cur.total_completion = 0u64
+        cur.total_cached = 0u64
+        cur.entries = 0u64
+    }
+    let pos: u64 = cur.offset
+    while pos < bytes.len() {
+        let nl: u64 = pos
+        let found: bool = false
+        while nl < bytes.len() {
+            if bytes[nl] == '\n' {
+                found = true
+                break
+            }
+            nl += 1u64
+        }
+        if !found {
+            break
+        }
+        if nl > pos {
+            let line_opt: Option<str> = try { .Some(std.text.from_utf8_slice(bytes[pos..nl])?) } catch {
+                std.Malformed { .. } => .None,
+            }
+            match line_opt {
+                .Some(line) => {
+                    if !line.trim().is_empty() {
+                        let decoded: Option<UsageEntry> = try { .Some(std.json.decode<UsageEntry>(line)?) } catch {
+                            std.json.Bad { .. } => .None,
+                        }
+                        match decoded {
+                            .Some(entry) => {
+                                cur.total_prompt += entry.prompt_tokens
+                                cur.total_completion += entry.completion_tokens
+                                cur.total_cached += entry.cached_tokens
+                                cur.total_cost_micros += entry.cost_micros
+                                cur.entries += 1u64
+                            }
+                            .None => {},
+                        }
+                    }
+                }
+                .None => {},
+            }
+        }
+        pos = nl + 1u64
+        cur.offset = pos
+    }
+    cur
+}
+
+test "parse_usd_to_micros : décimal strict sans flottant" {
+    assert parse_usd_to_micros("1.5") == .Some(1_500_000u64)
+    assert parse_usd_to_micros("0.25") == .Some(250_000u64)
+    assert parse_usd_to_micros("2") == .Some(2_000_000u64)
+    assert parse_usd_to_micros("0.000001") == .Some(1u64)
+    assert parse_usd_to_micros("0") == .Some(0u64)
+    assert parse_usd_to_micros("12.345678") == .Some(12_345_678u64)
+    assert parse_usd_to_micros("") is .None
+    assert parse_usd_to_micros("abc") is .None
+    assert parse_usd_to_micros("-1") is .None
+    assert parse_usd_to_micros("+1") is .None
+    assert parse_usd_to_micros(" 1") is .None
+    assert parse_usd_to_micros("1.") is .None
+    assert parse_usd_to_micros(".5") is .None
+    assert parse_usd_to_micros("1.2.3") is .None
+    assert parse_usd_to_micros("0.0000001") is .None
+    assert parse_usd_to_micros("999999999999999999999") is .None
+}
+
+test "check_budget : seuils 80 %, limite et limite nulle" {
+    assert check_budget(0u64, 0u64) == .Ok
+    assert check_budget(999_999u64, 0u64) == .Ok
+    assert check_budget(0u64, 1000u64) == .Ok
+    assert check_budget(799u64, 1000u64) == .Ok
+    assert check_budget(800u64, 1000u64) == .Warning80
+    assert check_budget(999u64, 1000u64) == .Warning80
+    assert check_budget(1000u64, 1000u64) == .Exceeded
+    assert check_budget(1001u64, 1000u64) == .Exceeded
+    assert check_budget(4u64, 5u64) == .Warning80
+    assert check_budget(3u64, 5u64) == .Ok
+    assert check_budget(4u64, 6u64) == .Ok
+    assert check_budget(5u64, 6u64) == .Warning80
+    assert check_budget(1u64, 1u64) == .Exceeded
+}
+
+test "append_entry et refresh_cursor : incrémental, ligne tronquée non consommée" {
+    provide { std.sys.MemFs } {
+        let cursor = LedgerCursor { offset: 0u64, total_cost_micros: 0u64, total_prompt: 0u64, total_completion: 0u64, total_cached: 0u64, entries: 0u64 }
+        let e1 = UsageEntry { model: "m1", prompt_tokens: 10u64, completion_tokens: 4u64, cached_tokens: 2u64, cost_micros: 120u64, basis: "estimated" }
+        let e2 = UsageEntry { model: "m1", prompt_tokens: 20u64, completion_tokens: 6u64, cached_tokens: 5u64, cost_micros: 300u64, basis: "estimated" }
+        append_entry("usage/ledger.jsonl", e1)?
+        let c1 = refresh_cursor("usage/ledger.jsonl", mut cursor)?
+        assert c1.entries == 1u64
+        assert c1.offset == std.sys.Fs.read("usage/ledger.jsonl")?.len()
+        assert c1.total_prompt == 10u64
+        assert c1.total_completion == 4u64
+        assert c1.total_cached == 2u64
+        assert c1.total_cost_micros == 120u64
+        append_entry("usage/ledger.jsonl", e2)?
+        let c2 = refresh_cursor("usage/ledger.jsonl", mut c1)?
+        assert c2.entries == 2u64
+        assert c2.offset == std.sys.Fs.read("usage/ledger.jsonl")?.len()
+        assert c2.total_prompt == 30u64
+        assert c2.total_completion == 10u64
+        assert c2.total_cached == 7u64
+        assert c2.total_cost_micros == 420u64
+        // Ligne finale tronquée (sans '\n') : non consommée, offset inchangé.
+        let before = std.sys.Fs.read_text("usage/ledger.jsonl")?
+        std.sys.write_text("usage/ledger.jsonl", "${before}{\"model\":\"m1\",\"prompt_tok")?
+        let c3 = refresh_cursor("usage/ledger.jsonl", mut c2)?
+        assert c3.entries == 2u64
+        assert c3.offset == c2.offset
+        assert c3.total_cost_micros == 420u64
+    }
+}
+
+test "refresh_cursor : ligne corrompue ignorée et fichier rétréci réinitialise" {
+    provide { std.sys.MemFs } {
+        let e1 = UsageEntry { model: "m1", prompt_tokens: 10u64, completion_tokens: 4u64, cached_tokens: 1u64, cost_micros: 100u64, basis: "estimated" }
+        let e2 = UsageEntry { model: "m2", prompt_tokens: 5u64, completion_tokens: 2u64, cached_tokens: 0u64, cost_micros: 50u64, basis: "unknown" }
+        let good1: str = std.json.encode(e1)
+        let good2: str = std.json.encode(e2)
+        std.sys.write_text("usage.jsonl", "${good1}\n{pas du json}\n${good2}\n")?
+        let zero = LedgerCursor { offset: 0u64, total_cost_micros: 0u64, total_prompt: 0u64, total_completion: 0u64, total_cached: 0u64, entries: 0u64 }
+        let c1 = refresh_cursor("usage.jsonl", mut zero)?
+        assert c1.entries == 2u64
+        assert c1.total_prompt == 15u64
+        assert c1.total_completion == 6u64
+        assert c1.total_cached == 1u64
+        assert c1.total_cost_micros == 150u64
+        assert c1.offset == std.sys.Fs.read("usage.jsonl")?.len()
+        // Fichier rétréci sous l'offset : le curseur repart de zéro et relit.
+        let e3 = UsageEntry { model: "m3", prompt_tokens: 1u64, completion_tokens: 1u64, cached_tokens: 0u64, cost_micros: 7u64, basis: "estimated" }
+        std.sys.write_text("usage.jsonl", "${std.json.encode(e3)}\n")?
+        let c2 = refresh_cursor("usage.jsonl", mut c1)?
+        assert c2.entries == 1u64
+        assert c2.offset == std.sys.Fs.read("usage.jsonl")?.len()
+        assert c2.total_prompt == 1u64
+        assert c2.total_completion == 1u64
+        assert c2.total_cached == 0u64
+        assert c2.total_cost_micros == 7u64
+    }
+}
+
+test "refresh_cursor : fichier absent laisse le curseur inchangé" {
+    provide { std.sys.MemFs } {
+        let cur = LedgerCursor { offset: 3u64, total_cost_micros: 9u64, total_prompt: 1u64, total_completion: 2u64, total_cached: 3u64, entries: 4u64 }
+        let copy = cur.clone()
+        let out = refresh_cursor("absent.jsonl", mut copy)?
+        assert out == cur
+    }
+}

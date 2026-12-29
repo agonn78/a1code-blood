@@ -7,7 +7,7 @@ usage : a1code <commande> [arguments]
 
 commandes :
   chat <prompt…>    pose une question au modèle (clé API : A1CODE_API_KEY)
-  ask [--last|-c] [--new] [--approve] [--json] [--code-mode] <prompt…>|"-"   tour one-shot en session, stdout = réponse finale
+  ask [--last|-c] [--new] [--approve] [--json] [--code-mode] [--max-cost <USD>] <prompt…>|"-"   tour one-shot en session, stdout = réponse finale
   read <fichier>    affiche un fichier via l'outil read_file (phase 0)
   tui               interface terminal plein écran (tty requis ; modèle optionnel au lancement)
   --help            cette aide
@@ -365,6 +365,64 @@ priv fn ask_usage(emitted: Vec<a1code.events.Event>) -> (u64, u64, bool) {
     (prompt_tokens, completion_tokens, reported)
 }
 
+/// Construit l'entrée du registre d'usage d'un tour `ask` à partir des
+/// événements émis : tokens du tour (`UsageRecorded`) et sous-agents
+/// (`SubagentFinished`), coût estimé en micros-USD via les tarifs du
+/// catalogue en cache. `basis` vaut `"estimated"` si une estimation est
+/// disponible, `"unknown"` si aucun usage n'a été rapporté ou sans fiche
+/// tarifaire. Pur hors lecture du catalogue en cache.
+priv fn ask_usage_entry(model: str, cfg: a1code.config.Config, emitted: Vec<a1code.events.Event>) -> a1code.usage_ledger.UsageEntry needs { std.sys.Env, std.sys.Fs } {
+    let prompt_tokens: u64 = 0
+    let completion_tokens: u64 = 0
+    let cached_tokens: u64 = 0
+    let sub_prompt: u64 = 0
+    let sub_completion: u64 = 0
+    let sub_cached: u64 = 0
+    let sub_cost: u64 = 0
+    let reported: bool = false
+    for ev in emitted {
+        match ev.clone() {
+            .UsageRecorded { prompt_tokens: p_tok, completion_tokens: c_tok, cached_tokens: ca_tok } => {
+                prompt_tokens += p_tok
+                completion_tokens += c_tok
+                cached_tokens += ca_tok
+                reported = true
+            }
+            .SubagentFinished { prompt_tokens: p_tok, completion_tokens: c_tok, cached_tokens: ca_tok, cost_micros, .. } => {
+                sub_prompt += p_tok
+                sub_completion += c_tok
+                sub_cached += ca_tok
+                sub_cost += cost_micros
+                if p_tok > 0u64 || c_tok > 0u64 || ca_tok > 0u64 || cost_micros > 0u64 {
+                    reported = true
+                }
+            }
+            _ => {}
+        }
+    }
+    let spec_opt: Option<a1code.model_http.ModelInfo> = a1code.model_http.spec_for_runtime_from(model.clone(), cfg.api_base.clone())
+    let (parent_cost, spec_known): (u64, bool) = match spec_opt {
+        .Some(spec) => (a1code.model_http.estimate_usage_cost_micros(spec, prompt_tokens, completion_tokens, cached_tokens), true),
+        .None => (0u64, false),
+    }
+    let cost_micros: u64 = parent_cost + sub_cost
+    let basis: str = if !reported {
+        "unknown"
+    } else if spec_known || sub_cost > 0u64 {
+        "estimated"
+    } else {
+        "unknown"
+    }
+    a1code.usage_ledger.UsageEntry {
+        model: model.clone(),
+        prompt_tokens: prompt_tokens + sub_prompt,
+        completion_tokens: completion_tokens + sub_completion,
+        cached_tokens: cached_tokens + sub_cached,
+        cost_micros,
+        basis: basis.clone(),
+    }
+}
+
 /// JSON honnête du mode `ask` (construction manuelle, chaînes échappées par
 /// `std.json.encode`) : identité de session, texte final, succès, raison,
 /// nombre de `ToolRequested` de `emitted`, usage du tour
@@ -416,61 +474,93 @@ pub struct AskArgsParsed {
     approve_all: bool
     json_output: bool
     code_mode: bool
+    max_cost_micros: Option<u64>
     from_stdin: bool
     prompt: str
     valid: bool
 }
 
 /// Parse les arguments après `ask` : `--last`/`-c`, `--new`, `--approve`,
-/// `--json`, `--code-mode` sont reconnus tant que `--` n'a pas terminé les flags (les
-/// flags peuvent suivre des mots du prompt, jamais après `--`) ; un `-x`
-/// inconnu rend `valid=false` (usage sur stderr, exit 2 côté dispatch).
-/// Le reste est joint par des espaces (précédent `chat`) ; le prompt
-/// réduit au seul `-` active `from_stdin` (tout stdin jusqu'à EOF, lu par
-/// le dispatch — le parseur reste pur, sans I/O). Pur.
+/// `--json`, `--code-mode`, `--max-cost <USD>` sont reconnus tant que `--`
+/// n'a pas terminé les flags (les flags peuvent suivre des mots du prompt,
+/// jamais après `--`) ; un `-x` inconnu, un `--max-cost` sans valeur ou une
+/// valeur USD invalide rend `valid=false` (usage sur stderr, exit 2 côté
+/// dispatch). Le reste est joint par des espaces (précédent `chat`) ; le
+/// prompt réduit au seul `-` active `from_stdin` (tout stdin jusqu'à EOF, lu
+/// par le dispatch — le parseur reste pur, sans I/O). Pur.
 pub fn parse_ask_args(args: Vec<str>) -> AskArgsParsed {
     let last: bool = false
     let new_session: bool = false
     let approve_all: bool = false
     let json_output: bool = false
     let code_mode: bool = false
+    let max_cost_micros: Option<u64> = .None
     let valid: bool = true
     let flags: bool = true
     let parts: Vec<str> = []
-    for i in 0..args.len() {
+    let i: u64 = 0
+    while i < args.len() {
         let arg: str = args[i].clone()
         if flags && arg == "--" {
             flags = false
+            i += 1u64
             continue
         }
         if flags && (arg == "--last" || arg == "-c") {
             last = true
+            i += 1u64
             continue
         }
         if flags && arg == "--new" {
             new_session = true
+            i += 1u64
             continue
         }
         if flags && arg == "--approve" {
             approve_all = true
+            i += 1u64
             continue
         }
         if flags && arg == "--json" {
             json_output = true
+            i += 1u64
             continue
         }
         if flags && arg == "--code-mode" {
             code_mode = true
+            i += 1u64
             continue
+        }
+        if flags && arg == "--max-cost" {
+            if i + 1u64 >= args.len() {
+                valid = false
+                i += 1u64
+                continue
+            }
+            let raw: str = args[i + 1u64].clone()
+            match a1code.usage_ledger.parse_usd_to_micros(raw) {
+                .Some(v) => {
+                    max_cost_micros = .Some(v)
+                    i += 2u64
+                    continue
+                }
+                .None => {
+                    valid = false
+                    i += 2u64
+                    continue
+                }
+            }
         }
         if flags && arg.starts_with("-") && arg != "-" {
             valid = false
+            i += 1u64
             continue
         }
         parts.push(arg)
+        i += 1u64
     }
     let from_stdin: bool = parts.len() == 1u64 && parts[0] == "-"
-    AskArgsParsed { last, new_session, approve_all, json_output, code_mode, from_stdin, prompt: std.text.join(parts, " "), valid }
+    AskArgsParsed { last, new_session, approve_all, json_output, code_mode, max_cost_micros, from_stdin, prompt: std.text.join(parts, " "), valid }
 }
 
 /// Tout stdin jusqu'à EOF, lignes jointes par `\n` (patron [[read_line]] :
@@ -510,7 +600,7 @@ priv fn read_stdin_prompt() -> str needs { std.sys.Stdio } fails { std.sys.IoErr
 priv fn run_ask(args: Vec<str>) -> u8 needs { a1code.wire.Client, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let parsed = parse_ask_args(args)
     if !parsed.valid {
-        std.sys.Stdio.eprintln("usage : a1code ask [--last|-c] [--new] [--approve] [--json] [--code-mode] <prompt…>|\"-\"")
+        std.sys.Stdio.eprintln("usage : a1code ask [--last|-c] [--new] [--approve] [--json] [--code-mode] [--max-cost <USD>] <prompt…>|\"-\"")
         return 2
     }
     let prompt: str = if parsed.from_stdin {
@@ -521,18 +611,42 @@ priv fn run_ask(args: Vec<str>) -> u8 needs { a1code.wire.Client, std.sys.Fs, st
         }
         from_stdin
     } else if parsed.prompt.trim().is_empty() {
-        std.sys.Stdio.eprintln("usage : a1code ask [--last|-c] [--new] [--approve] [--json] [--code-mode] <prompt…>|\"-\"")
+        std.sys.Stdio.eprintln("usage : a1code ask [--last|-c] [--new] [--approve] [--json] [--code-mode] [--max-cost <USD>] <prompt…>|\"-\"")
         return 2
     } else {
         parsed.prompt.clone()
     }
     let (cfg, api_key) = a1code.config_file.resolve()
     let code_mode_ask: bool = parsed.code_mode || cfg.code_mode
+    let cursor: a1code.usage_ledger.LedgerCursor = a1code.usage_ledger.LedgerCursor { offset: 0u64, total_cost_micros: 0u64, total_prompt: 0u64, total_completion: 0u64, total_cached: 0u64, entries: 0u64 }
+    match parsed.max_cost_micros {
+        .Some(limit_micros) => {
+            cursor = a1code.usage_ledger.refresh_cursor(a1code.usage_ledger.USAGE_LEDGER_PATH, mut cursor)?
+            let status: a1code.usage_ledger.BudgetStatus = a1code.usage_ledger.check_budget(cursor.total_cost_micros, limit_micros)
+            match status {
+                .Exceeded => {
+                    std.sys.Stdio.eprintln("erreur : budget de coût dépassé (${cursor.total_cost_micros} µUSD cumulés ≥ limite ${limit_micros} µUSD) : nouveau tour refusé")
+                    if parsed.json_output {
+                        let json_line: str = ask_json("local", "", false, "budget", [], .None)
+                        std.sys.Stdio.write_out("${json_line}\n")?
+                    }
+                    return 1
+                }
+                .Warning80 => {
+                    if !parsed.json_output {
+                        std.sys.Stdio.eprintln("avertissement : budget de coût à 80 % ou plus (${cursor.total_cost_micros}/${limit_micros} µUSD)")
+                    }
+                }
+                .Ok => {}
+            }
+        }
+        .None => {}
+    }
     std.sys.Fs.make_dir_all(".a1code")?
     if parsed.new_session {
         let _archived: Option<str> = archive_session(SESSION_PATH)?
     }
-    let (state, _loaded) = load_or_start(cfg.model.clone())?
+    let (state, _loaded) = load_or_start_tolerant(cfg.model.clone())?
     let effective_model: str = if !cfg.model.is_empty() {
         cfg.model.clone()
     } else if !state.model.is_empty() {
@@ -565,7 +679,16 @@ priv fn run_ask(args: Vec<str>) -> u8 needs { a1code.wire.Client, std.sys.Fs, st
             let final_output: str = ask_final_output(emitted.clone())
             let reason: str = ask_reason(emitted.clone())
             let json_line: str = ask_json(new_state.session_id.clone(), final_output.clone(), reason == "stop", reason.clone(), emitted.clone(), .Some(duration_ms))
+            let entry: a1code.usage_ledger.UsageEntry = ask_usage_entry(effective_model.clone(), cfg.clone(), emitted.clone())
             ask_append_emitted(emitted)?
+            // Enregistrement secondaire du registre d'usage : une erreur I/O
+            // ne doit jamais masquer la réponse finale ni changer l'exit.
+            let _ledger_ok: bool = try {
+                a1code.usage_ledger.append_entry(a1code.usage_ledger.USAGE_LEDGER_PATH, entry)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
             if parsed.json_output {
                 std.sys.Stdio.write_out("${json_line}\n")?
             } else if final_output.ends_with("\n") {
@@ -588,6 +711,26 @@ priv fn run_ask(args: Vec<str>) -> u8 needs { a1code.wire.Client, std.sys.Fs, st
 
 /// Fichier du journal de session de la REPL, relatif au répertoire courant.
 pub const SESSION_PATH: str = ".a1code/session.jsonl"
+
+/// Variante tolérante de [[load_or_start]] pour `ask` : répare d'abord un
+/// last line sans '\n' ([[a1code.store.end_last_line]]), puis lit le journal
+/// en mode tolérant ([[a1code.store.load_tolerant]]) en signalant sur stderr
+/// les lignes corrompues ignorées. Journal vide ou absent : même démarrage
+/// qu'un journal vide (`SessionStarted` appendu, compteur 0).
+priv fn load_or_start_tolerant(model: str) -> (a1code.events.State, u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let _repaired: bool = a1code.store.end_last_line(SESSION_PATH)?
+    let (records, skipped) = a1code.store.load_tolerant(SESSION_PATH)?
+    if skipped > 0u64 {
+        std.sys.Stdio.eprintln("avertissement : ${skipped} ligne(s) corrompue(s) ignorée(s) dans ${SESSION_PATH}")
+    }
+    let count = records.len()
+    if count > 0u64 {
+        return (a1code.events.project(move records), count)
+    }
+    let event: a1code.events.Event = .SessionStarted { id: "local", model: model.clone(), workspace: "." }
+    a1code.store.append(SESSION_PATH, event)?
+    (a1code.events.apply(a1code.events.initial(), a1code.events.Record { seq: 1, event: move event }), count)
+}
 
 /// Charge le journal de session et rend `(state, nombre de records chargés)` :
 /// - journal non vide : reprise, `state` est la projection des records et le
@@ -2022,6 +2165,12 @@ test "parse_ask_args : flags, --, prompt seul -, inconnu ; read_stdin_prompt et 
     let p_cm = parse_ask_args(["--code-mode", "--json", "script"])
     assert p_cm.valid && p_cm.code_mode && p_cm.json_output && p_cm.prompt == "script"
     assert USAGE.contains("--code-mode") && USAGE.contains("code_mode = true")
+    let p_mc = parse_ask_args(["--max-cost", "0.50", "hello"])
+    assert p_mc.valid && p_mc.max_cost_micros == .Some(500_000u64) && p_mc.prompt == "hello"
+    let p_mc_bad = parse_ask_args(["--max-cost", "abc", "hello"])
+    assert !p_mc_bad.valid
+    let p_mc_missing = parse_ask_args(["--max-cost"])
+    assert !p_mc_missing.valid
     let p7 = parse_ask_args([])
     assert p7.valid && p7.prompt == "" && !p7.from_stdin
     provide { std.sys.Clock.Live, std.sys.Stdio.Capture } {

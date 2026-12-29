@@ -55,6 +55,73 @@ pub fn load(path: str) -> Vec<a1code.events.Record> needs { std.sys.Fs } fails {
     records
 }
 
+/// Lecture tolérante du journal `path` : chaque ligne non vide est décodée
+/// individuellement ; une ligne JSON invalide (ou non UTF-8) est ignorée en
+/// incrémentant le compteur `skipped` sans faire échouer la lecture. Les
+/// lignes vides (notamment finales) sont ignorées sans être comptées.
+/// Fichier absent ou vide : `([], 0)`. Le comportement strict de [[load]]
+/// n'est pas modifié.
+pub fn load_tolerant(path: str) -> (Vec<a1code.events.Record>, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        return ([], 0u64)
+    }
+    let bytes: Vec<u8> = std.sys.Fs.read(path)?
+    let records: Vec<a1code.events.Record> = []
+    let skipped: u64 = 0
+    let start: u64 = 0
+    while start < bytes.len() {
+        let end: u64 = start
+        while end < bytes.len() && bytes[end] != '\n' {
+            end += 1u64
+        }
+        if end > start {
+            let line_opt: Option<str> = try { .Some(std.text.from_utf8_slice(bytes[start..end])?) } catch {
+                std.Malformed { .. } => .None,
+            }
+            match line_opt {
+                .Some(line) => {
+                    if !line.trim().is_empty() {
+                        let decoded: Option<a1code.events.Record> = try { .Some(std.json.decode<a1code.events.Record>(line)?) } catch {
+                            std.json.Bad { .. } => .None,
+                        }
+                        match decoded {
+                            .Some(rec) => records.push(rec),
+                            .None => skipped += 1u64,
+                        }
+                    }
+                }
+                .None => skipped += 1u64,
+            }
+        }
+        if end < bytes.len() {
+            start = end + 1u64
+        } else {
+            start = end
+        }
+    }
+    (records, skipped)
+}
+
+/// Répare une écriture interrompue : si `path` existe, est non vide et ne se
+/// termine pas par '\n', ajoute un '\n' final. Retourne `true` si le fichier
+/// a été réparé, `false` sinon (absent, vide ou déjà terminé par '\n').
+pub fn end_last_line(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        return false
+    }
+    let bytes: Vec<u8> = std.sys.Fs.read(path)?
+    if bytes.len() == 0u64 {
+        return false
+    }
+    if bytes[bytes.len() - 1u64] == '\n' {
+        return false
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str("\n"))?
+    true
+}
+
 /// Compte les lignes non vides de `text` (celles que `load` décode) sans les
 /// décoder, et dit si le texte est non vide sans se terminer par '\n'
 /// (dernier record éventuel non terminé : l'append doit alors commencer par
@@ -394,6 +461,40 @@ test "append après un fichier sans newline final ne colle pas les records" {
     }
 }
 
+
+test "load_tolerant ignore une ligne corrompue au milieu et compte skipped" {
+    provide { std.sys.MemFs } {
+        let r1 = append("tol.jsonl", .UserPrompt { text: "un" })?
+        let r2 = append("tol.jsonl", .UserPrompt { text: "deux" })?
+        std.sys.write_text("tol.jsonl", "${std.json.encode(r1.clone())}\npas du json\n${std.json.encode(r2.clone())}\n")?
+        let (records, skipped) = load_tolerant("tol.jsonl")?
+        assert records == [r1, r2]
+        assert skipped == 1u64
+        // Fichier absent ou vide : aucun record, aucun skip.
+        let (empty_records, empty_skipped) = load_tolerant("absent.jsonl")?
+        assert empty_records == []
+        assert empty_skipped == 0u64
+        std.sys.write_text("vide.jsonl", "")?
+        let (vr, vs) = load_tolerant("vide.jsonl")?
+        assert vr == [] && vs == 0u64
+    }
+}
+
+test "end_last_line ajoute un newline seulement s'il manque" {
+    provide { std.sys.MemFs } {
+        assert !end_last_line("absent.jsonl")?
+        std.sys.write_text("vide.jsonl", "")?
+        assert !end_last_line("vide.jsonl")?
+        std.sys.write_text("ligne.jsonl", "{\"a\":1}")?
+        assert end_last_line("ligne.jsonl")?
+        assert std.sys.Fs.read_text("ligne.jsonl")? == "{\"a\":1}\n"
+        assert !end_last_line("ligne.jsonl")?
+        assert std.sys.Fs.read_text("ligne.jsonl")? == "{\"a\":1}\n"
+        std.sys.write_text("ok.jsonl", "{\"a\":1}\n")?
+        assert !end_last_line("ok.jsonl")?
+        assert std.sys.Fs.read_text("ok.jsonl")? == "{\"a\":1}\n"
+    }
+}
 
 test "store: round-trip JSONL des événements SubTool*" {
     provide { std.sys.MemFs } {
