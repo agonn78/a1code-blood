@@ -2190,7 +2190,7 @@ def subagents_scenario(work_dir):
         if "SubagentFinished" not in journal or "meta/texte-seul" not in journal:
             raise AssertionError("subagents: SubagentFinished absent du journal parent")
         t.buf = b""
-        t.send("/subagents\r")
+        t.send("/subagents \r")
         if not wait_until(
             lambda: "sous-agents" in t.screen_text() and "sa-" in t.screen_text(),
             2.0,
