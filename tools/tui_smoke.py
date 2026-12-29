@@ -66,6 +66,25 @@ STATE = {
 MODELS_BODY = b'{"data":[{"id":"google/gemini-3.5-flash","name":"Gemini 3.5 Flash","context_length":1000000,"architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},"supported_parameters":["tools"],"reasoning":{"supported_efforts":["high","medium","low","minimal"],"default_effort":"medium","default_enabled":true,"mandatory":true}},{"id":"meta/texte-seul","name":"Texte seul","context_length":128000,"architecture":{"input_modalities":["text"],"output_modalities":["text"]},"supported_parameters":["tools"]}]}'
 MEME_VISION_BODY = b'{"data":[{"id":"meta/meme","name":"Meme","context_length":128000,"architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},"supported_parameters":["tools"]}]}'
 MEME_TEXTE_BODY = b'{"data":[{"id":"meta/meme","name":"Meme","context_length":128000,"architecture":{"input_modalities":["text"],"output_modalities":["text"]},"supported_parameters":["tools"]}]}'
+SYNTAX_TEXT = """# Titre principal
+### Sous-titre
+**gras `code`**
+voir https://ex.fr/a_b_ et ![img](https://ex.fr/i.png)
+---
+```diff
+@@ -1,2 +1,2 @@
++ ajout
+- retire
+```
+```blood
+pub fn f() { /* début
+suite */ let x = 1 }
+```
+| Nom | 言語 |
+|---|---|
+| Alice | 日本語 |
+
+fin"""
 PNG_BYTES = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
 PNG_B64 = base64.b64encode(PNG_BYTES).decode("ascii")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -470,6 +489,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 gate.wait(15.0)
         if STATE["mode"] == "subagents":
             body = self._subagents_sse(req)
+        elif STATE["mode"] == "syntax":
+            model = req.get("model") or "test-model"
+            body = "".join(
+                [
+                    self._sse_chunk(model, {"role": "assistant", "content": SYNTAX_TEXT}),
+                    self._sse_chunk(model, {"content": ""}, "stop"),
+                    "data: [DONE]\n\n",
+                ]
+            ).encode("utf-8")
         else:
             body = b'data: {"choices":[{"delta":{"content":"texte-a-copier"}}]}\n\ndata: [DONE]\n\n'
         try:
@@ -2312,7 +2340,25 @@ def subagents_scenario(work_dir):
             2.0,
             t,
         ):
-            raise AssertionError("/subagents: sous-agent absent de la notice")
+            raise AssertionError("/subagents: menu des sous-agents absent")
+        if not wait_until(lambda: "entrée ouvrir" in t.screen_text() and "c/suppr annuler" in t.screen_text(), 2.0, t):
+            raise AssertionError("/subagents: hint du menu des sous-agents absent")
+        # Entrée ouvre la vue session lecture seule (transcript persisté).
+        t.buf = b""
+        t.send("\r")
+        if not wait_until(
+            lambda: "sous-agent sa-" in t.screen_text()
+            and "échap/q fermer" in t.screen_text()
+            and "sous-agent ok" in t.screen_text(),
+            2.0,
+            t,
+        ):
+            raise AssertionError("/subagents: vue session du sous-agent non ouverte")
+        t.buf = b""
+        t.send("q")
+        if not wait_until(lambda: "échap/q fermer" not in t.screen_text(), 2.0, t):
+            raise AssertionError("/subagents: fermeture de la vue par q non rendue")
+        t.buf = b""
         t.send("/exit\r")
         if not t.wait_exit(2.0):
             raise AssertionError("subagents: /exit bloqué")
@@ -2408,6 +2454,85 @@ def newline_scenario(work_dir):
         t.close()
 
 
+def syntax_scenario(work_dir):
+    """Réponse Markdown éditoriale : titres H1/H3, `**gras `code`**`, URL avec
+    `_`, fence `diff`, fence `blood` multi-ligne `/* ... */`, table CJK alignée,
+    délimiteurs masqués, aucune ligne au-delà de la largeur du terminal."""
+    os.makedirs(work_dir)
+    reset_backend(mode="syntax")
+    t = Tui(work_dir)
+    try:
+        t.buf = b""
+        t.send("montre le rendu\r")
+        if not wait_turns(work_dir, 1, 5.0, t):
+            raise AssertionError("syntax: tour non terminé")
+        if not wait_until(
+            lambda: "Titre principal" in t.screen_text()
+            and "Sous-titre" in t.screen_text()
+            and "gras code" in t.screen_text()
+            and "https://ex.fr/a_b_" in t.screen_text()
+            and "│ + ajout" in t.screen_text()
+            and "│ - retire" in t.screen_text()
+            and "suite */ let x = 1" in t.screen_text()
+            and "│ Alice │ 日本語 │" in t.screen_text(),
+            3.0,
+            t,
+        ):
+            raise AssertionError(
+                "syntax: rendu Markdown incomplet (%r)" % (t.screen_text()[-1200:],)
+            )
+        rendered = t.screen_text()
+        if "**" in rendered or "![" in rendered or "```" in rendered:
+            raise AssertionError("syntax: délimiteur Markdown visible (%r)" % (rendered,))
+        if "┌───────┬────────┐" not in rendered or "│ Nom   │" not in rendered:
+            raise AssertionError("syntax: en-tête de table CJK mal aligné (%r)" % (rendered,))
+        for line in rendered.splitlines():
+            width = sum(_char_width(ch) for ch in line)
+            if width > t.screen.cols:
+                raise AssertionError("syntax: ligne > largeur (%d > %d): %r" % (width, t.screen.cols, line))
+        t.send("/exit\r")
+        if not t.wait_exit(2.0):
+            raise AssertionError("syntax: /exit bloqué")
+    finally:
+        t.close()
+
+
+def clickable_footer_scenario(root):
+    """Zone cliquable du footer : clic SGR sur la pilule `?` ouvre l'aide,
+    un clic dans l'aide la referme ; cache et crédits restent visibles."""
+    os.makedirs(root)
+    reset_backend()
+    t = Tui(root)
+    try:
+        if not wait_until(lambda: "crédits" in t.screen_text() and "cache" in t.screen_text(), 2.0, t):
+            raise AssertionError("footer cliquable: footer initial absent")
+        row_idx = None
+        q_col = None
+        for r in range(t.screen.rows):
+            line = "".join(t.screen.grid[r])
+            if "crédits" in line and "cache" in line:
+                pos = line.rfind("?")
+                if pos >= 0:
+                    row_idx = r
+                    q_col = pos
+                    break
+        if row_idx is None or q_col is None:
+            raise AssertionError("footer cliquable: pilule ? introuvable (%r)" % (t.screen_text(),))
+        t.buf = b""
+        t.send(("\x1b[<0;%d;%dM\x1b[<0;%d;%dm" % (q_col + 1, row_idx + 1, q_col + 1, row_idx + 1)).encode())
+        if not wait_until(lambda: "aide · échap fermer" in t.screen_text() and "/subagents" in t.screen_text(), 2.0, t):
+            raise AssertionError("footer cliquable: clic sur ? n'ouvre pas l'aide (%r)" % (t.screen_text(),))
+        t.buf = b""
+        t.send(("\x1b[<0;%d;%dM\x1b[<0;%d;%dm" % (3, 3, 3, 3)).encode())
+        if not wait_until(lambda: "crédits" in t.screen_text() and "cache" in t.screen_text(), 2.0, t):
+            raise AssertionError("footer cliquable: clic dans l'aide ne la referme pas (%r)" % (t.screen_text(),))
+        t.send("/exit\r")
+        if not t.wait_exit(2.0):
+            raise AssertionError("footer cliquable: /exit bloqué")
+    finally:
+        t.close()
+
+
 def main():
     if not os.path.exists(BIN):
         sys.stderr.write("binaire introuvable : %s\n" % BIN)
@@ -2450,7 +2575,9 @@ def main():
             bases_same_model_capabilities_scenario(os.path.join(tmp_root, "bases"), bindir, clip_file)
             subagents_scenario(os.path.join(tmp_root, "subagents"))
             newline_scenario(os.path.join(tmp_root, "newline"))
-        print("ok: TUI (/copy, !cmd, approbation, interruption, BLOOD_THREADS=1, /effort, crédits lents, images/presse-papiers, retrait clavier/souris, 2x4 Mio, file/capture, commandes locales, file/session, /queue pop, /connect+file, /connect échec/file, /web, plafond capture, arrêt capture, palette, bases, sous-agents, shift+enter)")
+            syntax_scenario(os.path.join(tmp_root, "syntax"))
+            clickable_footer_scenario(os.path.join(tmp_root, "clickable-footer"))
+        print("ok: TUI (/copy, !cmd, approbation, interruption, BLOOD_THREADS=1, /effort, crédits lents, images/presse-papiers, retrait clavier/souris, 2x4 Mio, file/capture, commandes locales, file/session, /queue pop, /connect+file, /connect échec/file, /web, plafond capture, arrêt capture, palette, bases, sous-agents, shift+enter, syntaxe éditoriale, footer cliquable)")
         return 0
     finally:
         srv.shutdown()

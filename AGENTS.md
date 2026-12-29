@@ -9,7 +9,7 @@ invariants et le workflow de développement.
 ## État du dépôt
 
 - GitHub : `agonn78/a1code-blood` (le dossier local peut porter un autre nom).
-- Version courante : **0.1.3-patch1** (OpenRouter unique, TUI markdown/footer, `/effort` selon le modèle, images/presse-papiers avec suppression interactive clavier/souris, `/web`, cartes de diff et coloration syntaxique, sous-agents multi-modèles, grants « toujours » par portée et padding global ; saut de ligne `Shift+Enter`/`Alt+Enter`/`Ctrl+J`/LF).
+- Version courante : **0.1.3-patch3** (OpenRouter unique, TUI markdown/footer mouse-friendly avec dividers HR `─`, compaction illimitée en tokens et repliable `▸ Compacté (xxx tokens IN / xx tokens out)`, prompt de compaction en 8 sections, sous-agents illimités (`subagent_max_turns = 0`, y compris `explore`) et multi-lignes cliquables, `/effort` selon le modèle, images/presse-papiers avec suppression interactive clavier/souris, `/web`, cartes de diff et coloration syntaxique éditoriale (lexeur stateful, `CodeLang.Diff`, cellules terminal, palette canonique WCAG), suivi live et vue session lecture seule, wildcard de session « toujours » (`*`), `/thinking [on|off]` en temps réel jamais journalisé, gestion `X-Should-Retry`/`X-RateLimit-*` sur HTTP 429 OpenRouter, et padding global ; saut de ligne `Shift+Enter`/`Alt+Enter`/`Ctrl+J`/LF).
 - Compilateur épinglé : **Blood 0.0.22** (voir § Installation).
 - Docs locaux NON versionnés (présents seulement sur la machine d'origine, dans
   `.gitignore`) : `DESIGN.md` (conception du harness), `PLAN.md`, `FEATURES.md`
@@ -98,39 +98,41 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, `Stub
   `seq` assigné par `store.append`). L'état est une projection (`events.project`) ;
   reprise, `/rewind` (préfixe) et archivage (`/new` → `session-<n>.jsonl`) en découlent.
   Jamais d'état autoritaire hors du journal. Les deltas `thinking` ne sont JAMAIS
-  journalisés ni affichés en contenu — seul un signal « Thinking… » transite.
-- **Sécurité** : `policy.decide_in` est l'unique lieu de décision ; `Deny` (écriture sur
-  chemin sensible) court-circuite tout, y compris l'approbation auto. Les grants
-  « toujours » sont en mémoire de **session UI uniquement**, jamais persistés ; le
-  journal garde chaque `ApprovalDecided`. Clés : `edit`/`write_file`/`read_file` par
-  chemin exact ; `grep`/`glob` par dossier ; `bash` sans shell par préfixe stable
-  `cwd + programme [+ sous-commande]` (`git status*`, `blood test*`, `ls*`), avec
-  `cwd` normalisé (`.`, `./`, `src/` → `""`, `""`, `src`) et affiché dans le libellé
-  d'approbation `bash <cmd>* (<cwd>)` quand il est non vide ; clé exacte pour
-  `shell=true`/`background`, binaires qualifiés par un chemin (`/bin/sh`,
-  `/usr/bin/git`), `pip`/`pip3`, les familles versionnées `python`/`python-3`/`pypy`/
-  `node`/`perl`/`ruby`/`php`/`lua`/`bun`/`deno`/`pwsh`, les alias `nodejs`/`luajit`/
-  `pythonw`, interpréteurs et enveloppes (`sh`, `bash`, `env`, `sudo`, `timeout`,
-  `awk`, `sed`, `find`…), outils destructifs, distants ou d'archivage (`rm`, `curl`,
-  `ssh`, `mv`, `cp`, `tar`, `gzip`, `gunzip`, `xz`, `zip`, `7z`, `patch`, `openssl`,
-  `ftp`, `sftp`, `crontab`, `systemctl`…) et tout chemin sensible ; un caractère de
-  contrôle C0/DEL, C1 UTF-8 ou BiDi dans `cwd`, le binaire, la sous-commande ou `path`
-  retombe aussi sur la clé exacte (pas de collision ni de libellé falsifié).
-  `grep`/`glob` gardent la clé exacte si leur JSON est illisible.
-  L'invite affiche la portée exacte (`2  Toujours (session : …)`) et `draw_approval`
-  assainit via `terminal.push_sanitized`/`text_untrusted` le nom d'outil (tronqué),
-  le résumé, le diff et les options ; `pending_tool`/`pending_path`/`pending_args`
-  sont vidés à la clôture de l'approbation.
+  journalisés ; leur texte peut être affiché en direct en mémoire uniquement via
+  `/thinking on` (`show_thinking = true`, opt-in `config.toml`) en gris discret,
+  avec l'indicateur `Thought for X.Y sec` en fin de raisonnement.
+- **Sécurité** : `policy.decide_in`/`decide_with_config` est l'unique lieu de décision ;
+  `Deny` (écriture sur chemin sensible, `.env`, `.ssh`, `.key`, `.pem`…) court-circuite
+  tout, y compris l'approbation auto. Les grants « toujours » sont en mémoire de
+  **session UI uniquement**, jamais persistés ; le journal garde chaque
+  `ApprovalDecided`. Le choix `2`/`a` (« Toujours ») pousse le wildcard de session
+  `"*"` dans `TuiApprovals` : toute demande d'approbation passe ensuite sans
+  re-prompter (`bash`, `shell=true`, `python3`, `curl`, `read_file`, `edit`,
+  `write_file`, `grep`, `glob`, sous-agents…), **hors** `Deny` sensibles qui restent
+  bloqués en amont par la policy. Une notice « autorisation de session activée (hors
+  écritures sensibles) » confirme le choix. Les libellés/portées historiques
+  (`grant_key`/`grant_scope_label`) restent privés et testés.
+  L'invite affiche `2  Toujours (session : tout autoriser hors sensibles)` et
+  `draw_approval` assainit via `terminal.push_sanitized`/`text_untrusted` le nom
+  d'outil (tronqué), le résumé, le diff et les options ;
+  `pending_tool`/`pending_path`/`pending_args` sont vidés à la clôture de
+  l'approbation.
   La clé API ne va **jamais** dans `config.toml` : uniquement `openrouter.key` (créé via
   `/connect`, effaçable via `/disconnect`) ou l'environnement `A1CODE_API_KEY`. L'env des sous-processus
   `bash` est filtré (`*_API_KEY` retirées).
 - **Chemin chaud** : `read_file` borné (2000 lignes/64 Ko), sorties d'outils tronquées,
-  diffs bornés (60 lignes, élagage préfixe/suffixe — pas de LCS), compaction à
-  24 000 caractères de contexte hors message système. Toute nouvelle fonctionnalité
-  doit rester bornée et le prouver par un test.
+  diffs bornés (60 lignes, élagage préfixe/suffixe — pas de LCS), compaction déclenchée
+  à 24 000 caractères de contexte hors message système ; le résumé du modèle n'est
+  jamais tronqué et n'a pas de limite de tokens (`tokens_in`/`tokens_out` rapportés
+  dans `ContextCompacted`, rétrocompatibles). Toute nouvelle fonctionnalité doit
+  rester bornée et le prouver par un test (hors résumé de compaction, volontairement
+  non plafonné).
 - **Anti-boucle** : 3 échecs d'outils identiques consécutifs arrêtent le tour
   (`TurnFinished{boucle}`) ; les deltas ne sont journalisés que pour une réponse texte
   finale (les pseudo-tool-calls textuels ne polluent plus le transcript).
+- **Sous-agents** : `subagent_max_turns = 0` par défaut = tours illimités pour tous
+  les sous-agents (y compris `explore`), sans clamp `1..=50` ; ils restent protégés
+  par l'anti-boucle, `CancelToken`/Échap et l'auto-compaction.
 - **Protocole modèle** : OpenRouter est l'unique fournisseur — couche unique `HttpModel`
   (`model_http`) en Chat Completions (`{base}/chat/completions`, défaut
   `https://openrouter.ai/api/v1`). Le catalogue `/models` est dynamique :
@@ -235,6 +237,16 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, `Stub
   Images en attente affichées sous la saisie (`[Image 1 · PNG · …]`) et retirables
   par `/image remove <n>` ; `Alt+V` fonctionne aussi pendant un tour. Les pièces
   suivent leur prompt dans la file d'attente (`QueuedPrompt`).
+  TUI **mouse-friendly** partout (les raccourcis clavier restent) : bloc de compaction
+  replié par défaut `▸ Compacté (xxx tokens IN / xx tokens out)` dépliable/repliable au
+  clic (Markdown complet dans son propre bloc), séparateurs horizontaux discrets `─`
+  pour aérer compaction et groupes d'action (`edit`, `write_file`, lectures, `bash`,
+  `task`), sous-agents multi-lignes cliquables (1 ligne par sous-agent, plafond 8 +
+  `(+N autres)` cliquable, visibles même en arrière-plan, clic ouvre la vue session
+  lecture seule avec `[← Retour]`/`[Annuler]` cliquables), approbation cliquable
+  (`1/2/3`), options `ask_user_question`, items de menus (clic dehors = fermer), aide
+  `/help`, pilules du footer (`/models`, `/effort`, `/thinking`, `/web`, `/subagents`,
+  `/queue`, `/help`) et pièces jointes.
   `Env` n'est pas shareable à travers un `fork` : le worker reçoit un `Env.Snapshot`.
 - **Pré-alpha** : Blood 0.0.22 n'a pas de compat descendante ; épingler la version dans
   la CI et `package.lock`. Zéro code mort : un helper public sans appelant production
