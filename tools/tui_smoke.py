@@ -472,6 +472,7 @@ def base_env(work_dir, extra=None):
         A1CODE_CONFIG=os.path.join(work_dir, "cfg.toml"),
         XDG_CONFIG_HOME=os.path.join(work_dir, "xdg"),
         XDG_CACHE_HOME=os.path.join(work_dir, "cache"),
+        PWD=work_dir,
         TERM="xterm-256color",
     )
     if extra:
@@ -2190,7 +2191,11 @@ def subagents_scenario(work_dir):
             raise AssertionError("subagents: SubagentFinished absent du journal parent")
         t.buf = b""
         t.send("/subagents\r")
-        if not t.wait_for(lambda b: b"sous-agents" in b and b"sa-" in b, 2.0):
+        if not wait_until(
+            lambda: "sous-agents" in t.screen_text() and "sa-" in t.screen_text(),
+            2.0,
+            t,
+        ):
             raise AssertionError("/subagents: sous-agent absent de la notice")
         t.send("/exit\r")
         if not t.wait_exit(2.0):
