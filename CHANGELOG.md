@@ -3,6 +3,20 @@
 Toutes les modifications notables de **a1code** sont documentées dans ce fichier.
 Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
+## [0.1.4-hotfix] - 2026-12-29
+
+### Migration Blood 0.0.26 ([PR #15](https://github.com/agonn78/a1code-blood/pull/15))
+- Toolchain épinglée sur **Blood 0.0.26** (`package.blood`, `package.lock`, `.github/workflows/ci.yml` et `release.yml`), avec `terminal` et `ui.tokens` en dépendances directes.
+- Rewrite `tui.Color` → `ui.tokens.PackedColor` et `terminal.ColorDepth` → `std.sys.ColorDepth` ; adaptation à la viewness des boucles `for` ; suppression des BOM UTF-8 dans `runtime_compiler.blood` et `runtime_compiler_tests.blood`.
+
+### Correctifs SSE, Thoughts, observateur sous-agents, timers & conclusion finale ([PR #16](https://github.com/agonn78/a1code-blood/pull/16))
+- **Transport & parsing SSE (F1–F10)** : file FIFO ordonnée `PullQueued`, rejet des flux vides ou *reasoning-only*, prise en compte de `finish_reason` et validation `[DONE]`/EOF, `"error": null` ignoré, `cap_tail_utf8` conservant le suffixe, idle timeout de 60 s avec fermeture propre et message distinct, `reasoning_details` `summary`/objet et garde des champs vides, framing SSE multi-lignes/BOM/CRLF/CR borné à 1 Mio, annulation mono-thread, `chat_reply_streaming` unifié, en-tête `Accept: text/event-stream`, `usage.total_tokens` seul, durcissement anti-faux-positif de `extract_text_tool_calls`.
+- **Boucle agent & journalisation** : `emit_tool_progress` limité à `subagent_depth > 0`, dédoublonnage `bash bash -lc`, `DeltaSink.thinking_end()`, conclusion finale sans outils garantie sur `budget`/`boucle`, préservation du préambule natif et du texte partiel sur erreur transport non annulée, parité `events.compacted_history` avec le chemin `.a1code/segments` sous `workspace`, statut `ok`/`status` de `run_subagent_inline`.
+- **TUI** : `apply_subagent_progress` défensif et reset sur reprise, `thinking_accumulated_ns` + `Msg.ThinkingEnd` sans effacer `live_thinking`/`thought_label`, pause Échap, nettoyage `TurnFailed`, reset `turn_started_ns`, notices `"arrêt :"` persistantes, livraison fiable `sink.send` avec inbox 256, cache transcript immuable `base_len` + `set_session` + `cache_rows_gen` + `live_gen`, finitions du prompt `> `, `truncate_display` et `trunc_ellipsis`.
+
+### CI & Vérifications
+- **855/855 tests** verts sous Blood `0.0.26` (`BLOOD_THREADS=1`), `blood check` OK, `blood lint` exit 0 (0 warning bloquant), `build-slim.sh` (**1 108 679** octets packés / **3 437 552** brut), `proxy_smoke.py`, `tui_smoke.py` et smoke `ask` OK ; CI PR #15 et PR #16 vertes.
+
 ## [0.1.4] - 2026-12-29
 
 ### A1 Runtime & Code Mode opt-in ([PR #14](https://github.com/agonn78/a1code-blood/pull/14))
