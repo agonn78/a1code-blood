@@ -1,0 +1,993 @@
+namespace a1code.runtime
+
+// ============================================================================
+// Lot 8 — Tests E2E complets (parse_js -> compile_program -> vm_new -> vm_run,
+// pont BridgeJsHost, scénarios JS réalistes, suite DoS, /undo, Code Mode).
+// ============================================================================
+
+/// Parse + compile + crée la VM (sans l'exécuter).
+priv fn e2e_make_vm(code: str, limits: Limits) -> Result<Vm, JsError> needs { std.sys.Clock } {
+    let ast_res: Result<AstProgram, SyntaxErr> = parse_js(code.clone(), limits.max_script_bytes)
+    let ast: AstProgram = match move ast_res {
+        .Ok(a) => a,
+        .Err(e) => return .Err(JsError { kind: .SyntaxError, message: e.message, catchable: false }),
+    }
+    let prog_res: Result<BytecodeProgram, SyntaxErr> = compile_program(ast)
+    let prog: BytecodeProgram = match move prog_res {
+        .Ok(p) => p,
+        .Err(e) => return .Err(JsError { kind: .SyntaxError, message: "compile: ${e.message}", catchable: false }),
+    }
+    vm_new(prog, limits)
+}
+
+/// Exécute un script JS de bout en bout via la chaîne publique complète.
+priv fn e2e_eval(code: str, limits: Limits) -> Result<JsOutput, JsError> needs { JsHost, std.sys.Clock } {
+    let vm: Vm = e2e_make_vm(code, limits)?
+    vm_run(mut vm)
+}
+
+priv fn e2e_count_chars(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _c in s.chars() {
+        n += 1u64
+    }
+    n
+}
+
+test "e2e js : scénario réaliste (closures, déstructuration, spread, ?., ??, try/finally, for..of/in, arrays, JSON, console)" {
+    let script: str = r#"
+function makeCounter(start) {
+  let n = start;
+  return function (step) {
+    n = n + (step ?? 1);
+    return n;
+  };
+}
+const inc = makeCounter(10);
+const a = inc();
+const b = inc(5);
+const [x, y = 99, ...rest] = [1, undefined, 3, 4];
+const src = { a: 1, b: 2, c: 3 };
+const { a: aa, ...others } = src;
+const merged = { ...src, d: 4 };
+const arr = [3, 1, 4, 1, 5];
+const nested = [1, [2, [3, 4]]];
+const obj = { deep: { list: [{ name: "n1" }] }, nil: null };
+let total = 0;
+for (const v of arr) {
+  total = total + v;
+}
+const kv = { p: 1, q: 2 };
+let keys = [];
+for (const k in kv) {
+  keys.push(k);
+}
+keys.sort();
+let fin = "";
+function finTest(flag) {
+  try {
+    if (flag) {
+      throw new Error("boom");
+    }
+    return "ok";
+  } catch (e) {
+    fin = fin + "c:" + e.message + ";";
+  } finally {
+    if (flag) {
+      fin = fin + "f-true";
+    } else {
+      fin = fin + "f-false";
+    }
+    return "finally-ret";
+  }
+}
+const finTrue = finTest(true);
+const finFalse = finTest(false);
+const summary = [
+  a,
+  b,
+  x,
+  y,
+  rest,
+  aa,
+  Object.keys(others).sort(),
+  Object.keys(merged).sort(),
+  (null ?? "d") + (0 ?? "x") + (undefined ?? "z"),
+  obj.deep?.list?.[0]?.name ?? "none",
+  obj.nil?.deep?.x ?? "fallback",
+  obj.deep.missing?.(1) ?? "no-method",
+  total,
+  keys.join(","),
+  arr.map((v) => v * 2),
+  arr.filter((v) => v > 2),
+  arr.reduce((s, v) => s + v, 0),
+  nested.flat(3),
+  arr.slice().sort((p, q) => p - q),
+  JSON.parse(JSON.stringify({ k: [1, 2, { z: true }] })),
+  finTrue,
+  finFalse,
+  fin
+];
+console.log("log1", a, b, obj.deep?.list?.[0]?.name);
+console.log("log2", keys.join(","));
+return JSON.stringify(summary);
+"#
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let out: JsOutput = e2e_eval(script, default_limits())?
+        let expected: str = "[11,16,1,99,[3,4],1,[\"b\",\"c\"],[\"a\",\"b\",\"c\",\"d\"],\"d0z\",\"n1\",\"fallback\",\"no-method\",14,\"p,q\",[6,2,8,2,10],[3,4,5],14,[1,2,3,4],[1,1,3,4,5],{\"k\":[1,2,{\"z\":true}]},\"finally-ret\",\"finally-ret\",\"c:boom;f-truef-false\"]"
+        assert out.value_text == expected
+        assert out.logs.len() == 2u64
+        assert out.logs[0] == "log1 11 16 n1"
+        assert out.logs[1] == "log2 p,q"
+    }
+}
+
+test "e2e dos : script > max_script_bytes (64 Ko) -> SyntaxErr propre" {
+    let pad: str = std.text.repeat(" ", default_limits().max_script_bytes)
+    let big_script: str = "let x = 1;${pad}"
+    assert big_script.len() > default_limits().max_script_bytes
+    let parsed: Result<AstProgram, SyntaxErr> = parse_js(big_script.clone(), default_limits().max_script_bytes)
+    match parsed {
+        .Err(e) => assert e.message.contains("max_bytes"),
+        .Ok(_) => assert false,
+    }
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        match e2e_eval(big_script, default_limits()) {
+            .Err(e) => {
+                assert e.kind == .SyntaxError
+                assert e.message.contains("max_bytes")
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "e2e dos : boucle infinie while(true) -> LimitExceeded (max_ticks) fatal" {
+    let script: str = r#"while (true) {}"#
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let limits: Limits = Limits { max_ticks: 2_000u64, ..default_limits() }
+        match e2e_eval(script, limits) {
+            .Err(e) => {
+                assert e.kind == .LimitExceeded
+                assert !e.catchable
+                assert e.message.contains("ticks")
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "e2e dos : timeout actif max_active_ms sous Clock.Test -> LimitExceeded fatal" {
+    let script: str = r#"
+try {
+  while (true) {}
+} catch (e) {
+  return "rattrapé";
+}
+"#
+    provide { JsHost.Null, std.sys.Clock.Test } {
+        let limits: Limits = Limits { max_ticks: 100_000_000u64, max_active_ms: 5u64, ..default_limits() }
+        let vm: Vm = e2e_make_vm(script, limits)?
+        std.sys.Clock.Test.advance(std.time.millis(20i64))
+        match vm_run(mut vm) {
+            .Err(e) => {
+                assert e.kind == .LimitExceeded
+                assert !e.catchable
+                assert e.message.contains("durée")
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "e2e dos : explosion mémoire chaîne a = a + a -> LimitExceeded fatal" {
+    let script: str = r#"let a = "x"; while (true) { a = a + a; } return a;"#
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        match e2e_eval(script, default_limits()) {
+            .Err(e) => {
+                assert e.kind == .LimitExceeded
+                assert !e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "e2e dos : récursion infinie -> LimitExceeded (max_call_depth) fatal" {
+    let script: str = r#"function f() { return f(); } return f();"#
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        match e2e_eval(script, default_limits()) {
+            .Err(e) => {
+                assert e.kind == .LimitExceeded
+                assert !e.catchable
+                assert e.message.contains("profondeur") || e.message.contains("appel")
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "e2e dos : bombe à microtasks -> LimitExceeded (max_microtasks) fatal" {
+    let script: str = r#"function f() { Promise.resolve().then(f); } f();"#
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        match e2e_eval(script, default_limits()) {
+            .Err(e) => {
+                assert e.kind == .LimitExceeded
+                assert !e.catchable
+                assert e.message.contains("microtâches")
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "e2e dos : parenthèses imbriquées 100 niveaux -> SyntaxErr MAX_PARSE_DEPTH sans stack overflow" {
+    let open_s: str = std.text.repeat("(", 100u64)
+    let close_s: str = std.text.repeat(")", 100u64)
+    let deep_expr: str = "return ${open_s}1${close_s};"
+    let parsed: Result<AstProgram, SyntaxErr> = parse_js(deep_expr.clone(), default_limits().max_script_bytes)
+    match parsed {
+        .Err(e) => {
+            assert e.message == "maximum parse depth exceeded"
+            assert e.line > 0u64
+            assert e.col > 0u64
+        }
+        .Ok(_) => assert false,
+    }
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        match e2e_eval(deep_expr, default_limits()) {
+            .Err(e) => {
+                assert e.kind == .SyntaxError
+                assert e.message.contains("parse depth")
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "e2e dos : JSON profond (100 niveaux) JSON.parse et args tools.* -> LimitExceeded fatal" {
+    let parse_script: str = r#"
+let s = "1";
+let i = 0;
+while (i < 100) {
+  s = '{"a":' + s + '}';
+  i = i + 1;
+}
+return JSON.parse(s);
+"#
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        match e2e_eval(parse_script, default_limits()) {
+            .Err(e) => {
+                assert e.kind == .LimitExceeded
+                assert !e.catchable
+                assert e.message.contains("profondeur JSON")
+            }
+            .Ok(_) => assert false,
+        }
+    }
+    let args_script: str = r#"
+let o = { x: 1 };
+let i = 0;
+while (i < 100) {
+  o = { a: o };
+  i = i + 1;
+}
+return tools.fs.read(o);
+"#
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        match e2e_eval(args_script, default_limits()) {
+            .Err(e) => {
+                assert e.kind == .LimitExceeded
+                assert !e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "e2e dos : ReDoS indexOf/lastIndexOf 200k/100k -> -1 instantané (KMP)" {
+    let script: str = r#"
+const big = "a".repeat(200000);
+const pat = "a".repeat(100000) + "b";
+const i = big.indexOf(pat);
+const j = big.lastIndexOf(pat);
+return i + "," + j;
+"#
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let out: JsOutput = e2e_eval(script, default_limits())?
+        assert out.value_text == "-1,-1"
+    }
+}
+
+test "e2e dos : Array.flat sur cycle ne déborde pas la pile -> LimitExceeded propre" {
+    let script: str = r#"
+let a = [];
+a.push(a);
+return a.flat(1e9);
+"#
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let limits: Limits = Limits { max_collection_len: 512u64, ..default_limits() }
+        match e2e_eval(script, limits) {
+            .Err(e) => {
+                assert e.kind == .LimitExceeded
+                assert !e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "e2e dos : String.repeat(1e30) -> erreur propre sans trap (LimitExceeded fatal)" {
+    let script: str = r#"return "a".repeat(1e30);"#
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        match e2e_eval(script, default_limits()) {
+            .Err(e) => {
+                assert e.kind == .LimitExceeded
+                assert !e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "e2e dos : try/catch n'attrape pas max_ticks -> LimitExceeded fatal" {
+    let script: str = r#"
+try {
+  while (true) {}
+} catch (e) {
+  return "rattrapé";
+}
+"#
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let limits: Limits = Limits { max_ticks: 2_000u64, ..default_limits() }
+        match e2e_eval(script, limits) {
+            .Err(e) => {
+                assert e.kind == .LimitExceeded
+                assert !e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "e2e sortie : console.log agrégé borné à max_output_bytes (UTF-8 safe)" {
+    let script: str = r#"
+console.log("é".repeat(20000));
+console.log("x".repeat(50000));
+return "é".repeat(20000);
+"#
+    provide { JsHost.Null, std.sys.Clock.Fixed } {
+        let out: JsOutput = e2e_eval(script, default_limits())?
+        assert out.logs.len() == 1u64
+        assert out.logs[0].len() <= default_limits().max_output_bytes
+        assert out.logs[0].len() == 24_574u64
+        assert e2e_count_chars(out.logs[0].clone()) == 12_287u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Helpers pont BridgeJsHost (Scénarios outils + DoS interactifs)
+// ----------------------------------------------------------------------------
+
+priv fn e2e_policy() -> a1code.policy.PolicyConfig {
+    a1code.policy.PolicyConfig { profile: .Default, rules: [] }
+}
+
+priv fn e2e_make_bridge(move state: a1code.events.State, outer_id: str, limits: Limits) -> a1code.runtime_bridge.BridgeState {
+    a1code.runtime_bridge.new_bridge_state(
+        move state,
+        move a1code.agent.new_session_procs(),
+        ".",
+        e2e_policy(),
+        outer_id.clone(),
+        [],
+        [],
+        limits.clone(),
+    )
+}
+
+priv fn e2e_finish_bridge(move br: a1code.runtime_bridge.BridgeState) needs { std.sys.Process } {
+    let a1code.runtime_bridge.BridgeState {
+        state: _,
+        procs,
+        workspace: _,
+        policy_cfg: _,
+        outer_call_id: _,
+        hook_pre: _,
+        hook_post: _,
+        limits: _,
+        subcalls_exec: _,
+        subcalls_turn: _,
+        fail_key: _,
+        fail_count: _,
+        stat_key: _,
+        stat_count: _,
+        paused_ns: _,
+        logs: _,
+        log_bytes: _,
+        records: _,
+        raw_emitted: _,
+    } = move br
+    a1code.agent.close_session_procs(move procs)
+}
+
+/// Jeton d'annulation qui se lève au N-ième appel à `cancelled()` (simule
+/// Échap / annulation pendant la VM ou pendant un sous-appel).
+priv layer E2eCancelAfterCalls(threshold: u64, cell: view std.sync.Mutex<u64>): a1code.agent.CancelToken {
+    fn cancelled() -> bool {
+        cell.with(|mut n: u64| -> bool {
+            n += 1u64
+            n >= threshold
+        })
+    }
+}
+
+/// Hôte minimal qui relaie `cancelled()` vers le CancelToken (pour tester
+/// l'interruption d'une boucle VM sans pont d'outils).
+priv layer E2eCancelHost: JsHost needs { a1code.agent.CancelToken } {
+    fn call(_name: str, _args_json: str) -> Result<str, JsError> {
+        .Err(js_err(.RuntimeError, "aucun hôte configuré"))
+    }
+
+    fn log(_line: str) {}
+
+    fn cancelled() -> bool {
+        a1code.agent.CancelToken.cancelled()
+    }
+}
+
+/// Runner bash de test qui compte ses invocations (prouve qu'un appel refusé
+/// par la policy n'atteint jamais l'exécution).
+priv layer E2eRecordingBashRunner(cell: view std.sync.Mutex<u64>): a1code.agent.BashRunner {
+    fn run(_argv: Vec<str>, _cwd: str, _timeout_s: u64, _call_id: str) -> a1code.tools.BashResult {
+        cell.with(|mut n: u64| -> () { n += 1u64 })
+        a1code.tools.BashResult { ok: true, stdout: "ok", stderr: "" }
+    }
+}
+
+test "e2e bridge : async/await + Promise.all (search, fs.read, grep, glob, fs.write, fs.edit) via BridgeJsHost" {
+    let script: str = r#"
+async function main() {
+  const found = await tools.search({ query: "fs." });
+  const names = found.map((t) => t.js_name).sort();
+  const vals = await Promise.all([
+    tools.fs.read({ path: "a.txt" }),
+    tools.fs.read({ path: "b.txt" }),
+    tools.grep({ needle: "needle" }),
+    tools.glob({ pattern: "**/*.txt" })
+  ]);
+  const w = await tools.fs.write({ path: "c.txt", content: "v1 ligne\n" });
+  const e = await tools.fs.edit({ path: "c.txt", old: "v1", new: "v2" });
+  const listed = await tools.fs.list({ path: "." });
+  const c = (await tools.fs.read({ path: "c.txt" })).trim();
+  return JSON.stringify({
+    names: names,
+    read_a: vals[0].trim() === "alpha\nneedle ici",
+    read_b: vals[1].trim() === "beta",
+    grep_ok: vals[2].indexOf("needle ici") >= 0,
+    glob_ok: vals[3].indexOf("a.txt") >= 0 && vals[3].indexOf("b.txt") >= 0 && vals[3].indexOf("sub/d.txt") >= 0,
+    write_ok: w.indexOf("écrit") >= 0,
+    edit_ok: e.indexOf("édité") >= 0,
+    list_ok: listed.indexOf("a.txt") >= 0 && listed.indexOf("c.txt") >= 0,
+    c: c
+  });
+}
+return main();
+"#
+    provide { a1code.agent.AlwaysApprove, a1code.agent.NeverCancelled, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Test } {
+        std.sys.write_text("a.txt", "alpha\nneedle ici\n")?
+        std.sys.write_text("b.txt", "beta\n")?
+        std.sys.Fs.make_dir_all("sub")?
+        std.sys.write_text("sub/d.txt", "delta\n")?
+        let br: a1code.runtime_bridge.BridgeState = e2e_make_bridge(move a1code.events.initial(), "e2e-tools", default_limits())
+        let cell: std.sync.Shared<std.sync.Mutex<a1code.runtime_bridge.BridgeState>> = std.sync.Shared.new_mutex<a1code.runtime_bridge.BridgeState>(br)
+        provide { a1code.runtime_bridge.BridgeJsHost(cell) } {
+            let expected: str = "{\"names\":[\"fs.edit\",\"fs.list\",\"fs.read\",\"fs.write\"],\"read_a\":true,\"read_b\":true,\"grep_ok\":true,\"glob_ok\":true,\"write_ok\":true,\"edit_ok\":true,\"list_ok\":true,\"c\":\"v2 ligne\"}"
+            match e2e_eval(script, default_limits()) {
+                .Ok(out) => assert out.value_text == expected,
+                .Err(e) => {
+                    dbg(e.message)
+                    assert false
+                }
+            }
+            let content: str = try { std.sys.Fs.read_text("c.txt")? } catch {
+                std.sys.IoError { .. } => "__err__",
+                std.Malformed { .. } => "__err__",
+            }
+            assert content == "v2 ligne\n"
+            match std.sync.Shared.try_unwrap_mutex<a1code.runtime_bridge.BridgeState>(move cell) {
+                .Ok(br_u) => {
+                    assert br_u.subcalls_exec == 9u64
+                    assert br_u.subcalls_turn == 9u64
+                    // `search` est direct (sans SubToolRecord), les 8 autres outils en produisent un.
+                    assert br_u.records.len() == 8u64
+                    assert br_u.fail_count == 0u64
+                    let all_ok: bool = true
+                    for i in 0..br_u.records.len() {
+                        if !br_u.records[i].ok || br_u.records[i].denied {
+                            all_ok = false
+                        }
+                    }
+                    assert all_ok
+                    e2e_finish_bridge(move br_u)
+                }
+                .Err(cell2) => {
+                    std.sync.Shared.release_mutex_with<a1code.runtime_bridge.BridgeState>(move cell2) { move br2 => {
+                        e2e_finish_bridge(move br2)
+                    } }
+                    assert false
+                }
+            }
+        }
+    }
+}
+
+test "e2e dos : try/await tools.fs.read avec CancelToken actif -> Cancelled non rattrapable" {
+    let script: str = r#"
+try {
+  await tools.fs.read({ path: "a.txt" });
+  return "ok";
+} catch (e) {
+  return "rattrapé";
+}
+"#
+    let cancel_cell: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0u64)
+    defer { let _c: u64 = std.sync.Mutex.into_inner(move cancel_cell) }
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Test, a1code.agent.AlwaysApprove, a1code.agent.SpilledBashRunner, E2eCancelAfterCalls(3u64, cancel_cell) } {
+        std.sys.write_text("a.txt", "present\n")?
+        let br: a1code.runtime_bridge.BridgeState = e2e_make_bridge(move a1code.events.initial(), "e2e-cancel", default_limits())
+        let cell: std.sync.Shared<std.sync.Mutex<a1code.runtime_bridge.BridgeState>> = std.sync.Shared.new_mutex<a1code.runtime_bridge.BridgeState>(br)
+        provide { a1code.runtime_bridge.BridgeJsHost(cell) } {
+            match e2e_eval(script, default_limits()) {
+                .Err(e) => {
+                    assert e.kind == .Cancelled
+                    assert !e.catchable
+                    assert e.message == "exécution annulée"
+                }
+                .Ok(_) => assert false,
+            }
+            match std.sync.Shared.try_unwrap_mutex<a1code.runtime_bridge.BridgeState>(move cell) {
+                .Ok(br_u) => {
+                    assert br_u.subcalls_exec == 0u64
+                    assert br_u.records.is_empty()
+                    let content: str = try { std.sys.Fs.read_text("a.txt")? } catch {
+                        std.sys.IoError { .. } => "__err__",
+                        std.Malformed { .. } => "__err__",
+                    }
+                    assert content == "present\n"
+                    e2e_finish_bridge(move br_u)
+                }
+                .Err(cell2) => {
+                    std.sync.Shared.release_mutex_with<a1code.runtime_bridge.BridgeState>(move cell2) { move br2 => {
+                        e2e_finish_bridge(move br2)
+                    } }
+                    assert false
+                }
+            }
+        }
+    }
+}
+
+test "e2e dos : 3 échecs identiques attrapés en try/catch -> LoopDetected non rattrapable" {
+    let script: str = r#"
+let caught = 0;
+let i = 0;
+while (i < 3) {
+  try {
+    await tools.fs.read({ path: "absent.txt" });
+  } catch (e) {
+    caught = caught + 1;
+  }
+  i = i + 1;
+}
+return caught;
+"#
+    provide { a1code.agent.AlwaysApprove, a1code.agent.NeverCancelled, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Test } {
+        let br: a1code.runtime_bridge.BridgeState = e2e_make_bridge(move a1code.events.initial(), "e2e-loop", default_limits())
+        let cell: std.sync.Shared<std.sync.Mutex<a1code.runtime_bridge.BridgeState>> = std.sync.Shared.new_mutex<a1code.runtime_bridge.BridgeState>(br)
+        provide { a1code.runtime_bridge.BridgeJsHost(cell) } {
+            match e2e_eval(script, default_limits()) {
+                .Err(e) => {
+                    assert e.kind == .LoopDetected
+                    assert !e.catchable
+                    assert e.message.contains("boucle")
+                }
+                .Ok(_) => assert false,
+            }
+            match std.sync.Shared.try_unwrap_mutex<a1code.runtime_bridge.BridgeState>(move cell) {
+                .Ok(br_u) => {
+                    assert br_u.fail_count == 3u64
+                    assert br_u.records.len() == 3u64
+                    e2e_finish_bridge(move br_u)
+                }
+                .Err(cell2) => {
+                    std.sync.Shared.release_mutex_with<a1code.runtime_bridge.BridgeState>(move cell2) { move br2 => {
+                        e2e_finish_bridge(move br2)
+                    } }
+                    assert false
+                }
+            }
+        }
+    }
+}
+
+test "e2e sécurité : contournements JS refusés (.env, background, outils interdits, globals absents)" {
+    let script: str = r#"
+async function main() {
+  const out = [];
+  try {
+    await tools.fs.write({ path: ".env", content: "SECRET=1" });
+    out.push("env-wrote");
+  } catch (e) {
+    out.push("env-denied:" + e.message);
+  }
+  try {
+    await tools.shell.exec({ argv: ["echo", "x"], background: true });
+    out.push("bg-ran");
+  } catch (e) {
+    out.push("bg-denied:" + e.message);
+  }
+  out.push("tool-types:" + [typeof tools.task, typeof tools.use_tool, typeof tools.lsp, typeof tools.execute].join(","));
+  try {
+    await tools.task({});
+    out.push("task-ran");
+  } catch (e) {
+    out.push("task-call:" + e.name);
+  }
+  out.push("globals:" + [typeof process, typeof require, typeof import, typeof fs].join(","));
+  out.push("global-this:" + [typeof globalThis.process, typeof globalThis.require, typeof globalThis.fs].join(","));
+  return out.join("|");
+}
+return main();
+"#
+    let bash_cell: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0u64)
+    defer { let _b: u64 = std.sync.Mutex.into_inner(move bash_cell) }
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Test, E2eRecordingBashRunner(bash_cell), a1code.agent.AlwaysApprove, a1code.agent.NeverCancelled } {
+        let br: a1code.runtime_bridge.BridgeState = e2e_make_bridge(move a1code.events.initial(), "e2e-sec", default_limits())
+        let cell: std.sync.Shared<std.sync.Mutex<a1code.runtime_bridge.BridgeState>> = std.sync.Shared.new_mutex<a1code.runtime_bridge.BridgeState>(br)
+        provide { a1code.runtime_bridge.BridgeJsHost(cell) } {
+            match e2e_eval(script, default_limits()) {
+                .Ok(out) => {
+                    assert out.value_text.contains("env-denied:écriture sur un chemin sensible refusée")
+                    assert !out.value_text.contains("env-wrote")
+                    assert out.value_text.contains("bg-denied:background interdit dans A1 Runtime v1")
+                    assert !out.value_text.contains("bg-ran")
+                    assert out.value_text.contains("tool-types:undefined,undefined,undefined,undefined")
+                    assert out.value_text.contains("task-call:TypeError")
+                    assert out.value_text.contains("globals:undefined,undefined,undefined,undefined")
+                    assert out.value_text.contains("global-this:undefined,undefined,undefined")
+                }
+                .Err(e) => {
+                    dbg(e.message)
+                    assert false
+                }
+            }
+            let env_exists: bool = try { std.sys.Fs.exists(".env")? } catch { std.sys.IoError { .. } => true }
+            assert !env_exists
+            assert bash_cell.with(|mut n: u64| -> u64 { n }) == 0u64
+            match std.sync.Shared.try_unwrap_mutex<a1code.runtime_bridge.BridgeState>(move cell) {
+                .Ok(br_u) => {
+                    assert br_u.records.len() == 1u64
+                    assert br_u.records[0].denied
+                    e2e_finish_bridge(move br_u)
+                }
+                .Err(cell2) => {
+                    std.sync.Shared.release_mutex_with<a1code.runtime_bridge.BridgeState>(move cell2) { move br2 => {
+                        e2e_finish_bridge(move br2)
+                    } }
+                    assert false
+                }
+            }
+        }
+    }
+}
+
+test "e2e sécurité : outils interdits et globals directs -> PolicyDenied / ReferenceError" {
+    provide { JsHost.Null, a1code.agent.AlwaysApprove, a1code.agent.NeverCancelled, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Test } {
+        let br: a1code.runtime_bridge.BridgeState = e2e_make_bridge(move a1code.events.initial(), "e2e-sec-direct", default_limits())
+        defer e2e_finish_bridge(move br)
+        let names: Vec<str> = ["task", "use_tool", "lsp", "execute"]
+        for i in 0..names.len() {
+            let r: Result<str, JsError> = a1code.runtime_bridge.bridge_call(mut br, names[i].clone(), "{}")
+            match r {
+                .Err(e) => {
+                    assert e.kind == .PolicyDenied
+                    assert e.catchable
+                }
+                .Ok(_) => assert false,
+            }
+        }
+        let env_r: Result<str, JsError> = a1code.runtime_bridge.bridge_call(mut br, "fs.write", "{\"path\":\".env\",\"content\":\"x\"}")
+        match env_r {
+            .Err(e) => {
+                assert e.kind == .PolicyDenied
+                assert e.catchable
+                assert e.message.contains("sensible")
+            }
+            .Ok(_) => assert false,
+        }
+        assert !std.sys.Fs.exists(".env")?
+        let bg_r: Result<str, JsError> = a1code.runtime_bridge.bridge_call(mut br, "shell.exec", "{\"argv\":[\"echo\",\"x\"],\"background\":true}")
+        match bg_r {
+            .Err(e) => {
+                assert e.kind == .PolicyDenied
+                assert e.catchable
+                assert e.message.contains("background interdit")
+            }
+            .Ok(_) => assert false,
+        }
+        assert br.subcalls_exec == 1u64
+        assert br.records.len() == 1u64
+        assert br.records[0].denied
+        assert br.records[0].tool == "write_file"
+
+        let forbidden: Vec<str> = ["return process.env;", "return require('fs');", "return fs.readFileSync('/etc/passwd');"]
+        for i in 0..forbidden.len() {
+            match e2e_eval(forbidden[i].clone(), default_limits()) {
+                .Err(e) => assert e.kind == .ReferenceError,
+                .Ok(_) => assert false,
+            }
+        }
+        match e2e_eval("return import('fs');", default_limits()) {
+            .Err(e) => assert e.kind == .ReferenceError || e.kind == .SyntaxError,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "e2e dos : Échap (CancelToken) interrompt une boucle infinie sans deadlock" {
+    let script: str = r#"while (true) {}"#
+    let cancel_cell: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0u64)
+    defer { let _c: u64 = std.sync.Mutex.into_inner(move cancel_cell) }
+    provide { E2eCancelHost, E2eCancelAfterCalls(2u64, cancel_cell), std.sys.Clock.Fixed } {
+        match e2e_eval(script, default_limits()) {
+            .Err(e) => {
+                assert e.kind == .Cancelled
+                assert !e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "e2e run_turn code_mode : execute réel, SubTool*, sortie agrégée bornée UTF-8 safe, history propre" {
+    let script: str = r#"
+async function main() {
+  await tools.fs.write({ path: "run_turn.txt", content: "contenu via execute\n" });
+  console.log("é".repeat(20000));
+  return "é".repeat(20000);
+}
+return main();
+"#
+    let args_exec: str = "{\"code\":${std.json.encode(script)}}"
+    let lim = a1code.agent.default_limits()
+    lim.code_mode = true
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "ex1", name: "execute", args_json: args_exec }] },
+        .Text { text: "résumé compaction" },
+        .Text { text: "fini" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live } {
+        let (state, emitted) = a1code.agent.run_turn(move a1code.events.initial(), "exécute", lim)?
+        assert std.sys.Fs.read_text("run_turn.txt")? == "contenu via execute\n"
+        let saw_sub_req: bool = false
+        let saw_sub_done: bool = false
+        let saw_exec_done: bool = false
+        let summary_exec: str = ""
+        let child_ids: Vec<str> = []
+        for ev in emitted.clone() {
+            match move ev {
+                .SubToolRequested { call_id, tool, .. } => {
+                    if !child_ids.contains(call_id.clone()) {
+                        child_ids.push(call_id.clone())
+                    }
+                    if call_id.contains("ex1_") && tool == "write_file" {
+                        saw_sub_req = true
+                    }
+                }
+                .SubToolCompleted { call_id, ok, summary, .. } => {
+                    if !child_ids.contains(call_id.clone()) {
+                        child_ids.push(call_id.clone())
+                    }
+                    if ok && summary.contains("run_turn.txt") {
+                        saw_sub_done = true
+                    }
+                }
+                .ToolCompleted { call_id, ok, summary } => {
+                    if call_id == "ex1" && ok {
+                        saw_exec_done = true
+                        summary_exec = summary.clone()
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert saw_sub_req
+        assert saw_sub_done
+        assert saw_exec_done
+        assert summary_exec.len() <= default_limits().max_output_bytes
+        assert summary_exec.ends_with(a1code.runtime_bridge.SUBTOOL_TRUNCATED_MARKER)
+        let valid_utf8: bool = try {
+            let _decoded: str = std.text.from_utf8(std.bytes.of_str(summary_exec.clone()))?
+            true
+        } catch {
+            std.Malformed { .. } => false,
+        }
+        assert valid_utf8
+        // Vrais identifiants enfants collectés depuis SubToolRequested/Completed
+        // (le format `${base}_${seq}_${hash8}` ne contient pas `_x`).
+        assert !child_ids.is_empty()
+        // La sortie volumineuse a déclenché la compaction par résumé du modèle.
+        assert state.compactions == 1u64
+        let summary_in_history: bool = false
+        // L'historique reste propre : aucun identifiant enfant SubTool* n'y
+        // apparaît (tool_call_id, tool_calls[].id, ni dans le contenu).
+        let leaked_child: bool = false
+        for m in state.history.clone() {
+            for ci in 0..child_ids.len() {
+                let cid: str = child_ids[ci].clone()
+                if m.content.contains(cid) {
+                    leaked_child = true
+                }
+            }
+            if m.content.contains("résumé compaction") {
+                summary_in_history = true
+            }
+            match m.tool_call_id {
+                .Some(tid) => {
+                    for ci in 0..child_ids.len() {
+                        if tid == child_ids[ci].clone() {
+                            leaked_child = true
+                        }
+                    }
+                }
+                .None => {}
+            }
+            match m.tool_calls.clone() {
+                .Some(calls) => {
+                    for ci in 0..calls.len() {
+                        for cj in 0..child_ids.len() {
+                            if calls[ci].id == child_ids[cj].clone() {
+                                leaked_child = true
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        assert !leaked_child
+        assert summary_in_history
+        assert state.history.len() >= 2u64
+    }
+}
+
+test "e2e bridge : search_runtime_tools_limit borne stricte 800 o (JSON valide, entrées omises)" {
+    let tiny: str = a1code.runtime_bridge.search_runtime_tools_limit("", 800u64)
+    assert tiny.len() <= 800u64
+    assert tiny.starts_with("[")
+    assert tiny.ends_with("]")
+    assert !tiny.contains(a1code.runtime_bridge.SUBTOOL_TRUNCATED_MARKER)
+    let parsed: std.json.Value = std.json.Value.parse(tiny.clone())?
+    match parsed {
+        .List { items } => {
+            assert items.len() >= 1u64
+            assert items.len() < 8u64
+        }
+        _ => assert false,
+    }
+    assert a1code.runtime_bridge.search_runtime_tools_limit("", 1u64).is_empty()
+    assert a1code.runtime_bridge.search_runtime_tools_limit("", 2u64) == "[]"
+}
+
+test "e2e run_turn code_mode : search externe rend un JSON valide borné à max_output_bytes" {
+    let lim = a1code.agent.default_limits()
+    lim.code_mode = true
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "s1", name: "search", args_json: "{\"query\":\"\"}" }] },
+        .Text { text: "ok" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live } {
+        let (_st, emitted) = a1code.agent.run_turn(move a1code.events.initial(), "outils", lim)?
+        let summary: str = ""
+        let saw_ok: bool = false
+        for ev in emitted {
+            match move ev {
+                .ToolCompleted { call_id, ok, summary: s_sum } => {
+                    if call_id == "s1" {
+                        saw_ok = ok
+                        summary = s_sum.clone()
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert saw_ok
+        assert summary.len() <= default_limits().max_output_bytes
+        assert summary == a1code.runtime_bridge.search_runtime_tools_limit("", default_limits().max_output_bytes)
+        assert !summary.contains(a1code.runtime_bridge.SUBTOOL_TRUNCATED_MARKER)
+        let parsed: std.json.Value = std.json.Value.parse(summary.clone())?
+        match parsed {
+            .List { items } => assert items.len() == 8u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "e2e /rewind --files après execute : write + edit dans un même execute, les 2 checkpoints enfants sont restaurés" {
+    let script: str = r#"
+async function main() {
+  await tools.fs.write({ path: "undo_exec.txt", content: "v1" });
+  await tools.fs.edit({ path: "undo_exec.txt", old: "v1", new: "v2" });
+  return "ok";
+}
+return main();
+"#
+    let args_exec: str = "{\"code\":${std.json.encode(script)}}"
+    let lim = a1code.agent.default_limits()
+    lim.code_mode = true
+    provide { a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "ex1", name: "execute", args_json: args_exec }] },
+        .Text { text: "fini" },
+    ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all(".a1code")?
+        let _r0 = a1code.store.append("undo_exec.jsonl", .SessionStarted { id: "s", model: "m", workspace: "." })?
+        std.sys.write_text("undo_exec.txt", "v0")?
+        let (_state, emitted) = a1code.agent.run_turn(move a1code.events.initial(), "écris", lim)?
+        for ev in emitted {
+            let _ra = a1code.store.append("undo_exec.jsonl", ev)?
+        }
+        assert std.sys.Fs.read_text("undo_exec.txt")? == "v2"
+        let recs_before = a1code.store.load("undo_exec.jsonl")?
+        let child_ids: Vec<str> = []
+        for ri in 0..recs_before.len() {
+            match recs_before[ri].event.clone() {
+                .SubToolRequested { call_id, tool, .. } => {
+                    if tool == "write_file" || tool == "edit" {
+                        if !child_ids.contains(call_id.clone()) {
+                            child_ids.push(call_id)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert child_ids.len() == 2u64
+        assert child_ids[0] != child_ids[1]
+        let (st_rw, restored, failed) = a1code.rewind_with_files("undo_exec.jsonl", 2u64, true)?
+        assert failed.is_empty()
+        assert restored.len() == 2u64
+        assert restored.contains(child_ids[0].clone())
+        assert restored.contains(child_ids[1].clone())
+        assert std.sys.Fs.read_text("undo_exec.txt")? == "v0"
+        assert a1code.store.load("undo_exec.jsonl")?.len() == 2u64
+        assert st_rw.transcript.len() > 0u64
+    }
+}
+
+test "e2e Code Mode : mesure exacte du gain tools+prompt (code_mode=false vs true)" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test } {
+        let cfg_off = a1code.config.Config { model: "m", api_base: "https://openrouter.ai/api/v1", code_mode: false }
+        let cfg_on = a1code.config.Config { model: "m", api_base: "https://openrouter.ai/api/v1", code_mode: true }
+        let tools_off: str = a1code.model_http.chat_tools_json_for(cfg_off)
+        let tools_on: str = a1code.model_http.chat_tools_json_for(cfg_on)
+        let prompt_off: str = a1code.prompt.system_prompt_in_mode(".", false)
+        let prompt_on: str = a1code.prompt.system_prompt_in_mode(".", true)
+        let total_off: u64 = tools_off.len() + prompt_off.len()
+        let total_on: u64 = tools_on.len() + prompt_on.len()
+        let saved: u64 = if total_off > total_on { total_off - total_on } else { 0u64 }
+        // Mesure de référence (MemFs/Env.Empty/Process.Test, déterministe) :
+        // tools 8264 -> 741, prompt 7331 -> 5749, total 15595 -> 6490 octets
+        // (gain 9105 octets soit ~2276 tokens à chars/4).
+        assert total_on < total_off
+        assert saved == 9_105u64
+        let parsed_on: std.json.Value = std.json.Value.parse(tools_on.clone())?
+        match parsed_on {
+            .List { items } => assert items.len() == 2u64,
+            _ => assert false,
+        }
+        let parsed_off: std.json.Value = std.json.Value.parse(tools_off.clone())?
+        match parsed_off {
+            .List { items } => assert items.len() == 18u64,
+            _ => assert false,
+        }
+    }
+}
