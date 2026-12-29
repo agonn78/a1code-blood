@@ -1,0 +1,1878 @@
+// Parseur JavaScript pragmatique vers l'AST A1 (namespace a1code.runtime).
+// Recursif avec garde de profondeur stricte (MAX_PARSE_DEPTH) sur toute
+// recursion syntaxique ; lookahead borne pour distinguer fleches et parentheses.
+namespace a1code.runtime
+
+pub const MAX_PARSE_DEPTH: u64 = 64u64
+priv const ARROW_LOOKAHEAD_MAX: u64 = 1024u64
+
+priv struct Parser {
+    tokens: Vec<Token>,
+    pos: u64,
+    stmt_depth: u64,
+    expr_depth: u64,
+    expr_active: bool,
+    pat_depth: u64,
+    prog: AstProgram,
+}
+
+priv fn Parser.new(tokens: Vec<Token>) -> Parser {
+    let copied: Vec<Token> = []
+    let j: u64 = 0
+    while j < tokens.len() {
+        let kind: TokenKind = tokens[j].kind
+        let text: str = tokens[j].text.clone()
+        let num: f64 = tokens[j].num
+        let line: u64 = tokens[j].line
+        let col: u64 = tokens[j].col
+        let nl: bool = tokens[j].newline_before
+        copied.push(Token {
+            kind: kind,
+            text: move text,
+            num: num,
+            line: line,
+            col: col,
+            newline_before: nl,
+        })
+        j += 1
+    }
+    let needs_eof: bool = true
+    if copied.len() > 0 {
+        let last: u64 = copied.len() - 1
+        if copied[last].kind == .Eof {
+            needs_eof = false
+        }
+    }
+    if needs_eof {
+        let eof_line: u64 = 1
+        let eof_col: u64 = 1
+        if copied.len() > 0 {
+            let last: u64 = copied.len() - 1
+            eof_line = copied[last].line
+            eof_col = copied[last].col
+        }
+        copied.push(Token {
+            kind: .Eof,
+            text: "",
+            num: 0.0,
+            line: eof_line,
+            col: eof_col,
+            newline_before: false,
+        })
+    }
+    Parser {
+        tokens: move copied,
+        pos: 0,
+        stmt_depth: 0,
+        expr_depth: 0,
+        expr_active: false,
+        pat_depth: 0,
+        prog: ast_new(),
+    }
+}
+
+priv fn Parser.kind_at(p: Parser, offset: u64) -> TokenKind {
+    let idx: u64 = p.pos + offset
+    if idx < p.tokens.len() { p.tokens[idx].kind } else { .Eof }
+}
+
+priv fn Parser.at(p: Parser, kind: TokenKind) -> bool {
+    p.kind_at(0) == kind
+}
+
+priv fn Parser.cur_line(p: Parser) -> u64 {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].line } else { 1 }
+}
+
+priv fn Parser.cur_col(p: Parser) -> u64 {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].col } else { 1 }
+}
+
+priv fn Parser.cur_newline(p: Parser) -> bool {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].newline_before } else { false }
+}
+
+priv fn Parser.token_newline_at(p: Parser, idx: u64) -> bool {
+    if idx < p.tokens.len() { p.tokens[idx].newline_before } else { false }
+}
+
+priv fn Parser.cur_text(p: Parser) -> str {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].text.clone() } else { "" }
+}
+
+priv fn Parser.cur_num(p: Parser) -> f64 {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].num } else { 0.0 }
+}
+
+priv fn Parser.advance(mut p: Parser) {
+    if p.pos + 1 < p.tokens.len() {
+        p.pos += 1
+    }
+}
+
+priv fn Parser.expect(mut p: Parser, kind: TokenKind, msg: str) fails { SyntaxErr } {
+    if p.at(kind) {
+        p.advance()
+    } else {
+        fail SyntaxErr { message: msg.clone(), line: p.cur_line(), col: p.cur_col() }
+    }
+}
+
+priv fn Parser.depth_error(p: Parser) -> SyntaxErr {
+    SyntaxErr {
+        message: "maximum parse depth exceeded",
+        line: p.cur_line(),
+        col: p.cur_col(),
+    }
+}
+
+priv fn Parser.enter_stmt(mut p: Parser) fails { SyntaxErr } {
+    p.stmt_depth += 1
+    if p.stmt_depth > MAX_PARSE_DEPTH {
+        let e: SyntaxErr = p.depth_error()
+        fail e
+    }
+}
+
+priv fn Parser.leave_stmt(mut p: Parser) {
+    if p.stmt_depth > 0 {
+        p.stmt_depth -= 1
+    }
+}
+
+priv fn Parser.enter_expr(mut p: Parser) fails { SyntaxErr } {
+    p.expr_depth += 1
+    if p.expr_depth > MAX_PARSE_DEPTH {
+        let e: SyntaxErr = p.depth_error()
+        fail e
+    }
+}
+
+priv fn Parser.leave_expr(mut p: Parser) {
+    if p.expr_depth > 0 {
+        p.expr_depth -= 1
+    }
+}
+
+priv fn Parser.enter_pat(mut p: Parser) fails { SyntaxErr } {
+    p.pat_depth += 1
+    if p.pat_depth > MAX_PARSE_DEPTH {
+        let e: SyntaxErr = p.depth_error()
+        fail e
+    }
+}
+
+priv fn Parser.leave_pat(mut p: Parser) {
+    if p.pat_depth > 0 {
+        p.pat_depth -= 1
+    }
+}
+
+priv fn Parser.add_node(mut p: Parser, move kind: AstNodeKind, line: u64, col: u64) -> AstId {
+    let id: u32 = p.prog.nodes.len().to_u32()
+    p.prog.nodes.push(AstNode { kind: move kind, line: line, col: col })
+    AstId { id: id }
+}
+
+priv fn Parser.add_pat(mut p: Parser, move kind: PatternKind) -> PatternId {
+    let id: u32 = p.prog.patterns.len().to_u32()
+    p.prog.patterns.push(move kind)
+    PatternId { id: id }
+}
+
+priv fn token_is_keyword(kind: TokenKind) -> bool {
+    kind == .KwLet
+        || kind == .KwConst
+        || kind == .KwVar
+        || kind == .KwFunction
+        || kind == .KwAsync
+        || kind == .KwAwait
+        || kind == .KwReturn
+        || kind == .KwIf
+        || kind == .KwElse
+        || kind == .KwWhile
+        || kind == .KwDo
+        || kind == .KwFor
+        || kind == .KwOf
+        || kind == .KwIn
+        || kind == .KwBreak
+        || kind == .KwContinue
+        || kind == .KwTry
+        || kind == .KwCatch
+        || kind == .KwFinally
+        || kind == .KwThrow
+        || kind == .KwTrue
+        || kind == .KwFalse
+        || kind == .KwNull
+        || kind == .KwUndefined
+        || kind == .KwTypeof
+        || kind == .KwVoid
+        || kind == .KwNew
+        || kind == .KwDelete
+        || kind == .KwThis
+}
+
+priv fn token_is_prop_name(kind: TokenKind) -> bool {
+    kind == .Ident || token_is_keyword(kind)
+}
+
+priv fn token_is_prop_key(kind: TokenKind) -> bool {
+    token_is_prop_name(kind) || kind == .Str || kind == .Number
+}
+
+priv fn token_is_ident_ref(kind: TokenKind) -> bool {
+    kind == .Ident || kind == .KwAsync || kind == .KwOf
+}
+
+priv fn token_to_assign_op(kind: TokenKind) -> Option<AssignOp> {
+    if kind == .Eq {
+        .Some(.Assign)
+    } else if kind == .PlusEq {
+        .Some(.AddAssign)
+    } else if kind == .MinusEq {
+        .Some(.SubAssign)
+    } else if kind == .StarEq {
+        .Some(.MulAssign)
+    } else if kind == .SlashEq {
+        .Some(.DivAssign)
+    } else if kind == .PercentEq {
+        .Some(.ModAssign)
+    } else if kind == .StarStarEq {
+        .Some(.PowAssign)
+    } else if kind == .LtLtEq {
+        .Some(.ShlAssign)
+    } else if kind == .GtGtEq {
+        .Some(.ShrAssign)
+    } else if kind == .GtGtGtEq {
+        .Some(.UShrAssign)
+    } else if kind == .AmpEq {
+        .Some(.BitAndAssign)
+    } else if kind == .PipeEq {
+        .Some(.BitOrAssign)
+    } else if kind == .CaretEq {
+        .Some(.BitXorAssign)
+    } else if kind == .NullishEq {
+        .Some(.NullishAssign)
+    } else if kind == .AndEq {
+        .Some(.AndAssign)
+    } else if kind == .OrEq {
+        .Some(.OrAssign)
+    } else {
+        .None
+    }
+}
+
+priv fn has_optional_chain(prog: view AstProgram, id: AstId) -> bool {
+    let cur: AstId = id
+    let found: bool = false
+    let running: bool = true
+    while running && !found {
+        match prog.nodes[cur.id.to_u64()].kind {
+            .Member { obj, optional, .. } => {
+                if optional {
+                    found = true
+                }
+                cur = obj
+            },
+            .Index { obj, optional, .. } => {
+                if optional {
+                    found = true
+                }
+                cur = obj
+            },
+            .Call { callee, optional, .. } => {
+                if optional {
+                    found = true
+                }
+                cur = callee
+            },
+            _ => running = false,
+        }
+    }
+    found
+}
+
+priv fn is_assignable_target(prog: view AstProgram, id: AstId) -> bool {
+    match prog.nodes[id.id.to_u64()].kind {
+        .Ident { .. } => true,
+        .Member { obj, optional, .. } => !optional && !has_optional_chain(prog, obj),
+        .Index { obj, optional, .. } => !optional && !has_optional_chain(prog, obj),
+        _ => false,
+    }
+}
+
+pub fn parse_tokens(tokens: Vec<Token>) -> Result<AstProgram, SyntaxErr> {
+    try {
+        let p: Parser = Parser.new(tokens)
+        Result<AstProgram, SyntaxErr>.Ok(parse_program(move p)?)
+    } catch {
+        e => Result<AstProgram, SyntaxErr>.Err(e)
+    }
+}
+
+pub fn parse_js(src: str, max_bytes: u64) -> Result<AstProgram, SyntaxErr> {
+    try {
+        let tokens: Vec<Token> = tokenize(src, max_bytes)?
+        let p: Parser = Parser.new(tokens)
+        Result<AstProgram, SyntaxErr>.Ok(parse_program(move p)?)
+    } catch {
+        e => Result<AstProgram, SyntaxErr>.Err(e)
+    }
+}
+
+priv fn parse_program(move p: Parser) -> AstProgram fails { SyntaxErr } {
+    while !p.at(.Eof) {
+        let stmt: AstId = p.parse_statement()?
+        p.prog.stmts.push(stmt)
+    }
+    if !p.at(.Eof) {
+        fail SyntaxErr { message: "unexpected token after program", line: p.cur_line(), col: p.cur_col() }
+    }
+    let out: AstProgram = p.prog
+    out
+}
+
+// ----------------------------------------------------------------------------
+// Statements
+// ----------------------------------------------------------------------------
+
+priv fn Parser.parse_statement(mut p: Parser) -> AstId fails { SyntaxErr } {
+    p.enter_stmt()?
+    let res: AstId = p.parse_statement_inner()?
+    p.leave_stmt()
+    res
+}
+
+priv fn Parser.consume_semicolon(mut p: Parser) fails { SyntaxErr } {
+    if p.at(.Semicolon) {
+        p.advance()
+    } else if !(p.at(.RBrace) || p.at(.Eof) || p.cur_newline()) {
+        fail SyntaxErr { message: "expected ;", line: p.cur_line(), col: p.cur_col() }
+    }
+}
+
+priv fn Parser.parse_statement_inner(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let line: u64 = p.cur_line()
+    let col: u64 = p.cur_col()
+    let kind: TokenKind = p.kind_at(0)
+    if kind == .Semicolon {
+        p.advance()
+        return p.add_node(.Empty, line, col)
+    }
+    if kind == .LBrace {
+        return p.parse_block()?
+    }
+    if kind == .KwLet || kind == .KwConst || kind == .KwVar {
+        return p.parse_var_statement()?
+    }
+    if kind == .KwFunction {
+        return p.parse_function_decl(false)?
+    }
+    if kind == .KwAsync && !p.token_newline_at(p.pos + 1) && p.kind_at(1) == .KwFunction {
+        return p.parse_function_decl(true)?
+    }
+    if kind == .KwIf {
+        return p.parse_if_statement()?
+    }
+    if kind == .KwWhile {
+        return p.parse_while_statement()?
+    }
+    if kind == .KwDo {
+        return p.parse_do_while_statement()?
+    }
+    if kind == .KwFor {
+        return p.parse_for_statement()?
+    }
+    if kind == .KwReturn {
+        return p.parse_return_statement()?
+    }
+    if kind == .KwThrow {
+        return p.parse_throw_statement()?
+    }
+    if kind == .KwBreak {
+        p.advance()
+        p.consume_semicolon()?
+        return p.add_node(.Break, line, col)
+    }
+    if kind == .KwContinue {
+        p.advance()
+        p.consume_semicolon()?
+        return p.add_node(.Continue, line, col)
+    }
+    if kind == .KwTry {
+        return p.parse_try_statement()?
+    }
+    let expr: AstId = p.parse_expression()?
+    p.consume_semicolon()?
+    p.add_node(.ExprStmt { expr: expr }, line, col)
+}
+
+priv fn Parser.parse_block(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let line: u64 = p.cur_line()
+    let col: u64 = p.cur_col()
+    p.expect(.LBrace, "expected {")?
+    let stmts: Vec<AstId> = []
+    let running: bool = true
+    while running && !p.at(.RBrace) && !p.at(.Eof) {
+        let st: AstId = p.parse_statement()?
+        stmts.push(st)
+    }
+    if !p.at(.RBrace) {
+        fail SyntaxErr { message: "unterminated block", line: line, col: col }
+    }
+    p.advance()
+    p.add_node(.Block { stmts: move stmts }, line, col)
+}
+
+priv fn Parser.parse_optional_init(mut p: Parser) -> Option<AstId> fails { SyntaxErr } {
+    let out: Option<AstId> = .None
+    if p.at(.Eq) {
+        p.advance()
+        let e: AstId = p.parse_assignment()?
+        out = .Some(e)
+    }
+    out
+}
+
+priv fn Parser.parse_var_statement(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let line: u64 = p.cur_line()
+    let col: u64 = p.cur_col()
+    let kw: TokenKind = p.kind_at(0)
+    let is_const: bool = kw == .KwConst
+    let is_var: bool = kw == .KwVar
+    p.advance()
+    let decls: Vec<AstId> = []
+    let running: bool = true
+    while running {
+        let pl: u64 = p.cur_line()
+        let pc: u64 = p.cur_col()
+        let pat: PatternId = p.parse_pattern()?
+        let init: Option<AstId> = p.parse_optional_init()?
+        if is_const && init.is_none() {
+            fail SyntaxErr { message: "const declaration requires initializer", line: pl, col: pc }
+        }
+        let d: AstId = p.add_node(.VarDecl {
+            is_const: is_const,
+            is_var: is_var,
+            pat: pat,
+            init: move init,
+        }, pl, pc)
+        decls.push(d)
+        if p.at(.Comma) {
+            p.advance()
+        } else {
+            running = false
+        }
+    }
+    let res: AstId = if decls.len() == 1 {
+        decls[0]
+    } else {
+        p.add_node(.VarDecls { decls: move decls }, line, col)
+    }
+    p.consume_semicolon()?
+    res
+}
+
+priv fn Parser.parse_function_decl(mut p: Parser, is_async: bool) -> AstId fails { SyntaxErr } {
+    let line: u64 = p.cur_line()
+    let col: u64 = p.cur_col()
+    if is_async {
+        p.expect(.KwAsync, "expected async")?
+    }
+    p.expect(.KwFunction, "expected function")?
+    if !p.at(.Ident) {
+        fail SyntaxErr { message: "expected function name", line: p.cur_line(), col: p.cur_col() }
+    }
+    let name: str = p.cur_text()
+    p.advance()
+    let params: Vec<Param> = p.parse_params()?
+    let body: AstId = p.parse_block()?
+    p.add_node(.FuncDecl {
+        name: move name,
+        params: move params,
+        body: body,
+        is_async: is_async,
+    }, line, col)
+}
+
+priv fn Parser.parse_if_statement(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let line: u64 = p.cur_line()
+    let col: u64 = p.cur_col()
+    p.advance()
+    p.expect(.LParen, "expected ( after if")?
+    let test_expr: AstId = p.parse_expression()?
+    p.expect(.RParen, "expected ) after if condition")?
+    let cons: AstId = p.parse_statement()?
+    let alt: Option<AstId> = .None
+    if p.at(.KwElse) {
+        p.advance()
+        let alt_stmt: AstId = p.parse_statement()?
+        alt = .Some(alt_stmt)
+    }
+    p.add_node(.If { r#test: test_expr, cons: cons, alt: move alt }, line, col)
+}
+
+priv fn Parser.parse_while_statement(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let line: u64 = p.cur_line()
+    let col: u64 = p.cur_col()
+    p.advance()
+    p.expect(.LParen, "expected ( after while")?
+    let test_expr: AstId = p.parse_expression()?
+    p.expect(.RParen, "expected ) after while condition")?
+    let body: AstId = p.parse_statement()?
+    p.add_node(.While { r#test: test_expr, body: body }, line, col)
+}
+
+priv fn Parser.parse_do_while_statement(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let line: u64 = p.cur_line()
+    let col: u64 = p.cur_col()
+    p.advance()
+    let body: AstId = p.parse_statement()?
+    p.expect(.KwWhile, "expected while after do body")?
+    p.expect(.LParen, "expected ( after while")?
+    let test_expr: AstId = p.parse_expression()?
+    p.expect(.RParen, "expected ) after do-while condition")?
+    p.consume_semicolon()?
+    p.add_node(.DoWhile { body: body, r#test: test_expr }, line, col)
+}
+
+priv fn Parser.parse_return_statement(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let line: u64 = p.cur_line()
+    let col: u64 = p.cur_col()
+    p.advance()
+    let val: Option<AstId> = .None
+    if !p.at(.Semicolon) && !p.at(.RBrace) && !p.at(.Eof) && !p.cur_newline() {
+        let e: AstId = p.parse_expression()?
+        val = .Some(e)
+    }
+    p.consume_semicolon()?
+    p.add_node(.Return { expr: move val }, line, col)
+}
+
+priv fn Parser.parse_throw_statement(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let line: u64 = p.cur_line()
+    let col: u64 = p.cur_col()
+    p.advance()
+    if p.cur_newline() {
+        fail SyntaxErr { message: "illegal newline after throw", line: line, col: col }
+    }
+    if p.at(.Semicolon) || p.at(.RBrace) || p.at(.Eof) {
+        fail SyntaxErr { message: "expected expression after throw", line: p.cur_line(), col: p.cur_col() }
+    }
+    let e: AstId = p.parse_expression()?
+    p.consume_semicolon()?
+    p.add_node(.Throw { expr: e }, line, col)
+}
+
+priv fn Parser.parse_try_statement(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let line: u64 = p.cur_line()
+    let col: u64 = p.cur_col()
+    p.advance()
+    let body: AstId = p.parse_block()?
+    let catch_param: Option<PatternId> = .None
+    let catch_body: Option<AstId> = .None
+    let finally_body: Option<AstId> = .None
+    let mut_has_catch: bool = false
+    let mut_has_finally: bool = false
+    if p.at(.KwCatch) {
+        p.advance()
+        mut_has_catch = true
+        if p.at(.LParen) {
+            p.advance()
+            if p.at(.RParen) {
+                fail SyntaxErr { message: "expected catch parameter", line: p.cur_line(), col: p.cur_col() }
+            }
+            let cp: PatternId = p.parse_pattern()?
+            catch_param = .Some(cp)
+            p.expect(.RParen, "expected ) after catch parameter")?
+        }
+        let cb: AstId = p.parse_block()?
+        catch_body = .Some(cb)
+    }
+    if p.at(.KwFinally) {
+        p.advance()
+        mut_has_finally = true
+        let fb: AstId = p.parse_block()?
+        finally_body = .Some(fb)
+    }
+    if !mut_has_catch && !mut_has_finally {
+        fail SyntaxErr { message: "expected catch or finally", line: line, col: col }
+    }
+    p.add_node(.Try {
+        body: body,
+        catch_param: move catch_param,
+        catch_body: move catch_body,
+        finally_body: move finally_body,
+    }, line, col)
+}
+
+priv fn Parser.parse_for_statement(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let line: u64 = p.cur_line()
+    let col: u64 = p.cur_col()
+    p.advance()
+    p.expect(.LParen, "expected ( after for")?
+    let is_bare_iter: bool = token_is_ident_ref(p.kind_at(0))
+        && (p.kind_at(1) == .KwOf || p.kind_at(1) == .KwIn)
+    if is_bare_iter {
+        let pat: PatternId = p.parse_pattern()?
+        let is_of: bool = p.at(.KwOf)
+        p.advance()
+        let iter: AstId = p.parse_expression()?
+        p.expect(.RParen, "expected ) after for header")?
+        let body: AstId = p.parse_statement()?
+        if is_of {
+            return p.add_node(.ForOf {
+                is_const: false,
+                is_var: false,
+                pat: pat,
+                iter: iter,
+                body: body,
+            }, line, col)
+        } else {
+            return p.add_node(.ForIn {
+                is_const: false,
+                is_var: false,
+                pat: pat,
+                iter: iter,
+                body: body,
+            }, line, col)
+        }
+    }
+    let is_decl: bool = p.at(.KwLet) || p.at(.KwConst) || p.at(.KwVar)
+    if is_decl {
+        let kw: TokenKind = p.kind_at(0)
+        let is_const: bool = kw == .KwConst
+        let is_var: bool = kw == .KwVar
+        p.advance()
+        let pl: u64 = p.cur_line()
+        let pc: u64 = p.cur_col()
+        let first_pat: PatternId = p.parse_pattern()?
+        if p.at(.KwOf) || p.at(.KwIn) {
+            let is_of: bool = p.at(.KwOf)
+            p.advance()
+            let iter: AstId = p.parse_expression()?
+            p.expect(.RParen, "expected ) after for header")?
+            let body: AstId = p.parse_statement()?
+            if is_of {
+                return p.add_node(.ForOf {
+                    is_const: is_const,
+                    is_var: is_var,
+                    pat: first_pat,
+                    iter: iter,
+                    body: body,
+                }, line, col)
+            } else {
+                return p.add_node(.ForIn {
+                    is_const: is_const,
+                    is_var: is_var,
+                    pat: first_pat,
+                    iter: iter,
+                    body: body,
+                }, line, col)
+            }
+        }
+        let decls: Vec<AstId> = []
+        let first_init: Option<AstId> = p.parse_optional_init()?
+        if is_const && first_init.is_none() {
+            fail SyntaxErr { message: "const declaration requires initializer", line: pl, col: pc }
+        }
+        let first_decl: AstId = p.add_node(.VarDecl {
+            is_const: is_const,
+            is_var: is_var,
+            pat: first_pat,
+            init: move first_init,
+        }, pl, pc)
+        decls.push(first_decl)
+        while p.at(.Comma) {
+            p.advance()
+            let pl2: u64 = p.cur_line()
+            let pc2: u64 = p.cur_col()
+            let pat2: PatternId = p.parse_pattern()?
+            let init2: Option<AstId> = p.parse_optional_init()?
+            if is_const && init2.is_none() {
+                fail SyntaxErr { message: "const declaration requires initializer", line: pl2, col: pc2 }
+            }
+            let d2: AstId = p.add_node(.VarDecl {
+                is_const: is_const,
+                is_var: is_var,
+                pat: pat2,
+                init: move init2,
+            }, pl2, pc2)
+            decls.push(d2)
+        }
+        let init_id: AstId = if decls.len() == 1 {
+            decls[0]
+        } else {
+            p.add_node(.VarDecls { decls: move decls }, pl, pc)
+        }
+        p.expect(.Semicolon, "expected ; after for initializer")?
+        let test_expr: Option<AstId> = .None
+        if !p.at(.Semicolon) {
+            let t: AstId = p.parse_expression()?
+            test_expr = .Some(t)
+        }
+        p.expect(.Semicolon, "expected ; after for test")?
+        let update: Option<AstId> = .None
+        if !p.at(.RParen) {
+            let u: AstId = p.parse_expression()?
+            update = .Some(u)
+        }
+        p.expect(.RParen, "expected ) after for header")?
+        let body: AstId = p.parse_statement()?
+        return p.add_node(.For {
+            init: .Some(init_id),
+            r#test: move test_expr,
+            update: move update,
+            body: body,
+        }, line, col)
+    }
+    let init: Option<AstId> = .None
+    if !p.at(.Semicolon) {
+        let i: AstId = p.parse_expression()?
+        init = .Some(i)
+    }
+    p.expect(.Semicolon, "expected ; after for initializer")?
+    let test_expr: Option<AstId> = .None
+    if !p.at(.Semicolon) {
+        let t: AstId = p.parse_expression()?
+        test_expr = .Some(t)
+    }
+    p.expect(.Semicolon, "expected ; after for test")?
+    let update: Option<AstId> = .None
+    if !p.at(.RParen) {
+        let u: AstId = p.parse_expression()?
+        update = .Some(u)
+    }
+    p.expect(.RParen, "expected ) after for header")?
+    let body: AstId = p.parse_statement()?
+    p.add_node(.For {
+        init: move init,
+        r#test: move test_expr,
+        update: move update,
+        body: body,
+    }, line, col)
+}
+
+// ----------------------------------------------------------------------------
+// Patterns
+// ----------------------------------------------------------------------------
+
+priv fn Parser.parse_pattern(mut p: Parser) -> PatternId fails { SyntaxErr } {
+    p.enter_pat()?
+    let res: PatternId = p.parse_pattern_inner()?
+    p.leave_pat()
+    res
+}
+
+priv fn Parser.parse_pattern_inner(mut p: Parser) -> PatternId fails { SyntaxErr } {
+    if token_is_ident_ref(p.kind_at(0)) {
+        let name: str = p.cur_text()
+        p.advance()
+        return p.add_pat(.Ident { name: move name })
+    }
+    if p.at(.LBrace) {
+        return p.parse_object_pattern()?
+    }
+    if p.at(.LBracket) {
+        return p.parse_array_pattern()?
+    }
+    fail SyntaxErr { message: "expected binding pattern", line: p.cur_line(), col: p.cur_col() }
+}
+
+priv fn Parser.parse_object_pattern(mut p: Parser) -> PatternId fails { SyntaxErr } {
+    p.expect(.LBrace, "expected {")?
+    let props: Vec<ObjPatProp> = []
+    let rest: Option<str> = .None
+    let running: bool = true
+    while running && !p.at(.RBrace) {
+        if p.at(.DotDotDot) {
+            p.advance()
+            if !token_is_ident_ref(p.kind_at(0)) {
+                fail SyntaxErr { message: "expected identifier after ...", line: p.cur_line(), col: p.cur_col() }
+            }
+            let rn: str = p.cur_text()
+            p.advance()
+            rest = .Some(rn)
+            if p.at(.Comma) {
+                fail SyntaxErr { message: "rest element must be last", line: p.cur_line(), col: p.cur_col() }
+            }
+            running = false
+        } else {
+            if !token_is_prop_key(p.kind_at(0)) {
+                fail SyntaxErr { message: "expected property name in pattern", line: p.cur_line(), col: p.cur_col() }
+            }
+            let shorthand_ok: bool = token_is_ident_ref(p.kind_at(0))
+            let key: str = p.cur_text()
+            p.advance()
+            if p.at(.Colon) {
+                p.advance()
+                let inner: PatternId = p.parse_pattern()?
+                let def: Option<AstId> = .None
+                if p.at(.Eq) {
+                    p.advance()
+                    let e: AstId = p.parse_assignment()?
+                    def = .Some(e)
+                }
+                let final_val: PatternId = match move def {
+                    .Some(e) => p.add_pat(.Default { inner: inner, expr: e }),
+                    .None => inner,
+                }
+                props.push(ObjPatProp { key: move key, value: final_val })
+            } else {
+                if !shorthand_ok {
+                    fail SyntaxErr { message: "expected : in object pattern", line: p.cur_line(), col: p.cur_col() }
+                }
+                let ident_pat: PatternId = p.add_pat(.Ident { name: key.clone() })
+                let def: Option<AstId> = .None
+                if p.at(.Eq) {
+                    p.advance()
+                    let e: AstId = p.parse_assignment()?
+                    def = .Some(e)
+                }
+                let final_val: PatternId = match move def {
+                    .Some(e) => p.add_pat(.Default { inner: ident_pat, expr: e }),
+                    .None => ident_pat,
+                }
+                props.push(ObjPatProp { key: move key, value: final_val })
+            }
+            if p.at(.Comma) {
+                p.advance()
+            } else {
+                running = false
+            }
+        }
+    }
+    p.expect(.RBrace, "expected } after object pattern")?
+    p.add_pat(.Object { props: move props, rest: move rest })
+}
+
+priv fn Parser.parse_array_pattern(mut p: Parser) -> PatternId fails { SyntaxErr } {
+    p.expect(.LBracket, "expected [")?
+    let elems: Vec<Option<PatternId>> = []
+    let rest: Option<PatternId> = .None
+    let running: bool = true
+    while running && !p.at(.RBracket) {
+        if p.at(.Comma) {
+            p.advance()
+            elems.push(.None)
+        } else if p.at(.DotDotDot) {
+            p.advance()
+            let rp: PatternId = p.parse_pattern()?
+            rest = .Some(rp)
+            if p.at(.Comma) {
+                fail SyntaxErr { message: "rest element must be last", line: p.cur_line(), col: p.cur_col() }
+            }
+            running = false
+        } else {
+            let inner: PatternId = p.parse_pattern()?
+            let def: Option<AstId> = .None
+            if p.at(.Eq) {
+                p.advance()
+                let e: AstId = p.parse_assignment()?
+                def = .Some(e)
+            }
+            let final_val: PatternId = match move def {
+                .Some(e) => p.add_pat(.Default { inner: inner, expr: e }),
+                .None => inner,
+            }
+            elems.push(.Some(final_val))
+            if p.at(.Comma) {
+                p.advance()
+            } else {
+                running = false
+            }
+        }
+    }
+    p.expect(.RBracket, "expected ] after array pattern")?
+    p.add_pat(.Array { elems: move elems, rest: move rest })
+}
+
+// ----------------------------------------------------------------------------
+// Parameters and arrow detection
+// ----------------------------------------------------------------------------
+
+priv fn Parser.parse_params(mut p: Parser) -> Vec<Param> fails { SyntaxErr } {
+    p.expect(.LParen, "expected (")?
+    p.parse_param_list_tail()?
+}
+
+priv fn Parser.parse_param_list_tail(mut p: Parser) -> Vec<Param> fails { SyntaxErr } {
+    let params: Vec<Param> = []
+    let running: bool = true
+    while running && !p.at(.RParen) {
+        let param: Param = p.parse_one_param()?
+        params.push(param)
+        if param.is_rest {
+            if p.at(.Comma) {
+                fail SyntaxErr { message: "rest parameter must be last", line: p.cur_line(), col: p.cur_col() }
+            }
+            running = false
+        } else if p.at(.Comma) {
+            p.advance()
+            if p.at(.RParen) {
+                running = false
+            }
+        } else {
+            running = false
+        }
+    }
+    p.expect(.RParen, "expected ) after parameters")?
+    params
+}
+
+priv fn Parser.parse_one_param(mut p: Parser) -> Param fails { SyntaxErr } {
+    if p.at(.DotDotDot) {
+        p.advance()
+        let pat: PatternId = p.parse_pattern()?
+        return Param { pat: pat, default_expr: .None, is_rest: true }
+    }
+    let pat: PatternId = p.parse_pattern()?
+    let def: Option<AstId> = .None
+    if p.at(.Eq) {
+        p.advance()
+        let e: AstId = p.parse_assignment()?
+        def = .Some(e)
+    }
+    Param { pat: pat, default_expr: move def, is_rest: false }
+}
+
+priv fn Parser.is_arrow_after_paren(p: Parser, lp_idx: u64) -> bool {
+    let j: u64 = lp_idx
+    let depth: u64 = 0
+    let steps: u64 = 0
+    let done: bool = false
+    let result: bool = false
+    while !done && j < p.tokens.len() && steps < ARROW_LOOKAHEAD_MAX {
+        let k: TokenKind = p.tokens[j].kind
+        if k == .LParen {
+            depth += 1
+        } else if k == .RParen {
+            if depth == 0 {
+                done = true
+            } else {
+                depth -= 1
+                if depth == 0 {
+                    let ni: u64 = j + 1
+                    if ni < p.tokens.len() {
+                        if p.tokens[ni].kind == .Arrow && !p.tokens[ni].newline_before {
+                            result = true
+                        }
+                    }
+                    done = true
+                }
+            }
+        } else if k == .Eof {
+            done = true
+        }
+        j += 1
+        steps += 1
+    }
+    result
+}
+
+priv fn Parser.parse_single_param_arrow(mut p: Parser, is_async: bool) -> AstId fails { SyntaxErr } {
+    let line: u64 = p.cur_line()
+    let col: u64 = p.cur_col()
+    let name: str = p.cur_text()
+    p.advance()
+    let pat: PatternId = p.add_pat(.Ident { name: move name })
+    p.expect(.Arrow, "expected =>")?
+    let body: AstId = AstId { id: 0u32 }
+    let is_expr_body: bool = false
+    if p.at(.LBrace) {
+        let b: AstId = p.parse_block()?
+        body = b
+    } else {
+        let e: AstId = p.parse_assignment()?
+        body = e
+        is_expr_body = true
+    }
+    let params: Vec<Param> = [Param { pat: pat, default_expr: .None, is_rest: false }]
+    p.add_node(.FuncExpr {
+        name: .None,
+        params: move params,
+        body: body,
+        is_async: is_async,
+        is_arrow: true,
+        is_expr_body: is_expr_body,
+    }, line, col)
+}
+
+priv fn Parser.parse_paren_arrow(mut p: Parser, is_async: bool) -> AstId fails { SyntaxErr } {
+    let line: u64 = p.cur_line()
+    let col: u64 = p.cur_col()
+    p.expect(.LParen, "expected (")?
+    let params: Vec<Param> = p.parse_param_list_tail()?
+    p.expect(.Arrow, "expected =>")?
+    let body: AstId = AstId { id: 0u32 }
+    let is_expr_body: bool = false
+    if p.at(.LBrace) {
+        let b: AstId = p.parse_block()?
+        body = b
+    } else {
+        let e: AstId = p.parse_assignment()?
+        body = e
+        is_expr_body = true
+    }
+    p.add_node(.FuncExpr {
+        name: .None,
+        params: move params,
+        body: body,
+        is_async: is_async,
+        is_arrow: true,
+        is_expr_body: is_expr_body,
+    }, line, col)
+}
+
+// ----------------------------------------------------------------------------
+// Expressions
+// ----------------------------------------------------------------------------
+
+priv fn Parser.parse_expression(mut p: Parser) -> AstId fails { SyntaxErr } {
+    p.parse_assignment()?
+}
+
+priv fn Parser.parse_assignment(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let is_top: bool = !p.expr_active
+    if !is_top {
+        p.enter_expr()?
+    }
+    p.expr_active = true
+    let res: AstId = p.parse_assignment_inner()?
+    if !is_top {
+        p.leave_expr()
+    } else {
+        p.expr_active = false
+    }
+    res
+}
+
+priv fn Parser.parse_assignment_inner(mut p: Parser) -> AstId fails { SyntaxErr } {
+    if p.at(.KwAsync) {
+        if token_is_ident_ref(p.kind_at(1))
+            && p.kind_at(2) == .Arrow
+            && !p.token_newline_at(p.pos + 1)
+            && !p.token_newline_at(p.pos + 2) {
+            p.advance()
+            return p.parse_single_param_arrow(true)?
+        }
+        if p.kind_at(1) == .LParen
+            && !p.token_newline_at(p.pos + 1)
+            && p.is_arrow_after_paren(p.pos + 1) {
+            p.advance()
+            return p.parse_paren_arrow(true)?
+        }
+    }
+    if token_is_ident_ref(p.kind_at(0)) && p.kind_at(1) == .Arrow && !p.token_newline_at(p.pos + 1) {
+        return p.parse_single_param_arrow(false)?
+    }
+    if p.at(.LParen) && p.is_arrow_after_paren(p.pos) {
+        return p.parse_paren_arrow(false)?
+    }
+    let left: AstId = p.parse_conditional()?
+    let op: Option<AssignOp> = token_to_assign_op(p.kind_at(0))
+    match move op {
+        .Some(aop) => {
+            let line: u64 = p.cur_line()
+            let col: u64 = p.cur_col()
+            if !is_assignable_target(p.prog, left) {
+                fail SyntaxErr { message: "invalid assignment target", line: line, col: col }
+            }
+            p.advance()
+            let right: AstId = p.parse_assignment()?
+            p.add_node(.Assign { op: aop, target: left, value: right }, line, col)
+        },
+        .None => left,
+    }
+}
+
+priv fn Parser.parse_conditional(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let test_expr: AstId = p.parse_logical()?
+    if p.at(.Question) {
+        let line: u64 = p.cur_line()
+        let col: u64 = p.cur_col()
+        p.advance()
+        let cons: AstId = p.parse_assignment()?
+        p.expect(.Colon, "expected : in conditional expression")?
+        let alt: AstId = p.parse_assignment()?
+        return p.add_node(.Cond { r#test: test_expr, cons: cons, alt: alt }, line, col)
+    }
+    test_expr
+}
+
+priv fn Parser.parse_logical(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let first: AstId = p.parse_bitwise_or()?
+    if p.at(.QuestionQuestion) {
+        let node: AstId = first
+        let running: bool = true
+        while running && p.at(.QuestionQuestion) {
+            let line: u64 = p.cur_line()
+            let col: u64 = p.cur_col()
+            p.advance()
+            let right: AstId = p.parse_bitwise_or()?
+            node = p.add_node(.Binary { op: .Nullish, left: node, right: right }, line, col)
+        }
+        if p.at(.AmpAmp) || p.at(.PipePipe) {
+            fail SyntaxErr { message: "cannot mix ?? with && or ||", line: p.cur_line(), col: p.cur_col() }
+        }
+        return node
+    }
+    let node: AstId = first
+    let running_and: bool = true
+    while running_and && p.at(.AmpAmp) {
+        let line: u64 = p.cur_line()
+        let col: u64 = p.cur_col()
+        p.advance()
+        let right: AstId = p.parse_bitwise_or()?
+        node = p.add_node(.Binary { op: .And, left: node, right: right }, line, col)
+    }
+    if p.at(.QuestionQuestion) {
+        fail SyntaxErr { message: "cannot mix && with ??", line: p.cur_line(), col: p.cur_col() }
+    }
+    let running_or: bool = true
+    while running_or && p.at(.PipePipe) {
+        let line: u64 = p.cur_line()
+        let col: u64 = p.cur_col()
+        p.advance()
+        let right_node: AstId = p.parse_bitwise_or()?
+        let running_rhs_and: bool = true
+        while running_rhs_and && p.at(.AmpAmp) {
+            let l2: u64 = p.cur_line()
+            let c2: u64 = p.cur_col()
+            p.advance()
+            let r2: AstId = p.parse_bitwise_or()?
+            right_node = p.add_node(.Binary { op: .And, left: right_node, right: r2 }, l2, c2)
+        }
+        if p.at(.QuestionQuestion) {
+            fail SyntaxErr { message: "cannot mix || with ??", line: p.cur_line(), col: p.cur_col() }
+        }
+        node = p.add_node(.Binary { op: .Or, left: node, right: right_node }, line, col)
+    }
+    if p.at(.QuestionQuestion) {
+        fail SyntaxErr { message: "cannot mix || with ??", line: p.cur_line(), col: p.cur_col() }
+    }
+    node
+}
+
+priv fn Parser.parse_bitwise_or(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let left: AstId = p.parse_bitwise_xor()?
+    let node: AstId = left
+    let running: bool = true
+    while running && p.at(.Pipe) {
+        let line: u64 = p.cur_line()
+        let col: u64 = p.cur_col()
+        p.advance()
+        let right: AstId = p.parse_bitwise_xor()?
+        node = p.add_node(.Binary { op: .BitOr, left: node, right: right }, line, col)
+    }
+    node
+}
+
+priv fn Parser.parse_bitwise_xor(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let left: AstId = p.parse_bitwise_and()?
+    let node: AstId = left
+    let running: bool = true
+    while running && p.at(.Caret) {
+        let line: u64 = p.cur_line()
+        let col: u64 = p.cur_col()
+        p.advance()
+        let right: AstId = p.parse_bitwise_and()?
+        node = p.add_node(.Binary { op: .BitXor, left: node, right: right }, line, col)
+    }
+    node
+}
+
+priv fn Parser.parse_bitwise_and(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let left: AstId = p.parse_equality()?
+    let node: AstId = left
+    let running: bool = true
+    while running && p.at(.Amp) {
+        let line: u64 = p.cur_line()
+        let col: u64 = p.cur_col()
+        p.advance()
+        let right: AstId = p.parse_equality()?
+        node = p.add_node(.Binary { op: .BitAnd, left: node, right: right }, line, col)
+    }
+    node
+}
+
+priv fn Parser.parse_equality(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let left: AstId = p.parse_relational()?
+    let node: AstId = left
+    let running: bool = true
+    while running && (p.at(.EqEq) || p.at(.BangEq) || p.at(.EqEqEq) || p.at(.BangEqEq)) {
+        let line: u64 = p.cur_line()
+        let col: u64 = p.cur_col()
+        let k: TokenKind = p.kind_at(0)
+        let op: BinOp = if k == .EqEq {
+            .Eq
+        } else if k == .BangEq {
+            .Ne
+        } else if k == .EqEqEq {
+            .StrictEq
+        } else {
+            .StrictNe
+        }
+        p.advance()
+        let right: AstId = p.parse_relational()?
+        node = p.add_node(.Binary { op: op, left: node, right: right }, line, col)
+    }
+    node
+}
+
+priv fn Parser.parse_relational(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let left: AstId = p.parse_shift()?
+    let node: AstId = left
+    let running: bool = true
+    while running && (p.at(.Lt) || p.at(.LtEq) || p.at(.Gt) || p.at(.GtEq) || p.at(.KwIn)) {
+        let line: u64 = p.cur_line()
+        let col: u64 = p.cur_col()
+        let k: TokenKind = p.kind_at(0)
+        let op: BinOp = if k == .Lt {
+            .Lt
+        } else if k == .LtEq {
+            .Le
+        } else if k == .Gt {
+            .Gt
+        } else if k == .GtEq {
+            .Ge
+        } else {
+            .In
+        }
+        p.advance()
+        let right: AstId = p.parse_shift()?
+        node = p.add_node(.Binary { op: op, left: node, right: right }, line, col)
+    }
+    node
+}
+
+priv fn Parser.parse_shift(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let left: AstId = p.parse_add()?
+    let node: AstId = left
+    let running: bool = true
+    while running && (p.at(.LtLt) || p.at(.GtGt) || p.at(.GtGtGt)) {
+        let line: u64 = p.cur_line()
+        let col: u64 = p.cur_col()
+        let k: TokenKind = p.kind_at(0)
+        let op: BinOp = if k == .LtLt {
+            .Shl
+        } else if k == .GtGt {
+            .Shr
+        } else {
+            .UShr
+        }
+        p.advance()
+        let right: AstId = p.parse_add()?
+        node = p.add_node(.Binary { op: op, left: node, right: right }, line, col)
+    }
+    node
+}
+
+priv fn Parser.parse_add(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let left: AstId = p.parse_mul()?
+    let node: AstId = left
+    let running: bool = true
+    while running && (p.at(.Plus) || p.at(.Minus)) {
+        let line: u64 = p.cur_line()
+        let col: u64 = p.cur_col()
+        let op: BinOp = if p.at(.Plus) { .Add } else { .Sub }
+        p.advance()
+        let right: AstId = p.parse_mul()?
+        node = p.add_node(.Binary { op: op, left: node, right: right }, line, col)
+    }
+    node
+}
+
+priv fn Parser.parse_mul(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let left: AstId = p.parse_pow()?
+    let node: AstId = left
+    let running: bool = true
+    while running && (p.at(.Star) || p.at(.Slash) || p.at(.Percent)) {
+        let line: u64 = p.cur_line()
+        let col: u64 = p.cur_col()
+        let op: BinOp = if p.at(.Star) {
+            .Mul
+        } else if p.at(.Slash) {
+            .Div
+        } else {
+            .Mod
+        }
+        p.advance()
+        let right: AstId = p.parse_pow()?
+        node = p.add_node(.Binary { op: op, left: node, right: right }, line, col)
+    }
+    node
+}
+
+priv fn Parser.parse_unary(mut p: Parser) -> AstId fails { SyntaxErr } {
+    p.parse_unary_inner()?
+}
+
+priv fn token_is_nonupdate_unary(kind: TokenKind) -> bool {
+    kind == .Bang
+        || kind == .Minus
+        || kind == .Plus
+        || kind == .Tilde
+        || kind == .KwTypeof
+        || kind == .KwVoid
+        || kind == .KwDelete
+        || kind == .KwAwait
+}
+
+priv fn Parser.parse_unary_operand(mut p: Parser) -> AstId fails { SyntaxErr } {
+    p.enter_expr()?
+    let res: AstId = p.parse_unary()?
+    p.leave_expr()
+    res
+}
+
+priv fn Parser.parse_unary_inner(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let line: u64 = p.cur_line()
+    let col: u64 = p.cur_col()
+    let k: TokenKind = p.kind_at(0)
+    if k == .PlusPlus {
+        p.advance()
+        let e: AstId = p.parse_unary_operand()?
+        if !is_assignable_target(p.prog, e) {
+            fail SyntaxErr { message: "invalid update target", line: line, col: col }
+        }
+        return p.add_node(.Update { op: .Inc, prefix: true, expr: e }, line, col)
+    }
+    if k == .MinusMinus {
+        p.advance()
+        let e: AstId = p.parse_unary_operand()?
+        if !is_assignable_target(p.prog, e) {
+            fail SyntaxErr { message: "invalid update target", line: line, col: col }
+        }
+        return p.add_node(.Update { op: .Dec, prefix: true, expr: e }, line, col)
+    }
+    if k == .Bang {
+        p.advance()
+        let e: AstId = p.parse_unary_operand()?
+        return p.add_node(.Unary { op: .Not, expr: e }, line, col)
+    }
+    if k == .Minus {
+        p.advance()
+        let e: AstId = p.parse_unary_operand()?
+        return p.add_node(.Unary { op: .Neg, expr: e }, line, col)
+    }
+    if k == .Plus {
+        p.advance()
+        let e: AstId = p.parse_unary_operand()?
+        return p.add_node(.Unary { op: .Pos, expr: e }, line, col)
+    }
+    if k == .Tilde {
+        p.advance()
+        let e: AstId = p.parse_unary_operand()?
+        return p.add_node(.Unary { op: .BitNot, expr: e }, line, col)
+    }
+    if k == .KwTypeof {
+        p.advance()
+        let e: AstId = p.parse_unary_operand()?
+        return p.add_node(.Unary { op: .Typeof, expr: e }, line, col)
+    }
+    if k == .KwVoid {
+        p.advance()
+        let e: AstId = p.parse_unary_operand()?
+        return p.add_node(.Unary { op: .Void, expr: e }, line, col)
+    }
+    if k == .KwDelete {
+        p.advance()
+        let e: AstId = p.parse_unary_operand()?
+        return p.add_node(.Unary { op: .Delete, expr: e }, line, col)
+    }
+    if k == .KwAwait {
+        p.advance()
+        let e: AstId = p.parse_unary_operand()?
+        return p.add_node(.Await { expr: e }, line, col)
+    }
+    p.parse_postfix()?
+}
+
+priv fn Parser.parse_pow(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let starts_unary: bool = token_is_nonupdate_unary(p.kind_at(0))
+    let left: AstId = p.parse_unary()?
+    if p.at(.StarStar) {
+        let line: u64 = p.cur_line()
+        let col: u64 = p.cur_col()
+        if starts_unary {
+            fail SyntaxErr {
+                message: "unary operator used immediately before **",
+                line: line,
+                col: col,
+            }
+        }
+        p.advance()
+        p.enter_expr()?
+        let right: AstId = p.parse_pow()?
+        p.leave_expr()
+        return p.add_node(.Binary { op: .Pow, left: left, right: right }, line, col)
+    }
+    left
+}
+
+priv fn Parser.parse_postfix(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let expr: AstId = p.parse_primary()?
+    let running: bool = true
+    while running {
+        if p.at(.Dot) {
+            let line: u64 = p.cur_line()
+            let col: u64 = p.cur_col()
+            p.advance()
+            let prop: str = p.expect_prop_name()?
+            expr = p.add_node(.Member { obj: expr, prop: move prop, optional: false }, line, col)
+        } else if p.at(.OptionalDot) {
+            let line: u64 = p.cur_line()
+            let col: u64 = p.cur_col()
+            p.advance()
+            if p.at(.LBracket) {
+                p.advance()
+                let idx: AstId = p.parse_expression()?
+                p.expect(.RBracket, "expected ] after index")?
+                expr = p.add_node(.Index { obj: expr, idx: idx, optional: true }, line, col)
+            } else if p.at(.LParen) {
+                let args: Vec<CallArg> = p.parse_call_args()?
+                expr = p.add_node(.Call { callee: expr, args: move args, optional: true }, line, col)
+            } else {
+                let prop: str = p.expect_prop_name()?
+                expr = p.add_node(.Member { obj: expr, prop: move prop, optional: true }, line, col)
+            }
+        } else if p.at(.LBracket) {
+            let line: u64 = p.cur_line()
+            let col: u64 = p.cur_col()
+            p.advance()
+            let idx: AstId = p.parse_expression()?
+            p.expect(.RBracket, "expected ] after index")?
+            expr = p.add_node(.Index { obj: expr, idx: idx, optional: false }, line, col)
+        } else if p.at(.LParen) {
+            let line: u64 = p.cur_line()
+            let col: u64 = p.cur_col()
+            let args: Vec<CallArg> = p.parse_call_args()?
+            expr = p.add_node(.Call { callee: expr, args: move args, optional: false }, line, col)
+        } else {
+            running = false
+        }
+    }
+    if (p.at(.PlusPlus) || p.at(.MinusMinus)) && !p.cur_newline() {
+        let line: u64 = p.cur_line()
+        let col: u64 = p.cur_col()
+        if !is_assignable_target(p.prog, expr) {
+            fail SyntaxErr { message: "invalid update target", line: line, col: col }
+        }
+        let op: UpdateOp = if p.at(.PlusPlus) { .Inc } else { .Dec }
+        p.advance()
+        expr = p.add_node(.Update { op: op, prefix: false, expr: expr }, line, col)
+    }
+    expr
+}
+
+priv fn Parser.expect_prop_name(mut p: Parser) -> str fails { SyntaxErr } {
+    if !token_is_prop_name(p.kind_at(0)) {
+        fail SyntaxErr { message: "expected property name", line: p.cur_line(), col: p.cur_col() }
+    }
+    let name: str = p.cur_text()
+    p.advance()
+    name
+}
+
+priv fn Parser.parse_call_args(mut p: Parser) -> Vec<CallArg> fails { SyntaxErr } {
+    p.expect(.LParen, "expected (")?
+    let args: Vec<CallArg> = []
+    let running: bool = true
+    while running && !p.at(.RParen) {
+        let is_spread: bool = p.at(.DotDotDot)
+        if is_spread {
+            p.advance()
+        }
+        let e: AstId = p.parse_assignment()?
+        args.push(CallArg { expr: e, is_spread: is_spread })
+        if p.at(.Comma) {
+            p.advance()
+            if p.at(.RParen) {
+                running = false
+            }
+        } else {
+            running = false
+        }
+    }
+    p.expect(.RParen, "expected ) after arguments")?
+    args
+}
+
+priv fn Parser.parse_new_expression(mut p: Parser) -> AstId fails { SyntaxErr } {
+    p.enter_expr()?
+    let res: AstId = p.parse_new_expression_inner()?
+    p.leave_expr()
+    res
+}
+
+priv fn Parser.parse_new_expression_inner(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let line: u64 = p.cur_line()
+    let col: u64 = p.cur_col()
+    p.expect(.KwNew, "expected new")?
+    let callee: AstId = p.parse_new_base()?
+    if p.at(.OptionalDot) {
+        fail SyntaxErr {
+            message: "optional chaining not allowed in new expression",
+            line: p.cur_line(),
+            col: p.cur_col(),
+        }
+    }
+    let args: Vec<CallArg> = []
+    if p.at(.LParen) {
+        let a: Vec<CallArg> = p.parse_call_args()?
+        args = a
+    }
+    p.add_node(.NewExpr { callee: callee, args: move args }, line, col)
+}
+
+priv fn Parser.parse_new_base(mut p: Parser) -> AstId fails { SyntaxErr } {
+    if p.at(.KwNew) {
+        let inner: AstId = p.parse_new_expression()?
+        return p.parse_member_tail(inner)?
+    }
+    let base: AstId = p.parse_primary()?
+    p.parse_member_tail(base)?
+}
+
+priv fn Parser.parse_member_tail(mut p: Parser, start: AstId) -> AstId fails { SyntaxErr } {
+    let node: AstId = start
+    let running: bool = true
+    while running {
+        if p.at(.Dot) {
+            let line: u64 = p.cur_line()
+            let col: u64 = p.cur_col()
+            p.advance()
+            let prop: str = p.expect_prop_name()?
+            node = p.add_node(.Member { obj: node, prop: move prop, optional: false }, line, col)
+        } else if p.at(.LBracket) {
+            let line: u64 = p.cur_line()
+            let col: u64 = p.cur_col()
+            p.advance()
+            let idx: AstId = p.parse_expression()?
+            p.expect(.RBracket, "expected ] after index")?
+            node = p.add_node(.Index { obj: node, idx: idx, optional: false }, line, col)
+        } else {
+            running = false
+        }
+    }
+    node
+}
+
+priv fn Parser.is_method_key_after(p: Parser, offset: u64) -> bool {
+    let k: TokenKind = p.kind_at(offset)
+    if token_is_prop_key(k) {
+        return p.kind_at(offset + 1) == .LParen
+    }
+    if k == .LBracket {
+        let j: u64 = p.pos + offset
+        let depth: u64 = 0
+        let steps: u64 = 0
+        let done: bool = false
+        let result: bool = false
+        while !done && j < p.tokens.len() && steps < ARROW_LOOKAHEAD_MAX {
+            let kk: TokenKind = p.tokens[j].kind
+            if kk == .LBracket {
+                depth += 1
+            } else if kk == .RBracket {
+                if depth == 0 {
+                    done = true
+                } else {
+                    depth -= 1
+                    if depth == 0 {
+                        let ni: u64 = j + 1
+                        if ni < p.tokens.len() && p.tokens[ni].kind == .LParen {
+                            result = true
+                        }
+                        done = true
+                    }
+                }
+            } else if kk == .Eof {
+                done = true
+            }
+            j += 1
+            steps += 1
+        }
+        return result
+    }
+    false
+}
+
+priv fn Parser.parse_primary(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let line: u64 = p.cur_line()
+    let col: u64 = p.cur_col()
+    let kind: TokenKind = p.kind_at(0)
+    if kind == .Number {
+        let v: f64 = p.cur_num()
+        p.advance()
+        return p.add_node(.LitNum { v: v }, line, col)
+    }
+    if kind == .Str {
+        let s: str = p.cur_text()
+        p.advance()
+        return p.add_node(.LitStr { v: move s }, line, col)
+    }
+    if kind == .KwTrue || kind == .KwFalse {
+        let v: bool = kind == .KwTrue
+        p.advance()
+        return p.add_node(.LitBool { v: v }, line, col)
+    }
+    if kind == .KwNull {
+        p.advance()
+        return p.add_node(.LitNull, line, col)
+    }
+    if kind == .KwUndefined {
+        p.advance()
+        return p.add_node(.LitUndefined, line, col)
+    }
+    if kind == .KwThis {
+        p.advance()
+        return p.add_node(.This, line, col)
+    }
+    if kind == .KwFunction {
+        return p.parse_function_expr(false)?
+    }
+    if kind == .KwAsync {
+        if p.kind_at(1) == .KwFunction && !p.token_newline_at(p.pos + 1) {
+            return p.parse_function_expr(true)?
+        }
+        p.advance()
+        return p.add_node(.Ident { name: "async" }, line, col)
+    }
+    if kind == .Ident || kind == .KwOf {
+        let name: str = p.cur_text()
+        p.advance()
+        return p.add_node(.Ident { name: move name }, line, col)
+    }
+    if kind == .LBracket {
+        return p.parse_array_literal()?
+    }
+    if kind == .LBrace {
+        return p.parse_object_literal()?
+    }
+    if kind == .TemplateNoSub || kind == .TemplateHead {
+        return p.parse_template()?
+    }
+    if kind == .LParen {
+        p.advance()
+        let e: AstId = p.parse_expression()?
+        p.expect(.RParen, "expected ) after expression")?
+        return e
+    }
+    if kind == .KwNew {
+        return p.parse_new_expression()?
+    }
+    fail SyntaxErr {
+        message: "unexpected token in expression: ${p.cur_text()}",
+        line: line,
+        col: col,
+    }
+}
+
+priv fn Parser.parse_function_expr(mut p: Parser, is_async: bool) -> AstId fails { SyntaxErr } {
+    let line: u64 = p.cur_line()
+    let col: u64 = p.cur_col()
+    if is_async {
+        p.expect(.KwAsync, "expected async")?
+    }
+    p.expect(.KwFunction, "expected function")?
+    let name: Option<str> = .None
+    if p.at(.Ident) {
+        let n: str = p.cur_text()
+        p.advance()
+        name = .Some(n)
+    }
+    let params: Vec<Param> = p.parse_params()?
+    let body: AstId = p.parse_block()?
+    p.add_node(.FuncExpr {
+        name: move name,
+        params: move params,
+        body: body,
+        is_async: is_async,
+        is_arrow: false,
+        is_expr_body: false,
+    }, line, col)
+}
+
+priv fn Parser.parse_array_literal(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let line: u64 = p.cur_line()
+    let col: u64 = p.cur_col()
+    p.expect(.LBracket, "expected [")?
+    let elems: Vec<CallArg> = []
+    let running: bool = true
+    while running && !p.at(.RBracket) {
+        if p.at(.Comma) {
+            let hl: u64 = p.cur_line()
+            let hc: u64 = p.cur_col()
+            p.advance()
+            let u: AstId = p.add_node(.LitUndefined, hl, hc)
+            elems.push(CallArg { expr: u, is_spread: false })
+        } else {
+            let is_spread: bool = p.at(.DotDotDot)
+            if is_spread {
+                p.advance()
+            }
+            let e: AstId = p.parse_assignment()?
+            elems.push(CallArg { expr: e, is_spread: is_spread })
+            if p.at(.Comma) {
+                p.advance()
+            } else {
+                running = false
+            }
+        }
+    }
+    p.expect(.RBracket, "expected ] after array literal")?
+    p.add_node(.Array { elems: move elems }, line, col)
+}
+
+priv fn Parser.parse_object_literal(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let line: u64 = p.cur_line()
+    let col: u64 = p.cur_col()
+    p.expect(.LBrace, "expected {")?
+    let props: Vec<ObjProp> = []
+    let running: bool = true
+    while running && !p.at(.RBrace) {
+        if p.at(.DotDotDot) {
+            p.advance()
+            let e: AstId = p.parse_assignment()?
+            props.push(ObjProp {
+                key: "",
+                key_expr: .None,
+                value: e,
+                is_spread: true,
+                is_shorthand: false,
+            })
+            if p.at(.Comma) {
+                p.advance()
+            } else {
+                running = false
+            }
+        } else {
+            let is_async: bool = false
+            if p.at(.KwAsync) && p.is_method_key_after(1) {
+                is_async = true
+            }
+            if is_async {
+                p.advance()
+            }
+            let pl: u64 = p.cur_line()
+            let pc: u64 = p.cur_col()
+            let computed: bool = p.at(.LBracket)
+            let key: str = ""
+            let key_expr: Option<AstId> = .None
+            let shorthand_ok: bool = false
+            if computed {
+                p.advance()
+                let ke: AstId = p.parse_assignment()?
+                p.expect(.RBracket, "expected ] after computed key")?
+                key_expr = .Some(ke)
+            } else {
+                let key_kind: TokenKind = p.kind_at(0)
+                if !token_is_prop_key(key_kind) {
+                    fail SyntaxErr { message: "expected property name", line: p.cur_line(), col: p.cur_col() }
+                }
+                shorthand_ok = token_is_ident_ref(key_kind)
+                key = p.cur_text()
+                p.advance()
+            }
+            if p.at(.LParen) {
+                let params: Vec<Param> = p.parse_params()?
+                let body: AstId = p.parse_block()?
+                let func_name: Option<str> = .None
+                if !computed {
+                    let fname: str = key.clone()
+                    func_name = .Some(fname)
+                }
+                let fn_id: AstId = p.add_node(.FuncExpr {
+                    name: move func_name,
+                    params: move params,
+                    body: body,
+                    is_async: is_async,
+                    is_arrow: false,
+                    is_expr_body: false,
+                }, pl, pc)
+                props.push(ObjProp {
+                    key: move key,
+                    key_expr: move key_expr,
+                    value: fn_id,
+                    is_spread: false,
+                    is_shorthand: false,
+                })
+            } else if computed {
+                p.expect(.Colon, "expected : after computed key")?
+                let val: AstId = p.parse_assignment()?
+                props.push(ObjProp {
+                    key: move key,
+                    key_expr: move key_expr,
+                    value: val,
+                    is_spread: false,
+                    is_shorthand: false,
+                })
+            } else if p.at(.Colon) {
+                p.advance()
+                let val: AstId = p.parse_assignment()?
+                props.push(ObjProp {
+                    key: move key,
+                    key_expr: move key_expr,
+                    value: val,
+                    is_spread: false,
+                    is_shorthand: false,
+                })
+            } else {
+                if !shorthand_ok {
+                    fail SyntaxErr { message: "expected : in object literal", line: p.cur_line(), col: p.cur_col() }
+                }
+                let ident_node: AstId = p.add_node(.Ident { name: key.clone() }, pl, pc)
+                props.push(ObjProp {
+                    key: move key,
+                    key_expr: move key_expr,
+                    value: ident_node,
+                    is_spread: false,
+                    is_shorthand: true,
+                })
+            }
+            if p.at(.Comma) {
+                p.advance()
+            } else {
+                running = false
+            }
+        }
+    }
+    p.expect(.RBrace, "expected } after object literal")?
+    p.add_node(.Object { props: move props }, line, col)
+}
+
+priv fn Parser.parse_template(mut p: Parser) -> AstId fails { SyntaxErr } {
+    let line: u64 = p.cur_line()
+    let col: u64 = p.cur_col()
+    let parts: Vec<str> = []
+    let exprs: Vec<AstId> = []
+    if p.at(.TemplateNoSub) {
+        let text: str = p.cur_text()
+        p.advance()
+        parts.push(text)
+        return p.add_node(.Template { parts: move parts, exprs: move exprs }, line, col)
+    }
+    let head: str = p.cur_text()
+    p.advance()
+    parts.push(head)
+    let running: bool = true
+    while running {
+        let e: AstId = p.parse_expression()?
+        exprs.push(e)
+        p.expect(.RBrace, "expected } in template literal")?
+        if p.at(.TemplateMiddle) {
+            let m: str = p.cur_text()
+            p.advance()
+            parts.push(m)
+        } else if p.at(.TemplateTail) {
+            let tl: str = p.cur_text()
+            p.advance()
+            parts.push(tl)
+            running = false
+        } else {
+            fail SyntaxErr { message: "unterminated template literal", line: p.cur_line(), col: p.cur_col() }
+        }
+    }
+    p.add_node(.Template { parts: move parts, exprs: move exprs }, line, col)
+}
