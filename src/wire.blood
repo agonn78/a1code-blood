@@ -720,6 +720,11 @@ priv fn curl_take(mut st: CurlState, slot: u32, gen: u32) -> Option<CurlBody> {
     .None
 }
 
+/// Lit un chunk du corps curl en consultant `a1code.wire.Cancel` (et
+/// `std.tasks.scope_cancelled()`) avant chaque tranche et après la lecture :
+/// sous `BLOOD_THREADS=1` (sans tâche veilleuse), Échap/arrêt interrompt donc
+/// la boucle de lecture sans attendre le timeout d'inactivité. Un buffer déjà
+/// reçu n'est jamais rendu si l'annulation est déjà levée.
 priv fn curl_body_read(move body: CurlBody, max_bytes: u64) -> (CurlBody, Result<ClientBodyChunk, ClientError>) needs { std.sys.Process, std.sys.Clock, a1code.wire.Cancel } {
     let body: CurlBody = body
     let limit: u64 = if max_bytes == 0u64 { 16_384u64 } else { max_bytes }
@@ -756,6 +761,12 @@ priv fn curl_body_read(move body: CurlBody, max_bytes: u64) -> (CurlBody, Result
             .Err(_) => return (body, .Err(ClientError.Request { url: body.url.clone(), kind: RequestError.Transport { detail: "lecture du flux curl impossible" } })),
         }
         if got > 0u64 {
+            // Vérification après la tranche de lecture : sous BLOOD_THREADS=1
+            // (sans tâche veilleuse), une annulation tombée pendant le read
+            // court ne doit pas rendre un chunk supplémentaire.
+            if a1code.wire.Cancel.cancelled() || std.tasks.scope_cancelled() {
+                return (body, .Err(ClientError.Request { url: body.url.clone(), kind: RequestError.Cancelled }))
+            }
             let now: u64 = std.sys.Clock.now()
             body.buf.push_bytes(tmp.view_of())
             body.last_ns = now
@@ -865,6 +876,13 @@ pub layer CurlClient(move env_entries: Vec<str>): Client needs { std.sys.Process
                     }
                 }
             }
+        }
+        // Annulation pendant la lecture/parsing des en-têtes : ne jamais
+        // retourner un flux ouvert à un appelant déjà annulé (BLOOD_THREADS=1
+        // compris, où `wire.Cancel` est consulté directement dans la boucle).
+        if a1code.wire.Cancel.cancelled() || std.tasks.scope_cancelled() {
+            child.abort()
+            fail ClientError.Request { url: req.url.clone(), kind: RequestError.Cancelled }
         }
         let (status, headers, body_offset) = match parsed {
             .Some(head) => head,

@@ -674,11 +674,83 @@ priv fn scan_function_calls(text: str, mut out: Vec<TextCallCand>) {
     }
 }
 
+/// Vrai si `c` est une lettre/chiffre ou un caractère non ASCII (contenu
+/// textuel hors bloc d'appel, par opposition à la ponctuation/aux délimiteurs).
+priv fn outside_word_char(c: u32) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 128u32
+}
+
+/// Vrai si le reste après ``` est vide ou un simple jeton de langage (`json`,
+/// `xml`, `JSON`…) sans prose ni espace.
+priv fn fence_lang_token_only(rest: str) -> bool {
+    if rest.is_empty() {
+        return true
+    }
+    for c in rest.chars() {
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '+'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Vrai si `s` (texte hors des blocs candidats) porte de la prose
+/// substantielle : seuls espaces, ponctuation courte, clôtures de code
+/// (```lang) et titres Markdown (`#…`) sont tolérés autour d'un appel.
+priv fn outside_substantive(s: str) -> bool {
+    for raw in s.lines() {
+        let line: str = raw.trim().clone()
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("```") {
+            let rest: str = line[3u64..line.len()].trim().clone()
+            if fence_lang_token_only(rest) {
+                continue
+            }
+            return true
+        }
+        if line.starts_with("#") {
+            continue
+        }
+        for c in line.chars() {
+            if outside_word_char(c) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Vrai si le texte hors des intervalles candidats contient de la prose
+/// substantielle : dans ce cas les blocs ```json / <tool_call> / <tools> /
+/// <function> cités par une réponse explicative ne doivent pas être exécutés.
+priv fn extract_has_substantive_outside(text: str, cands: Vec<TextCallCand>) -> bool {
+    let outside: str = ""
+    let cursor: u64 = 0u64
+    for i in 0..cands.len() {
+        let pos: u64 = cands[i].pos
+        let end: u64 = cands[i].end
+        if pos > cursor {
+            outside.push(text[cursor..pos].clone())
+        }
+        if end > cursor {
+            cursor = end
+        }
+    }
+    if cursor < text.len() {
+        outside.push(text[cursor..text.len()].clone())
+    }
+    outside_substantive(outside)
+}
+
 /// Extrait les appels d'outils émis en texte dans `text` (voir l'en-tête de
 /// section) : candidats triés par position d'apparition, intervalles qui se
 /// chevauchent dédupliqués (le même appel lu par deux motifs ne compte qu'une
 /// fois), ids synthétiques déterministes `call_text_<n>` dans cet ordre.
-/// Vide quand le texte ne porte aucun appel reconnu.
+/// Vide quand le texte ne porte aucun appel reconnu, ou quand une prose
+/// substantielle entoure les blocs candidats (exemple cité dans une réponse).
 priv fn extract_text_tool_calls(text: str) -> Vec<a1code.model.ToolCallReq> {
     let cands: Vec<TextCallCand> = []
     scan_bare_json_call(text, mut cands)
@@ -701,6 +773,9 @@ priv fn extract_text_tool_calls(text: str) -> Vec<a1code.model.ToolCallReq> {
                 }
             }
         }
+    }
+    if n > 0u64 && extract_has_substantive_outside(text, sorted.clone()) {
+        return []
     }
     let out: Vec<a1code.model.ToolCallReq> = []
     let idx: u64 = 0u64
@@ -796,101 +871,174 @@ priv struct ToolCallAcc {
     priv args: str
 }
 
-/// Plafond mémoire du texte de raisonnement accumulé dans un flux (octets,
-/// frontière UTF-8) : le raisonnement reste volatile et ne doit jamais faire
-/// croître la RAM sans borne.
+/// Plafond mémoire d'un fragment de raisonnement rendu dans un flux (octets,
+/// frontière UTF-8) : en cas de dépassement on conserve la fin (les pensées
+/// les plus récentes), jamais le début.
 priv const MAX_REASONING_MEM: u64 = 16_384u64
 
-/// État d'assemblage d'un flux SSE Chat Completions : deltas de texte dans l'ordre
-/// d'arrivée (`chunks`, concaténés dans `text`) et fragments de tool_calls par index.
-/// `pending_thinking` : un delta de raisonnement a été vu et pas encore signalé
-/// à l'appelant du pull ; `pending_thinking_text` porte le fragment (borné à
-/// [[MAX_REASONING_MEM]]) à rendre ensuite en `.ThinkingText`, sans jamais entrer
-/// dans `text`/`chunks` ni dans les tool-calls.
+/// Plafond du tampon SSE partiel en attente de fin de ligne/événement.
+priv const MAX_SSE_PENDING: u64 = 1_048_576u64
+
+/// Élément ordonné de sortie d'un flux pull : l'ordre d'arrivée entre texte,
+/// signaux/fragments de raisonnement et usage est celui de la file.
+@derive(Eq, Show)
+priv enum PullQueued {
+    Text { text: str }
+    Thinking
+    ThinkingText { text: str }
+    Usage
+}
+
+/// État d'assemblage d'un flux SSE Chat Completions : file ordonnée de sorties
+/// pull (`queue`, drainée FIFO), texte concaténé (`text`), fragments de
+/// tool_calls par index, raison d'arrêt et marqueur `[DONE]`. Les fragments de
+/// raisonnement restent dans la file (jamais dans `text`/`calls`) et sont bornés
+/// par [[MAX_REASONING_MEM]] en conservant leur suffixe le plus récent.
 priv struct DeltaAcc {
-    priv chunks: Vec<str>
+    priv queue: Vec<PullQueued>
     priv text: str
     priv calls: Vec<ToolCallAcc>
-    priv seen_delta: bool
-    priv pending_thinking: bool
-    priv pending_thinking_text: str
+    priv saw_text_delta: bool
+    priv saw_tool_fragment: bool
+    priv finish_reason: str
+    priv saw_done: bool
     /// Usage rapporté par le fournisseur (chunk final `usage` Chat) :
     /// tokens prompt/complétion.
     priv prompt_tokens: u64
     priv completion_tokens: u64
     priv cached_tokens: u64
     priv usage_seen: bool
+    priv usage_queued: bool
+    /// Tampon SSE de l'événement en cours (`data:` consécutifs, joints par `\n`).
+    priv event_data: str
+    priv event_has_data: bool
+    /// BOM UTF-8 initial déjà traité (une seule fois au début du flux).
+    priv bom_checked: bool
 }
 
 priv fn delta_acc_new() -> DeltaAcc {
-    DeltaAcc { chunks: [], text: "", calls: [], seen_delta: false, pending_thinking: false, pending_thinking_text: "", prompt_tokens: 0u64, completion_tokens: 0u64, cached_tokens: 0u64, usage_seen: false }
+    DeltaAcc { queue: [], text: "", calls: [], saw_text_delta: false, saw_tool_fragment: false, finish_reason: "", saw_done: false, prompt_tokens: 0u64, completion_tokens: 0u64, cached_tokens: 0u64, usage_seen: false, usage_queued: false, event_data: "", event_has_data: false, bom_checked: false }
 }
 
-/// Texte d'un tableau `reasoning_details` OpenRouter (objets `{text: ...}` ou
-/// `{summary: ...}`) ; concaténé dans l'ordre, vide sinon.
+/// Conserve au plus `max` octets en fin de `s` (frontière UTF-8) : les
+/// pensées les plus récentes ne sont jamais tronquées au profit du passé.
+priv fn cap_tail_utf8(s: str, max: u64) -> str {
+    if s.len() <= max {
+        return s.clone()
+    }
+    let start: u64 = s.len() - max
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1u64
+    }
+    s[start..s.len()].clone()
+}
+
+/// Vrai si `v` porte une chaîne non vide au champ `key`.
+priv fn json_nonempty_str(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(raw) => match raw.as_str_view() {
+            .Some(s) => !s.is_empty(),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+/// Texte d'un élément `reasoning_details` : `text` s'il est une chaîne non
+/// vide, sinon repli `summary` (chaîne non vide).
+priv fn reasoning_piece_from_value(v: std.json.Value) -> str {
+    match v.get_view("text") {
+        .Some(raw) => match raw.as_str_view() {
+            .Some(s) => if !s.is_empty() {
+                return s.to_owned()
+            },
+            .None => {}
+        },
+        .None => {}
+    }
+    match v.get_view("summary") {
+        .Some(raw) => match raw.as_str_view() {
+            .Some(s) => if !s.is_empty() {
+                return s.to_owned()
+            },
+            .None => {}
+        },
+        .None => {}
+    }
+    ""
+}
+
+/// Un élément `reasoning_details` mérite-t-il un signal de raisonnement ?
+/// Oui seulement pour du texte/summary/signature non vide (pas pour `[]`,
+/// `{"text": null}` ni `{"text": ""}`).
+priv fn reasoning_item_has_signal(item: std.json.Value) -> bool {
+    json_nonempty_str(item.clone(), "text") || json_nonempty_str(item.clone(), "summary") || json_nonempty_str(item, "signature")
+}
+
+/// Texte d'un tableau ou objet `reasoning_details` OpenRouter
+/// (`{text: ...}`/`{summary: ...}`, en tableau ou objet racine) ; concaténé
+/// dans l'ordre, vide sinon.
 priv fn reasoning_details_text(details: std.json.Value) -> str {
     let out: str = ""
     if details.is_array() {
         for i in 0..details.len() {
             let .Some(item) = details.at_view(i) else { continue }
-            if !item.is_object() {
-                continue
+            if item.is_object() {
+                let piece: str = reasoning_piece_from_value(item.clone())
+                if !piece.is_empty() {
+                    out.push(piece)
+                }
             }
-            let piece: str = match item.get_view("text") {
-                .Some(raw) => match raw.as_str_view() {
-                    .Some(s) => s.to_owned(),
-                    .None => "",
-                },
-                .None => match item.get_view("summary") {
-                    .Some(raw) => match raw.as_str_view() {
-                        .Some(s) => s.to_owned(),
-                        .None => "",
-                    },
-                    .None => "",
-                },
-            }
-            out.push(piece)
         }
     } else if details.is_object() {
-        match details.get_view("text") {
-            .Some(raw) => match raw.as_str_view() {
-                .Some(s) => out.push(s),
-                .None => {}
-            },
-            .None => {}
-        }
+        out.push(reasoning_piece_from_value(details))
     }
     out
 }
 
+/// `reasoning_details` porte-t-il un contenu de raisonnement non vide ?
+priv fn reasoning_details_has_signal(details: std.json.Value) -> bool {
+    if details.is_array() {
+        for i in 0..details.len() {
+            let .Some(item) = details.at_view(i) else { continue }
+            if item.is_object() && reasoning_item_has_signal(item.clone()) {
+                return true
+            }
+        }
+        return false
+    }
+    if details.is_object() {
+        return reasoning_item_has_signal(details)
+    }
+    false
+}
+
 /// Extrait un delta de raisonnement (`reasoning_content`/`reasoning`/`thinking`
-/// ou `reasoning_details`) : un champ présent non-null lève `pending_thinking`
-/// (même vide), son texte alimente `pending_thinking_text` sans jamais toucher
-/// `text`/`chunks` et reste borné à [[MAX_REASONING_MEM]] (frontière UTF-8).
+/// ou `reasoning_details`) : seuls des contenus non vides signalent/émettent
+/// `.Thinking` (+ `.ThinkingText` si du texte existe), dans l'ordre d'arrivée
+/// de la file ; jamais dans `text` ni dans les tool-calls.
 priv fn delta_acc_apply_reasoning(mut acc: DeltaAcc, delta: std.json.Value) {
-    let seen: bool = false
+    let signal: bool = false
     let piece: str = ""
     for field in ["reasoning_content", "reasoning", "thinking"] {
         match delta.get_view(field) {
-            .Some(raw) if !raw.is_null() => {
-                seen = true
-                if piece.is_empty() {
-                    match raw.as_str_view() {
-                        .Some(s) => {
-                            if !s.is_empty() {
-                                piece = s.to_owned()
-                            }
-                        }
-                        .None => {}
+            .Some(raw) if !raw.is_null() => match raw.as_str_view() {
+                .Some(s) => if !s.is_empty() {
+                    signal = true
+                    if piece.is_empty() {
+                        piece = s.to_owned()
                     }
-                }
-            }
+                },
+                .None => {}
+            },
             _ => {}
         }
     }
     match delta.get_view("reasoning_details") {
         .Some(raw) if !raw.is_null() => {
-            seen = true
+            if reasoning_details_has_signal(raw.clone()) {
+                signal = true
+            }
             if piece.is_empty() {
                 let detail_piece: str = reasoning_details_text(raw.clone())
                 if !detail_piece.is_empty() {
@@ -900,20 +1048,11 @@ priv fn delta_acc_apply_reasoning(mut acc: DeltaAcc, delta: std.json.Value) {
         }
         _ => {}
     }
-    if seen {
-        acc.pending_thinking = true
-    }
-    if !piece.is_empty() {
-        let existing: str = acc.pending_thinking_text.clone()
-        if existing.len() >= MAX_REASONING_MEM {
-            acc.pending_thinking_text = existing[0..existing.floor_char_boundary(MAX_REASONING_MEM)].clone()
-        } else {
-            let combined: str = "${existing}${piece}"
-            if combined.len() > MAX_REASONING_MEM {
-                acc.pending_thinking_text = combined[0..combined.floor_char_boundary(MAX_REASONING_MEM)].clone()
-            } else {
-                acc.pending_thinking_text = combined
-            }
+    if signal {
+        acc.queue.push(PullQueued.Thinking)
+        if !piece.is_empty() {
+            let bounded: str = cap_tail_utf8(piece.clone(), MAX_REASONING_MEM)
+            acc.queue.push(PullQueued.ThinkingText { text: bounded })
         }
     }
 }
@@ -972,23 +1111,28 @@ priv fn delta_acc_apply_tool_frag(mut acc: DeltaAcc, frag: std.json.Value, posit
         }
         .None => {}
     }
+    acc.saw_tool_fragment = true
 }
 
 /// Applique un chunk déjà parsé (`choices[0].delta.content` / `.tool_calls[]`) à l'accumulateur.
 /// Un `choices` vide (chunk de consommation finale) est toléré et ignoré ; une erreur
-/// rapportée dans le flux (`error` présent) est un `BadResponse`.
+/// rapportée dans le flux (`error` non nul) est un `BadResponse` (`"error": null` ignoré).
 priv fn delta_acc_apply_value(mut acc: DeltaAcc, chunk: std.json.Value) fails { a1code.model.ModelError } {
     match chunk.get_view("error") {
-        .Some(err) => fail a1code.model.ModelError.BadResponse { detail: "erreur rapportée dans le flux : ${truncate(err.encode(), 200)}" },
+        .Some(err) => if !err.is_null() {
+            fail a1code.model.ModelError.BadResponse { detail: "erreur rapportée dans le flux : ${truncate(err.encode(), 200)}" }
+        },
         .None => {}
     }
     match chunk.get_view("usage") {
-        .Some(usage) if usage.is_object() => {
+        .Some(usage) if !usage.is_null() && usage.is_object() => {
+            acc.usage_seen = true
+            let any_tokens: bool = false
             match usage.get_view("prompt_tokens") {
                 .Some(raw) => match raw.as_u64() {
                     .Some(n) => {
                         acc.prompt_tokens = n
-                        acc.usage_seen = true
+                        any_tokens = true
                     }
                     .None => {}
                 },
@@ -998,7 +1142,7 @@ priv fn delta_acc_apply_value(mut acc: DeltaAcc, chunk: std.json.Value) fails { 
                 .Some(raw) => match raw.as_u64() {
                     .Some(n) => {
                         acc.completion_tokens = n
-                        acc.usage_seen = true
+                        any_tokens = true
                     }
                     .None => {}
                 },
@@ -1007,12 +1151,19 @@ priv fn delta_acc_apply_value(mut acc: DeltaAcc, chunk: std.json.Value) fails { 
             match usage.get_view("prompt_tokens_details") {
                 .Some(det) if det.is_object() => match det.get_view("cached_tokens") {
                     .Some(raw) => match raw.as_u64() {
-                        .Some(n) => acc.cached_tokens = n,
-                        .None => {},
+                        .Some(n) => {
+                            acc.cached_tokens = n
+                            any_tokens = true
+                        }
+                        .None => {}
                     },
-                    .None => {},
+                    .None => {}
                 },
                 _ => {}
+            }
+            if any_tokens && !acc.usage_queued {
+                acc.queue.push(PullQueued.Usage)
+                acc.usage_queued = true
             }
         }
         _ => {}
@@ -1029,15 +1180,25 @@ priv fn delta_acc_apply_value(mut acc: DeltaAcc, chunk: std.json.Value) fails { 
     let .Some(choice) = choices.at_view(0) else {
         fail a1code.model.ModelError.BadResponse { detail: "choices vide dans un chunk SSE" }
     }
+    // `finish_reason` peut arriver sur un choix sans `delta` : le lire avant
+    // tout retour anticipé.
+    match choice.get_view("finish_reason") {
+        .Some(raw) if !raw.is_null() => match raw.as_str_view() {
+            .Some(s) => if !s.is_empty() {
+                acc.finish_reason = s.to_owned()
+            },
+            .None => {}
+        },
+        _ => {}
+    }
     let .Some(delta) = choice.get_view("delta") else {
         return
     }
     if !delta.is_object() {
         fail a1code.model.ModelError.BadResponse { detail: "delta présent mais non objet dans le flux" }
     }
-    acc.seen_delta = true
-    // Signal + texte de raisonnement : le contenu reste en mémoire volatile
-    // (champ `pending_thinking_text`, jamais dans `text`/`chunks`/tool-calls).
+    // Signal + texte de raisonnement : poussés dans la file dans l'ordre
+    // d'arrivée (jamais dans `text`/tool-calls), bornés en conservant la fin.
     delta_acc_apply_reasoning(mut acc, delta.clone())
     // `content: null` (premier chunk de llama.cpp : {"role":"assistant","content":null})
     // est un delta vide légitime ; seul un autre type présent reste un BadResponse.
@@ -1047,8 +1208,9 @@ priv fn delta_acc_apply_value(mut acc: DeltaAcc, chunk: std.json.Value) fails { 
             .Some(s) => {
                 let piece: str = s.to_owned()
                 if !piece.is_empty() {
-                    acc.chunks.push(piece.clone())
-                    acc.text.push(piece)
+                    acc.saw_text_delta = true
+                    acc.text.push(piece.clone())
+                    acc.queue.push(PullQueued.Text { text: piece })
                 }
             }
             .None => fail a1code.model.ModelError.BadResponse { detail: "content delta non textuel dans le flux" },
@@ -1079,6 +1241,9 @@ priv fn delta_acc_apply_value(mut acc: DeltaAcc, chunk: std.json.Value) fails { 
 /// (le réacteur HTTP abandonne la lecture en cours). Rendu `Result` pour que
 /// l'appelant distingue annulation utilisateur et erreur transport.
 pub fn read_body_cancellable(mut handle: a1code.wire.BodyHandle, max_bytes: u64) -> Result<a1code.wire.ClientBodyChunk, a1code.wire.ClientError> needs { a1code.wire.Client, a1code.agent.CancelToken, std.tasks.Tasks } {
+    if a1code.agent.CancelToken.cancelled() {
+        return .Err(a1code.wire.ClientError.Request { url: "", kind: a1code.wire.RequestError.Cancelled })
+    }
     if std.tasks.Tasks.width() <= 1u64 {
         let direct: Result<a1code.wire.ClientBodyChunk, a1code.wire.ClientError> = try { .Ok(a1code.wire.Client.read_body(mut handle, max_bytes)?) } catch { e => .Err(e) }
         return direct
@@ -1166,10 +1331,15 @@ pub fn execute_cancellable(req: a1code.wire.ClientRequest) -> Result<a1code.wire
 }
 
 /// Applique un payload `data:` (JSON d'un chunk, hors `[DONE]`) à l'accumulateur.
-/// Rend `false` sur `[DONE]` : fin de flux signalée par le fournisseur.
+/// Rend `false` sur `[DONE]` (et marque `saw_done`) : fin de flux signalée par
+/// le fournisseur. Un payload vide/blanc est ignoré.
 priv fn delta_acc_apply_payload(mut acc: DeltaAcc, payload: str) -> bool fails { a1code.model.ModelError } {
     let trimmed: str = payload.trim().clone()
+    if trimmed.is_empty() {
+        return true
+    }
     if trimmed == "[DONE]" {
+        acc.saw_done = true
         return false
     }
     let value: std.json.Value = try { std.json.Value.parse(trimmed)? } catch {
@@ -1179,14 +1349,11 @@ priv fn delta_acc_apply_payload(mut acc: DeltaAcc, payload: str) -> bool fails {
     true
 }
 
-/// Applique une ligne SSE complète à l'accumulateur. Rend `false` seulement sur
-/// `data: [DONE]`. Lignes vides, commentaires (`:`) et champs `event:`/`id:`/`retry:`
-/// sont ignorés — seul `data:` porte un delta chez les fournisseurs Chat Completions.
-/// Délai d'inactivité des flux : 15 s (contre 60 s du preset streaming —
-/// borne la latence d'annulation Échap quand le serveur ne répond plus,
-/// au prix d'un `Cancelled` sur les pauses légitimes au-delà).
+/// Délai d'inactivité des flux : 60 s (pauses de raisonnement légitimes) ;
+/// l'annulation Échap reste consultée entre chaque tranche de lecture et par
+/// le transport curl, sans attendre ce délai.
 pub fn streaming_timeout() -> a1code.wire.ClientTimeout {
-    a1code.wire.ClientTimeout { connect_ms: 10_000u64, headers_ms: 120_000u64, total_ms: 0u64, idle_ms: 15_000u64 }
+    a1code.wire.ClientTimeout { connect_ms: 10_000u64, headers_ms: 120_000u64, total_ms: 0u64, idle_ms: 60_000u64 }
 }
 
 /// Raison d'un arrêt immédiat sur HTTP 429.
@@ -1433,7 +1600,7 @@ pub fn open_stream_with_retry(url: str, body: str, api_key: str) -> (u16, a1code
     let attempt: u64 = 0u64
     while true {
         let req: a1code.wire.ClientRequest = try {
-            authed_post(url, api_key)?.with_json_body(body).with_timeout(streaming_timeout())
+            authed_post(url, api_key)?.with_header("Accept", "text/event-stream")?.with_json_body(body).with_timeout(streaming_timeout())
         } catch {
             e => fail a1code.model.ModelError.Unavailable { detail: invalid_header_detail(e) },
         }
@@ -1518,15 +1685,47 @@ pub fn open_stream_with_retry(url: str, body: str, api_key: str) -> (u16, a1code
 
 }
 
+/// Flush l'événement SSE en cours (lignes `data:` accumulées, jointes par `\n`).
+/// Une donnée vide/blanche est ignorée ; `[DONE]` fait rendre `false`.
+priv fn delta_acc_flush_event(mut acc: DeltaAcc) -> bool fails { a1code.model.ModelError } {
+    if !acc.event_has_data {
+        return true
+    }
+    let payload: str = acc.event_data.clone()
+    acc.event_data = ""
+    acc.event_has_data = false
+    if payload.trim().is_empty() {
+        return true
+    }
+    delta_acc_apply_payload(mut acc, payload)?
+}
+
+/// Traite une ligne SSE (sans terminateur) : accumule les `data:` consécutifs,
+/// flush l'événement sur ligne vide, ignore commentaires/`event:`/`id:`/`retry:`.
+/// Rend `false` seulement quand un événement `[DONE]` a été flushé.
 priv fn delta_acc_apply_line(mut acc: DeltaAcc, line: str) -> bool fails { a1code.model.ModelError } {
     if line.is_empty() {
-        return true
+        return delta_acc_flush_event(mut acc)?
     }
     if line.starts_with(":") {
         return true
     }
     if line.starts_with("data:") {
-        return delta_acc_apply_payload(mut acc, line[5..line.len()].clone())?
+        let raw: str = line[5u64..line.len()].clone()
+        let payload: str = if raw.starts_with(" ") { raw[1u64..raw.len()].clone() } else { raw }
+        if acc.event_has_data {
+            acc.event_data.push("\n")
+        }
+        acc.event_data.push(payload)
+        acc.event_has_data = true
+        return true
+    }
+    if line == "data" {
+        if acc.event_has_data {
+            acc.event_data.push("\n")
+        }
+        acc.event_has_data = true
+        return true
     }
     true
 }
@@ -1534,9 +1733,17 @@ priv fn delta_acc_apply_line(mut acc: DeltaAcc, line: str) -> bool fails { a1cod
 /// Termine l'assemblage : `(chunks de texte delta, réponse finale)`.
 /// Les appels d'outils sont rendus triés par `index` croissant, `id`/`name` requis ;
 /// sans appel d'outil, la réponse est le texte concaténé des deltas. Un flux sans
-/// aucun delta exploitable est un `BadResponse`.
+/// texte ni appel exploitable, ou un `finish_reason` anormal, est un `BadResponse`
+/// avec un détail explicite.
 priv fn delta_acc_finish(move acc: DeltaAcc) -> (Vec<str>, a1code.model.Reply) fails { a1code.model.ModelError } {
-    let DeltaAcc { chunks, text, calls, seen_delta, pending_thinking: _, pending_thinking_text: _, prompt_tokens: _, completion_tokens: _, cached_tokens: _, usage_seen: _ } = move acc
+    let DeltaAcc { queue, text, calls, saw_text_delta, saw_tool_fragment, finish_reason, saw_done: _, prompt_tokens: _, completion_tokens: _, cached_tokens: _, usage_seen: _, usage_queued: _, event_data: _, event_has_data: _, bom_checked: _ } = move acc
+    let chunks: Vec<str> = []
+    for entry in move queue {
+        match move entry {
+            PullQueued.Text { text: piece } => chunks.push(piece),
+            _ => {}
+        }
+    }
     if !calls.is_empty() {
         let sorted: Vec<ToolCallAcc> = calls
         let n: u64 = sorted.len()
@@ -1564,8 +1771,18 @@ priv fn delta_acc_finish(move acc: DeltaAcc) -> (Vec<str>, a1code.model.Reply) f
         }
         return (chunks, a1code.model.Reply.ToolCalls { calls: out })
     }
-    if !seen_delta {
-        fail a1code.model.ModelError.BadResponse { detail: "flux SSE terminé sans aucun delta exploitable" }
+    if finish_reason == "length" {
+        fail a1code.model.ModelError.BadResponse { detail: "réponse tronquée par la limite de tokens de sortie (finish_reason=length)" }
+    }
+    if finish_reason == "content_filter" {
+        fail a1code.model.ModelError.BadResponse { detail: "réponse filtrée par le fournisseur (finish_reason=content_filter)" }
+    }
+    if finish_reason == "tool_calls" {
+        fail a1code.model.ModelError.BadResponse { detail: "finish_reason=tool_calls mais aucun appel d'outil dans le flux" }
+    }
+    if !saw_text_delta || text.is_empty() {
+        let extra: str = if saw_tool_fragment { " (fragments d'outil incomplets)" } else { "" }
+        fail a1code.model.ModelError.BadResponse { detail: "flux SSE terminé sans contenu textuel exploitable${extra}" }
     }
     let extracted: Vec<a1code.model.ToolCallReq> = extract_text_tool_calls(text)
     if !extracted.is_empty() {
@@ -1588,19 +1805,45 @@ pub fn sse_line_text(bytes: Vec<u8>) -> str fails { a1code.model.ModelError } {
     text
 }
 
-/// État d'un flux pull HTTP ouvert : le handle de corps en cours, l'accumulateur
-/// de deltas déjà lus, les octets de la ligne SSE partielle en attente, le fait
-/// que la fin de flux (`[DONE]` ou EOF) soit atteinte, et l'indice du prochain
-/// chunk de texte de `acc.chunks` à rendre à l'appelant.
+/// Vide la file en collectant les deltas texte dans l'ordre (pour
+/// `chat_reply_streaming`, qui ne consomme pas le pull et ne doit pas retenir
+/// les fragments de raisonnement).
+priv fn delta_acc_drain_text_chunks(mut acc: DeltaAcc) -> Vec<str> {
+    let out: Vec<str> = []
+    while !acc.queue.is_empty() {
+        let removed: Option<PullQueued> = try { .Some(acc.queue.remove(0u64)?) } catch {
+            std.NotFound { .. } => .None,
+        }
+        match removed {
+            .Some(entry) => match move entry {
+                PullQueued.Text { text } => out.push(text),
+                _ => {}
+            },
+            .None => {}
+        }
+    }
+    out
+}
+
+/// Ferme un handle de corps optionnel (déjà fermé sur timeout idempotence).
+priv fn close_optional_handle(move handle: Option<a1code.wire.BodyHandle>) needs { a1code.wire.Client } {
+    match move handle {
+        .Some(h) => a1code.wire.Client.close_body_quiet(move h),
+        .None => {}
+    }
+}
+
+/// État d'un flux pull HTTP ouvert : le handle de corps (absent après la
+/// fermeture sur timeout d'inactivité), l'accumulateur de deltas, les octets
+/// SSE partiels en attente, la fin de flux atteinte et le marqueur de timeout
+/// d'inactivité (pour distinguer annulation et délai dépassé dans `finish`).
 pub struct PullHttpStream {
     priv id: u64
-    priv handle: a1code.wire.BodyHandle
+    priv handle: Option<a1code.wire.BodyHandle>
     priv acc: DeltaAcc
     priv pending: Vec<u8>
     priv done: bool
-    priv handed: u64
-    /// Chunk `Usage` déjà rendu à l'appelant du pull.
-    priv usage_handed: bool
+    priv timed_out: bool
 }
 
 /// État partagé des flux pull ouverts par un même `HttpModel` : les streams
@@ -1613,92 +1856,162 @@ pub struct PullHttpState {
     priv next_id: u64
 }
 
-/// Applique les lignes SSE complètes de `pending` à l'accumulateur (et la ligne
-/// finale partielle si `body_done`), rendant `(acc, reste, terminé)` : `terminé`
-/// si `[DONE]` a été vu ou si le corps est épuisé. Le reste est la ligne
-/// partielle en attente du prochain `read_body` (vide si terminé). Pur : aucun
-/// accès au transport, les erreurs sont rendues à l'appelant qui ferme le handle.
+/// Applique les octets SSE de `pending` à l'accumulateur (lignes complètes,
+/// terminateurs `\r\n`/`\n`/`\r`, lignes `data:` consécutives jointes par `\n`,
+/// BOM initial retiré, événement final flushé à EOF), rendant `(acc, reste,
+/// terminé)`. `terminé` si `[DONE]` a été vu ou si le corps est épuisé. À EOF,
+/// un flux sans `[DONE]` ni `finish_reason` non vide est un `BadResponse`
+/// (flux tronqué). Un tampon partiel > [[MAX_SSE_PENDING]] échoue proprement.
+/// Pur : aucun accès au transport, l'appelant ferme le handle sur erreur.
 priv fn pull_http_process_lines(move acc: DeltaAcc, move pending: Vec<u8>, body_done: bool) -> Result<(DeltaAcc, Vec<u8>, bool), a1code.model.ModelError> {
-    loop (start: u64 = 0u64) {
-        let nl: u64 = start
-        while nl < pending.len() && pending[nl] != '\n' {
-            nl += 1u64
+    let acc: DeltaAcc = acc
+    let pending: Vec<u8> = pending
+    if !acc.bom_checked {
+        if pending.len() >= 3u64 {
+            if pending[0u64] == 0xEFu8 && pending[1u64] == 0xBBu8 && pending[2u64] == 0xBFu8 {
+                pending = pending.slice(3u64, pending.len())
+            }
+            acc.bom_checked = true
+        } else if body_done {
+            acc.bom_checked = true
+        } else if (pending.len() == 1u64 && pending[0u64] == 0xEFu8) || (pending.len() == 2u64 && pending[0u64] == 0xEFu8 && pending[1u64] == 0xBBu8) {
+            return .Ok((acc, pending, false))
+        } else {
+            acc.bom_checked = true
         }
-        if nl >= pending.len() {
+    }
+    loop (start: u64 = 0u64) {
+        let i: u64 = start
+        let term_pos: u64 = pending.len()
+        let term_len: u64 = 0u64
+        let found: bool = false
+        while i < pending.len() {
+            let b: u8 = pending[i]
+            if b == 10u8 {
+                term_pos = i
+                term_len = 1u64
+                found = true
+                break
+            }
+            if b == 13u8 {
+                if i + 1u64 < pending.len() {
+                    term_pos = i
+                    term_len = if pending[i + 1u64] == 10u8 { 2u64 } else { 1u64 }
+                    found = true
+                    break
+                }
+                if body_done {
+                    term_pos = i
+                    term_len = 1u64
+                    found = true
+                    break
+                }
+                let rest: Vec<u8> = pending.slice(start, pending.len())
+                if rest.len() > MAX_SSE_PENDING {
+                    return .Err(a1code.model.ModelError.BadResponse { detail: "tampon SSE dépassé (limite 1 Mio)" })
+                }
+                return .Ok((acc, rest, false))
+            }
+            i += 1u64
+        }
+        if !found {
             if body_done && start < pending.len() {
                 let line_res: Result<str, a1code.model.ModelError> = try { .Ok(sse_line_text(pending.slice(start, pending.len()))?) } catch { e => .Err(e) }
-                let last_line: str = match line_res {
-                    .Ok(line) => line,
+                let line: str = match line_res {
+                    .Ok(text) => text,
                     .Err(error) => return .Err(error),
                 }
-                let apply_res: Result<bool, a1code.model.ModelError> = try { .Ok(delta_acc_apply_line(mut acc, last_line)?) } catch { e => .Err(e) }
-                match apply_res {
-                    .Ok(_) => {}
+                let apply_res: Result<bool, a1code.model.ModelError> = try { .Ok(delta_acc_apply_line(mut acc, line)?) } catch { e => .Err(e) }
+                let keep: bool = match apply_res {
+                    .Ok(value) => value,
                     .Err(error) => return .Err(error),
+                }
+                if !keep {
+                    return .Ok((acc, [], true))
                 }
             }
             if body_done {
+                let flush_res: Result<bool, a1code.model.ModelError> = try { .Ok(delta_acc_flush_event(mut acc)?) } catch { e => .Err(e) }
+                let flushed: bool = match flush_res {
+                    .Ok(value) => value,
+                    .Err(error) => return .Err(error),
+                }
+                if !flushed {
+                    return .Ok((acc, [], true))
+                }
+                if !acc.saw_done && acc.finish_reason.is_empty() {
+                    return .Err(a1code.model.ModelError.BadResponse { detail: "flux SSE tronqué : ni [DONE] ni finish_reason reçu" })
+                }
                 return .Ok((acc, [], true))
             }
-            if start > 0u64 {
-                return .Ok((acc, pending.slice(start, pending.len()), false))
+            let rest: Vec<u8> = if start > 0u64 { pending.slice(start, pending.len()) } else { pending }
+            if rest.len() > MAX_SSE_PENDING {
+                return .Err(a1code.model.ModelError.BadResponse { detail: "tampon SSE dépassé (limite 1 Mio)" })
             }
-            return .Ok((acc, pending, false))
+            return .Ok((acc, rest, false))
         }
-        let line_res: Result<str, a1code.model.ModelError> = try { .Ok(sse_line_text(pending.slice(start, nl))?) } catch { e => .Err(e) }
+        let line_res: Result<str, a1code.model.ModelError> = try { .Ok(sse_line_text(pending.slice(start, term_pos))?) } catch { e => .Err(e) }
         let line: str = match line_res {
             .Ok(text) => text,
             .Err(error) => return .Err(error),
         }
         let apply_res: Result<bool, a1code.model.ModelError> = try { .Ok(delta_acc_apply_line(mut acc, line)?) } catch { e => .Err(e) }
-        let keep_going: bool = match apply_res {
-            .Ok(keep) => keep,
+        let keep: bool = match apply_res {
+            .Ok(value) => value,
             .Err(error) => return .Err(error),
         }
-        if !keep_going {
-            if nl + 1u64 < pending.len() {
-                return .Ok((acc, pending.slice(nl + 1u64, pending.len()), true))
-            }
+        if !keep {
             return .Ok((acc, [], true))
         }
-        continue(nl + 1u64)
+        continue(term_pos + term_len)
     }
-    .Ok((acc, pending, false))
+    .Ok((acc, [], true))
 }
 
 /// Lit (hors tout verrou) jusqu'au prochain chunk du flux, rendant
-/// `(flux, chunk)` : les fragments de tool_call sont accumulés en coulisse dans
-/// l'accumulateur et ne sont jamais rendus comme chunks texte. Un delta de
-/// raisonnement lu pendant la recherche lève `pending_thinking` dans
-/// l'accumulateur : `.Thinking` est alors rendu une fois (flag effacé) AVANT
-/// tout texte déjà accumulé du même burst, qui reste en attente (`handed`
-/// inchangé) pour l'appel suivant ; `.Done` quand le flux est terminé sans
-/// nouveau texte ni signal en attente (le flux reste ouvert pour `finish`).
-/// Sur erreur de transport ou de parsing, le handle est fermé avant l'échec
-/// (`Unavailable`/`BadResponse`, mêmes mappings que `reply_streaming`) et le
-/// flux est perdu (l'appelant l'a déjà retiré de l'état partagé).
+/// `(flux, chunk)` : la file ordonnée est drainée FIFO (texte, `.Thinking`/
+/// `.ThinkingText` de raisonnement, `.Usage`) dans l'ordre exact d'arrivée des
+/// deltas SSE d'une même lecture ; les fragments de tool_call restent dans
+/// l'accumulateur. `.Done` quand le flux est terminé sans sortie en attente (le
+/// flux reste ouvert pour `finish`). Sur délai d'inactivité, le handle est
+/// fermé et `timed_out` marqué avant `.Cancelled` ; sur annulation par jeton,
+/// le handle reste ouvert (le jeton est consulté avant chaque lecture). Sur
+/// erreur de transport/parsing, le handle est fermé avant l'échec.
 pub fn pull_http_next_one(move stream: PullHttpStream) -> (PullHttpStream, a1code.model.PullChunk) needs { a1code.wire.Client, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
-    let PullHttpStream { id, handle, acc, pending, done, handed, usage_handed } = move stream
+    let PullHttpStream { id, handle, acc, pending, done, timed_out } = move stream
     loop {
-        if acc.pending_thinking {
-            acc.pending_thinking = false
-            return (PullHttpStream { id, handle, acc, pending, done, handed, usage_handed }, .Thinking)
-        }
-        if !acc.pending_thinking_text.is_empty() {
-            let text: str = acc.pending_thinking_text.clone()
-            acc.pending_thinking_text = ""
-            return (PullHttpStream { id, handle, acc, pending, done, handed, usage_handed }, .ThinkingText { text })
-        }
-        if handed < acc.chunks.len() {
-            let text: str = acc.chunks[handed].clone()
-            return (PullHttpStream { id, handle, acc, pending, done, handed: handed + 1u64, usage_handed }, .Text { text })
-        }
-        if acc.usage_seen && !usage_handed {
-            let usage_chunk: a1code.model.PullChunk = .Usage { prompt_tokens: acc.prompt_tokens, completion_tokens: acc.completion_tokens, cached_tokens: acc.cached_tokens }
-            return (PullHttpStream { id, handle, acc, pending, done, handed, usage_handed: true }, usage_chunk)
+        if !acc.queue.is_empty() {
+            let removed: Option<PullQueued> = try { .Some(acc.queue.remove(0u64)?) } catch {
+                std.NotFound { .. } => .None,
+            }
+            match removed {
+                .Some(entry) => match move entry {
+                    PullQueued.Text { text } => {
+                        return (PullHttpStream { id, handle, acc, pending, done, timed_out }, .Text { text })
+                    }
+                    PullQueued.Thinking => {
+                        return (PullHttpStream { id, handle, acc, pending, done, timed_out }, .Thinking)
+                    }
+                    PullQueued.ThinkingText { text } => {
+                        return (PullHttpStream { id, handle, acc, pending, done, timed_out }, .ThinkingText { text })
+                    }
+                    PullQueued.Usage => {
+                        let usage_chunk: a1code.model.PullChunk = .Usage { prompt_tokens: acc.prompt_tokens, completion_tokens: acc.completion_tokens, cached_tokens: acc.cached_tokens }
+                        return (PullHttpStream { id, handle, acc, pending, done, timed_out }, usage_chunk)
+                    }
+                },
+                .None => {}
+            }
         }
         if done {
-            return (PullHttpStream { id, handle, acc, pending, done, handed, usage_handed }, .Done)
+            return (PullHttpStream { id, handle, acc, pending, done, timed_out }, .Done)
+        }
+        if timed_out {
+            match move handle {
+                .Some(stale) => a1code.wire.Client.close_body_quiet(move stale),
+                .None => {}
+            }
+            return (PullHttpStream { id, handle: .None, acc, pending, done, timed_out }, .Cancelled)
         }
         // Annulation consultée ICI, entre les lectures du transport : sans
         // cela, un flux qui ne produit que des commentaires/noise SSE (ou
@@ -1706,21 +2019,34 @@ pub fn pull_http_next_one(move stream: PullHttpStream) -> (PullHttpStream, a1cod
         // `next_chunk` indéfiniment malgré Échap. Le stream est rendu
         // intact (l'agent tranche via son propre jeton sur `.Cancelled`).
         if a1code.agent.CancelToken.cancelled() {
-            return (PullHttpStream { id, handle, acc, pending, done, handed, usage_handed }, .Cancelled)
+            return (PullHttpStream { id, handle, acc, pending, done, timed_out }, .Cancelled)
         }
-        let read_res: Result<a1code.wire.ClientBodyChunk, a1code.wire.ClientError> = read_body_cancellable(mut handle, 16384u64)
+        let h: a1code.wire.BodyHandle = match move handle {
+            .Some(value) => value,
+            .None => return (PullHttpStream { id, handle: .None, acc, pending, done, timed_out: true }, .Cancelled),
+        }
+        let read_res: Result<a1code.wire.ClientBodyChunk, a1code.wire.ClientError> = read_body_cancellable(mut h, 16384u64)
         let chunk: a1code.wire.ClientBodyChunk = match read_res {
-            .Ok(value) => value,
+            .Ok(value) => {
+                handle = .Some(h)
+                value
+            }
             .Err(error) => {
                 if a1code.agent.CancelToken.cancelled() {
-                    return (PullHttpStream { id, handle, acc, pending, done, handed, usage_handed }, .Cancelled)
+                    handle = .Some(h)
+                    return (PullHttpStream { id, handle, acc, pending, done, timed_out }, .Cancelled)
                 }
                 match error {
-                    a1code.wire.ClientError.Request { kind: a1code.wire.RequestError.Timeout { .. }, .. } | a1code.wire.ClientError.Request { kind: a1code.wire.RequestError.Cancelled, .. } => {
-                        return (PullHttpStream { id, handle, acc, pending, done, handed, usage_handed }, .Cancelled)
+                    a1code.wire.ClientError.Request { kind: a1code.wire.RequestError.Timeout { .. }, .. } => {
+                        a1code.wire.Client.close_body_quiet(move h)
+                        return (PullHttpStream { id, handle: .None, acc, pending, done, timed_out: true }, .Cancelled)
+                    }
+                    a1code.wire.ClientError.Request { kind: a1code.wire.RequestError.Cancelled, .. } => {
+                        handle = .Some(h)
+                        return (PullHttpStream { id, handle, acc, pending, done, timed_out }, .Cancelled)
                     }
                     _ => {
-                        a1code.wire.Client.close_body_quiet(move handle)
+                        a1code.wire.Client.close_body_quiet(move h)
                         fail a1code.model.ModelError.Unavailable { detail: client_error_detail(error) }
                     }
                 }
@@ -1732,7 +2058,10 @@ pub fn pull_http_next_one(move stream: PullHttpStream) -> (PullHttpStream, a1cod
         let (next_acc, next_pending, finished): (DeltaAcc, Vec<u8>, bool) = match processed {
             .Ok(triple) => triple,
             .Err(error) => {
-                a1code.wire.Client.close_body_quiet(move handle)
+                match move handle {
+                    .Some(h_err) => a1code.wire.Client.close_body_quiet(move h_err),
+                    .None => {}
+                }
                 fail error
             }
         }
@@ -1744,9 +2073,8 @@ pub fn pull_http_next_one(move stream: PullHttpStream) -> (PullHttpStream, a1cod
 
 /// Termine un flux pull HTTP : draine les chunks restants (accumulés en
 /// coulisse), ferme le handle, puis assemble la réponse finale via
-/// [[delta_acc_finish]]. Sur erreur, le handle est déjà fermé par
-/// [[pull_http_next_one]] ou par la fermeture ci-dessous avant le `fail`
-/// de parsing final.
+/// [[delta_acc_finish]]. Sur annulation par timeout d'inactivité sans jeton
+/// levé, l'échec porte un détail explicite distinct de [[a1code.model.CANCELLED_DETAIL]].
 pub fn pull_http_finish_stream(move stream: PullHttpStream) -> a1code.model.Reply needs { a1code.wire.Client, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let current: PullHttpStream = stream
     loop {
@@ -1758,14 +2086,22 @@ pub fn pull_http_finish_stream(move stream: PullHttpStream) -> a1code.model.Repl
             .ThinkingText { .. } => {}
             .Usage { .. } => {}
             .Cancelled => {
-                a1code.wire.Client.close_body_quiet(move current.handle)
-                fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
+                let was_timeout: bool = current.timed_out
+                let token_cancelled: bool = a1code.agent.CancelToken.cancelled()
+                let PullHttpStream { id: _, handle, acc: _, pending: _, done: _, timed_out: _ } = move current
+                close_optional_handle(move handle)
+                let detail: str = if was_timeout && !token_cancelled {
+                    "délai d'inactivité SSE dépassé"
+                } else {
+                    a1code.model.CANCELLED_DETAIL
+                }
+                fail a1code.model.ModelError.Unavailable { detail }
             }
             .Done => break,
         }
     }
-    let PullHttpStream { id: _, handle, acc, pending: _, done: _, handed: _, usage_handed: _ } = move current
-    a1code.wire.Client.close_body_quiet(move handle)
+    let PullHttpStream { id: _, handle, acc, pending: _, done: _, timed_out: _ } = move current
+    close_optional_handle(move handle)
     let (_chunks, reply) = delta_acc_finish(move acc)?
     reply
 }
@@ -1779,7 +2115,7 @@ pub fn pull_http_state_new() -> PullHttpState {
 pub fn pull_http_insert(mut st: PullHttpState, move handle: a1code.wire.BodyHandle) -> u64 {
     let id: u64 = st.next_id + 1u64
     st.next_id = id
-    let stream: PullHttpStream = PullHttpStream { id, handle, acc: delta_acc_new(), pending: [], done: false, handed: 0u64, usage_handed: false }
+    let stream: PullHttpStream = PullHttpStream { id, handle: .Some(handle), acc: delta_acc_new(), pending: [], done: false, timed_out: false }
     st.streams.push_linear(move stream)
     id
 }
@@ -1791,8 +2127,8 @@ pub fn pull_http_put(mut st: PullHttpState, move stream: PullHttpStream) {
 
 /// Ferme le handle d'un flux retiré de l'état (annulation/`close`).
 pub fn pull_http_close_stream(move stream: PullHttpStream) needs { a1code.wire.Client } {
-    let PullHttpStream { id: _, handle, acc: _, pending: _, done: _, handed: _, usage_handed: _ } = move stream
-    a1code.wire.Client.close_body_quiet(move handle)
+    let PullHttpStream { id: _, handle, acc: _, pending: _, done: _, timed_out: _ } = move stream
+    close_optional_handle(move handle)
 }
 
 /// Consomme l'état partagé en fermant chaque handle restant (flux jamais
@@ -1802,8 +2138,8 @@ pub fn pull_http_close_stream(move stream: PullHttpStream) needs { a1code.wire.C
 pub fn pull_http_state_drop(move st: std.sync.Mutex<PullHttpState>) needs { a1code.wire.Client } {
     let PullHttpState { streams, next_id: _ } = std.sync.Mutex.into_inner(move st)
     for stream in move streams {
-        let PullHttpStream { id: _, handle, acc: _, pending: _, done: _, handed: _, usage_handed: _ } = move stream
-        a1code.wire.Client.close_body_quiet(move handle)
+        let PullHttpStream { id: _, handle, acc: _, pending: _, done: _, timed_out: _ } = move stream
+        close_optional_handle(move handle)
     }
 }
 
@@ -1869,6 +2205,7 @@ pub fn chat_reply_streaming(cfg: a1code.config.Config, messages: Vec<a1code.chat
     defer a1code.wire.Client.close_body_quiet(move handle)
     let acc: DeltaAcc = delta_acc_new()
     let pending: Vec<u8> = []
+    let chunks: Vec<str> = []
     let finished: bool = false
     loop {
         if finished {
@@ -1881,45 +2218,36 @@ pub fn chat_reply_streaming(cfg: a1code.config.Config, messages: Vec<a1code.chat
                 if a1code.agent.CancelToken.cancelled() || is_cancelled_error(error.clone()) {
                     fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
                 }
-                fail a1code.model.ModelError.Unavailable { detail: client_error_detail(error) }
+                match error {
+                    a1code.wire.ClientError.Request { kind: a1code.wire.RequestError.Timeout { .. }, .. } => {
+                        fail a1code.model.ModelError.Unavailable { detail: "délai d'inactivité SSE dépassé" }
+                    }
+                    _ => fail a1code.model.ModelError.Unavailable { detail: client_error_detail(error) },
+                }
             }
         }
         let body_done: bool = chunk.done
         pending.push_bytes(chunk.data.view_of())
-        loop (start: u64 = 0u64) {
-            let nl: u64 = start
-            while nl < pending.len() && pending[nl] != '\n' {
-                nl += 1u64
-            }
-            if nl >= pending.len() {
-                if body_done && start < pending.len() {
-                    let last_line: str = sse_line_text(pending.slice(start, pending.len()))?
-                    if !delta_acc_apply_line(mut acc, last_line)? {
-                        finished = true
-                    }
-                }
-                if start > 0u64 {
-                    pending = pending.slice(start, pending.len())
-                }
-                break
-            }
-            let line: str = sse_line_text(pending.slice(start, nl))?
-            if !delta_acc_apply_line(mut acc, line)? {
-                finished = true
-                if nl + 1u64 < pending.len() {
-                    pending = pending.slice(nl + 1u64, pending.len())
-                } else {
-                    pending = []
-                }
-                break
-            }
-            continue(nl + 1u64)
+        let processed: Result<(DeltaAcc, Vec<u8>, bool), a1code.model.ModelError> = pull_http_process_lines(move acc, move pending, body_done)
+        let (next_acc, next_pending, fin): (DeltaAcc, Vec<u8>, bool) = match processed {
+            .Ok(triple) => triple,
+            .Err(error) => fail error,
         }
-        if body_done {
-            break
+        acc = next_acc
+        pending = next_pending
+        let drained: Vec<str> = delta_acc_drain_text_chunks(mut acc)
+        for piece in move drained {
+            chunks.push(piece)
+        }
+        if fin || body_done {
+            finished = true
         }
     }
-    delta_acc_finish(move acc)?
+    let (tail_chunks, reply) = delta_acc_finish(move acc)?
+    for piece in move tail_chunks {
+        chunks.push(piece)
+    }
+    (chunks, reply)
 }
 
 
