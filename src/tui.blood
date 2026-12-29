@@ -3,9 +3,10 @@ namespace a1code.tui
 /// Message échangé entre le worker de tour et la boucle `tui.run`.
 /// `Answer.choice` : 0 = refus, 1 = approuver une fois, 2 = toujours (session).
 pub enum Msg {
-    ApprovalAsked { call_id: str, tool: str, args_json: str, diff_preview: str }
+    ApprovalAsked { call_id: str, tool: str, args_json: str, diff_preview: str, label: str }
     QuestionAsked { call_id: str, question: str }
     Answer { choice: u8 }
+    SubagentDone { outcome: a1code.agent.SubagentOutcome }
     Delta { text: str }
     Thinking
     TurnDone { session: a1code.events.State, emitted: Vec<a1code.events.Event> }
@@ -13,6 +14,42 @@ pub enum Msg {
     BangDone { text: str }
     Credits { label: str, generation: u64 }
     ClipboardResult { id: u64, result: Result<a1code.image_input.ImageAttachment, str> }
+}
+
+/// Événement du courtier d'approbations : enregistrement d'un canal de
+/// réponse dédié à un `call_id` (les approbations parallèles de sous-agents
+/// ne se mélangent jamais), ou décision de l'UI routée vers ce `call_id`.
+pub enum ApprovalEvent {
+    Register { call_id: str, sink: std.sync.Sink<u8> }
+    Reply { call_id: str, choice: u8 }
+}
+
+/// Métadonnées d'une demande d'approbation en attente (sans canal linéaire :
+/// les canaux de réponse restent possédés par le courtier d'approbations).
+priv struct PendingApproval {
+    call_id: str
+    tool: str
+    args_json: str
+    diff_preview: str
+    label: str = ""
+}
+
+/// Service d'annulation des sous-agents consulté par l'UI (`/subagents cancel`).
+pub service SubagentControl {
+    fn cancel(id: str) -> bool;
+}
+
+/// File d'arrière-plan des sous-agents : le runner y dépose les requêtes
+/// `background` ; un worker dédié les exécute et renvoie `Msg.SubagentDone`.
+pub service SubagentBg {
+    fn submit(req: a1code.agent.SubagentRequest, api_base: str, api_key: str) -> bool;
+}
+
+/// Tâche déposée dans la file d'arrière-plan des sous-agents.
+priv struct BgSubagentJob {
+    req: a1code.agent.SubagentRequest
+    api_base: str
+    api_key: str
 }
 
 /// Prompt mis en file pendant un tour : le texte et ses pièces jointes
@@ -135,12 +172,14 @@ pub struct App {
     queue: Vec<QueuedPrompt>
     session_epoch: u64
 
-    // Approbation inline minimaliste
+    // Approbation inline minimaliste (file corrélée par call_id)
     pending: bool
     pending_call_id: str
     pending_tool: str
     pending_args: str
     pending_diff: str
+    pending_label: str
+    approval_queue: Vec<PendingApproval>
     approval_sel: u64
 
     // Question inline (ask_user_question)
@@ -249,6 +288,8 @@ pub fn new_app(move session: a1code.events.State, cfg: AppConfig) -> App {
         pending_tool: "",
         pending_args: "",
         pending_diff: "",
+        pending_label: "",
+        approval_queue: [],
         approval_sel: 0u64,
         question_open: false,
         question_text: "",
@@ -890,6 +931,48 @@ priv fn process_queue_command(mut app: App, trimmed: str) -> tui.Action {
     tui.Action.Redraw
 }
 
+/// `/subagents` (liste des sous-agents de la session) ou `/subagents cancel
+/// <id>` (pose le drapeau d'annulation dans le registre partagé).
+priv fn process_subagents_command(mut app: App, arg: str) -> tui.Action needs { a1code.tui.SubagentControl } {
+    let trimmed: str = arg.trim().clone()
+    if trimmed.is_empty() {
+        if app.session.subagents.is_empty() {
+            app.notice = "aucun sous-agent"
+            return tui.Action.Redraw
+        }
+        let lines: Vec<str> = []
+        for i in 0..app.session.subagents.len() {
+            let sa = app.session.subagents[i].clone()
+            let files_txt: str = if sa.files_modified.is_empty() {
+                "(aucun)"
+            } else {
+                std.text.join(sa.files_modified.clone(), ", ")
+            }
+            let cost_cents: u64 = sa.cost_micros / 10_000u64
+            let cost_txt: str = format_cost_cents(cost_cents)
+            lines.push("${sa.id} [${sa.agent} · ${sa.model}] ${sa.status} — fichiers : ${files_txt} · tokens ${sa.prompt_tokens}/${sa.completion_tokens} · ${cost_txt}")
+        }
+        app.notice = "sous-agents : ${std.text.join(lines, " | ")}"
+        return tui.Action.Redraw
+    }
+    if trimmed == "cancel" || trimmed.starts_with("cancel ") {
+        let id: str = if trimmed == "cancel" { "" } else { trimmed[7u64..trimmed.len()].trim().clone() }
+        if id.is_empty() {
+            app.notice = "usage : /subagents | /subagents cancel <id>"
+            return tui.Action.Redraw
+        }
+        let did: bool = a1code.tui.SubagentControl.cancel(id.clone())
+        app.notice = if did {
+            "annulation demandée : ${id}"
+        } else {
+            "sous-agent inconnu ou déjà terminé : ${id}"
+        }
+        return tui.Action.Redraw
+    }
+    app.notice = "usage : /subagents | /subagents cancel <id>"
+    tui.Action.Redraw
+}
+
 /// Vrai si la saisie est une commande locale (jamais un message destiné au
 /// modèle) : slash, `!cmd` ou sortie REPL. Elle ne prend jamais les images
 /// du brouillon et n'exige pas de capacité image.
@@ -1013,6 +1096,7 @@ pub enum ConfigCmd {
     Models { query: str }
     Web { arg: str }
     Sessions
+    Subagents { arg: str }
     New
     Rewind { seq: u64 }
     Cd { dir: str }
@@ -1124,6 +1208,7 @@ pub fn parse_config_cmd(trimmed: str) -> Option<ConfigCmd> {
     if cmd == "/models" { return .Some(.Models { query: slash_arg(trimmed, "/models") ?? "" }) }
     if cmd == "/web" { return .Some(.Web { arg: slash_arg(trimmed, "/web") ?? "" }) }
     if cmd == "/sessions" { return .Some(.Sessions) }
+    if cmd == "/subagents" { return .Some(.Subagents { arg: slash_arg(trimmed, "/subagents") ?? "" }) }
     if cmd == "/new" { return .Some(.New) }
     if cmd == "/rewind" {
         let seq_opt: Option<u64> = match slash_arg(trimmed, "/rewind") {
@@ -1167,6 +1252,7 @@ commandes :
   /base <url>        changer l'URL de l'API (défaut OpenRouter)
   /key <valeur>      définir la clé API en session
   /sessions          reprendre ou supprimer une session
+  /subagents [cancel <id>]  lister ou annuler les sous-agents
   /new               archiver et démarrer une nouvelle session
   /fork              dupliquer la session courante
   /diff              résumé git des changements du workspace
@@ -1251,7 +1337,11 @@ priv fn tool_display_verb(tool: str) -> str {
     } else if tool == "todo_write" {
         "Todo"
     } else if tool == "task" {
-        "Task"
+        "Sub"
+    } else if tool == "list_models" {
+        "Models"
+    } else if tool == "subagent_cancel" {
+        "Cancel"
     } else if tool == "ask_user_question" {
         "Ask"
     } else if tool == "search_tool" {
@@ -1940,6 +2030,7 @@ priv fn slash_menu_items() -> Vec<MenuItem> {
         MenuItem { name: "/queue", about: "voir ou récupérer la file d'attente", tail: "[pop]", value: "/queue" },
         MenuItem { name: "/model", about: "définir un modèle libre", tail: "<nom>", value: "/model " },
         MenuItem { name: "/sessions", about: "reprendre une session", tail: "", value: "/sessions" },
+        MenuItem { name: "/subagents", about: "lister ou annuler les sous-agents", tail: "[cancel <id>]", value: "/subagents " },
         MenuItem { name: "/new", about: "nouvelle session", tail: "", value: "/new" },
         MenuItem { name: "/fork", about: "dupliquer la session", tail: "", value: "/fork" },
         MenuItem { name: "/diff", about: "résumé git des changements", tail: "", value: "/diff" },
@@ -2432,7 +2523,7 @@ priv fn open_sessions_menu(mut app: App) -> tui.Action needs { std.sys.Fs } {
     tui.Action.Redraw
 }
 
-priv fn menu_activate(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn menu_activate(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks, a1code.tui.SubagentControl } {
     let idxs = menu_filtered_indices(app.menu)
     if idxs.is_empty() || app.menu.sel >= idxs.len() {
         close_menu(mut app)
@@ -2542,16 +2633,118 @@ priv fn menu_activate(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, cre
 // Layers worker (inchangés dans leur logique)
 // ---------------------------------------------------------------------------
 
-priv layer TuiApprovals(req_sink: std.sync.Sink<Msg>, reply_ch: std.sync.Channel<u8>, waker: terminal.Waker, grants: std.sync.Shared<std.sync.Mutex<Vec<str>>>): a1code.agent.Approvals needs { terminal.TermWakeSys } {
+/// Décision de l'UI transmise au courtier pour le `call_id` affiché. Chaque
+/// demande d'approbation dispose de son propre canal de réponse, enregistré
+/// auprès du courtier : deux sous-agents parallèles ne peuvent pas voler la
+/// réponse de l'autre.
+priv fn drain_approval_channel(move ch: std.sync.Channel<ApprovalEvent>) {
+    std.sync.Channel.close_drain(move ch, { move ev: ApprovalEvent => release_approval_event(move ev) })
+}
+
+priv fn release_approval_event(move ev: ApprovalEvent) {
+    match move ev {
+        .Register { sink, .. } => {
+            std.sync.Sink.release(move sink)
+        }
+        .Reply { .. } => {}
+    }
+}
+
+priv fn send_approval_event(sink: std.sync.Sink<ApprovalEvent>, move ev: ApprovalEvent) -> bool {
+    let res: Result<(), std.sync.SendError<ApprovalEvent>> = sink.send(move ev)
+    match move res {
+        .Ok(()) => true,
+        .Err(err) => {
+            match move err {
+                .Full { item } => release_approval_event(move item),
+                .Closed { item } => release_approval_event(move item),
+            }
+            false
+        }
+    }
+}
+
+priv fn approval_broker_dispatch(mut pending: Vec<(str, std.sync.Sink<u8>)>, move ev: ApprovalEvent) -> Vec<(str, std.sync.Sink<u8>)> {
+    match move ev {
+        .Register { call_id, sink } => {
+            pending.push((call_id, sink))
+        }
+        .Reply { call_id, choice } => {
+            let idx: u64 = pending.len()
+            for i in 0..pending.len() {
+                if pending[i].0 == call_id && idx == pending.len() {
+                    idx = i
+                }
+            }
+            if idx < pending.len() {
+                let removed: Option<(str, std.sync.Sink<u8>)> = try { .Some(pending.remove(idx)?) } catch {
+                    std.NotFound { .. } => .None,
+                }
+                match move removed {
+                    .Some(entry) => {
+                        let (_cid, reply_sink) = entry
+                        let _ = reply_sink.send(choice)
+                        std.sync.Sink.release(move reply_sink)
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    pending
+}
+
+priv fn approval_broker_release_all(mut pending: Vec<(str, std.sync.Sink<u8>)>) {
+    while !pending.is_empty() {
+        let popped: Option<(str, std.sync.Sink<u8>)> = try { .Some(pending.pop()?) } catch {
+            std.NotFound { .. } => .None,
+        }
+        match move popped {
+            .Some(entry) => {
+                let (_cid, reply_sink) = entry
+                std.sync.Sink.release(move reply_sink)
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn approval_broker_loop(ch: std.sync.Channel<ApprovalEvent>) -> () {
+    let pending: Vec<(str, std.sync.Sink<u8>)> = []
+    while true {
+        let got: Result<ApprovalEvent, str> = try { .Ok(ch.recv()?) } catch {
+            std.sync.ChannelClosed { .. } => .Err("closed"),
+        }
+        match move got {
+            .Ok(ev) => {
+                pending = approval_broker_dispatch(move pending, move ev)
+            }
+            .Err(_) => {
+                approval_broker_release_all(move pending)
+                return
+            }
+        }
+    }
+}
+
+priv layer TuiApprovals(req_sink: std.sync.Sink<Msg>, broker_sink: std.sync.Sink<ApprovalEvent>, waker: terminal.Waker, grants: std.sync.Shared<std.sync.Mutex<Vec<str>>>): a1code.agent.Approvals needs { terminal.TermWakeSys } {
     fn approve(call_id: str, tool: str, path: str, args_json: str, diff_preview: str) -> bool {
         let key: str = a1code.agent.grant_key(tool, path, args_json)
         let known: bool = std.sync.Shared.with_mutex<Vec<str>, bool>(grants, |mut v: Vec<str>| -> bool { v.contains(key.clone()) })
         if known {
             return true
         }
-        let _ = req_sink.send(.ApprovalAsked { call_id: call_id.clone(), tool: tool.clone(), args_json: args_json.clone(), diff_preview: diff_preview.clone() })
+        let reply_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(1u64)
+        let reply_sink: std.sync.Sink<u8> = reply_ch.sink()
+        let registered: bool = send_approval_event(broker_sink, .Register { call_id: call_id.clone(), sink: reply_sink })
+        if !registered {
+            let _ = std.sync.Channel.into_vec(move reply_ch)
+            return false
+        }
+        let _ = req_sink.send(.ApprovalAsked { call_id: call_id.clone(), tool: tool.clone(), args_json: args_json.clone(), diff_preview: diff_preview.clone(), label: "" })
         let _ = waker.wake()
         let ans: u8 = try { reply_ch.recv()? } catch { std.sync.ChannelClosed { .. } => 0u8 }
+        let _ = std.sync.Channel.into_vec(move reply_ch)
         if ans == 2u8 {
             std.sync.Shared.with_mutex<Vec<str>, ()>(grants, |mut v: Vec<str>| -> () { v.push(key.clone()) })
         }
@@ -2587,12 +2780,344 @@ priv layer TuiDeltaSink(sink: std.sync.Sink<Msg>, waker: terminal.Waker): a1code
     }
 }
 
-priv fn worker_turn(move session: a1code.events.State, prompt: str, move images: Vec<a1code.image_input.ImageAttachment>, move cfg: a1code.config.Config, api_key: str, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, generation: u64, mut procs: a1code.agent.SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.wire.Client, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { a1code.model.ModelError } {
+// ---------------------------------------------------------------------------
+// Sous-agents : registre d'annulation, contrôle UI, runner HTTP
+// ---------------------------------------------------------------------------
+
+priv fn registry_register(reg: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>>, id: str) {
+    let wanted: str = id.clone()
+    std.sync.Shared.with_mutex<Vec<(str, bool)>, ()>(reg, |mut v: Vec<(str, bool)>| -> () {
+        let found: bool = false
+        for i in 0..v.len() {
+            if v[i].0 == wanted {
+                v[i].1 = false
+                found = true
+            }
+        }
+        if !found {
+            v.push((wanted.clone(), false))
+        }
+    })
+}
+
+priv fn registry_is_cancelled(reg: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>>, id: str) -> bool {
+    let wanted: str = id.clone()
+    std.sync.Shared.with_mutex<Vec<(str, bool)>, bool>(reg, |mut v: Vec<(str, bool)>| -> bool {
+        let cancelled: bool = false
+        for i in 0..v.len() {
+            if v[i].0 == wanted && v[i].1 {
+                cancelled = true
+            }
+        }
+        cancelled
+    })
+}
+
+priv fn registry_cancel(reg: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>>, id: str) -> bool {
+    let wanted: str = id.clone()
+    std.sync.Shared.with_mutex<Vec<(str, bool)>, bool>(reg, |mut v: Vec<(str, bool)>| -> bool {
+        let hit: bool = false
+        for i in 0..v.len() {
+            if v[i].0 == wanted {
+                v[i].1 = true
+                hit = true
+            }
+        }
+        hit
+    })
+}
+
+priv fn registry_remove(reg: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>>, id: str) {
+    let wanted: str = id.clone()
+    std.sync.Shared.with_mutex<Vec<(str, bool)>, ()>(reg, |mut v: Vec<(str, bool)>| -> () {
+        let idx: u64 = v.len()
+        for i in 0..v.len() {
+            if v[i].0 == wanted && idx == v.len() {
+                idx = i
+            }
+        }
+        if idx < v.len() {
+            let _removed: Option<(str, bool)> = try { .Some(v.remove(idx)?) } catch {
+                std.NotFound { .. } => .None,
+            }
+        }
+    })
+}
+
+priv layer TuiSubagentControl(registry: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>>): SubagentControl {
+    fn cancel(id: str) -> bool {
+        registry_cancel(registry, id.clone())
+    }
+}
+
+pub layer NoSubagentBg: SubagentBg {
+    fn submit(_req: a1code.agent.SubagentRequest, _api_base: str, _api_key: str) -> bool {
+        false
+    }
+}
+
+priv layer TuiSubagentBg(sink: std.sync.Sink<BgSubagentJob>): SubagentBg {
+    fn submit(req: a1code.agent.SubagentRequest, api_base: str, api_key: str) -> bool {
+        let job = BgSubagentJob { req: req.clone(), api_base: api_base.clone(), api_key: api_key.clone() }
+        match sink.try_send(move job) {
+            .Ok(()) => true,
+            .Err(_) => false,
+        }
+    }
+}
+
+priv layer SubagentCancelToken(registry: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>>, id: str, parent_cancel: std.sync.Shared<std.sync.Mutex<u64>>, parent_generation: u64): a1code.agent.CancelToken {
+    fn cancelled() -> bool {
+        if parent_generation != 0u64 {
+            let parent: bool = std.sync.Shared.with_mutex<u64, bool>(parent_cancel, |mut v: u64| -> bool { v == parent_generation })
+            if parent {
+                return true
+            }
+        }
+        registry_is_cancelled(registry, id.clone())
+    }
+}
+
+priv fn subagent_run_one_impl(req: a1code.agent.SubagentRequest, api_base: str, api_key: str, parent_cancel: std.sync.Shared<std.sync.Mutex<u64>>, parent_generation: u64, registry: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>>) -> a1code.agent.SubagentOutcome needs { a1code.wire.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks, a1code.agent.Approvals, a1code.agent.CancelToken } fails { a1code.model.ModelError } {
+    let sub_cfg = a1code.config_file.load_subagent_config()
+    let models: Vec<a1code.model_http.ModelInfo> = a1code.model_http.load_or_fetch_models_for(api_base.clone(), api_key.clone())?
+    let fallback_model: str = if !req.parent_model.is_empty() {
+        req.parent_model.clone()
+    } else {
+        sub_cfg.default_model.clone()
+    }
+    let resolved = a1code.model_http.resolve_subagent_model(models, req.model.clone(), fallback_model, api_base.clone(), sub_cfg.allow_models.clone())
+    let spec: a1code.model_http.ModelInfo = match move resolved {
+        .Ok(sp) => sp,
+        .Err(msg) => fail a1code.model.ModelError.Unavailable { detail: msg },
+    }
+    let eff_res = a1code.model_http.validate_subagent_effort(spec.clone(), req.effort.clone())
+    let eff: str = match move eff_res {
+        .Ok(v) => v,
+        .Err(msg) => fail a1code.model.ModelError.Unavailable { detail: msg },
+    }
+    let base_ws: str = if req.workspace.is_empty() { "." } else { req.workspace.clone() }
+    let eff_ws: str = if req.worktree {
+        let wt_res = a1code.tools.create_subagent_worktree(base_ws.clone(), req.id.clone())
+        match move wt_res {
+            .Ok(p) => p,
+            .Err(msg) => fail a1code.model.ModelError.Unavailable { detail: msg },
+        }
+    } else {
+        base_ws.clone()
+    }
+    let seed_records: Vec<a1code.events.Record> = if !req.session_id.is_empty() {
+        let loaded: Result<Vec<a1code.events.Record>, str> = try {
+            .Ok(a1code.store.load_subagent(base_ws.clone(), req.session_id.clone())?)
+        } catch {
+            std.sys.IoError { .. } => .Err("io"),
+            std.Malformed { .. } => .Err("malformed"),
+        }
+        match move loaded {
+            .Ok(recs) => recs,
+            .Err(_) => [],
+        }
+    } else {
+        []
+    }
+    let child_s = a1code.events.project(move seed_records)
+    child_s.model = spec.id.clone()
+    child_s.workspace = eff_ws.clone()
+    child_s.plan_mode = req.agent == "explore"
+    child_s.subagent_depth = 1u64
+    if child_s.session_id.is_empty() {
+        child_s.session_id = req.id.clone()
+    }
+    let seed_prompt: u64 = child_s.tokens_prompt
+    let seed_completion: u64 = child_s.tokens_completion
+    let seed_cached: u64 = child_s.tokens_cached
+    let cfg_raw = a1code.config.Config { model: spec.id.clone(), api_base: api_base.clone(), session_id: req.id.clone(), effort: eff.clone(), web_tools: false }
+    let cfg_child = a1code.model_http.config_with_spec(move cfg_raw)
+    let ctx: str = req.parent_context.trim().clone()
+    let prompt_with_ctx: str = if ctx.is_empty() {
+        req.prompt.clone()
+    } else {
+        "[contexte du tour parent]\n${ctx}\n\nMission :\n${req.prompt.clone()}"
+    }
+    let max_turns: u64 = if req.max_turns == 0u64 { 1u64 } else { req.max_turns }
+    let run_res: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = try {
+        .Ok(provide {
+            a1code.model_http.HttpModel(move cfg_child, api_key.clone()),
+            a1code.agent.NullDeltaSink,
+            a1code.agent.NoQuestions,
+            SubagentCancelToken(registry, req.id.clone(), parent_cancel, parent_generation),
+        } {
+            a1code.agent.run_subagent_turn(move child_s, prompt_with_ctx, a1code.agent.Limits { max_turns })?
+        })
+    } catch {
+        e => .Err(e),
+    }
+    match move run_res {
+        .Err(err) => {
+            registry_remove(registry, req.id.clone())
+            fail err
+        }
+        .Ok(pair) => {
+            let (done_state, emitted) = pair
+            registry_remove(registry, req.id.clone())
+            let files: Vec<str> = a1code.agent.modified_files(emitted.clone())
+            let prompt_tokens: u64 = if done_state.tokens_prompt >= seed_prompt { done_state.tokens_prompt - seed_prompt } else { done_state.tokens_prompt }
+            let completion_tokens: u64 = if done_state.tokens_completion >= seed_completion { done_state.tokens_completion - seed_completion } else { done_state.tokens_completion }
+            let cached_tokens: u64 = if done_state.tokens_cached >= seed_cached { done_state.tokens_cached - seed_cached } else { done_state.tokens_cached }
+            let cost_micros: u64 = a1code.model_http.estimate_usage_cost_micros(spec.clone(), prompt_tokens, completion_tokens, cached_tokens)
+            let _persisted: bool = try {
+                let log = a1code.store.open_subagent_log(base_ws.clone(), req.id.clone())?
+                let _recs: Vec<a1code.events.Record> = a1code.store.append_log_batch(mut log, emitted.clone())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+                std.Malformed { .. } => false,
+            }
+            let finish_reason: str = ""
+            for i in 0..emitted.len() {
+                let ev = emitted[i].clone()
+                match move ev {
+                    .TurnFinished { reason } => {
+                        finish_reason = reason.clone()
+                    }
+                    _ => {}
+                }
+            }
+            let ok: bool = finish_reason.is_empty() || finish_reason == "stop"
+            let status: str = if ok { "ok" } else { finish_reason.clone() }
+            let digest_raw: str = last_assistant_text(done_state.clone())
+            let digest_clean: str = truncate_chars(digest_raw, 2000u64)
+            let fallback_summary: str = if finish_reason.is_empty() { "(sous-agent sans réponse texte)" } else { "tour ${finish_reason}" }
+            let summary: str = if digest_clean.is_empty() { fallback_summary } else { digest_clean }
+            a1code.agent.SubagentOutcome {
+                id: req.id.clone(),
+                call_id: req.call_id.clone(),
+                ok,
+                status,
+                model: spec.id.clone(),
+                summary,
+                files_modified: files,
+                prompt_tokens,
+                completion_tokens,
+                cached_tokens,
+                cost_micros,
+            }
+        }
+    }
+}
+
+pub layer HttpSubagentRunner(api_base: str, api_key: str, parent_cancel: std.sync.Shared<std.sync.Mutex<u64>>, parent_generation: u64, registry: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>>): a1code.agent.SubagentRunner needs { a1code.wire.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks, a1code.agent.Approvals, a1code.agent.CancelToken, a1code.tui.SubagentBg } {
+    fn run_one(req: a1code.agent.SubagentRequest) -> a1code.agent.SubagentOutcome fails { a1code.model.ModelError } {
+        subagent_run_one_impl(req, api_base.clone(), api_key.clone(), parent_cancel, parent_generation, registry)
+    }
+
+    fn start_bg(req: a1code.agent.SubagentRequest) -> a1code.agent.SubagentOutcome fails { a1code.model.ModelError } {
+        registry_register(registry, req.id.clone())
+        let _submitted: bool = a1code.tui.SubagentBg.submit(req.clone(), api_base.clone(), api_key.clone())
+        let model: str = if !req.model.is_empty() { req.model.clone() } else { req.parent_model.clone() }
+        let running: str = "running"
+        let summary: str = "démarré en arrière-plan"
+        a1code.agent.SubagentOutcome {
+            id: req.id.clone(),
+            call_id: req.call_id.clone(),
+            ok: true,
+            status: running,
+            model,
+            summary,
+            files_modified: [],
+            prompt_tokens: 0u64,
+            completion_tokens: 0u64,
+            cached_tokens: 0u64,
+            cost_micros: 0u64,
+        }
+    }
+
+    fn cancel(id: str) -> bool {
+        registry_cancel(registry, id.clone())
+    }
+
+    fn list_models(query: str, provider: str, limit: u64) -> str fails { a1code.model.ModelError } {
+        let models: Vec<a1code.model_http.ModelInfo> = a1code.model_http.load_or_fetch_models_for(api_base.clone(), api_key.clone())?
+        a1code.model_http.format_models_list(models, query, provider, limit)
+    }
+}
+
+priv fn subagent_bg_loop(req_ch: std.sync.Channel<BgSubagentJob>, inbox_sink: std.sync.Sink<Msg>, waker: terminal.Waker, cancel_cell: std.sync.Shared<std.sync.Mutex<u64>>, registry: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>>) -> () needs { a1code.wire.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks, a1code.agent.Approvals, terminal.TermWakeSys } {
+    while true {
+        let got: Result<BgSubagentJob, str> = try { .Ok(req_ch.recv()?) } catch {
+            std.sync.ChannelClosed { .. } => .Err("closed"),
+        }
+        match move got {
+            .Err(_) => return,
+            .Ok(job) => {
+                let req_id: str = job.req.id.clone()
+                let req_call: str = job.req.call_id.clone()
+                let req_model: str = job.req.model.clone()
+                let run_res: Result<a1code.agent.SubagentOutcome, a1code.model.ModelError> = try {
+                    .Ok(provide { a1code.agent.NeverCancelled } {
+                        subagent_run_one_impl(job.req.clone(), job.api_base.clone(), job.api_key.clone(), cancel_cell, 0u64, registry)?
+                    })
+                } catch {
+                    e => .Err(e),
+                }
+                let outcome: a1code.agent.SubagentOutcome = match move run_res {
+                    .Ok(out) => out,
+                    .Err(err) => {
+                        let detail: str = match move err {
+                            .Unavailable { detail } => detail,
+                            .BadResponse { detail } => detail,
+                        }
+                        let err_status: str = "error"
+                        a1code.agent.SubagentOutcome {
+                            id: req_id.clone(),
+                            call_id: req_call.clone(),
+                            ok: false,
+                            status: err_status,
+                            model: req_model.clone(),
+                            summary: detail,
+                            files_modified: [],
+                            prompt_tokens: 0u64,
+                            completion_tokens: 0u64,
+                            cached_tokens: 0u64,
+                            cost_micros: 0u64,
+                        }
+                    }
+                }
+                let _ = inbox_sink.send(.SubagentDone { outcome })
+                let _ = waker.wake()
+            }
+        }
+    }
+}
+
+priv fn subagent_bg_main(bg_ch: std.sync.Channel<BgSubagentJob>, move inbox_sink: std.sync.Sink<Msg>, waker: terminal.Waker, move grants: std.sync.Shared<std.sync.Mutex<Vec<str>>>, move broker_sink: std.sync.Sink<ApprovalEvent>, move registry: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>>) -> () needs { a1code.wire.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks, terminal.TermWakeSys } {
+    defer std.sync.Sink.release(move inbox_sink)
+    defer std.sync.Shared.release_mutex<Vec<str>>(move grants)
+    defer std.sync.Sink.release(move broker_sink)
+    defer std.sync.Shared.release_mutex<Vec<(str, bool)>>(move registry)
+    let bg_cancel: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex<u64>(move bg_cancel)
+    provide {
+        std.sys.Env.Snapshot,
+        TuiApprovals(inbox_sink, broker_sink, waker, grants),
+    } {
+        subagent_bg_loop(bg_ch, inbox_sink, waker, bg_cancel, registry)
+    }
+}
+
+priv fn worker_turn(move session: a1code.events.State, prompt: str, move images: Vec<a1code.image_input.ImageAttachment>, move cfg: a1code.config.Config, api_key: str, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, generation: u64, mut procs: a1code.agent.SessionProcs, registry: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>>, bg_sink: std.sync.Sink<BgSubagentJob>) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.wire.Client, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let cancel_handle: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.share(cancel_cell)
     defer { std.sync.Shared.release_mutex<u64>(move cancel_handle) }
+    let api_base: str = cfg.api_base.clone()
+    let api_key: str = api_key.clone()
     cfg.session_id = session.session_id.clone()
-    provide { a1code.model_http.HttpModel(move cfg, api_key), TuiCancelToken(cancel_handle, generation) } {
-        a1code.agent.run_turn_parallel_with_procs_images(move session, prompt, a1code.agent.default_limits(), move images, mut procs)?
+    provide {
+        a1code.model_http.HttpModel(move cfg, api_key.clone()),
+        TuiCancelToken(cancel_handle, generation),
+        TuiSubagentBg(bg_sink),
+        HttpSubagentRunner(api_base, api_key, cancel_handle, generation, registry),
+    } {
+        a1code.agent.run_turn_parallel_with_procs_images_subagents(move session, prompt, a1code.agent.default_limits(), move images, mut procs)?
     }
 }
 
@@ -2727,8 +3252,9 @@ priv fn credits_poll_loop(move stop: std.sync.Shared<std.sync.Mutex<bool>>, move
     }
 }
 
-priv fn worker_loop(prompt_ch: std.sync.Channel<TurnRequest>, done_sink: std.sync.Sink<Msg>, waker: terminal.Waker, move cancel_cell: std.sync.Shared<std.sync.Mutex<u64>>) -> u8 needs { a1code.wire.Client, a1code.wire.Cancel, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, std.sys.Fs, std.sys.Process, std.sys.Env, terminal.TermWakeSys, std.sys.Clock, std.tasks.Tasks } {
+priv fn worker_loop(prompt_ch: std.sync.Channel<TurnRequest>, done_sink: std.sync.Sink<Msg>, waker: terminal.Waker, move cancel_cell: std.sync.Shared<std.sync.Mutex<u64>>, move registry: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>>, bg_sink: std.sync.Sink<BgSubagentJob>) -> u8 needs { a1code.wire.Client, a1code.wire.Cancel, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, std.sys.Fs, std.sys.Process, std.sys.Env, terminal.TermWakeSys, std.sys.Clock, std.tasks.Tasks } {
     defer { std.sync.Shared.release_mutex<u64>(move cancel_cell) }
+    defer { std.sync.Shared.release_mutex<Vec<(str, bool)>>(move registry) }
     let procs = a1code.agent.new_session_procs()
     defer a1code.agent.close_session_procs(move procs)
     let last_sid: str = ""
@@ -2774,7 +3300,7 @@ priv fn worker_loop(prompt_ch: std.sync.Channel<TurnRequest>, done_sink: std.syn
                             )
                         }
                         .None => try {
-                            Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(worker_turn(req.session, req.prompt, req.images.clone(), move req_cfg, req.api_key, cancel_cell, req.generation, mut procs)?)
+                            Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(worker_turn(req.session, req.prompt, req.images.clone(), move req_cfg, req.api_key, cancel_cell, req.generation, mut procs, registry, bg_sink)?)
                         } catch {
                             e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e),
                         },
@@ -2893,7 +3419,7 @@ priv fn queue_prompt(mut app: App, clipboard_sink: std.sync.Sink<ClipboardReques
     tui.Action.Redraw
 }
 
-priv fn drain_queue_loop(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn drain_queue_loop(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks, a1code.tui.SubagentControl } {
     let act: tui.Action = tui.Action.Redraw
     // Une capture du brouillon courant n'empêche jamais la file de repartir :
     // un message déjà en attente ne dépend pas de cette capture.
@@ -2958,7 +3484,7 @@ priv fn consume_composer(mut app: App, consume: bool) {
     }
 }
 
-priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks, a1code.tui.SubagentControl } {
     if clipboard_busy_notice(mut app) {
         return tui.Action.Redraw
     }
@@ -3000,7 +3526,7 @@ priv fn submit(mut app: App, prompt_sink: std.sync.Sink<TurnRequest>, credits_si
     act
 }
 
-priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink<TurnRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, consume: bool) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink<TurnRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, consume: bool) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks, a1code.tui.SubagentControl } {
     let trimmed = text.trim()
     let cmd_name = slash_name(trimmed)
     if app.busy && (cmd_name == "/new" || cmd_name == "/rewind" || cmd_name == "/undo" || cmd_name == "/sessions") {
@@ -3353,6 +3879,10 @@ priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink
             consume_composer(mut app, consume)
             return open_sessions_menu(mut app)
         }
+        .Some(.Subagents { arg }) => {
+            consume_composer(mut app, consume)
+            return process_subagents_command(mut app, arg)
+        }
         .Some(.New) => {
             consume_composer(mut app, consume)
             app.images = []
@@ -3536,15 +4066,48 @@ priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink
     submit_text(mut app, move text, prompt_sink, false, move outgoing)
 }
 
-pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<u8>, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+/// Persiste `SubagentFinished` dans le journal parent et met à jour l'état
+/// projeté (statut, fichiers, tokens, coût cumulé des sous-agents). Rend vrai
+/// si le journal a bien été écrit.
+priv fn apply_subagent_done(mut app: App, outcome: a1code.agent.SubagentOutcome) -> bool needs { std.sys.Fs } {
+    let ev: a1code.events.Event = .SubagentFinished {
+        id: outcome.id.clone(),
+        call_id: outcome.call_id.clone(),
+        ok: outcome.ok,
+        summary: outcome.summary.clone(),
+        files_modified: outcome.files_modified.clone(),
+        prompt_tokens: outcome.prompt_tokens,
+        completion_tokens: outcome.completion_tokens,
+        cached_tokens: outcome.cached_tokens,
+        cost_micros: outcome.cost_micros,
+    }
+    let rec_res: Result<a1code.events.Record, str> = try {
+        Result<a1code.events.Record, str>.Ok(a1code.store.append_log(mut app.journal, ev.clone())?)
+    } catch {
+        std.sys.IoError { .. } => Result<a1code.events.Record, str>.Err("io"),
+        std.Malformed { .. } => Result<a1code.events.Record, str>.Err("malformed"),
+    }
+    match move rec_res {
+        .Ok(rec) => {
+            let prev = app.session.clone()
+            set_session(mut app, a1code.events.apply(move prev, rec))
+            true
+        }
+        .Err(_) => {
+            let prev = app.session.clone()
+            set_session(mut app, a1code.events.apply(move prev, a1code.events.Record { seq: 0u64, event: ev }))
+            false
+        }
+    }
+}
+
+pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<ApprovalEvent>, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks, a1code.tui.SubagentControl } {
     match move msg {
-        .ApprovalAsked { call_id, tool, args_json, diff_preview } => {
-            app.pending = true
-            app.pending_call_id = call_id
-            app.pending_tool = tool
-            app.pending_args = args_json
-            app.pending_diff = diff_preview
-            app.approval_sel = 0u64
+        .ApprovalAsked { call_id, tool, args_json, diff_preview, label } => {
+            app.approval_queue.push(PendingApproval { call_id, tool, args_json, diff_preview, label })
+            if !app.pending {
+                load_pending_head(mut app)
+            }
             app.notice = ""
             tui.Action.Redraw
         }
@@ -3556,9 +4119,25 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<u8>, promp
             tui.Action.Redraw
         }
         .Answer { choice } => {
-            let _ = answer_sink.send(choice)
+            if app.pending && !app.pending_call_id.is_empty() {
+                let call_id: str = app.pending_call_id.clone()
+                let _sent: bool = send_approval_event(answer_sink, .Reply { call_id, choice })
+            }
             app.pending = false
             app.pending_diff = ""
+            load_pending_head(mut app)
+            tui.Action.Redraw
+        }
+        .SubagentDone { outcome } => {
+            let sid: str = outcome.id.clone()
+            let status: str = outcome.status.clone()
+            let persisted: bool = apply_subagent_done(mut app, outcome)
+            refresh_credits(mut app)
+            if !persisted {
+                app.notice = "erreur : journal non persisté"
+            } else {
+                app.notice = "subagent ${sid} terminé (${status})"
+            }
             tui.Action.Redraw
         }
         .Delta { text } => {
@@ -3573,6 +4152,9 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<u8>, promp
         .TurnDone { session, emitted } => {
             let modified = a1code.agent.modified_files(emitted.clone())
             let compact_had_events: bool = !emitted.is_empty()
+            if app.pending || !app.approval_queue.is_empty() {
+                deny_all_pending(mut app, answer_sink)
+            }
             app.session = session
             app.busy = false
             app.thinking = false
@@ -3602,6 +4184,9 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<u8>, promp
             drain_queue_loop(mut app, prompt_sink, clipboard_sink, clipboard_cancel_cell)
         }
         .TurnFailed { session, detail } => {
+            if app.pending || !app.approval_queue.is_empty() {
+                deny_all_pending(mut app, answer_sink)
+            }
             app.session = session
             app.pending_was_compact = false
             app.busy = false
@@ -3616,6 +4201,9 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<u8>, promp
             drain_queue_loop(mut app, prompt_sink, clipboard_sink, clipboard_cancel_cell)
         }
         .BangDone { text } => {
+            if app.pending || !app.approval_queue.is_empty() {
+                deny_all_pending(mut app, answer_sink)
+            }
             app.busy = false
             app.thinking = false
             app.pending = false
@@ -3767,15 +4355,61 @@ priv fn release_question_cell(move cell: std.sync.Shared<std.sync.Mutex<Option<s
     })
 }
 
-priv fn approval_choice_send(mut app: App, choice: u8, answer_sink: std.sync.Sink<u8>) -> tui.Action {
-    let _ = answer_sink.send(choice)
-    app.pending = false
-    app.pending_diff = ""
-    app.approval_sel = 0u64
+priv fn load_pending_head(mut app: App) {
+    if app.approval_queue.is_empty() {
+        app.pending = false
+        app.pending_call_id = ""
+        app.pending_tool = ""
+        app.pending_args = ""
+        app.pending_diff = ""
+        app.pending_label = ""
+        app.approval_sel = 0u64
+    } else {
+        let p = app.approval_queue[0u64].clone()
+        app.pending = true
+        app.pending_call_id = p.call_id.clone()
+        app.pending_tool = p.tool.clone()
+        app.pending_args = p.args_json.clone()
+        app.pending_diff = p.diff_preview.clone()
+        app.pending_label = p.label.clone()
+        app.approval_sel = 0u64
+    }
+}
+
+priv fn approval_choice_send(mut app: App, choice: u8, answer_sink: std.sync.Sink<ApprovalEvent>) -> tui.Action {
+    if app.pending && !app.pending_call_id.is_empty() {
+        let call_id: str = app.pending_call_id.clone()
+        let _sent: bool = send_approval_event(answer_sink, .Reply { call_id, choice })
+    }
+    if !app.approval_queue.is_empty() {
+        let _removed: Option<PendingApproval> = try { .Some(app.approval_queue.remove(0u64)?) } catch {
+            std.NotFound { .. } => .None,
+        }
+    }
+    load_pending_head(mut app)
     tui.Action.Redraw
 }
 
-priv fn approval_key(mut app: App, code: u32, mods: u8, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { a1code.wire.Cancel } {
+priv fn deny_all_pending(mut app: App, answer_sink: std.sync.Sink<ApprovalEvent>) {
+    if app.approval_queue.is_empty() && app.pending && !app.pending_call_id.is_empty() {
+        let cid: str = app.pending_call_id.clone()
+        let _sent: bool = send_approval_event(answer_sink, .Reply { call_id: cid, choice: 0u8 })
+    }
+    while !app.approval_queue.is_empty() {
+        let removed: Option<PendingApproval> = try { .Some(app.approval_queue.remove(0u64)?) } catch {
+            std.NotFound { .. } => .None,
+        }
+        match move removed {
+            .Some(p) => {
+                let _sent: bool = send_approval_event(answer_sink, .Reply { call_id: p.call_id.clone(), choice: 0u8 })
+            }
+            .None => {}
+        }
+    }
+    load_pending_head(mut app)
+}
+
+priv fn approval_key(mut app: App, code: u32, mods: u8, answer_sink: std.sync.Sink<ApprovalEvent>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { a1code.wire.Cancel } {
     if code == 'y' || code == 'Y' || code == '1' {
         return approval_choice_send(mut app, 1u8, answer_sink)
     }
@@ -3799,6 +4433,7 @@ priv fn approval_key(mut app: App, code: u32, mods: u8, answer_sink: std.sync.Si
     }
     if code == terminal.KEY_ESCAPE {
         let _ = approval_choice_send(mut app, 0u8, answer_sink)
+        deny_all_pending(mut app, answer_sink)
         let gen = app.turn_generation
         std.sync.Shared.with_mutex<u64, ()>(cancel_cell, |mut v: u64| -> () { v = gen })
         a1code.wire.Cancel.cancel()
@@ -3886,7 +4521,7 @@ priv fn key_mode_key(mut app: App, code: u32, mods: u8) -> tui.Action needs { st
     }
 }
 
-priv fn menu_key(mut app: App, code: u32, mods: u8, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn menu_key(mut app: App, code: u32, mods: u8, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks, a1code.tui.SubagentControl } {
     let idxs = menu_filtered_indices(app.menu)
     if code == terminal.KEY_ESCAPE {
         close_menu(mut app)
@@ -4023,7 +4658,7 @@ priv fn handle_paste(mut app: App, text: str) -> tui.Action {
     tui.Action.Redraw
 }
 
-priv fn handle_event(mut app: App, ev: terminal.Event, buf: [u8], prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn handle_event(mut app: App, ev: terminal.Event, buf: [u8], prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, answer_sink: std.sync.Sink<ApprovalEvent>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks, a1code.tui.SubagentControl } {
     if ev is terminal.Event.Paste { span } {
         let start = span.off.to_u64()
         let end = start + span.len.to_u64()
@@ -4038,7 +4673,7 @@ priv fn handle_event(mut app: App, ev: terminal.Event, buf: [u8], prompt_sink: s
     handle_key_cancellable(mut app, ev, prompt_sink, credits_sink, clipboard_sink, clipboard_cancel_cell, answer_sink, cancel_cell, question_cell)
 }
 
-priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, answer_sink: std.sync.Sink<u8>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: std.sync.Sink<TurnRequest>, credits_sink: std.sync.Sink<CreditsRequest>, clipboard_sink: std.sync.Sink<ClipboardRequest>, clipboard_cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, answer_sink: std.sync.Sink<ApprovalEvent>, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, question_cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>>) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, a1code.wire.Client, a1code.wire.Cancel, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks, a1code.tui.SubagentControl } {
     if ev is terminal.Event.Key { code, mods, kind, key: _, us_key: _ } {
         if kind == terminal.KEY_RELEASE {
             return tui.Action.None
@@ -4432,7 +5067,12 @@ priv fn draw_menu(mut v: tui.View<Msg>, menu: Menu, term_w: u64, pal: tui.Theme)
 priv fn draw_approval(mut v: tui.View<Msg>, app: App, term_w: u64, pal: tui.Theme) {
     let rule = repeat_str("─", if term_w > 0u64 { term_w } else { 1u64 })
     v.rich(.{ wrap: false, width: .Fill }) { v =>
-        v.span("  autoriser ", tui.Style { foreground: pal.accent.foreground })
+        if !app.pending_label.is_empty() {
+            v.span("  [${app.pending_label}] ", tui.Style { foreground: pal.accent.foreground })
+        } else {
+            v.span("  ", tui.Style { foreground: pal.accent.foreground })
+        }
+        v.span("autoriser ", tui.Style { foreground: pal.accent.foreground })
         v.span(app.pending_tool, tui.Style { foreground: pal.title.foreground, bold: true })
         let summary = truncate_chars(a1code.tui_style.tool_args_summary(app.pending_tool, app.pending_args), if term_w > 20u64 { term_w - 20u64 } else { 1u64 })
         if !summary.is_empty() {
@@ -4900,11 +5540,13 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
     provide { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks = std.tasks.PoolTasks } {
         let inbox: std.sync.Channel<Msg> = std.sync.Channel.new<Msg>(32u64)
         let prompt_ch: std.sync.Channel<TurnRequest> = std.sync.Channel.new<TurnRequest>(4u64)
-        let approval_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
+        let approval_ev_ch: std.sync.Channel<ApprovalEvent> = std.sync.Channel.new<ApprovalEvent>(16u64)
+        let bg_ch: std.sync.Channel<BgSubagentJob> = std.sync.Channel.new<BgSubagentJob>(8u64)
         let question_ch: std.sync.Channel<str> = std.sync.Channel.new<str>(4u64)
         let credits_ch: std.sync.Channel<CreditsRequest> = std.sync.Channel.new<CreditsRequest>(8u64)
         let clipboard_ch: std.sync.Channel<ClipboardRequest> = std.sync.Channel.new<ClipboardRequest>(4u64)
         let grants: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+        let subagent_registry: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>> = std.sync.Shared.new_mutex<Vec<(str, bool)>>([])
         let cancel_cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
         let credits_cancel_cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
         let clipboard_cancel_cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
@@ -4916,6 +5558,8 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
         let question_req_sink: std.sync.Sink<Msg> = inbox.sink()
         let credits_out_sink: std.sync.Sink<Msg> = inbox.sink()
         let clipboard_out_sink: std.sync.Sink<Msg> = inbox.sink()
+        let bg_loop_sink: std.sync.Sink<Msg> = inbox.sink()
+        let bg_jobs_sink: std.sync.Sink<BgSubagentJob> = bg_ch.sink()
         let question_sink: std.sync.Sink<str> = question_ch.sink()
         let prompt_sink: std.sync.Sink<TurnRequest> = prompt_ch.sink()
         let msg_prompt_sink: std.sync.Sink<TurnRequest> = prompt_ch.sink()
@@ -4924,7 +5568,9 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
         let credits_event_sink: std.sync.Sink<CreditsRequest> = credits_ch.sink()
         let clipboard_msg_sink: std.sync.Sink<ClipboardRequest> = clipboard_ch.sink()
         let clipboard_event_sink: std.sync.Sink<ClipboardRequest> = clipboard_ch.sink()
-        let answer_sink: std.sync.Sink<u8> = approval_ch.sink()
+        let approval_broker_worker_sink: std.sync.Sink<ApprovalEvent> = approval_ev_ch.sink()
+        let approval_broker_bg_sink: std.sync.Sink<ApprovalEvent> = approval_ev_ch.sink()
+        let answer_sink: std.sync.Sink<ApprovalEvent> = approval_ev_ch.sink()
         let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
         let launch_configured: bool = a1code.auth.is_configured()
         let launch_spec = a1code.model_http.spec_for_runtime_from(launch_model.clone(), launch_base.clone())
@@ -4942,10 +5588,23 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
         let question_cell: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>> = std.sync.Shared.new_mutex<Option<std.sync.Sink<str>>>(.Some(question_sink))
         let rc: i32 = 1i32
         scope {
+            let approval_broker = fork {
+                approval_broker_loop(approval_ev_ch)
+            }
             let worker = fork {
-                provide { std.sys.Env.Snapshot, TuiApprovals(loop_sink, approval_ch, waker, grants), TuiQuestions(question_req_sink, question_ch, waker), TuiDeltaSink(delta_sink, waker) } {
-                    worker_loop(prompt_ch, worker_sink, waker, std.sync.Shared.share(cancel_cell))
+                provide { std.sys.Env.Snapshot, TuiApprovals(loop_sink, approval_broker_worker_sink, waker, grants), TuiQuestions(question_req_sink, question_ch, waker), TuiDeltaSink(delta_sink, waker) } {
+                    worker_loop(prompt_ch, worker_sink, waker, std.sync.Shared.share(cancel_cell), std.sync.Shared.share(subagent_registry), bg_jobs_sink)
                 }
+            }
+            let bg_worker = fork {
+                subagent_bg_main(
+                    bg_ch,
+                    std.sync.Sink.share(bg_loop_sink),
+                    waker,
+                    std.sync.Shared.share(grants),
+                    std.sync.Sink.share(approval_broker_bg_sink),
+                    std.sync.Shared.share(subagent_registry),
+                )
             }
             let credits_worker = fork {
                 provide { std.sys.Env.Snapshot } {
@@ -4957,20 +5616,22 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
                     clipboard_loop(clipboard_ch, clipboard_out_sink, waker, std.sync.Shared.share(clipboard_cancel_cell))
                 }
             }
-            rc = tui.run(
-                mut rt, mut app, config, wch, inbox,
-                { mut s, mut v => draw_app(mut s, mut v, theme_palette()) },
-                { mut s, move msg => {
-                    let act = on_msg(mut s, move msg, answer_sink, msg_prompt_sink, credits_msg_sink, clipboard_msg_sink, clipboard_cancel_cell)
-                    flush_credits_refresh(mut s, credits_msg_sink)
-                    act
-                } },
-                { mut s, ev, buf => {
-                    let act = handle_event(mut s, ev, buf, prompt_sink, credits_event_sink, clipboard_event_sink, clipboard_cancel_cell, answer_sink, cancel_cell, question_cell)
-                    flush_credits_refresh(mut s, credits_event_sink)
-                    act
-                } },
-            )
+            provide { TuiSubagentControl(subagent_registry) } {
+                rc = tui.run(
+                    mut rt, mut app, config, wch, inbox,
+                    { mut s, mut v => draw_app(mut s, mut v, theme_palette()) },
+                    { mut s, move msg => {
+                        let act = on_msg(mut s, move msg, answer_sink, msg_prompt_sink, credits_msg_sink, clipboard_msg_sink, clipboard_cancel_cell)
+                        flush_credits_refresh(mut s, credits_msg_sink)
+                        act
+                    } },
+                    { mut s, ev, buf => {
+                        let act = handle_event(mut s, ev, buf, prompt_sink, credits_event_sink, clipboard_event_sink, clipboard_cancel_cell, answer_sink, cancel_cell, question_cell)
+                        flush_credits_refresh(mut s, credits_event_sink)
+                        act
+                    } },
+                )
+            }
             // Fermeture de l'UI : le jeton global du transport réveille aussi
             // les GET /credits en vol (worker de crédits) même avec
             // BLOOD_THREADS=1, puis les workers sont joints sans attente réseau.
@@ -4979,13 +5640,17 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
             // file et ne relance aucun sous-processus après la fermeture.
             set_clipboard_wanted(clipboard_cancel_cell, 0u64)
             prompt_ch.close()
+            bg_ch.close()
+            approval_ev_ch.close()
             credits_ch.close()
             clipboard_ch.close()
             // Fermer l'inbox débloque les `Sink.send` bloquants des workers
             // (résultat presse-papiers) avant de les joindre.
             inbox.close()
             std.sync.Shared.with_mutex<u64, ()>(credits_cancel_cell, |mut v: u64| -> () { v = 1u64 })
+            let _ = std.tasks.Task.join(move approval_broker)
             let _ = std.tasks.Task.join(move worker)
+            let _ = std.tasks.Task.join(move bg_worker)
             let _ = std.tasks.Task.join(move credits_worker)
             let _ = std.tasks.Task.join(move clipboard_worker)
             a1code.wire.Cancel.reset()
@@ -4995,6 +5660,8 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
         std.sync.Sink.release(move delta_sink)
         std.sync.Sink.release(move credits_out_sink)
         std.sync.Sink.release(move clipboard_out_sink)
+        std.sync.Sink.release(move bg_loop_sink)
+        std.sync.Sink.release(move bg_jobs_sink)
         std.sync.Sink.release(move prompt_sink)
         std.sync.Sink.release(move msg_prompt_sink)
         std.sync.Sink.release(move credits_initial_sink)
@@ -5002,18 +5669,22 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
         std.sync.Sink.release(move credits_event_sink)
         std.sync.Sink.release(move clipboard_msg_sink)
         std.sync.Sink.release(move clipboard_event_sink)
+        std.sync.Sink.release(move approval_broker_worker_sink)
+        std.sync.Sink.release(move approval_broker_bg_sink)
         std.sync.Sink.release(move answer_sink)
         std.sync.Sink.release(move question_req_sink)
         inbox.close()
         let _ = std.sync.Channel.into_vec(move inbox)
         let _ = std.sync.Channel.into_vec(move prompt_ch)
-        let _ = std.sync.Channel.into_vec(move approval_ch)
+        drain_approval_channel(move approval_ev_ch)
+        let _ = std.sync.Channel.into_vec(move bg_ch)
         let _ = std.sync.Channel.into_vec(move credits_ch)
         let _ = std.sync.Channel.into_vec(move clipboard_ch)
         release_question_cell(move question_cell)
         let _ = std.sync.Channel.into_vec(move question_ch)
         terminal.WakeChannel.close(move wch)
         std.sync.Shared.release_mutex<Vec<str>>(move grants)
+        std.sync.Shared.release_mutex<Vec<(str, bool)>>(move subagent_registry)
         std.sync.Shared.release_mutex<u64>(move cancel_cell)
         std.sync.Shared.release_mutex<u64>(move credits_cancel_cell)
         std.sync.Shared.release_mutex<u64>(move clipboard_cancel_cell)
@@ -6261,7 +6932,8 @@ test "tui: /connect <clé> consomme le composer, /connect sans argument garde le
     let clip_ch: std.sync.Channel<ClipboardRequest> = std.sync.Channel.new<ClipboardRequest>(4u64)
     let clip_sink = clip_ch.sink()
     let clip_cancel: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
-    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Null, a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]), a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+    let ctl_reg: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>> = std.sync.Shared.new_mutex<Vec<(str, bool)>>([])
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Null, a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]), a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, TuiSubagentControl(ctl_reg) } {
         let app = new_app(empty_session(), AppConfig { model: "m", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
         app.input = a1code.tui_input.set_text(move app.input, "/connect sk-test")
         let act = dispatch_submit(mut app, "/connect sk-test", prompt_sink, clip_sink, clip_cancel, true)
@@ -6312,6 +6984,7 @@ test "tui: /connect <clé> consomme le composer, /connect sans argument garde le
     clip_ch.close()
     let _ = std.sync.Channel.into_vec(move clip_ch)
     std.sync.Shared.release_mutex<u64>(move clip_cancel)
+    std.sync.Shared.release_mutex<Vec<(str, bool)>>(move ctl_reg)
 }
 
 test "tui: /queue pop hors tour — la suite repart, une suite bloquée garde son erreur" {
@@ -6323,7 +6996,8 @@ test "tui: /queue pop hors tour — la suite repart, une suite bloquée garde so
     let clip_ch: std.sync.Channel<ClipboardRequest> = std.sync.Channel.new<ClipboardRequest>(4u64)
     let clip_sink = clip_ch.sink()
     let clip_cancel: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
-    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Null, a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]), a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+    let ctl_reg: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>> = std.sync.Shared.new_mutex<Vec<(str, bool)>>([])
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Null, a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]), a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, TuiSubagentControl(ctl_reg) } {
         // /queue pop hors tour avec un second prompt normal : il part aussitôt.
         let app = new_app(empty_session(), AppConfig { model: "vision/m", api_base: "https://openrouter.ai/api/v1", api_key: "", configured: true })
         app.queue.push(QueuedPrompt { text: "tete", session_epoch: app.session_epoch })
@@ -6371,6 +7045,7 @@ test "tui: /queue pop hors tour — la suite repart, une suite bloquée garde so
     clip_ch.close()
     let _ = std.sync.Channel.into_vec(move clip_ch)
     std.sync.Shared.release_mutex<u64>(move clip_cancel)
+    std.sync.Shared.release_mutex<Vec<(str, bool)>>(move ctl_reg)
 }
 
 test "tui: /connect vide sans clé rend la main et la file peut reprendre (option A)" {
@@ -6385,4 +7060,148 @@ test "tui: /connect vide sans clé rend la main et la file peut reprendre (optio
         assert app.notice.contains("clé API requise")
         assert queue_can_drain(app)
     }
+}
+
+test "tui: approbations corrélées — file FIFO et routage par call_id" {
+    let ch_a: std.sync.Channel<u8> = std.sync.Channel.new<u8>(1u64)
+    let ch_b: std.sync.Channel<u8> = std.sync.Channel.new<u8>(1u64)
+    let sink_a = ch_a.sink()
+    let sink_b = ch_b.sink()
+    let pending: Vec<(str, std.sync.Sink<u8>)> = []
+    pending = approval_broker_dispatch(move pending, .Register { call_id: "c1", sink: sink_a })
+    pending = approval_broker_dispatch(move pending, .Register { call_id: "c2", sink: sink_b })
+    // Réponses dans l'ordre inverse des demandes : chaque canal reçoit la sienne.
+    pending = approval_broker_dispatch(move pending, .Reply { call_id: "c2", choice: 2u8 })
+    pending = approval_broker_dispatch(move pending, .Reply { call_id: "c1", choice: 1u8 })
+    assert pending.is_empty()
+    let ans_b: u8 = try { ch_b.recv()? } catch { std.sync.ChannelClosed { .. } => 99u8 }
+    let ans_a: u8 = try { ch_a.recv()? } catch { std.sync.ChannelClosed { .. } => 99u8 }
+    assert ans_a == 1u8
+    assert ans_b == 2u8
+    approval_broker_release_all(move pending)
+    ch_a.close()
+    let _ = std.sync.Channel.into_vec(move ch_a)
+    ch_b.close()
+    let _ = std.sync.Channel.into_vec(move ch_b)
+    // File d'affichage FIFO + label de sous-agent préfixé dans draw_approval.
+    let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+    app.approval_queue.push(PendingApproval { call_id: "c1", tool: "edit", args_json: "{\"path\":\"a.txt\"}", diff_preview: "", label: "sa-1 · meta/m" })
+    app.approval_queue.push(PendingApproval { call_id: "c2", tool: "bash", args_json: "{\"argv\":[\"ls\"]}", diff_preview: "", label: "" })
+    load_pending_head(mut app)
+    assert app.pending
+    assert app.pending_call_id == "c1"
+    assert app.pending_label == "sa-1 · meta/m"
+    let t = tui.TestApp.new<Msg>(80, 24)
+    t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+    assert t.contains("[sa-1 · meta/m] autoriser edit")
+}
+
+test "tui: /subagents — parsing, liste formatée et annulation par registre" {
+    assert parse_config_cmd("/subagents") is .Some(.Subagents { arg: "" })
+    assert parse_config_cmd("/subagents cancel sa1") is .Some(.Subagents { arg: "cancel sa1" })
+    assert help_text().contains("/subagents")
+    let menu_items = slash_menu_items()
+    let menu_has: bool = false
+    for i in 0..menu_items.len() {
+        if menu_items[i].name == "/subagents" {
+            menu_has = true
+        }
+    }
+    assert menu_has
+    let reg: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>> = std.sync.Shared.new_mutex<Vec<(str, bool)>>([("sa1", false)])
+    provide { TuiSubagentControl(reg) } {
+        let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        app.session.subagents.push(a1code.events.SubagentSummary { id: "sa1", call_id: "c1", agent: "general", model: "meta/m", description: "audit", status: "running", files_modified: ["a.txt"], prompt_tokens: 10u64, completion_tokens: 5u64, cost_micros: 1_500_000u64 })
+        let act = process_subagents_command(mut app, "")
+        assert act == tui.Action.Redraw
+        assert app.notice.contains("sa1")
+        assert app.notice.contains("general")
+        assert app.notice.contains("meta/m")
+        assert app.notice.contains("running")
+        assert app.notice.contains("a.txt")
+        assert app.notice.contains("10/5")
+        assert app.notice.contains("$1.50")
+        let act2 = process_subagents_command(mut app, "cancel sa1")
+        assert act2 == tui.Action.Redraw
+        assert app.notice.contains("annulation demandée")
+        assert registry_is_cancelled(reg, "sa1")
+        let empty_app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        let act3 = process_subagents_command(mut empty_app, "")
+        assert act3 == tui.Action.Redraw
+        assert empty_app.notice == "aucun sous-agent"
+    }
+    std.sync.Shared.release_mutex<Vec<(str, bool)>>(move reg)
+}
+
+test "tui: Msg.SubagentDone persiste SubagentFinished et met à jour statut/coûts" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    let ans_ch: std.sync.Channel<ApprovalEvent> = std.sync.Channel.new<ApprovalEvent>(4u64)
+    let ans_sink = ans_ch.sink()
+    let prompt_ch: std.sync.Channel<TurnRequest> = std.sync.Channel.new<TurnRequest>(4u64)
+    let prompt_sink = prompt_ch.sink()
+    let credits_ch: std.sync.Channel<CreditsRequest> = std.sync.Channel.new<CreditsRequest>(4u64)
+    let credits_sink = credits_ch.sink()
+    let clip_ch: std.sync.Channel<ClipboardRequest> = std.sync.Channel.new<ClipboardRequest>(4u64)
+    let clip_sink = clip_ch.sink()
+    let clip_cancel: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let ctl_reg: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>> = std.sync.Shared.new_mutex<Vec<(str, bool)>>([])
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Null, a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]), a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, TuiSubagentControl(ctl_reg) } {
+        std.sys.Fs.make_dir_all(".a1code")?
+        let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        sync_journal(mut app)
+        app.session.subagents.push(a1code.events.SubagentSummary { id: "sa1", call_id: "c1", agent: "general", model: "meta/m", description: "audit", status: "running" })
+        let outcome = a1code.agent.SubagentOutcome {
+            id: "sa1",
+            call_id: "c1",
+            ok: true,
+            status: "ok",
+            model: "meta/m",
+            summary: "fait",
+            files_modified: ["a.txt"],
+            prompt_tokens: 10u64,
+            completion_tokens: 5u64,
+            cached_tokens: 2u64,
+            cost_micros: 1_500_000u64,
+        }
+        let act = on_msg(mut app, .SubagentDone { outcome }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert act == tui.Action.Redraw
+        assert app.session.subagents.len() == 1u64
+        assert app.session.subagents[0u64].status == "ok"
+        assert app.session.subagents[0u64].files_modified == ["a.txt"]
+        assert app.session.subagents[0u64].prompt_tokens == 10u64
+        assert app.session.subagents[0u64].completion_tokens == 5u64
+        assert app.session.subagents[0u64].cached_tokens == 2u64
+        assert app.session.subagents[0u64].cost_micros == 1_500_000u64
+        assert app.session.subagent_cost_micros == 1_500_000u64
+        assert app.session.tokens_prompt == 10u64
+        assert app.notice.contains("subagent sa1 terminé (ok)")
+        let recs = a1code.store.load(a1code.SESSION_PATH)?
+        let found: bool = false
+        for i in 0..recs.len() {
+            let ev = recs[i].event.clone()
+            match move ev {
+                .SubagentFinished { id, cost_micros, .. } => {
+                    if id == "sa1" && cost_micros == 1_500_000u64 {
+                        found = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert found
+    }
+    std.sync.Sink.release(move ans_sink)
+    ans_ch.close()
+    drain_approval_channel(move ans_ch)
+    std.sync.Sink.release(move prompt_sink)
+    prompt_ch.close()
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    std.sync.Sink.release(move credits_sink)
+    credits_ch.close()
+    let _ = std.sync.Channel.into_vec(move credits_ch)
+    std.sync.Sink.release(move clip_sink)
+    clip_ch.close()
+    let _ = std.sync.Channel.into_vec(move clip_ch)
+    std.sync.Shared.release_mutex<u64>(move clip_cancel)
+    std.sync.Shared.release_mutex<Vec<(str, bool)>>(move ctl_reg)
 }
