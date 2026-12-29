@@ -9,6 +9,7 @@ pub enum Msg {
     SubagentDone { outcome: a1code.agent.SubagentOutcome }
     SubagentProgress { id: str, description: str, agent: str, model: str, kind: str, text: str }
     Delta { text: str }
+    TurnEvent { event: a1code.events.Event }
     Thinking
     ThinkingDelta { text: str }
     ThinkingEnd
@@ -142,6 +143,7 @@ priv enum RowKind {
     GroupHead
     ToolBranch
     ToolError
+    ToolPending
     ModHead
     ModAdd
     ModDel
@@ -227,6 +229,15 @@ priv struct SubagentView {
     fallback_status: str = ""
 }
 
+/// Outil demandé dans le tour en cours et pas encore terminé : affiché comme
+/// ligne « en cours » distincte sous le transcript live (jamais dans
+/// `app.session` avant `TurnDone`).
+priv struct LiveTool {
+    priv call_id: str
+    priv tool: str
+    priv args_json: str
+}
+
 /// État minimal de la TUI façon typ0.
 pub struct App {
     session: a1code.events.State
@@ -263,6 +274,17 @@ pub struct App {
     thinking_settled: bool
     live: str
     live_gen: u64
+    /// État projeté du tour en cours (événements live reçus de l'agent via
+    /// `EventSink`), tenu séparé de `session` pour ne jamais muter l'état
+    /// officiel avant `TurnDone`.
+    live_state: a1code.events.State
+    /// Outils demandés et pas encore terminés dans le tour en cours (borné).
+    live_pending: Vec<LiveTool>
+    live_turn_gen: u64
+    /// Nombre d'entrées de compaction dans `app.session.transcript` au
+    /// lancement du tour : décale les indices de compaction du transcript live
+    /// vers les indices globaux d'`expanded_compactions`.
+    live_compaction_base: u64
     pending_echo: str
     notice: str
     /// Dernière notice observée par `sync_notice_ttl` (détection de changement).
@@ -357,6 +379,12 @@ pub struct App {
     cache_live_gen: u64
     cache_live_w: u64
     cache_live_rows: Vec<RenderRow>
+    cache_turn_gen: u64
+    cache_turn_w: u64
+    cache_turn_expanded: bool
+    cache_turn_compactions: Vec<u64>
+    cache_turn_display_cwd: str
+    cache_turn_rows: Vec<RenderRow>
 }
 
 pub struct AppConfig {
@@ -384,6 +412,7 @@ priv fn empty_menu() -> Menu {
 
 pub fn new_app(move session: a1code.events.State, cfg: AppConfig) -> App {
     let init_cwd: str = if session.workspace.is_empty() { "." } else { session.workspace.clone() }
+    let init_live_base: u64 = count_compaction_entries(session.transcript.clone())
     App {
         session,
         input: a1code.tui_input.new(),
@@ -406,6 +435,10 @@ pub fn new_app(move session: a1code.events.State, cfg: AppConfig) -> App {
         thinking_settled: false,
         live: "",
         live_gen: 0u64,
+        live_state: a1code.events.initial(),
+        live_pending: [],
+        live_turn_gen: 0u64,
+        live_compaction_base: init_live_base,
         pending_echo: "",
         notice: "",
         notice_seen: "",
@@ -475,6 +508,12 @@ pub fn new_app(move session: a1code.events.State, cfg: AppConfig) -> App {
         cache_live_gen: 0u64,
         cache_live_w: 0u64,
         cache_live_rows: [],
+        cache_turn_gen: 0u64,
+        cache_turn_w: 0u64,
+        cache_turn_expanded: false,
+        cache_turn_compactions: [],
+        cache_turn_display_cwd: "",
+        cache_turn_rows: [],
     }
 }
 
@@ -505,6 +544,7 @@ priv fn is_newline_shortcut(code: u32, mods: u8) -> bool {
 /// Bascule l'affichage détaillé des groupes d'outils et invalide le cache.
 priv fn toggle_tools_expanded(mut app: App) -> tui.Action {
     app.tools_expanded = !app.tools_expanded
+    app.live_turn_gen += 1u64
     bump_cache(mut app)
     app.notice = if app.tools_expanded { "outils dépliés (ctrl+o)" } else { "outils repliés (ctrl+o)" }
     tui.Action.Redraw
@@ -538,6 +578,67 @@ priv fn bump_live(mut app: App) {
     app.live_gen += 1u64
 }
 
+/// Compte les entrées de compaction d'un transcript (indices globaux des
+/// blocs repliables cliquables).
+priv fn count_compaction_entries(transcript: Vec<str>) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..transcript.len() {
+        match a1code.tui_style.parse_compaction_entry(transcript[i].clone()) {
+            .Some(_) => n += 1u64,
+            .None => {}
+        }
+    }
+    n
+}
+
+/// Remet à zéro l'état live du tour (journal projeté séparé, outils en cours,
+/// cache des rangées live) et rebase les compactions sur `app.session`.
+priv fn reset_live_turn(mut app: App) {
+    app.live_state = a1code.events.initial()
+    app.live_pending = []
+    app.live_turn_gen += 1u64
+    app.live_compaction_base = count_compaction_entries(app.session.transcript.clone())
+    app.cache_turn_rows = []
+    app.cache_turn_gen = 0u64
+    app.cache_turn_w = 0u64
+    app.cache_turn_expanded = false
+    app.cache_turn_compactions = []
+    app.cache_turn_display_cwd = ""
+}
+
+priv const LIVE_PENDING_CAP: u64 = 64u64
+
+priv fn live_pending_add(mut app: App, move call_id: str, move tool: str, move args_json: str) {
+    for i in 0..app.live_pending.len() {
+        if app.live_pending[i].call_id == call_id {
+            return
+        }
+    }
+    if app.live_pending.len() >= LIVE_PENDING_CAP {
+        let _removed: Option<LiveTool> = try { .Some(app.live_pending.remove(0u64)?) } catch {
+            std.NotFound { .. } => .None,
+        }
+    }
+    app.live_pending.push(LiveTool { call_id, tool, args_json })
+}
+
+priv fn live_pending_remove(mut app: App, call_id: str) {
+    let kept: Vec<LiveTool> = []
+    for i in 0..app.live_pending.len() {
+        if app.live_pending[i].call_id != call_id {
+            kept.push(app.live_pending[i].clone())
+        }
+    }
+    app.live_pending = kept
+}
+
+priv fn live_apply_event(mut app: App, move event: a1code.events.Event) {
+    let rec = a1code.events.Record { seq: 0u64, event }
+    let prev = app.live_state.clone()
+    app.live_state = a1code.events.apply(move prev, rec)
+    app.live_turn_gen += 1u64
+}
+
 priv fn switch_session_context(mut app: App, move s: a1code.events.State) -> u64 {
     let dropped: u64 = app.queue.len()
     app.queue = []
@@ -552,6 +653,7 @@ priv fn switch_session_context(mut app: App, move s: a1code.events.State) -> u64
     app.notice_expires_ns = 0u64
     reset_thinking_ephemeral(mut app)
     set_session(mut app, s)
+    reset_live_turn(mut app)
     dropped
 }
 
@@ -1419,6 +1521,14 @@ priv fn find_subagent_summary(app: App, id: str) -> Option<a1code.events.Subagen
     for i in 0..app.session.subagents.len() {
         if app.session.subagents[i].id == id {
             return .Some(app.session.subagents[i].clone())
+        }
+    }
+    // Pendant un tour, les sous-agents terminés vivent dans le journal
+    // projeté live (`live_state`) avant `TurnDone` : permettre de cliquer leur
+    // notification et d'ouvrir leur vue sans attendre la fin du tour.
+    for i in 0..app.live_state.subagents.len() {
+        if app.live_state.subagents[i].id == id {
+            return .Some(app.live_state.subagents[i].clone())
         }
     }
     .None
@@ -2950,8 +3060,17 @@ priv fn group_summary_text(tools: Vec<str>, fails: u64, has_edit: bool, added: u
             text.push(" (${stats})")
         }
     }
+    let extra_categories: u64 = 0u64
+    for k in 0..6u64 {
+        if counts[k] > 0u64 {
+            extra_categories += 1u64
+        }
+    }
     if text.is_empty() {
         text = "${tools.len()} appels"
+    }
+    if extra_categories > 0u64 {
+        text.push(" (+${extra_categories})")
     }
     if fails > 0u64 {
         "${text}, ${fails} échec(s) ✗"
@@ -3096,6 +3215,7 @@ priv fn toggle_compaction(mut app: App, index: u64) -> tui.Action {
         next.push(index)
     }
     app.expanded_compactions = next
+    app.live_turn_gen += 1u64
     bump_cache(mut app)
     tui.Action.Redraw
 }
@@ -3322,6 +3442,35 @@ priv fn push_branch_card(mut out: Vec<RenderRow>, br: PendingBranch, width: u64,
 /// échec visibles + cartes courtes des modifications) ou déplié (arbre
 /// `├/└` pour les branches sans carte, cartes complètes pour les
 /// modifications). `width` est la largeur totale du terminal.
+/// Sépare le suffixe de statut (` ✓` / ` ✗`) du corps d'un résumé de groupe
+/// d'outils pour qu'il reste visible quand la ligne est tronquée. Pur.
+priv fn split_group_status_suffix(head: str) -> (str, str) {
+    if head.ends_with(" ✓") || head.ends_with(" ✗") {
+        let cut: u64 = head.len() - 4u64
+        (head[0..cut].clone(), head[cut..head.len()].clone())
+    } else {
+        (head.clone(), "")
+    }
+}
+
+/// Tronque le corps du résumé de groupe en gardant le statut (` ✓` / ` ✗`) et
+/// le rappel ` · ctrl+o` visibles ; sous une largeur minimale, priorité au
+/// suffixe borné à `max_w` (aucun débordement). Pur.
+priv fn truncate_group_head_line(head: str, hint: str, max_w: u64) -> str {
+    if max_w == 0u64 {
+        return ""
+    }
+    let (body, status) = split_group_status_suffix(head)
+    let suffix: str = "${status}${hint}"
+    let suffix_w: u64 = display_width(suffix.clone())
+    if suffix_w >= max_w {
+        return truncate_display(suffix, max_w)
+    }
+    let body_budget: u64 = max_w - suffix_w
+    let body_shown: str = truncate_display(body, body_budget)
+    "${body_shown}${suffix}"
+}
+
 priv fn flush_tool_group(mut out: Vec<RenderRow>, mut tools: Vec<str>, mut branches: Vec<PendingBranch>, width: u64, expanded: bool) {
     if tools.is_empty() && branches.is_empty() {
         return
@@ -3345,8 +3494,8 @@ priv fn flush_tool_group(mut out: Vec<RenderRow>, mut tools: Vec<str>, mut branc
     push_section_divider(mut out, width)
     let head: str = group_summary_text(tools, fails, has_edit, added_total, removed_total)
     let hint: str = if expanded { " · ctrl+o replier" } else { " · ctrl+o" }
-    let head_line: str = "${head}${hint}"
-    out.push(RenderRow { kind: .GroupHead, text: truncate_display(head_line, if width > 2u64 { width - 2u64 } else { 1u64 }), spans: [], first: true })
+    let head_line: str = truncate_group_head_line(head, hint, if width > 2u64 { width - 2u64 } else { 1u64 })
+    out.push(RenderRow { kind: .GroupHead, text: head_line, spans: [], first: true })
     let total: u64 = branches.len()
     let branch_w: u64 = if width > 4u64 { width - 4u64 } else { 1u64 }
     if !expanded {
@@ -3438,8 +3587,16 @@ priv fn build_settled_rows_compactions(session: a1code.events.State, width: u64,
 /// pour un append incrémental : les groupes d'outils ne traversent pas les
 /// tours, la fermeture de fin de plage reste identique).
 priv fn append_settled_entries(mut out: Vec<RenderRow>, session: a1code.events.State, width: u64, start: u64, expanded: bool, display_cwd: str, expanded_compactions: Vec<u64>) {
+    append_settled_entries_with_base(mut out, session, width, start, expanded, display_cwd, expanded_compactions, 0u64)
+}
+
+/// Variante de [[append_settled_entries]] avec décalage d'entrées de compaction
+/// (`base_offset`) pour que les blocs de compaction d'un transcript live
+/// (qui ne contient que le tour courant) retombent sur les indices globaux
+/// d'`expanded_compactions`.
+priv fn append_settled_entries_with_base(mut out: Vec<RenderRow>, session: a1code.events.State, width: u64, start: u64, expanded: bool, display_cwd: str, expanded_compactions: Vec<u64>, base_offset: u64) {
     let w: u64 = if width == 0u64 { 1u64 } else { width }
-    let compaction_base: u64 = 0u64
+    let compaction_base: u64 = base_offset
     for ci in 0..start {
         match a1code.tui_style.parse_compaction_entry(session.transcript[ci].clone()) {
             .Some(_) => compaction_base += 1u64,
@@ -3635,6 +3792,42 @@ priv fn ensure_live_cache(mut app: App, width: u64) {
     app.cache_live_gen = app.live_gen
     app.cache_live_w = width
     app.cache_live_rows = out
+}
+
+/// Construit les rangées du tour en cours : transcript projeté `live_state`
+/// (au-dessus du cache settled, dans l'ordre chronologique) puis lignes
+/// d'outils encore en cours (`live_pending`), toujours visibles même groupes
+/// repliés. Reconstruit quand la génération live, la largeur, l'état déplié
+/// ou le répertoire d'affichage changent.
+priv fn ensure_turn_cache(mut app: App, width: u64) {
+    let exp = app.tools_expanded
+    let exp_c: Vec<u64> = app.expanded_compactions.clone()
+    let cwd = app.display_cwd.clone()
+    if app.cache_turn_gen == app.live_turn_gen && app.cache_turn_w == width && app.cache_turn_expanded == exp && u64_lists_equal(app.cache_turn_compactions.clone(), exp_c.clone()) && app.cache_turn_display_cwd == cwd {
+        return
+    }
+    let out: Vec<RenderRow> = []
+    append_settled_entries_with_base(mut out, app.live_state.clone(), width, 0u64, exp, cwd.clone(), exp_c.clone(), app.live_compaction_base)
+    if !app.live_pending.is_empty() {
+        if !out.is_empty() && out[out.len() - 1u64].kind != .Rule {
+            push_block_gap(mut out)
+        }
+        let body_w: u64 = if width > 2u64 { width - 2u64 } else { 1u64 }
+        for pi in 0..app.live_pending.len() {
+            let pt = app.live_pending[pi].clone()
+            let args_sum: str = shorten_cwd_text(a1code.tui_style.tool_args_summary(pt.tool, pt.args_json), cwd)
+            let verb: str = tool_display_verb(pt.tool)
+            let base: str = if args_sum.is_empty() { verb } else { "${verb} ${args_sum}" }
+            let clean: str = sanitize_display(base)
+            out.push(RenderRow { kind: .ToolPending, text: truncate_display(clean, body_w), spans: [], first: true })
+        }
+    }
+    app.cache_turn_rows = out
+    app.cache_turn_gen = app.live_turn_gen
+    app.cache_turn_w = width
+    app.cache_turn_expanded = exp
+    app.cache_turn_compactions = exp_c
+    app.cache_turn_display_cwd = cwd
 }
 
 /// Construit les rangées de la mini-carte d'approbation : en-tête, au plus
@@ -4503,6 +4696,16 @@ priv layer TuiDeltaSink(sink: std.sync.Sink<Msg>, waker: terminal.Waker): a1code
     }
 }
 
+/// Diffuse les événements de tour de l'agent vers l'inbox UI (`Msg.TurnEvent`)
+/// en livraison fiable bloquante : un épisode en rafale ne perd aucun
+/// événement, et la fermeture de l'inbox débloque le worker à la sortie.
+priv layer TuiEventSink(sink: std.sync.Sink<Msg>, waker: terminal.Waker): a1code.agent.EventSink needs { terminal.TermWakeSys } {
+    fn event(event: a1code.events.Event) {
+        let _ = sink.send(.TurnEvent { event: event.clone() })
+        let _ = waker.wake()
+    }
+}
+
 /// Progression sous-agent non bloquante : `try_send` + réveil de l'UI.
 priv layer TuiSubagentProgress(sink: std.sync.Sink<Msg>, waker: terminal.Waker): a1code.agent.SubagentProgress needs { terminal.TermWakeSys } {
     fn event(id: str, kind: str, text: str) {
@@ -4858,7 +5061,7 @@ priv fn subagent_bg_main(bg_ch: std.sync.Channel<BgSubagentJob>, move inbox_sink
     }
 }
 
-priv fn worker_turn(move session: a1code.events.State, prompt: str, move images: Vec<a1code.image_input.ImageAttachment>, move cfg: a1code.config.Config, api_key: str, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, generation: u64, mut procs: a1code.agent.SessionProcs, registry: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>>, bg_sink: std.sync.Sink<BgSubagentJob>, subagent_sink: std.sync.Sink<Msg>, waker: terminal.Waker) -> a1code.agent.TurnRunOutcome needs { a1code.wire.Client, a1code.wire.Cancel, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
+priv fn worker_turn(move session: a1code.events.State, prompt: str, move images: Vec<a1code.image_input.ImageAttachment>, move cfg: a1code.config.Config, api_key: str, cancel_cell: view std.sync.Shared<std.sync.Mutex<u64>>, generation: u64, mut procs: a1code.agent.SessionProcs, registry: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>>, bg_sink: std.sync.Sink<BgSubagentJob>, subagent_sink: std.sync.Sink<Msg>, waker: terminal.Waker) -> a1code.agent.TurnRunOutcome needs { a1code.wire.Client, a1code.wire.Cancel, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.EventSink, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
     let cancel_handle: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.share(cancel_cell)
     defer { std.sync.Shared.release_mutex<u64>(move cancel_handle) }
     let api_base: str = cfg.api_base.clone()
@@ -5010,7 +5213,7 @@ priv fn credits_poll_loop(move stop: std.sync.Shared<std.sync.Mutex<bool>>, move
     }
 }
 
-priv fn worker_loop(prompt_ch: std.sync.Channel<TurnRequest>, done_sink: std.sync.Sink<Msg>, waker: terminal.Waker, move cancel_cell: std.sync.Shared<std.sync.Mutex<u64>>, move registry: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>>, bg_sink: std.sync.Sink<BgSubagentJob>) -> u8 needs { a1code.wire.Client, a1code.wire.Cancel, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, std.sys.Fs, std.sys.Process, std.sys.Env, terminal.TermWakeSys, std.sys.Clock, std.tasks.Tasks } {
+priv fn worker_loop(prompt_ch: std.sync.Channel<TurnRequest>, done_sink: std.sync.Sink<Msg>, waker: terminal.Waker, move cancel_cell: std.sync.Shared<std.sync.Mutex<u64>>, move registry: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>>, bg_sink: std.sync.Sink<BgSubagentJob>) -> u8 needs { a1code.wire.Client, a1code.wire.Cancel, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.EventSink, std.sys.Fs, std.sys.Process, std.sys.Env, terminal.TermWakeSys, std.sys.Clock, std.tasks.Tasks } {
     defer { std.sync.Shared.release_mutex<u64>(move cancel_cell) }
     defer { std.sync.Shared.release_mutex<Vec<(str, bool)>>(move registry) }
     let procs = a1code.agent.new_session_procs()
@@ -5094,6 +5297,7 @@ priv fn launch_prompt(mut app: App, text: str, prompt_sink: std.sync.Sink<TurnRe
     app.busy = true
     app.thinking = false
     reset_thinking_ephemeral(mut app)
+    reset_live_turn(mut app)
     app.turn_generation += 1u64
     app.pending_echo = if images.is_empty() { text.clone() } else { "${text} ${a1code.image_input.format_line(images)}" }
     app.live = ""
@@ -5346,6 +5550,7 @@ priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink
         app.busy = true
         app.thinking = false
         reset_thinking_ephemeral(mut app)
+        reset_live_turn(mut app)
         app.turn_generation += 1u64
         app.pending_echo = ""
         app.live = ""
@@ -5924,13 +6129,50 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<ApprovalEv
             }
             tui.Action.Redraw
         }
+        .TurnEvent { event } => {
+            match event.clone() {
+                .UserPrompt { .. } => {
+                    // Déjà rendu via `app.pending_echo` : aucun doublon.
+                }
+                .AssistantDelta { .. } | .AssistantText { .. } => {
+                    live_apply_event(mut app, event)
+                    // La prose streamée est désormais dans le transcript live
+                    // chronologique ; purge `app.live` pour zéro duplication.
+                    app.live = ""
+                    bump_live(mut app)
+                }
+                .ToolRequested { call_id, tool, args_json } => {
+                    live_apply_event(mut app, event)
+                    live_pending_add(mut app, call_id, tool, args_json)
+                    // Purge le JSON brut d'un pseudo-tool-call et les blancs
+                    // parasites éventuellement streamés avant l'appel.
+                    app.live = ""
+                    bump_live(mut app)
+                }
+                .ToolCompleted { call_id, .. } => {
+                    live_apply_event(mut app, event)
+                    live_pending_remove(mut app, call_id)
+                }
+                .UsageRecorded { .. } => {
+                    live_apply_event(mut app, event)
+                    // L'usage ne clôt jamais la prose en cours (`app.live`).
+                }
+                _ => {
+                    live_apply_event(mut app, event)
+                }
+            }
+            tui.Action.Redraw
+        }
         .Delta { text } => {
             if text != "\n\n" {
                 pause_thinking_at(mut app, std.sys.Clock.now())
             }
             app.thinking = false
-            app.live.push(text)
-            bump_live(mut app)
+            // Un séparateur `\n\n` sans prose live ne crée jamais de bloc vide.
+            if text != "\n\n" || !app.live.is_empty() {
+                app.live.push(text)
+                bump_live(mut app)
+            }
             tui.Action.Redraw
         }
         .Thinking => {
@@ -5957,6 +6199,7 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<ApprovalEv
                 deny_all_pending(mut app, answer_sink)
             }
             set_session(mut app, session)
+            reset_live_turn(mut app)
             app.busy = false
             app.thinking = false
             app.turn_started_ns = 0u64
@@ -6000,6 +6243,7 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<ApprovalEv
                 deny_all_pending(mut app, answer_sink)
             }
             set_session(mut app, session)
+            reset_live_turn(mut app)
             app.pending_was_compact = false
             app.busy = false
             app.thinking = false
@@ -6049,6 +6293,7 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<ApprovalEv
             app.scroll_back = 0u64
             app.session.transcript.push("shell: ${text}")
             bump_cache(mut app)
+            reset_live_turn(mut app)
             app.notice = ""
             drain_queue_loop(mut app, prompt_sink, clipboard_sink, clipboard_cancel_cell)
         }
@@ -6278,8 +6523,13 @@ priv fn approval_key(mut app: App, code: u32, mods: u8, answer_sink: std.sync.Si
         std.sync.Shared.with_mutex<u64, ()>(cancel_cell, |mut v: u64| -> () { v = gen })
         a1code.wire.Cancel.cancel()
         pause_thinking_at(mut app, std.sys.Clock.now())
+        app.live_pending = []
+        reset_live_turn(mut app)
         app.live = ""
         bump_live(mut app)
+        app.cache_live_len = 0u64
+        app.cache_live_rows = []
+        app.pending_echo = ""
         app.thinking = false
         app.notice = "annulation demandée…"
         return tui.Action.Redraw
@@ -6762,8 +7012,13 @@ priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: st
                 std.sync.Shared.with_mutex<u64, ()>(cancel_cell, |mut v: u64| -> () { v = gen })
                 a1code.wire.Cancel.cancel()
                 pause_thinking_at(mut app, std.sys.Clock.now())
+                app.live_pending = []
+                reset_live_turn(mut app)
                 app.live = ""
                 bump_live(mut app)
+                app.cache_live_len = 0u64
+                app.cache_live_rows = []
+                app.pending_echo = ""
                 app.thinking = false
                 app.notice = "annulation demandée…"
                 return tui.Action.Redraw
@@ -6783,6 +7038,14 @@ priv fn handle_key_cancellable(mut app: App, ev: terminal.Event, prompt_sink: st
                 std.sync.Shared.with_mutex<u64, ()>(cancel_cell, |mut v: u64| -> () { v = gen })
                 a1code.wire.Cancel.cancel()
                 pause_thinking_at(mut app, std.sys.Clock.now())
+                app.live_pending = []
+                reset_live_turn(mut app)
+                app.live = ""
+                bump_live(mut app)
+                app.cache_live_len = 0u64
+                app.cache_live_rows = []
+                app.pending_echo = ""
+                app.thinking = false
                 app.notice = "annulation demandée…"
                 return tui.Action.Redraw
             }
@@ -7270,6 +7533,18 @@ priv fn draw_render_row(mut v: tui.View<Msg>, row: RenderRow, pal: tui.Theme, te
         }
         .ToolError => {
             v.text_untrusted(row.text, .{ foreground: ui.tokens.PackedColor.hex(0xFF5F5F), wrap: false, width: .Fill })
+        }
+        .ToolPending => {
+            let clean: str = sanitize_display(row.text.clone())
+            if term_w <= 2u64 {
+                v.text_untrusted(truncate_display("⠋ ${clean}", term_w), .{ foreground: dim, wrap: false, width: .Fill })
+            } else {
+                let shown: str = truncate_display(clean, term_w - 2u64)
+                v.rich(.{ wrap: false, width: .Fill }) { v =>
+                    v.span("⠋ ", tui.Style { foreground: soft })
+                    v.span(shown, tui.Style { foreground: dim })
+                }
+            }
         }
         .ModHead => {
             let badge_txt: str = row.badge.clone()
@@ -8436,7 +8711,8 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
     let hero_n: u64 = hero_height(term_w, term_h)
     let show_logo: bool = hero_show_logo(term_w, term_h)
     let has_conv: bool = transcript_has_visible(app.session.clone())
-    let home_mode: bool = !has_conv && !app.busy && app.pending_echo.is_empty() && app.live.is_empty() && strip_h == 0u64
+    let has_live_turn: bool = !app.live_state.transcript.is_empty() || !app.live_pending.is_empty()
+    let home_mode: bool = !has_conv && !app.busy && app.pending_echo.is_empty() && !has_live_turn && app.live.is_empty() && strip_h == 0u64
     let home_total: u64 = hero_n + 2u64 + input_h + attach_h + 1u64 + footer_h
     let home_fit: bool = home_mode && home_total <= term_h
 
@@ -8469,6 +8745,7 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
     // 1. Transcript (cache incrémental + overlay live/pending léger)
     ensure_settled_cache(mut app, term_w)
     ensure_live_cache(mut app, term_w)
+    ensure_turn_cache(mut app, term_w)
     let extra_rows: Vec<RenderRow> = []
     let cache_len: u64 = app.cache_rows.len()
     let base_len: u64 = cache_len
@@ -8496,7 +8773,7 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
     let cache_insert: u64 = 0u64
     let has_cache_insert: bool = false
     if !thinking_rows.is_empty() {
-        let streaming_answer: bool = !app.cache_live_rows.is_empty() || app.busy
+        let streaming_answer: bool = !app.cache_live_rows.is_empty() || !app.cache_turn_rows.is_empty() || has_live_turn || app.busy
         if !streaming_answer && app.thinking_settled && !app.pending_was_compact {
             match thinking_insert_index(app.cache_rows.clone()) {
                 .Some(ins) => {
@@ -8526,6 +8803,12 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
             for r in thinking_rows.clone() {
                 extra_rows.push(r.clone())
             }
+        }
+    }
+    if !app.cache_turn_rows.is_empty() {
+        push_blank(mut extra_rows)
+        for tr in app.cache_turn_rows.clone() {
+            extra_rows.push(tr.clone())
         }
     }
     if !app.cache_live_rows.is_empty() {
@@ -8699,6 +8982,7 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
         let worker_sink: std.sync.Sink<Msg> = inbox.sink()
         let loop_sink: std.sync.Sink<Msg> = inbox.sink()
         let delta_sink: std.sync.Sink<Msg> = inbox.sink()
+        let event_sink: std.sync.Sink<Msg> = inbox.sink()
         let question_req_sink: std.sync.Sink<Msg> = inbox.sink()
         let credits_out_sink: std.sync.Sink<Msg> = inbox.sink()
         let clipboard_out_sink: std.sync.Sink<Msg> = inbox.sink()
@@ -8736,7 +9020,7 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
                 approval_broker_loop(approval_ev_ch)
             }
             let worker = fork {
-                provide { std.sys.Env.Snapshot, TuiApprovals(loop_sink, approval_broker_worker_sink, waker, grants), TuiQuestions(question_req_sink, question_ch, waker), TuiDeltaSink(delta_sink, waker) } {
+                provide { std.sys.Env.Snapshot, TuiApprovals(loop_sink, approval_broker_worker_sink, waker, grants), TuiQuestions(question_req_sink, question_ch, waker), TuiDeltaSink(delta_sink, waker), TuiEventSink(event_sink, waker) } {
                     worker_loop(prompt_ch, worker_sink, waker, std.sync.Shared.share(cancel_cell), std.sync.Shared.share(subagent_registry), bg_jobs_sink)
                 }
             }
@@ -8804,6 +9088,7 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
         std.sync.Sink.release(move worker_sink)
         std.sync.Sink.release(move loop_sink)
         std.sync.Sink.release(move delta_sink)
+        std.sync.Sink.release(move event_sink)
         std.sync.Sink.release(move credits_out_sink)
         std.sync.Sink.release(move clipboard_out_sink)
         std.sync.Sink.release(move bg_loop_sink)
@@ -13287,6 +13572,675 @@ test "tui: TuiDeltaSink — livraison fiable en rafale (> 32 chunks)" {
         }
         assert ok_burst
         std.sync.Sink.release(move delta_sink)
+        inbox.close()
+        let _ = std.sync.Channel.into_vec(move inbox)
+        terminal.WakeChannel.close(move wch)
+    }
+}
+
+test "tui: live event — ToolRequested pendant un tour rend une ligne en cours avant TurnDone" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    let ans_ch: std.sync.Channel<ApprovalEvent> = std.sync.Channel.new<ApprovalEvent>(8u64)
+    let ans_sink = ans_ch.sink()
+    let prompt_ch: std.sync.Channel<TurnRequest> = std.sync.Channel.new<TurnRequest>(8u64)
+    let prompt_sink = prompt_ch.sink()
+    let credits_ch: std.sync.Channel<CreditsRequest> = std.sync.Channel.new<CreditsRequest>(4u64)
+    let credits_sink = credits_ch.sink()
+    let clip_ch: std.sync.Channel<ClipboardRequest> = std.sync.Channel.new<ClipboardRequest>(4u64)
+    let clip_sink = clip_ch.sink()
+    let clip_cancel: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let ctl_reg: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>> = std.sync.Shared.new_mutex<Vec<(str, bool)>>([])
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Null, a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]), a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Test, std.tasks.Tasks.Deterministic, TuiSubagentControl(ctl_reg) } {
+        let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        app.busy = true
+        app.pending_echo = "lis"
+        app.tools_expanded = false
+        // 1. Outil demandé : ligne en cours visible même groupes repliés.
+        let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.ToolRequested { call_id: "c1", tool: "read_file", args_json: "{\"path\":\"src/a.txt\"}" } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live_pending.len() == 1u64
+        assert app.live_state.transcript.len() == 1u64
+        let t1 = tui.TestApp.new<Msg>(100, 30)
+        t1.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert t1.contains("⠋")
+        assert t1.contains("Read")
+        assert t1.contains("src/a.txt")
+        assert app.cache_turn_rows.len() > 0u64
+        let pending_row: bool = false
+        for r in app.cache_turn_rows.clone() {
+            if r.kind == .ToolPending {
+                pending_row = true
+            }
+        }
+        assert pending_row
+        // 2. Outil terminé : ligne en cours remplacée par le groupe compact.
+        let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.ToolCompleted { call_id: "c1", ok: true, summary: "contenu" } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live_pending.is_empty()
+        let t2 = tui.TestApp.new<Msg>(100, 30)
+        t2.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert t2.contains("Lu 1 fichier ✓")
+        assert !t2.contains("⠋")
+        // 3. Carte de diff pour un edit réussi.
+        let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.ToolRequested { call_id: "c2", tool: "edit", args_json: "{\"path\":\"src/a.txt\"}" } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live_pending.len() == 1u64
+        let t3 = tui.TestApp.new<Msg>(100, 30)
+        t3.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert t3.contains("⠋")
+        assert t3.contains("Edit")
+        let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.ToolCompleted { call_id: "c2", ok: true, summary: "--- src/a.txt\n+++ src/a.txt\n@@ -1 +1 @@\n- 1|old\n+ 1|new" } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live_pending.is_empty()
+        let t4 = tui.TestApp.new<Msg>(100, 30)
+        t4.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert t4.contains("Édité")
+        assert t4.contains("╭─ Edit")
+        assert !t4.contains("⠋")
+        // 4. Échec visible (branche erreur + ✗).
+        let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.ToolRequested { call_id: "c3", tool: "bash", args_json: "{\"argv\":[\"false\"]}" } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live_pending.len() == 1u64
+        let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.ToolCompleted { call_id: "c3", ok: false, summary: "boom" } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live_pending.is_empty()
+        let t5 = tui.TestApp.new<Msg>(100, 30)
+        t5.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert t5.contains("échec")
+        assert t5.contains("✗")
+        assert t5.contains("boom")
+    }
+    std.sync.Sink.release(move ans_sink)
+    drain_approval_channel(move ans_ch)
+    std.sync.Sink.release(move prompt_sink)
+    prompt_ch.close()
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    std.sync.Sink.release(move credits_sink)
+    credits_ch.close()
+    let _ = std.sync.Channel.into_vec(move credits_ch)
+    std.sync.Sink.release(move clip_sink)
+    clip_ch.close()
+    let _ = std.sync.Channel.into_vec(move clip_ch)
+    std.sync.Shared.release_mutex<u64>(move clip_cancel)
+    std.sync.Shared.release_mutex<Vec<(str, bool)>>(move ctl_reg)
+}
+
+test "tui: live event — chronologie entrelacée prose/outils pendant le tour et après TurnDone" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    let ans_ch: std.sync.Channel<ApprovalEvent> = std.sync.Channel.new<ApprovalEvent>(8u64)
+    let ans_sink = ans_ch.sink()
+    let prompt_ch: std.sync.Channel<TurnRequest> = std.sync.Channel.new<TurnRequest>(8u64)
+    let prompt_sink = prompt_ch.sink()
+    let credits_ch: std.sync.Channel<CreditsRequest> = std.sync.Channel.new<CreditsRequest>(4u64)
+    let credits_sink = credits_ch.sink()
+    let clip_ch: std.sync.Channel<ClipboardRequest> = std.sync.Channel.new<ClipboardRequest>(4u64)
+    let clip_sink = clip_ch.sink()
+    let clip_cancel: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let ctl_reg: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>> = std.sync.Shared.new_mutex<Vec<(str, bool)>>([])
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Null, a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]), a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Test, std.tasks.Tasks.Deterministic, TuiSubagentControl(ctl_reg) } {
+        let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        app.busy = true
+        app.pending_echo = "question"
+        // prose1 streamée puis promue en événement chronologique live.
+        let _ = on_msg(mut app, .Delta { text: "prose1" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live == "prose1"
+        let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.AssistantDelta { text: "prose1" } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live.is_empty()
+        assert app.live_state.transcript == ["assistant: prose1"]
+        // outil1
+        let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.ToolRequested { call_id: "c1", tool: "read_file", args_json: "{\"path\":\"a.txt\"}" } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.ToolCompleted { call_id: "c1", ok: true, summary: "contenu1" } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        let tb1 = tui.TestApp.new<Msg>(100, 40)
+        tb1.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        let p1b: u64 = 999u64
+        let g1b: u64 = 999u64
+        for ri in 0..40u64 {
+            let line = tb1.row(ri)
+            if p1b == 999u64 && line.contains("prose1") { p1b = ri }
+            if g1b == 999u64 && line.contains("Lu 1 fichier") { g1b = ri }
+        }
+        assert p1b != 999u64 && g1b != 999u64 && p1b < g1b
+        // prose2 streamée puis promue, puis outil2.
+        let _ = on_msg(mut app, .Delta { text: "prose2" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live == "prose2"
+        let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.AssistantDelta { text: "prose2" } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live.is_empty()
+        let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.ToolRequested { call_id: "c2", tool: "read_file", args_json: "{\"path\":\"b.txt\"}" } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live_pending.len() == 1u64
+        let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.ToolCompleted { call_id: "c2", ok: true, summary: "contenu2" } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live_pending.is_empty()
+        let tb2 = tui.TestApp.new<Msg>(100, 40)
+        tb2.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        let p1: u64 = 999u64
+        let p2: u64 = 999u64
+        let g1: u64 = 999u64
+        let g2: u64 = 999u64
+        for ri in 0..40u64 {
+            let line = tb2.row(ri)
+            if p1 == 999u64 && line.contains("prose1") { p1 = ri }
+            if p2 == 999u64 && line.contains("prose2") { p2 = ri }
+            if line.contains("Lu 1 fichier") {
+                if g1 == 999u64 {
+                    g1 = ri
+                } else if g2 == 999u64 {
+                    g2 = ri
+                }
+            }
+        }
+        assert p1 != 999u64 && g1 != 999u64 && p2 != 999u64 && g2 != 999u64
+        assert p1 < g1 && g1 < p2 && p2 < g2
+        // TurnDone : même ordre, aucune prose en double.
+        let recs: Vec<a1code.events.Record> = [
+            a1code.events.Record { seq: 1u64, event: .UserPrompt { text: "question" } },
+            a1code.events.Record { seq: 2u64, event: .AssistantDelta { text: "prose1" } },
+            a1code.events.Record { seq: 3u64, event: .ToolRequested { call_id: "c1", tool: "read_file", args_json: "{\"path\":\"a.txt\"}" } },
+            a1code.events.Record { seq: 4u64, event: .ToolCompleted { call_id: "c1", ok: true, summary: "contenu1" } },
+            a1code.events.Record { seq: 5u64, event: .AssistantDelta { text: "prose2" } },
+            a1code.events.Record { seq: 6u64, event: .ToolRequested { call_id: "c2", tool: "read_file", args_json: "{\"path\":\"b.txt\"}" } },
+            a1code.events.Record { seq: 7u64, event: .ToolCompleted { call_id: "c2", ok: true, summary: "contenu2" } },
+            a1code.events.Record { seq: 8u64, event: .TurnFinished { reason: "stop" } },
+        ]
+        let done_state = a1code.events.project(move recs)
+        let _ = on_msg(mut app, .TurnDone { session: done_state, emitted: [] }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert !app.busy
+        assert app.live_state.transcript.is_empty()
+        assert app.live_pending.is_empty()
+        assert app.cache_turn_rows.is_empty()
+        assert app.live.is_empty()
+        assert app.pending_echo.is_empty()
+        let td = tui.TestApp.new<Msg>(100, 40)
+        td.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        let dp1: u64 = 999u64
+        let dp2: u64 = 999u64
+        let dg1: u64 = 999u64
+        let dg2: u64 = 999u64
+        let cnt_p1: u64 = 0u64
+        let cnt_p2: u64 = 0u64
+        let cnt_g: u64 = 0u64
+        for ri in 0..40u64 {
+            let line = td.row(ri)
+            if line.contains("prose1") { cnt_p1 += 1u64 }
+            if line.contains("prose2") { cnt_p2 += 1u64 }
+            if line.contains("Lu 1 fichier") {
+                cnt_g += 1u64
+                if dg1 == 999u64 {
+                    dg1 = ri
+                } else if dg2 == 999u64 {
+                    dg2 = ri
+                }
+            }
+            if dp1 == 999u64 && line.contains("prose1") { dp1 = ri }
+            if dp2 == 999u64 && line.contains("prose2") { dp2 = ri }
+        }
+        assert cnt_p1 == 1u64 && cnt_p2 == 1u64 && cnt_g == 2u64
+        assert dp1 != 999u64 && dg1 != 999u64 && dp2 != 999u64 && dg2 != 999u64
+        assert dp1 < dg1 && dg1 < dp2 && dp2 < dg2
+    }
+    std.sync.Sink.release(move ans_sink)
+    drain_approval_channel(move ans_ch)
+    std.sync.Sink.release(move prompt_sink)
+    prompt_ch.close()
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    std.sync.Sink.release(move credits_sink)
+    credits_ch.close()
+    let _ = std.sync.Channel.into_vec(move credits_ch)
+    std.sync.Sink.release(move clip_sink)
+    clip_ch.close()
+    let _ = std.sync.Channel.into_vec(move clip_ch)
+    std.sync.Shared.release_mutex<u64>(move clip_cancel)
+    std.sync.Shared.release_mutex<Vec<(str, bool)>>(move ctl_reg)
+}
+
+test "tui: live event — pseudo-tool-call JSON brut purgé à ToolRequested et blanc parasite ignoré" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    let ans_ch: std.sync.Channel<ApprovalEvent> = std.sync.Channel.new<ApprovalEvent>(8u64)
+    let ans_sink = ans_ch.sink()
+    let prompt_ch: std.sync.Channel<TurnRequest> = std.sync.Channel.new<TurnRequest>(8u64)
+    let prompt_sink = prompt_ch.sink()
+    let credits_ch: std.sync.Channel<CreditsRequest> = std.sync.Channel.new<CreditsRequest>(4u64)
+    let credits_sink = credits_ch.sink()
+    let clip_ch: std.sync.Channel<ClipboardRequest> = std.sync.Channel.new<ClipboardRequest>(4u64)
+    let clip_sink = clip_ch.sink()
+    let clip_cancel: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let ctl_reg: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>> = std.sync.Shared.new_mutex<Vec<(str, bool)>>([])
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Null, a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]), a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Test, std.tasks.Tasks.Deterministic, TuiSubagentControl(ctl_reg) } {
+        let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        app.busy = true
+        app.pending_echo = "lis"
+        let raw_json = "{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}"
+        let _ = on_msg(mut app, .Delta { text: raw_json.clone() }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live == raw_json
+        let t_raw = tui.TestApp.new<Msg>(100, 30)
+        t_raw.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert t_raw.contains("{\"name\"")
+        let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.ToolRequested { call_id: "c1", tool: "read_file", args_json: "{\"path\":\"a.txt\"}" } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live.is_empty()
+        let t_clean = tui.TestApp.new<Msg>(100, 30)
+        t_clean.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert !t_clean.contains("{\"name\"")
+        assert !t_clean.contains("arguments")
+        assert t_clean.contains("⠋")
+        assert t_clean.contains("a.txt")
+        // Un `\n\n` isolé sans prose live ne crée aucun bloc fantôme.
+        let _ = on_msg(mut app, .Delta { text: "\n\n" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live.is_empty()
+        let t_blank = tui.TestApp.new<Msg>(100, 30)
+        t_blank.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert app.cache_live_rows.is_empty()
+    }
+    std.sync.Sink.release(move ans_sink)
+    drain_approval_channel(move ans_ch)
+    std.sync.Sink.release(move prompt_sink)
+    prompt_ch.close()
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    std.sync.Sink.release(move credits_sink)
+    credits_ch.close()
+    let _ = std.sync.Channel.into_vec(move credits_ch)
+    std.sync.Sink.release(move clip_sink)
+    clip_ch.close()
+    let _ = std.sync.Channel.into_vec(move clip_ch)
+    std.sync.Shared.release_mutex<u64>(move clip_cancel)
+    std.sync.Shared.release_mutex<Vec<(str, bool)>>(move ctl_reg)
+}
+
+test "tui: live event — UsageRecorded garde app.live et UserPrompt ne duplique pas l'écho" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    let ans_ch: std.sync.Channel<ApprovalEvent> = std.sync.Channel.new<ApprovalEvent>(8u64)
+    let ans_sink = ans_ch.sink()
+    let prompt_ch: std.sync.Channel<TurnRequest> = std.sync.Channel.new<TurnRequest>(8u64)
+    let prompt_sink = prompt_ch.sink()
+    let credits_ch: std.sync.Channel<CreditsRequest> = std.sync.Channel.new<CreditsRequest>(4u64)
+    let credits_sink = credits_ch.sink()
+    let clip_ch: std.sync.Channel<ClipboardRequest> = std.sync.Channel.new<ClipboardRequest>(4u64)
+    let clip_sink = clip_ch.sink()
+    let clip_cancel: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let ctl_reg: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>> = std.sync.Shared.new_mutex<Vec<(str, bool)>>([])
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Null, a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]), a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Test, std.tasks.Tasks.Deterministic, TuiSubagentControl(ctl_reg) } {
+        let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        app.busy = true
+        app.pending_echo = "question"
+        let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.UserPrompt { text: "question" } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live_state.transcript.is_empty()
+        let t_u = tui.TestApp.new<Msg>(100, 30)
+        t_u.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        let prompt_lines: u64 = 0u64
+        for ri in 0..30u64 {
+            let line = t_u.row(ri)
+            if line.contains("> question") { prompt_lines += 1u64 }
+            assert !line.contains("user:")
+        }
+        assert prompt_lines == 1u64
+        let _ = on_msg(mut app, .Delta { text: "prose" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live == "prose"
+        let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.UsageRecorded { prompt_tokens: 12u64, completion_tokens: 3u64, cached_tokens: 1u64 } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live == "prose"
+        let t_u2 = tui.TestApp.new<Msg>(100, 30)
+        t_u2.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert t_u2.contains("prose")
+    }
+    std.sync.Sink.release(move ans_sink)
+    drain_approval_channel(move ans_ch)
+    std.sync.Sink.release(move prompt_sink)
+    prompt_ch.close()
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    std.sync.Sink.release(move credits_sink)
+    credits_ch.close()
+    let _ = std.sync.Channel.into_vec(move credits_ch)
+    std.sync.Sink.release(move clip_sink)
+    clip_ch.close()
+    let _ = std.sync.Channel.into_vec(move clip_ch)
+    std.sync.Shared.release_mutex<u64>(move clip_cancel)
+    std.sync.Shared.release_mutex<Vec<(str, bool)>>(move ctl_reg)
+}
+
+test "tui: live event — Ctrl+O pendant un tour reconstruit cache_turn_rows" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    let ans_ch: std.sync.Channel<ApprovalEvent> = std.sync.Channel.new<ApprovalEvent>(8u64)
+    let ans_sink = ans_ch.sink()
+    let prompt_ch: std.sync.Channel<TurnRequest> = std.sync.Channel.new<TurnRequest>(8u64)
+    let prompt_sink = prompt_ch.sink()
+    let credits_ch: std.sync.Channel<CreditsRequest> = std.sync.Channel.new<CreditsRequest>(4u64)
+    let credits_sink = credits_ch.sink()
+    let clip_ch: std.sync.Channel<ClipboardRequest> = std.sync.Channel.new<ClipboardRequest>(4u64)
+    let clip_sink = clip_ch.sink()
+    let clip_cancel: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let cancel_cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let question_cell: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>> = std.sync.Shared.new_mutex<Option<std.sync.Sink<str>>>(.None)
+    let ctl_reg: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>> = std.sync.Shared.new_mutex<Vec<(str, bool)>>([])
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Null, a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]), a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Test, std.tasks.Tasks.Deterministic, TuiSubagentControl(ctl_reg) } {
+        let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        app.busy = true
+        app.pending_echo = "lis"
+        let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.ToolRequested { call_id: "c1", tool: "read_file", args_json: "{\"path\":\"a.txt\"}" } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.ToolCompleted { call_id: "c1", ok: true, summary: "contenu" } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        let t = tui.TestApp.new<Msg>(100, 30)
+        t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert t.contains("Lu 1 fichier ✓")
+        let branch_before: bool = false
+        for r in app.cache_turn_rows.clone() {
+            if r.kind == .ToolBranch { branch_before = true }
+        }
+        assert !branch_before
+        assert !app.cache_turn_expanded
+        let ctrl_o = terminal.Event.Key { code: 'o', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+        let act = handle_key_cancellable(mut app, ctrl_o, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert act == tui.Action.Redraw
+        assert app.tools_expanded
+        t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert t.contains("a.txt")
+        let branch_after: bool = false
+        for r in app.cache_turn_rows.clone() {
+            if r.kind == .ToolBranch { branch_after = true }
+        }
+        assert branch_after
+        assert app.cache_turn_expanded
+    }
+    std.sync.Sink.release(move ans_sink)
+    drain_approval_channel(move ans_ch)
+    std.sync.Sink.release(move prompt_sink)
+    prompt_ch.close()
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    std.sync.Sink.release(move credits_sink)
+    credits_ch.close()
+    let _ = std.sync.Channel.into_vec(move credits_ch)
+    std.sync.Sink.release(move clip_sink)
+    clip_ch.close()
+    let _ = std.sync.Channel.into_vec(move clip_ch)
+    std.sync.Shared.release_mutex<u64>(move clip_cancel)
+    std.sync.Shared.release_mutex<u64>(move cancel_cell)
+    release_question_cell(move question_cell)
+    std.sync.Shared.release_mutex<Vec<(str, bool)>>(move ctl_reg)
+}
+
+test "tui: live event — reset sur TurnDone, TurnFailed, BangDone et Échap" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    let ans_ch: std.sync.Channel<ApprovalEvent> = std.sync.Channel.new<ApprovalEvent>(8u64)
+    let ans_sink = ans_ch.sink()
+    let prompt_ch: std.sync.Channel<TurnRequest> = std.sync.Channel.new<TurnRequest>(8u64)
+    let prompt_sink = prompt_ch.sink()
+    let credits_ch: std.sync.Channel<CreditsRequest> = std.sync.Channel.new<CreditsRequest>(4u64)
+    let credits_sink = credits_ch.sink()
+    let clip_ch: std.sync.Channel<ClipboardRequest> = std.sync.Channel.new<ClipboardRequest>(4u64)
+    let clip_sink = clip_ch.sink()
+    let clip_cancel: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let cancel_cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let question_cell: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<str>>>> = std.sync.Shared.new_mutex<Option<std.sync.Sink<str>>>(.None)
+    let ctl_reg: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>> = std.sync.Shared.new_mutex<Vec<(str, bool)>>([])
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Null, a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]), a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Test, std.tasks.Tasks.Deterministic, TuiSubagentControl(ctl_reg) } {
+        let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        // TurnDone
+        app.busy = true
+        app.pending_echo = "q"
+        let _ = on_msg(mut app, .Delta { text: "flux" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.ToolRequested { call_id: "c1", tool: "read_file", args_json: "{\"path\":\"a.txt\"}" } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        let td0 = tui.TestApp.new<Msg>(100, 30)
+        td0.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert !app.cache_turn_rows.is_empty() && !app.live_pending.is_empty() && !app.live_state.transcript.is_empty()
+        let _ = on_msg(mut app, .TurnDone { session: sample_session(), emitted: [] }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live_state.transcript.is_empty()
+        assert app.live_pending.is_empty()
+        assert app.cache_turn_rows.is_empty()
+        assert app.live.is_empty()
+        assert app.pending_echo.is_empty()
+        // TurnFailed
+        app.busy = true
+        app.pending_echo = "q2"
+        let _ = on_msg(mut app, .Delta { text: "flux2" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.ToolRequested { call_id: "c2", tool: "read_file", args_json: "{\"path\":\"b.txt\"}" } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        let td1 = tui.TestApp.new<Msg>(100, 30)
+        td1.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        let _ = on_msg(mut app, .TurnFailed { session: sample_session(), detail: "boom" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live_state.transcript.is_empty()
+        assert app.live_pending.is_empty()
+        assert app.cache_turn_rows.is_empty()
+        assert app.live.is_empty()
+        assert app.pending_echo.is_empty()
+        // BangDone
+        app.busy = true
+        app.pending_echo = "q3"
+        let _ = on_msg(mut app, .Delta { text: "flux3" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.ToolRequested { call_id: "c3", tool: "read_file", args_json: "{\"path\":\"c.txt\"}" } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        let td2 = tui.TestApp.new<Msg>(100, 30)
+        td2.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        let _ = on_msg(mut app, .BangDone { text: "echo hi" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live_state.transcript.is_empty()
+        assert app.live_pending.is_empty()
+        assert app.cache_turn_rows.is_empty()
+        assert app.live.is_empty()
+        assert app.pending_echo.is_empty()
+        // Échap pendant un tour
+        app.busy = true
+        app.pending_echo = "q4"
+        let _ = on_msg(mut app, .Delta { text: "flux4" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.ToolRequested { call_id: "c4", tool: "read_file", args_json: "{\"path\":\"d.txt\"}" } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        let td3 = tui.TestApp.new<Msg>(100, 30)
+        td3.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert !app.cache_turn_rows.is_empty()
+        let esc_ev = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }
+        let _ = handle_key_cancellable(mut app, esc_ev, prompt_sink, credits_sink, clip_sink, clip_cancel, ans_sink, cancel_cell, question_cell)
+        assert app.notice.contains("annulation demandée")
+        assert app.live_state.transcript.is_empty()
+        assert app.live_pending.is_empty()
+        assert app.cache_turn_rows.is_empty()
+        assert app.live.is_empty()
+        assert app.pending_echo.is_empty()
+    }
+    std.sync.Sink.release(move ans_sink)
+    drain_approval_channel(move ans_ch)
+    std.sync.Sink.release(move prompt_sink)
+    prompt_ch.close()
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    std.sync.Sink.release(move credits_sink)
+    credits_ch.close()
+    let _ = std.sync.Channel.into_vec(move credits_ch)
+    std.sync.Sink.release(move clip_sink)
+    clip_ch.close()
+    let _ = std.sync.Channel.into_vec(move clip_ch)
+    std.sync.Shared.release_mutex<u64>(move clip_cancel)
+    std.sync.Shared.release_mutex<u64>(move cancel_cell)
+    release_question_cell(move question_cell)
+    std.sync.Shared.release_mutex<Vec<(str, bool)>>(move ctl_reg)
+}
+
+test "tui: GroupHead — troncature garde ✓/✗ et ctrl+o ; 5 catégories (+N)" {
+    let five: Vec<str> = ["edit", "bash", "read_file", "grep", "list_dir"]
+    let sum5 = group_summary_text(five, 0u64, true, 0u64, 0u64)
+    assert sum5.contains("(+1)")
+    assert sum5.ends_with(" ✓")
+    let six: Vec<str> = ["edit", "bash", "read_file", "grep", "list_dir", "todo_write"]
+    let sum6 = group_summary_text(six, 0u64, true, 0u64, 0u64)
+    assert sum6.contains("(+2)")
+    let out: Vec<RenderRow> = []
+    let tools_a: Vec<str> = five.clone()
+    let branches_a: Vec<PendingBranch> = []
+    flush_tool_group(mut out, mut tools_a, mut branches_a, 30u64, false)
+    let has_head: bool = false
+    for r in out.clone() {
+        if r.kind == .GroupHead {
+            has_head = true
+            assert display_width(r.text.clone()) <= 28u64
+            assert r.text.contains("…")
+            assert r.text.ends_with(" ✓ · ctrl+o")
+        }
+    }
+    assert has_head
+    let out_e: Vec<RenderRow> = []
+    let tools_e: Vec<str> = five.clone()
+    let branches_e: Vec<PendingBranch> = [PendingBranch { label: "Read  tres/long/chemin.txt", ok: false, tool: "read_file", args: "{}", path: "x", diff: empty_diff_summary() }]
+    flush_tool_group(mut out_e, mut tools_e, mut branches_e, 30u64, false)
+    let has_err_head: bool = false
+    for r in out_e.clone() {
+        if r.kind == .GroupHead {
+            has_err_head = true
+            assert display_width(r.text.clone()) <= 28u64
+            assert r.text.contains("✗")
+            assert r.text.ends_with(" ✗ · ctrl+o")
+        }
+    }
+    assert has_err_head
+    let out_x: Vec<RenderRow> = []
+    let tools_x: Vec<str> = five.clone()
+    let branches_x: Vec<PendingBranch> = []
+    flush_tool_group(mut out_x, mut tools_x, mut branches_x, 30u64, true)
+    let has_expanded: bool = false
+    for r in out_x.clone() {
+        if r.kind == .GroupHead {
+            has_expanded = true
+            assert display_width(r.text.clone()) <= 28u64
+            assert r.text.ends_with(" ✓ · ctrl+o replier")
+        }
+    }
+    assert has_expanded
+    let out_t: Vec<RenderRow> = []
+    let tools_t: Vec<str> = five.clone()
+    let branches_t: Vec<PendingBranch> = []
+    flush_tool_group(mut out_t, mut tools_t, mut branches_t, 4u64, false)
+    let has_tiny: bool = false
+    for r in out_t.clone() {
+        if r.kind == .GroupHead {
+            has_tiny = true
+            assert display_width(r.text.clone()) <= 2u64
+        }
+    }
+    assert has_tiny
+}
+
+test "tui: live event — SubagentDone concurrent et /plan pendant un tour ne corrompent pas live_state" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    let ans_ch: std.sync.Channel<ApprovalEvent> = std.sync.Channel.new<ApprovalEvent>(8u64)
+    let ans_sink = ans_ch.sink()
+    let prompt_ch: std.sync.Channel<TurnRequest> = std.sync.Channel.new<TurnRequest>(8u64)
+    let prompt_sink = prompt_ch.sink()
+    let credits_ch: std.sync.Channel<CreditsRequest> = std.sync.Channel.new<CreditsRequest>(4u64)
+    let credits_sink = credits_ch.sink()
+    let clip_ch: std.sync.Channel<ClipboardRequest> = std.sync.Channel.new<ClipboardRequest>(4u64)
+    let clip_sink = clip_ch.sink()
+    let clip_cancel: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let ctl_reg: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>> = std.sync.Shared.new_mutex<Vec<(str, bool)>>([])
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Null, a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]), a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Test, std.tasks.Tasks.Deterministic, TuiSubagentControl(ctl_reg) } {
+        let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
+        let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        sync_journal(mut app)
+        app.busy = true
+        app.pending_echo = "travail"
+        let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.AssistantDelta { text: "avant" } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.ToolRequested { call_id: "c1", tool: "read_file", args_json: "{\"path\":\"a.txt\"}" } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        let t0 = tui.TestApp.new<Msg>(100, 30)
+        t0.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        let live_len: u64 = app.live_state.transcript.len()
+        let rows_len: u64 = app.cache_turn_rows.len()
+        let outcome = a1code.agent.SubagentOutcome { id: "sa-bg", call_id: "ct", ok: true, status: "ok", model: "m", summary: "fini", files_modified: [], prompt_tokens: 1u64, completion_tokens: 1u64, cached_tokens: 0u64, cost_micros: 0u64, duration_ms: 5u64 }
+        let _ = on_msg(mut app, .SubagentDone { outcome }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live_state.transcript.len() == live_len
+        assert app.live_pending.len() == 1u64
+        assert app.cache_turn_rows.len() == rows_len
+        let t1 = tui.TestApp.new<Msg>(100, 30)
+        t1.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert t1.contains("avant")
+        assert t1.contains("⠋")
+        let act = dispatch_submit(mut app, "/plan", prompt_sink, clip_sink, clip_cancel, false)
+        assert act == tui.Action.Redraw
+        assert app.session.plan_mode
+        assert app.live_state.transcript.len() == live_len
+        assert app.live_pending.len() == 1u64
+        assert app.cache_turn_rows.len() == rows_len
+        let t2 = tui.TestApp.new<Msg>(100, 30)
+        t2.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert t2.contains("avant")
+        assert t2.contains("⠋")
+        assert t2.contains("plan")
+    }
+    std.sync.Sink.release(move ans_sink)
+    drain_approval_channel(move ans_ch)
+    std.sync.Sink.release(move prompt_sink)
+    prompt_ch.close()
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    std.sync.Sink.release(move credits_sink)
+    credits_ch.close()
+    let _ = std.sync.Channel.into_vec(move credits_ch)
+    std.sync.Sink.release(move clip_sink)
+    clip_ch.close()
+    let _ = std.sync.Channel.into_vec(move clip_ch)
+    std.sync.Shared.release_mutex<u64>(move clip_cancel)
+    std.sync.Shared.release_mutex<Vec<(str, bool)>>(move ctl_reg)
+}
+
+test "tui: live event — ToolRequested sans ToolCompleted : ni crash ni faux ✓" {
+    let s = a1code.events.State { session_id: "local", model: "m-test", transcript: ["tool read_file (c1): {\"path\":\"a.txt\"}"], turns: 0u64, compactions: 0u64, last_delta: false, history: [] }
+    let out: Vec<RenderRow> = []
+    append_settled_entries(mut out, s, 80u64, 0u64, false, ".", [])
+    let has_group: bool = false
+    let has_check: bool = false
+    for r in out.clone() {
+        if r.kind == .GroupHead { has_group = true }
+        if r.text.contains("✓") { has_check = true }
+    }
+    assert !has_group
+    assert !has_check
+    let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+    app.busy = true
+    app.pending_echo = "lis"
+    app.live_state.transcript.push("tool read_file (c1): {\"path\":\"a.txt\"}")
+    app.live_pending.push(LiveTool { call_id: "c1", tool: "read_file", args_json: "{\"path\":\"a.txt\"}" })
+    app.live_turn_gen += 1u64
+    ensure_turn_cache(mut app, 80u64)
+    let live_has_group: bool = false
+    let live_has_check: bool = false
+    let live_has_pending: bool = false
+    for r in app.cache_turn_rows.clone() {
+        if r.kind == .GroupHead { live_has_group = true }
+        if r.text.contains("✓") { live_has_check = true }
+        if r.kind == .ToolPending { live_has_pending = true }
+    }
+    assert !live_has_group
+    assert !live_has_check
+    assert live_has_pending
+    let t = tui.TestApp.new<Msg>(80, 24)
+    t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+    assert t.contains("⠋")
+    assert !t.contains("✓")
+    assert !t.contains("lu 1 fichier")
+}
+
+test "tui: TuiEventSink — livraison fiable TurnEvent en rafale (> 32 événements)" {
+    provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let inbox: std.sync.Channel<Msg> = std.sync.Channel.new<Msg>(8u64)
+        let wch: terminal.WakeChannel = terminal.WakeChannel.open()
+        let waker: terminal.Waker = wch.waker()
+        let event_sink: std.sync.Sink<Msg> = inbox.sink()
+        let ok_burst: bool = scope {
+            let producer = fork {
+                provide { TuiEventSink(event_sink, waker) } {
+                    for i in 0..48u64 {
+                        a1code.agent.EventSink.event(a1code.events.Event.AssistantDelta { text: "ev-${i}" })
+                    }
+                }
+            }
+            let received: Vec<str> = []
+            for _i in 0..48u64 {
+                let got: Result<Msg, str> = try { .Ok(inbox.recv()?) } catch {
+                    std.sync.ChannelClosed { .. } => .Err("closed"),
+                }
+                match move got {
+                    .Ok(m) => {
+                        match move m {
+                            .TurnEvent { event } => {
+                                match event {
+                                    .AssistantDelta { text } => received.push(text),
+                                    _ => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    .Err(_) => break,
+                }
+            }
+            let _ = std.tasks.Task.join(move producer)
+            let in_order: bool = true
+            for i in 0..received.len() {
+                if received[i] != "ev-${i}" {
+                    in_order = false
+                }
+            }
+            received.len() == 48u64 && in_order
+        }
+        assert ok_burst
+        std.sync.Sink.release(move event_sink)
         inbox.close()
         let _ = std.sync.Channel.into_vec(move inbox)
         terminal.WakeChannel.close(move wch)
