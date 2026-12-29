@@ -3,6 +3,31 @@
 Toutes les modifications notables de **a1code** sont documentées dans ce fichier.
 Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
+## [0.1.3-patch2] - 2026-12-29
+
+### Approbation « Toujours » = wildcard de session `*` ([PR #6](https://github.com/agonn78/a1code-blood/pull/6))
+- Le choix `2`/`a` (« Toujours ») pousse le wildcard de session `"*"` dans `TuiApprovals` : toute demande d'approbation passe ensuite sans re-prompter (`bash`, `shell=true`, interpréteurs, `curl`, `read_file`, `edit`, `write_file`, `grep`, `glob`, sous-agents…), **hors** `Deny` sensibles (`.env`, `.ssh`, `.key`, `.pem`…) qui restent bloqués en amont par la policy.
+- Notice « autorisation de session activée (hors écritures sensibles) », invite `2  Toujours (session : tout autoriser hors sensibles)` ; libellés/portées historiques (`grant_key`/`grant_scope_label`) conservés et testés.
+
+### Suivi live et vue session des sous-agents ([PR #7](https://github.com/agonn78/a1code-blood/pull/7))
+- Suivi live des sous-agents (démarrage, appels d'outils, deltas, statut), menu interactif `/subagents` sans argument, vue session **lecture seule** des sous-agents (`/subagents open <id>`) et annulation (`/subagents cancel <id>`), y compris pendant un tour.
+
+### HTTP 429 OpenRouter : `X-Should-Retry` et `X-RateLimit-*` ([PR #8](https://github.com/agonn78/a1code-blood/pull/8))
+- `X-Should-Retry: false` arrête immédiatement les retentatives ; `X-RateLimit-*` (`X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`) est lu et résumé dans l'erreur (jamais la clé API). `Retry-After` reste honoré jusqu'à 60 s, `X-RateLimit-Reset` au-delà de 60 s arrête avec un détail explicite ; backoff sinon. Tests avec horloge simulée (`std.sys.Clock.Test`).
+
+### Cohérence texte et streaming ([PR #9](https://github.com/agonn78/a1code-blood/pull/9))
+- Séparateur streaming `"\n\n"` entre texte pré-outil et texte de l'itération suivante (le séparateur n'est émis que si nécessaire), `USAGE` complet et cohérent (typographie, toutes les commandes de session, `/thinking` inclus), messages FR/EN, formatage des réponses centralisé dans `prompt.blood`.
+
+### Thinking en temps réel gris discret ([PR #10](https://github.com/agonn78/a1code-blood/pull/10))
+- `/thinking [on|off]` (opt-in `show_thinking = true` dans `config.toml`) affiche le raisonnement en direct en gris discret pendant le tour, avec l'indicateur `Thought for X.Y sec` en fin de raisonnement (une décimale, assaini ANSI, borné à 16 Kio, jamais journalisé) ; utilisable pendant un tour sans mise en file. `PullChunk.ThinkingText` / `DeltaSink.thinking_delta` transportent le texte en mémoire volatile uniquement.
+
+### Syntax highlighting éditorial ([PR #11](https://github.com/agonn78/a1code-blood/pull/11))
+- Rendu markdown éditorial, lexeur **stateful** (commentaires/blocs multi-lignes), `CodeLang.Diff` pour les fences diff, largeurs de cellules terminal (CJK/emoji) et palette canonique WCAG (`quiet` `#8A8A8A`, `faint` `#7D7D7D`), aides et palette alignées.
+
+### Tests & CI
+- Suite complète : **546 tests** ; `blood check` et `blood lint` (0 warning, 0 `unwired_export`) verts ; `tools/tui_smoke.py` et `tools/proxy_smoke.py` OK.
+- Compression : `xz --x86 --lzma2=preset=9e,dict=4MiB,pb=0,lc=4,mf=bt3,nice=112`. Mesure informative de la release : **1 093 155 octets** packés (payload xz 1 092 804, brut **3 443 808**).
+
 ## [0.1.3-patch1] - 2026-12-29
 
 ### Saut de ligne Shift+Enter ([PR #4](https://github.com/agonn78/a1code-blood/pull/4))
