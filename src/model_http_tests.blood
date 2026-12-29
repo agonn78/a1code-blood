@@ -744,6 +744,134 @@ test "HttpModel pull : chunk final usage (stream_options) devient un chunk Usage
     }
 }
 
+test "retry_decision_429 : X-Should-Retry false arrête immédiatement même avec Retry-After" {
+    let headers: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    headers.add("X-Should-Retry", "false")
+    headers.add("Retry-After", "2")
+    let decision = retry_decision_429(headers, 0u64, .Some(1_730_000_000_000u64))
+    match decision {
+        .Stop { reason, detail } => {
+            assert reason == RetryStopReason.ShouldNotRetry
+            assert detail.contains("429")
+            assert detail.contains("X-Should-Retry: false")
+            assert detail.contains("/compact")
+            assert detail.contains("/new")
+        }
+        .Retry { .. } => assert false,
+    }
+}
+
+test "retry_decision_429 : Reset dans 5 s sans Retry-After -> attente 5000 ms + retry" {
+    let now: u64 = 1_730_000_000_000u64
+    let headers: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    headers.add("X-RateLimit-Limit", "20")
+    headers.add("X-RateLimit-Remaining", "0")
+    headers.add("X-RateLimit-Reset", "${now + 5_000u64}")
+    let decision = retry_decision_429(headers, 0u64, .Some(now))
+    assert decision == RetryDecision429.Retry { delay_ms: 5_000u64 }
+}
+
+test "retry_decision_429 : Reset dans 3 h (cap journalier :free) -> stop immédiat, 0/50 et ~3h" {
+    let now: u64 = 1_730_000_000_000u64
+    let headers: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    headers.add("X-RateLimit-Limit", "50")
+    headers.add("X-RateLimit-Remaining", "0")
+    headers.add("X-RateLimit-Reset", "${now + 10_800_000u64}")
+    let decision = retry_decision_429(headers, 0u64, .Some(now))
+    match decision {
+        .Stop { reason, detail } => {
+            assert reason == RetryStopReason.ResetTooFar
+            assert detail.contains("429")
+            assert detail.contains("0/50")
+            assert detail.contains("~3h")
+        }
+        .Retry { .. } => assert false,
+    }
+}
+
+test "retry_decision_429 : sans en-têtes -> backoff exponentiel inchangé, Retry-After honoré et plafonné" {
+    let empty: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    assert retry_decision_429(empty, 0u64, .None) == RetryDecision429.Retry { delay_ms: 1_000u64 }
+    assert retry_decision_429(empty, 1u64, .None) == RetryDecision429.Retry { delay_ms: 2_000u64 }
+    assert retry_decision_429(empty, 2u64, .None) == RetryDecision429.Retry { delay_ms: 4_000u64 }
+    let ra: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    ra.add("Retry-After", "2")
+    assert retry_decision_429(ra, 0u64, .None) == RetryDecision429.Retry { delay_ms: 2_000u64 }
+    let ra_huge: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    ra_huge.add("Retry-After", "120")
+    assert retry_decision_429(ra_huge, 0u64, .None) == RetryDecision429.Retry { delay_ms: 60_000u64 }
+    // Reset passé -> 1 s ; sans horloge murale fiable -> repli backoff (1 s).
+    let past: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    past.add("X-RateLimit-Reset", "1000")
+    assert retry_decision_429(past, 0u64, .Some(2_000u64)) == RetryDecision429.Retry { delay_ms: 1_000u64 }
+    assert retry_decision_429(past, 0u64, .None) == RetryDecision429.Retry { delay_ms: 1_000u64 }
+    // Plafond de tentatives : 4e requête (attempt=3) => stop.
+    match retry_decision_429(empty, 3u64, .None) {
+        .Stop { reason, detail } => {
+            assert reason == RetryStopReason.AttemptsExhausted
+            assert detail.contains("429")
+        }
+        .Retry { .. } => assert false,
+    }
+    // X-Should-Retry true laisse la décision normale s'appliquer.
+    let yes: a1code.wire.Headers = a1code.wire.Headers { items: [] }
+    yes.add("X-Should-Retry", "true")
+    assert retry_decision_429(yes, 0u64, .None) == RetryDecision429.Retry { delay_ms: 1_000u64 }
+}
+
+test "retry_decision_429 : rate_limit_hint formate quotas et délais lisibles" {
+    let info = a1code.wire.RateLimitInfo { limit: .Some(50u64), remaining: .Some(0u64), reset_ms: .Some(1_730_010_800_000u64) }
+    let hint: str = rate_limit_hint(info, .Some(1_730_000_000_000u64))
+    assert hint.contains("0/50")
+    assert hint.contains("~3h")
+    let partial = a1code.wire.RateLimitInfo { limit: .None, remaining: .Some(7u64), reset_ms: .None }
+    assert rate_limit_hint(partial, .None) == "7 restants"
+    let none_info = a1code.wire.RateLimitInfo { limit: .None, remaining: .None, reset_ms: .None }
+    assert rate_limit_hint(none_info, .None) == ""
+}
+
+test "HttpModel : 429 X-Should-Retry false -> une seule tentative (open_stream_with_retry)" {
+    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, std.sys.Clock.Test, a1code.agent.NeverCancelled, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
+        a1code.wire.StubCtrl.on_post("/v1/chat/completions", 429, "{\"error\":{\"message\":\"prompt too long\"}}")
+        a1code.wire.StubCtrl.add_response_header("X-Should-Retry", "false")
+        a1code.wire.StubCtrl.add_response_header("Retry-After", "2")
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
+        let res: Result<u64, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.open(messages)?) } catch { e => .Err(e) }
+        match res {
+            .Err(a1code.model.ModelError.Unavailable { detail }) => {
+                assert detail.contains("429")
+                assert detail.contains("X-Should-Retry: false")
+                assert detail.contains("/compact")
+                assert !detail.contains("test-key")
+            }
+            _ => assert false,
+        }
+        assert a1code.wire.StubCtrl.request_count() == 1u64
+        assert a1code.wire.StubCtrl.open_body_count() == 0u64
+        assert std.sys.Clock.Test.reading() == 0u64
+    }
+}
+
+test "HttpModel : 429 X-Should-Retry false -> une seule tentative (execute_with_retry)" {
+    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, std.sys.Clock.Test, a1code.agent.NeverCancelled, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
+        a1code.wire.StubCtrl.on_post("/v1/chat/completions", 429, "{\"error\":{\"message\":\"prompt too long\"}}")
+        a1code.wire.StubCtrl.add_response_header("X-Should-Retry", "false")
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
+        let res: Result<a1code.model.Reply, a1code.model.ModelError> = try { .Ok(a1code.model.Model.reply(messages)?) } catch { e => .Err(e) }
+        match res {
+            .Err(a1code.model.ModelError.Unavailable { detail }) => {
+                assert detail.contains("429")
+                assert detail.contains("X-Should-Retry: false")
+                assert detail.contains("/compact")
+                assert !detail.contains("test-key")
+            }
+            _ => assert false,
+        }
+        assert a1code.wire.StubCtrl.request_count() == 1u64
+        assert std.sys.Clock.Test.reading() == 0u64
+    }
+}
+
 test "HttpModel pull : 429 persistant à l'ouverture du flux, retenté aussi (Retry-After/backoff)" {
     provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, std.sys.Clock.Test, a1code.agent.NeverCancelled, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
         a1code.wire.StubCtrl.on_post("/v1/chat/completions", 429, "{\"error\":{\"message\":\"rate limit\"}}")
