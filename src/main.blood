@@ -7,7 +7,7 @@ usage: a1code <commande> [arguments]
 
 commandes:
   chat <prompt…>   pose une question au modèle (clé API : A1CODE_API_KEY)
-  ask [--last|-c] [--new] [--approve] [--json] <prompt…>|"-"   tour one-shot en session, stdout = réponse finale
+  ask [--last|-c] [--new] [--approve] [--json] [--code-mode] <prompt…>|"-"   tour one-shot en session, stdout = réponse finale
   read <fichier>   affiche un fichier via l'outil read_file (phase 0)
   tui              interface terminal plein écran (tty requis ; modèle optionnel au lancement)
   --help           cette aide
@@ -46,6 +46,9 @@ variables d'environnement :
   A1CODE_API_KEY    clé API OpenRouter (sinon openrouter.key ou /connect en TUI)
   A1CODE_MODEL      modèle OpenRouter à utiliser (optionnel pour tui : /model en session)
   A1CODE_API_BASE   base API (défaut : https://openrouter.ai/api/v1)
+
+configuration (config.toml) :
+  code_mode = true  Code Mode A1 Runtime (expose search + execute uniquement)
 """
 
 /// Retire un '\r' final éventuel d'un tampon de ligne accumulé.
@@ -218,6 +221,9 @@ pub fn run_bang_command_in(body: str, workspace: str) -> (bool, str) needs { a1c
 /// => `Exec` par prudence (`Ask` sauf `Deny` sensible, jamais `Allow`).
 /// Pur.
 priv fn ask_tool_effect(tool: str) -> a1code.policy.Effect {
+    if tool == "search" || tool == "execute" {
+        return .Read
+    }
     for spec in a1code.tools.tool_specs() {
         if spec.name == tool {
             return spec.effect
@@ -259,20 +265,24 @@ priv layer HeadlessApprovals(approve_all: bool, workspace: str): a1code.agent.Ap
 /// `Scripted` à la place. Retourne `(state, emitted)` comme `run_turn` ;
 /// le journal n'est pas écrit ici — l'appelant appende chaque `emitted`
 /// après un tour réussi (miroir REPL), rien sur `ModelError`.
-priv fn ask_core(move state: a1code.events.State, prompt: str, approve_all: bool) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { a1code.model.ModelError } {
+priv fn ask_core(move state: a1code.events.State, prompt: str, approve_all: bool, code_mode: bool) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { a1code.model.ModelError } {
     let workspace: str = session_workspace(state)
+    let limits = a1code.agent.default_limits()
+    limits.code_mode = code_mode
     provide { HeadlessApprovals(approve_all, workspace), a1code.agent.FixedQuestions("Aucun utilisateur présent (mode ask) : décide seul et continue avec le meilleur choix possible."), a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled } {
-        a1code.agent.run_turn(move state, prompt, a1code.agent.default_limits())?
+        a1code.agent.run_turn(move state, prompt, limits)?
     }
 }
 
 /// Variante de [[ask_core]] pour l'hôte : fournit le runner HTTP des
 /// sous-agents (`HttpSubagentRunner`, sans file d'arrière-plan : `NoSubagentBg`)
 /// et passe par [[a1code.agent.run_turn_with_subagents]].
-priv fn ask_core_with_subagents(move state: a1code.events.State, prompt: str, approve_all: bool, api_base: str, api_key: str) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.CancelToken, a1code.wire.Client, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { a1code.model.ModelError } {
+priv fn ask_core_with_subagents(move state: a1code.events.State, prompt: str, approve_all: bool, api_base: str, api_key: str, code_mode: bool) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.CancelToken, a1code.wire.Client, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let workspace: str = session_workspace(state.clone())
     let registry: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>> = std.sync.Shared.new_mutex<Vec<(str, bool)>>([])
     let cancel_cell: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let limits = a1code.agent.default_limits()
+    limits.code_mode = code_mode
     let out: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = try {
         .Ok(provide {
             std.sys.Env.Snapshot,
@@ -282,7 +292,7 @@ priv fn ask_core_with_subagents(move state: a1code.events.State, prompt: str, ap
             a1code.tui.NoSubagentBg,
             a1code.tui.HttpSubagentRunner(api_base, api_key, cancel_cell, 0u64, registry),
         } {
-            a1code.agent.run_turn_with_subagents(move state, prompt, a1code.agent.default_limits())?
+            a1code.agent.run_turn_with_subagents(move state, prompt, limits)?
         })
     } catch {
         e => .Err(e),
@@ -304,6 +314,8 @@ priv fn ask_final_output(emitted: Vec<a1code.events.Event>) -> str {
             .AssistantDelta { text } => out.push(text),
             .ToolRequested { .. } => out = "",
             .ToolCompleted { .. } => out = "",
+            .SubToolRequested { .. } => out = "",
+            .SubToolCompleted { .. } => out = "",
             _ => {}
         }
     }
@@ -392,13 +404,14 @@ pub struct AskArgsParsed {
     new_session: bool
     approve_all: bool
     json_output: bool
+    code_mode: bool
     from_stdin: bool
     prompt: str
     valid: bool
 }
 
 /// Parse les arguments après `ask` : `--last`/`-c`, `--new`, `--approve`,
-/// `--json` sont reconnus tant que `--` n'a pas terminé les flags (les
+/// `--json`, `--code-mode` sont reconnus tant que `--` n'a pas terminé les flags (les
 /// flags peuvent suivre des mots du prompt, jamais après `--`) ; un `-x`
 /// inconnu rend `valid=false` (usage sur stderr, exit 2 côté dispatch).
 /// Le reste est joint par des espaces (précédent `chat`) ; le prompt
@@ -409,6 +422,7 @@ pub fn parse_ask_args(args: Vec<str>) -> AskArgsParsed {
     let new_session: bool = false
     let approve_all: bool = false
     let json_output: bool = false
+    let code_mode: bool = false
     let valid: bool = true
     let flags: bool = true
     let parts: Vec<str> = []
@@ -434,6 +448,10 @@ pub fn parse_ask_args(args: Vec<str>) -> AskArgsParsed {
             json_output = true
             continue
         }
+        if flags && arg == "--code-mode" {
+            code_mode = true
+            continue
+        }
         if flags && arg.starts_with("-") && arg != "-" {
             valid = false
             continue
@@ -441,7 +459,7 @@ pub fn parse_ask_args(args: Vec<str>) -> AskArgsParsed {
         parts.push(arg)
     }
     let from_stdin: bool = parts.len() == 1u64 && parts[0] == "-"
-    AskArgsParsed { last, new_session, approve_all, json_output, from_stdin, prompt: std.text.join(parts, " "), valid }
+    AskArgsParsed { last, new_session, approve_all, json_output, code_mode, from_stdin, prompt: std.text.join(parts, " "), valid }
 }
 
 /// Tout stdin jusqu'à EOF, lignes jointes par `\n` (patron [[read_line]] :
@@ -481,7 +499,7 @@ priv fn read_stdin_prompt() -> str needs { std.sys.Stdio } fails { std.sys.IoErr
 priv fn run_ask(args: Vec<str>) -> u8 needs { a1code.wire.Client, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let parsed = parse_ask_args(args)
     if !parsed.valid {
-        std.sys.Stdio.eprintln("usage: a1code ask [--last|-c] [--new] [--approve] [--json] <prompt…>|\"-\"")
+        std.sys.Stdio.eprintln("usage: a1code ask [--last|-c] [--new] [--approve] [--json] [--code-mode] <prompt…>|\"-\"")
         return 2
     }
     let prompt: str = if parsed.from_stdin {
@@ -492,12 +510,13 @@ priv fn run_ask(args: Vec<str>) -> u8 needs { a1code.wire.Client, std.sys.Fs, st
         }
         from_stdin
     } else if parsed.prompt.trim().is_empty() {
-        std.sys.Stdio.eprintln("usage: a1code ask [--last|-c] [--new] [--approve] [--json] <prompt…>|\"-\"")
+        std.sys.Stdio.eprintln("usage: a1code ask [--last|-c] [--new] [--approve] [--json] [--code-mode] <prompt…>|\"-\"")
         return 2
     } else {
         parsed.prompt.clone()
     }
     let (cfg, api_key) = a1code.config_file.resolve()
+    let code_mode_ask: bool = parsed.code_mode || cfg.code_mode
     std.sys.Fs.make_dir_all(".a1code")?
     if parsed.new_session {
         let _archived: Option<str> = archive_session(SESSION_PATH)?
@@ -517,13 +536,13 @@ priv fn run_ask(args: Vec<str>) -> u8 needs { a1code.wire.Client, std.sys.Fs, st
     let session_id_before: str = state.session_id.clone()
     let start_ns: u64 = std.sys.Clock.now()
     let outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = {
-        let eff_cfg = a1code.model_http.config_with_spec(a1code.config.Config { model: effective_model.clone(), api_base: cfg.api_base.clone(), session_id: session_id_before.clone() })
+        let eff_cfg = a1code.model_http.config_with_spec(a1code.config.Config { model: effective_model.clone(), api_base: cfg.api_base.clone(), session_id: session_id_before.clone(), code_mode: code_mode_ask })
         let key_arg: str = api_key.clone()
         let base_ask: str = cfg.api_base.clone()
         let key_ask: str = api_key.clone()
         try {
             Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(provide { a1code.model_http.HttpModel(move eff_cfg, key_arg), a1code.agent.NeverCancelled } {
-                ask_core_with_subagents(move state, prompt.clone(), parsed.approve_all, base_ask, key_ask)?
+                ask_core_with_subagents(move state, prompt.clone(), parsed.approve_all, base_ask, key_ask, code_mode_ask)?
             })
         } catch { e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e) }
     }
@@ -1059,6 +1078,11 @@ pub fn checkpoints_after_seq(records: Vec<a1code.events.Record>, seq: u64) -> Ve
                     write_ids.push(call_id)
                 }
             }
+            .SubToolRequested { call_id, tool, .. } => {
+                if tool == "write_file" || tool == "edit" {
+                    write_ids.push(call_id)
+                }
+            }
             _ => {}
         }
     }
@@ -1069,6 +1093,11 @@ pub fn checkpoints_after_seq(records: Vec<a1code.events.Record>, seq: u64) -> Ve
         }
         match records[i].event.clone() {
             .ToolCompleted { call_id, ok, .. } => {
+                if ok && write_ids.contains(call_id.clone()) && !out.contains(call_id.clone()) {
+                    out.push(call_id)
+                }
+            }
+            .SubToolCompleted { call_id, ok, .. } => {
                 if ok && write_ids.contains(call_id.clone()) && !out.contains(call_id.clone()) {
                     out.push(call_id)
                 }
@@ -1134,7 +1163,7 @@ pub fn rewind_session(path: str, seq: u64) -> a1code.events.State needs { std.sy
 }
 
 test "rewind_with_files restaure les checkpoints en ordre inverse et undo_last_turn annule le dernier prompt" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
         let _r1 = a1code.store.append("j.jsonl", .SessionStarted { id: "s", model: "m", workspace: "." })?
         let _r2 = a1code.store.append("j.jsonl", .UserPrompt { text: "edit" })?
         let _r3 = a1code.store.append("j.jsonl", .ToolRequested { call_id: "a1", tool: "edit", args_json: "{\"path\":\"a.txt\"}" })?
@@ -1514,7 +1543,7 @@ test "!bash direct : annulation avant lancement (Cancel) n'exécute rien et le s
 }
 
 test "read_line en pipe : lignes successives puis EOF" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Live, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text("un\ndeux\ntrois")
         assert read_line()? == .Some("un")
         assert read_line()? == .Some("deux")
@@ -1524,7 +1553,7 @@ test "read_line en pipe : lignes successives puis EOF" {
 }
 
 test "load_or_start crée le journal puis le reprend sans second SessionStarted" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
         std.sys.Fs.make_dir_all(".a1code")?
         let (s1, n1) = load_or_start("m-test")?
         assert s1.session_id == "local"
@@ -1556,7 +1585,7 @@ test "load_or_start crée le journal puis le reprend sans second SessionStarted"
 }
 
 test "simulate : le tour scripté crée les fichiers, delete_simulated les efface, un pré-existant bloque tout" {
-    provide { std.sys.MemFs, std.os.Libc, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.os.Libc, std.sys.SystemProcess, std.sys.Env.Empty } {
         assert simulate_precheck(".") is .None
         let (sim_state, emitted) = a1code.agent.simulate_turn(a1code.events.initial())?
         assert std.sys.Fs.read_text("server.py")?.contains("ThreadingHTTPServer")
@@ -1575,7 +1604,7 @@ test "simulate : le tour scripté crée les fichiers, delete_simulated les effac
         assert std.sys.Fs.read_text("server.py")? == ""
         assert std.sys.Fs.read_text("test1.txt")? == ""
     }
-    provide { std.sys.MemFs, std.os.Libc, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.os.Libc, std.sys.SystemProcess, std.sys.Env.Empty } {
         std.sys.write_text("test1.txt", "IMPORTANT\n")?
         assert simulate_precheck(".") == .Some("test1.txt")
         assert std.sys.Fs.read_text("test1.txt")? == "IMPORTANT\n"
@@ -1583,7 +1612,7 @@ test "simulate : le tour scripté crée les fichiers, delete_simulated les effac
 }
 
 test "usage_line compte tours, compactages, historique et transcript" {
-    provide { std.sys.MemFs, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.Env.Empty } {
     let s = a1code.events.State {
         session_id: "s1",
         model: "m-test",
@@ -1626,7 +1655,7 @@ test "usage_line compte tours, compactages, historique et transcript" {
 }
 
 test "resolve_workspace : absolu normalisé, relatif joint au workspace ou au lancement ; is_existing_dir" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("PWD", "/launch")])?) } {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("PWD", "/launch")])?) } {
         std.sys.Fs.make_dir_all("/launch")?
         assert resolve_workspace(".", "sub/dir") == "/launch/sub/dir"
         assert resolve_workspace("/ws/projet", "../autre") == "/ws/autre"
@@ -1641,7 +1670,7 @@ test "resolve_workspace : absolu normalisé, relatif joint au workspace ou au la
 }
 
 test "sessions : titre explicite lu par scan et préféré à la preview dans format_session_line" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
         std.sys.Fs.make_dir_all(".a1code")?
         a1code.store.append(".a1code/session-0.jsonl", .SessionStarted { id: "old", model: "m-old", workspace: "." })?
         a1code.store.append(".a1code/session-0.jsonl", .UserPrompt { text: "premier prompt" })?
@@ -1671,7 +1700,7 @@ test "parse_seq_arg et slash_arg/slash_name pour les arguments de commandes" {
 }
 
 test "archive_session : fichier inexistant ou vide donne None et un fichier vide" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
         std.sys.Fs.make_dir_all(".a1code")?
         assert archive_session(".a1code/session.jsonl")? == .None
         assert std.sys.Fs.read_text(".a1code/session.jsonl")? == ""
@@ -1682,7 +1711,7 @@ test "archive_session : fichier inexistant ou vide donne None et un fichier vide
 }
 
 test "archive_session : un record archivé en session-0, tronqué, puis session-1" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
         std.sys.Fs.make_dir_all(".a1code")?
         let r1 = a1code.store.append(".a1code/session.jsonl", .SessionStarted { id: "local", model: "m-test", workspace: "." })?
         assert archive_session(".a1code/session.jsonl")? == .Some(".a1code/session-0.jsonl")
@@ -1696,7 +1725,7 @@ test "archive_session : un record archivé en session-0, tronqué, puis session-
 }
 
 test "rewind_session tronque le fichier au préfixe et conserve la session" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
         std.sys.Fs.make_dir_all(".a1code")?
         a1code.store.append(".a1code/session.jsonl", .SessionStarted { id: "s1", model: "m-test", workspace: "." })?
         a1code.store.append(".a1code/session.jsonl", .UserPrompt { text: "un" })?
@@ -1733,7 +1762,7 @@ test "transcript_export (helper pur)" {
 }
 
 test "fork_session duplique sans tronquer, None sur session vide" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
         std.sys.Fs.make_dir_all(".a1code")?
         assert fork_session(".a1code/session.jsonl")? is .None
         std.sys.write_text(".a1code/session.jsonl", "{\"seq\":1}\n")?
@@ -1747,7 +1776,7 @@ test "fork_session duplique sans tronquer, None sur session vide" {
 }
 
 test "restore_outcome : restaure le dernier checkpoint, refuse un argument sans correspondance" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
         assert restore_outcome(.None) == (false, "aucun checkpoint à restaurer")
         std.sys.write_text("f.txt", "avant")?
         let cp: Option<str> = a1code.tools.save_checkpoint("f.txt", .Some("avant"), "cR1")
@@ -1764,7 +1793,7 @@ test "restore_outcome : restaure le dernier checkpoint, refuse un argument sans 
 }
 
 test "list_sessions : métadonnées, tri, current, preview tronquée ; dossier absent => []" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
         assert list_sessions().is_empty()
         std.sys.Fs.make_dir_all(".a1code")?
         a1code.store.append(".a1code/session-0.jsonl", .SessionStarted { id: "old", model: "m-old", workspace: "." })?
@@ -1791,7 +1820,7 @@ test "list_sessions : métadonnées, tri, current, preview tronquée ; dossier a
 }
 
 test "list_sessions workspace : dernier WorkspaceChanged gagne ; list_archived_sessions disjoint des .jsonl" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
         std.sys.Fs.make_dir_all(".a1code")?
         assert list_archived_sessions().is_empty()
         a1code.store.append(SESSION_PATH, .SessionStarted { id: "local", model: "m-cur", workspace: "/ws/projet" })?
@@ -1823,7 +1852,7 @@ test "list_sessions workspace : dernier WorkspaceChanged gagne ; list_archived_s
 }
 
 test "resume_session : reprend une archive, l'ancienne courante est archivée" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
         std.sys.Fs.make_dir_all(".a1code")?
         a1code.store.append(SESSION_PATH, .SessionStarted { id: "local", model: "m-cur", workspace: "." })?
         a1code.store.append(SESSION_PATH, .UserPrompt { text: "prompt courant" })?
@@ -1844,7 +1873,7 @@ test "resume_session : reprend une archive, l'ancienne courante est archivée" {
 }
 
 test "delete_session vide une archive et refuse hors motif" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
         std.sys.Fs.make_dir_all(".a1code")?
         std.sys.write_text(".a1code/session-0.jsonl", "contenu\n")?
         assert delete_session(".a1code/session-0.jsonl")
@@ -1860,9 +1889,9 @@ test "ask_core : texte simple, final dérivé et événements appendus au journa
     let s0 = a1code.events.initial()
     s0.session_id = "local"
     s0.model = "m-test"
-    provide { a1code.model.Scripted([.Text { text: "bonjour ask" }]), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Live, a1code.model.Scripted([.Text { text: "bonjour ask" }]), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all(".a1code")?
-        let (state, emitted) = ask_core(move s0, "salut", false)?
+        let (state, emitted) = ask_core(move s0, "salut", false, false)?
         assert state.session_id == "local"
         assert ask_final_output(emitted.clone()) == "bonjour ask"
         assert ask_reason(emitted.clone()) == "stop"
@@ -1891,22 +1920,22 @@ test "ask_core : texte simple, final dérivé et événements appendus au journa
 }
 
 test "ask_core : write_file refusé sans --approve, écrit avec --approve et files_changed" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"nouveau.txt\",\"content\":\"hello ask\"}" }] },
         .Text { text: "je n'ai pas pu écrire" },
     ]), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Stdio.Capture } {
-        let (_state, emitted) = ask_core(a1code.events.initial(), "écris nouveau.txt", false)?
+        let (_state, emitted) = ask_core(a1code.events.initial(), "écris nouveau.txt", false, false)?
         assert !std.sys.Fs.exists("nouveau.txt")?
         assert a1code.agent.modified_files(emitted.clone()).is_empty()
         assert ask_final_output(emitted) == "je n'ai pas pu écrire"
         let err = std.sys.Stdio.Capture.stderr_text()?
         assert err.contains("refusé (ask sans --approve): write_file nouveau.txt")
     }
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"nouveau.txt\",\"content\":\"hello ask\"}" }] },
         .Text { text: "écrit" },
     ]), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Stdio.Capture } {
-        let (_state, emitted) = ask_core(a1code.events.initial(), "écris nouveau.txt", true)?
+        let (_state, emitted) = ask_core(a1code.events.initial(), "écris nouveau.txt", true, false)?
         assert std.sys.Fs.read_text("nouveau.txt")? == "hello ask"
         assert a1code.agent.modified_files(emitted.clone()) == ["nouveau.txt"]
         let line = ask_json("", ask_final_output(emitted.clone()), true, "stop", emitted, .Some(0u64))
@@ -1916,12 +1945,12 @@ test "ask_core : write_file refusé sans --approve, écrit avec --approve et fil
 }
 
 test "ask_core : read_file Allow lu même sans --approve" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "r1", name: "read_file", args_json: "{\"path\":\"a.txt\"}" }] },
         .Text { text: "lu" },
     ]), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Stdio.Capture } {
         std.sys.write_text("a.txt", "contenu lu")?
-        let (_state, emitted) = ask_core(a1code.events.initial(), "lis a.txt", false)?
+        let (_state, emitted) = ask_core(a1code.events.initial(), "lis a.txt", false, false)?
         let read_ok: bool = false
         for ev in emitted.clone() {
             match move ev {
@@ -1953,9 +1982,12 @@ test "parse_ask_args : flags, --, prompt seul -, inconnu ; read_stdin_prompt et 
     assert p5.valid && p5.from_stdin && p5.prompt == "-"
     let p6 = parse_ask_args(["--bogus", "hello"])
     assert !p6.valid
+    let p_cm = parse_ask_args(["--code-mode", "--json", "script"])
+    assert p_cm.valid && p_cm.code_mode && p_cm.json_output && p_cm.prompt == "script"
+    assert USAGE.contains("--code-mode") && USAGE.contains("code_mode = true")
     let p7 = parse_ask_args([])
     assert p7.valid && p7.prompt == "" && !p7.from_stdin
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Live, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text("un\ndeux\ntrois")
         assert read_stdin_prompt()? == "un\ndeux\ntrois"
     }
@@ -1990,4 +2022,179 @@ test "ask_json : champs clés, ok:true, usage rapporté, échappement, duration_
     assert ask_exit_code("annulé") == 130
     assert ask_exit_code("budget") == 1
     assert ask_exit_code("boucle") == 1
+}
+
+
+test "checkpoints_after_seq et rewind_with_files incluent les écritures SubToolRequested/SubToolCompleted" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let _r1 = a1code.store.append("j.jsonl", .SessionStarted { id: "s", model: "m", workspace: "." })?
+        let _r2 = a1code.store.append("j.jsonl", .UserPrompt { text: "script" })?
+        let _r3 = a1code.store.append("j.jsonl", .ToolRequested { call_id: "outer", tool: "execute", args_json: "{}" })?
+        let _r4 = a1code.store.append("j.jsonl", .SubToolRequested { parent_call_id: "outer", call_id: "outer_1_x", tool: "write_file", args_json: "{\"path\":\"sub.txt\"}" })?
+        let _r5 = a1code.store.append("j.jsonl", .SubToolCompleted { parent_call_id: "outer", call_id: "outer_1_x", ok: true, summary: "écrit" })?
+        let _r6 = a1code.store.append("j.jsonl", .SubToolRequested { parent_call_id: "outer", call_id: "outer_2_x", tool: "edit", args_json: "{\"path\":\"sub2.txt\"}" })?
+        let _r7 = a1code.store.append("j.jsonl", .SubToolCompleted { parent_call_id: "outer", call_id: "outer_2_x", ok: false, summary: "échec" })?
+        let _r8 = a1code.store.append("j.jsonl", .SubToolRequested { parent_call_id: "outer", call_id: "outer_3_x", tool: "read_file", args_json: "{\"path\":\"sub.txt\"}" })?
+        let _r9 = a1code.store.append("j.jsonl", .SubToolCompleted { parent_call_id: "outer", call_id: "outer_3_x", ok: true, summary: "lu" })?
+        let _r10 = a1code.store.append("j.jsonl", .ToolCompleted { call_id: "outer", ok: true, summary: "ok" })?
+        assert checkpoints_after_seq(a1code.store.load("j.jsonl")?, 3u64) == ["outer_1_x"]
+        assert checkpoints_after_seq(a1code.store.load("j.jsonl")?, 0u64) == ["outer_1_x"]
+        assert a1code.tools.save_checkpoint("sub.txt", .None, "outer_1_x") == .Some(".a1code/checkpoints/outer_1_x.created")
+        std.sys.write_text("sub.txt", "créé par execute")?
+        let (st_rw, restored, failed) = rewind_with_files("j.jsonl", 3u64, true)?
+        assert restored == ["outer_1_x"]
+        assert failed.is_empty()
+        assert !std.sys.Fs.exists("sub.txt")?
+        assert st_rw.transcript.len() > 0u64
+        assert a1code.store.load("j.jsonl")?.len() == 3u64
+    }
+}
+
+test "ask_core code_mode : execute est exposé et produit SubTool* exclus de history" {
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "ex1", name: "execute", args_json: "{\"code\":\"const r = tools.fs.read({path: 'a.txt'}); return r;\"}" }] },
+        .Text { text: "fini" },
+    ]), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        std.sys.write_text("a.txt", "contenu execute")?
+        let (state, emitted) = ask_core(a1code.events.initial(), "lis via script", false, true)?
+        let saw_sub_req: bool = false
+        let saw_sub_done: bool = false
+        let saw_exec_done: bool = false
+        for ev in emitted.clone() {
+            match ev {
+                .SubToolRequested { call_id, tool, .. } => {
+                    if call_id.contains("ex1_") && tool == "read_file" {
+                        saw_sub_req = true
+                    }
+                }
+                .SubToolCompleted { ok, summary, .. } => {
+                    if ok && summary.contains("contenu execute") {
+                        saw_sub_done = true
+                    }
+                }
+                .ToolCompleted { call_id, ok, summary } => {
+                    if call_id == "ex1" && ok && summary.contains("contenu execute") {
+                        saw_exec_done = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert saw_sub_req
+        assert saw_sub_done
+        assert saw_exec_done
+        assert ask_final_output(emitted.clone()) == "fini"
+        // History propre : user, assistant tool_calls(execute), tool result(execute), réponse finale.
+        assert state.history.len() == 4u64
+        assert state.history[0].role == "user"
+        assert state.history[1].role == "assistant"
+        assert state.history[2].role == "tool"
+        assert state.history[2].tool_call_id == .Some("ex1")
+        assert state.history[2].content.contains("contenu execute")
+        assert state.history[3].role == "assistant"
+        match state.history[1].tool_calls.clone() {
+            .Some(calls) => {
+                assert calls.len() == 1u64
+                assert calls[0].id == "ex1"
+                assert calls[0].function.name == "execute"
+            }
+            .None => assert false,
+        }
+        for m in state.history.clone() {
+            match m.tool_call_id {
+                .Some(tid) => assert !tid.contains("_x"),
+                .None => {}
+            }
+        }
+    }
+}
+
+test "ask_core sans code_mode : execute bloqué sans exécuter et SubTool* absents" {
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "ex2", name: "execute", args_json: "{\"code\":\"return 1;\"}" }] },
+        .Text { text: "bloqué" },
+    ]), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        let (_state, emitted) = ask_core(a1code.events.initial(), "tente", false, false)?
+        let blocked: bool = false
+        let has_sub: bool = false
+        for ev in emitted.clone() {
+            match ev {
+                .ToolCompleted { call_id, ok, summary } => {
+                    if call_id == "ex2" && !ok && summary == "outil désactivé (code_mode=false)" {
+                        blocked = true
+                    }
+                }
+                .SubToolRequested { .. } => has_sub = true,
+                _ => {}
+            }
+        }
+        assert blocked
+        assert !has_sub
+        assert ask_final_output(emitted) == "bloqué"
+    }
+}
+
+
+test "execute: même call_id parent sur deux tours -> checkpoints distincts et deux /undo" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all(".a1code")?
+        let _s0_rec = a1code.store.append(SESSION_PATH, .SessionStarted { id: "local", model: "m", workspace: "." })?
+        let s0 = a1code.events.initial()
+        let lim1 = a1code.agent.default_limits()
+        lim1.code_mode = true
+        let code_v1: str = "return tools.fs.write({path: 'col.txt', content: 'v1'});"
+        let args_v1: str = "{\"code\":${std.json.encode(code_v1)}}"
+        let (s1, e1) = provide {
+            a1code.model.Scripted([
+                .ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_text_0", name: "execute", args_json: args_v1 }] },
+                .Text { text: "ok1" },
+            ]),
+            a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled,
+        } {
+            a1code.agent.run_turn(move s0, "écris v1", lim1)?
+        }
+        ask_append_emitted(e1)?
+        assert std.sys.Fs.read_text("col.txt")? == "v1"
+        let lim2 = a1code.agent.default_limits()
+        lim2.code_mode = true
+        let code_v2: str = "return tools.fs.write({path: 'col.txt', content: 'v2'});"
+        let args_v2: str = "{\"code\":${std.json.encode(code_v2)}}"
+        let (s2, e2) = provide {
+            a1code.model.Scripted([
+                .ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_text_0", name: "execute", args_json: args_v2 }] },
+                .Text { text: "ok2" },
+            ]),
+            a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled,
+        } {
+            a1code.agent.run_turn(move s1, "écris v2", lim2)?
+        }
+        ask_append_emitted(e2)?
+        assert std.sys.Fs.read_text("col.txt")? == "v2"
+        let recs = a1code.store.load(SESSION_PATH)?
+        let write_cids: Vec<str> = []
+        for ri in 0..recs.len() {
+            let ev_c = recs[ri].event.clone()
+            match ev_c {
+                .SubToolRequested { parent_call_id, call_id, tool, .. } => {
+                    if parent_call_id == "call_text_0" && tool == "write_file" {
+                        if !write_cids.contains(call_id.clone()) {
+                            write_cids.push(call_id)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert write_cids.len() == 2u64
+        assert write_cids[0] != write_cids[1]
+        assert write_cids[0].len() <= 78u64 && write_cids[1].len() <= 78u64
+        let (_su1, restored1, failed1) = undo_last_turn(SESSION_PATH)?
+        assert restored1 == [write_cids[1].clone()]
+        assert failed1.is_empty()
+        assert std.sys.Fs.read_text("col.txt")? == "v1"
+        let (_su2, restored2, failed2) = undo_last_turn(SESSION_PATH)?
+        assert restored2 == [write_cids[0].clone()]
+        assert failed2.is_empty()
+        assert !std.sys.Fs.exists("col.txt")?
+    }
 }

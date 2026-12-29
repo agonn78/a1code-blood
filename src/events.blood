@@ -21,6 +21,9 @@ pub enum Event {
     TodoUpdated { items: Vec<TodoItem> }
     SubagentSpawned { id: str, call_id: str, agent: str, model: str, description: str, workspace: str }
     SubagentFinished { id: str, call_id: str, ok: bool, summary: str, files_modified: Vec<str> = [], prompt_tokens: u64 = 0u64, completion_tokens: u64 = 0u64, cached_tokens: u64 = 0u64, cost_micros: u64 = 0u64 }
+    SubToolRequested { parent_call_id: str, call_id: str, tool: str, args_json: str }
+    SubToolApprovalDecided { parent_call_id: str, call_id: str, approved: bool }
+    SubToolCompleted { parent_call_id: str, call_id: str, ok: bool, summary: str }
 }
 
 /// Un élément de la liste de tâches de session (outil `todo_write`) :
@@ -64,7 +67,9 @@ pub struct Record {
 /// complète : messages user/assistant, message assistant portant les
 /// `tool_calls` d'un appel (voir `ToolRequested`) suivi du message `tool`
 /// corrélé par `tool_call_id` (voir `ToolCompleted`), et, après une
-/// compaction, un message assistant portant le résumé.
+/// compaction, un message assistant portant le résumé. Les événements
+/// `SubTool*` (sous-appels internes au runtime A1) sont projetés dans le
+/// transcript pour la TUI mais ne sont JAMAIS inclus dans `history`.
 pub struct State {
     session_id: str
     model: str
@@ -103,8 +108,11 @@ pub struct State {
     /// refusé dès 1, pas d'imbrication.
     subagent_depth: u64 = 0
     /// Cache mémoire (non journalisé) du prompt système pour figer le préfixe
-    /// KV-cache inter-tours tant que le workspace ne change pas.
+    /// KV-cache inter-tours tant que le workspace ne change pas. Le mode
+    /// (`code_mode`) qui a produit ce cache est mémorisé pour l'invalider
+    /// quand il change.
     cached_system_prompt: str = ""
+    cached_system_prompt_code_mode: bool = false
     /// Sous-agents suivis dans la session (`SubagentSpawned`/`SubagentFinished`).
     subagents: Vec<SubagentSummary> = []
     /// Coût cumulé des sous-agents en micro-USD (`cost_micros`).
@@ -325,6 +333,7 @@ pub fn apply(move s: State, rec: Record) -> State {
         .WorkspaceChanged { workspace } => {
             s.workspace = if workspace.is_empty() { "." } else { workspace.clone() }
             s.cached_system_prompt = ""
+            s.cached_system_prompt_code_mode = false
             s.last_delta = false
             s.transcript.push("répertoire : ${workspace}")
         }
@@ -417,6 +426,19 @@ pub fn apply(move s: State, rec: Record) -> State {
             s.tokens_cached += cached_tokens
             s.subagent_cost_micros += cost_micros
             s.transcript.push("sous-agent ${id} ${status}: ${summary}")
+        }
+        .SubToolRequested { parent_call_id: _, call_id, tool, args_json } => {
+            s.last_delta = false
+            s.transcript.push("tool ${tool} (${call_id}): ${args_json}")
+            // Exclu de `history` : projection transcript TUI uniquement.
+        }
+        .SubToolApprovalDecided { parent_call_id: _, call_id, approved } => {
+            s.last_delta = false
+            s.transcript.push("approbation ${call_id}: ${approved}")
+        }
+        .SubToolCompleted { parent_call_id: _, call_id, ok, summary } => {
+            s.last_delta = false
+            s.transcript.push("résultat ${call_id} ok=${ok}: ${summary}")
         }
     }
     s
@@ -820,4 +842,38 @@ test "events: compaction ne laisse pas de message tool orphelin" {
     s = apply(move s, Record { seq: 6, event: .ContextCompacted { summary: "res", covered_up_to: 5u64 } })
     assert s.history.len() >= 3u64
     assert s.history[2].role != "tool"
+}
+
+
+test "SubTool* : projection transcript compatible TUI, jamais dans history, project_until" {
+    let records: Vec<Record> = [
+        Record { seq: 1, event: .UserPrompt { text: "script" } },
+        Record { seq: 2, event: .ToolRequested { call_id: "outer", tool: "execute", args_json: "{\"code\":\"1]\"}" } },
+        Record { seq: 3, event: .SubToolRequested { parent_call_id: "outer", call_id: "outer_1_x", tool: "read_file", args_json: "{\"path\":\"a.txt\"}" } },
+        Record { seq: 4, event: .SubToolApprovalDecided { parent_call_id: "outer", call_id: "outer_1_x", approved: true } },
+        Record { seq: 5, event: .SubToolCompleted { parent_call_id: "outer", call_id: "outer_1_x", ok: true, summary: "contenu" } },
+        Record { seq: 6, event: .ToolCompleted { call_id: "outer", ok: true, summary: "ok" } },
+    ]
+    let s = project(records.clone())
+    assert s.transcript.len() == 6u64
+    assert s.transcript[2] == "tool read_file (outer_1_x): {\"path\":\"a.txt\"}"
+    assert s.transcript[3] == "approbation outer_1_x: true"
+    assert s.transcript[4] == "résultat outer_1_x ok=true: contenu"
+    // History = uniquement UserPrompt, assistant tool_calls(outer), tool result(outer).
+    assert s.history.len() == 3u64
+    match s.history[1].tool_calls.clone() {
+        .Some(calls) => {
+            assert calls.len() == 1u64
+            assert calls[0].id == "outer"
+        }
+        .None => assert false,
+    }
+    assert s.history[2].role == "tool"
+    assert s.history[2].tool_call_id == .Some("outer")
+    let prefix = project_until(records, 5u64)
+    assert prefix.transcript.len() == 5u64
+    assert prefix.history.len() == 2u64
+    assert prefix.last_delta == false
+    let last_seq2 = s.transcript[s.transcript.len() - 1u64]
+    assert last_seq2 == "résultat outer ok=true: ok"
 }

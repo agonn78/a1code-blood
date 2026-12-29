@@ -452,11 +452,13 @@ pub layer NoSubagents: SubagentRunner {
 @derive(Copy, Eq, Show)
 pub struct Limits {
     max_turns: u64
+    /// Code Mode A1 Runtime : seuls `search` + `execute` sont exposés au modèle.
+    code_mode: bool = false
 }
 
-/// Limites par défaut : 25 tours.
+/// Limites par défaut : 25 tours, mode historique (18 outils).
 pub fn default_limits() -> Limits {
-    Limits { max_turns: 25 }
+    Limits { max_turns: 25, code_mode: false }
 }
 
 /// Seuil de compaction v1, en caractères : estimation grossière mais déterministe
@@ -1761,7 +1763,7 @@ priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: 
                 }
             } else {
                 let r = a1code.agent.BashRunner.run(run_argv, run_cwd, args.timeout_s ?? 0, call_id)?
-                let spill_note: str = if r.spill.is_empty() { "" } else { "\n[sortie complète conservée dans ${r.spill}]" }
+                let spill_note: str = if r.spill.is_empty() { "" } else { "\n[sortie conservée dans ${r.spill} (capture plafonnée à 16 Mio/flot en mode interruptible)]" }
                 let status_note: str = if r.cancelled {
                     "commande annulée\n"
                 } else if r.timed_out {
@@ -1803,6 +1805,9 @@ priv fn execute_tool(name: str, args_json: str, call_id: str, move before_hint: 
 /// Classe d'effet d'un outil nommé, lue dans `ToolSpec.effect` (source unique
 /// `a1code.tools.tool_specs`) ; repli `.Exec` (fail-closed) pour un nom inconnu.
 priv fn tool_effect(name: str) -> a1code.policy.Effect {
+    if name == "search" || name == "execute" {
+        return .Read
+    }
     for spec in a1code.tools.tool_specs() {
         if spec.name == name {
             return spec.effect
@@ -2107,7 +2112,39 @@ pub fn edit_headers(emitted: Vec<a1code.events.Event>) -> Vec<EditHeader> {
                     }
                 }
             }
+            .SubToolRequested { call_id, tool, args_json, .. } => {
+                if tool == "write_file" || tool == "edit" {
+                    let p = tool_path(args_json)
+                    if p != "." {
+                        reqs.push(EditHeader { call_id, tool, path: p })
+                    }
+                }
+            }
             .ToolCompleted { call_id, ok, .. } => {
+                if ok {
+                    let hit: u64 = reqs.len()
+                    let j: u64 = 0
+                    while j < reqs.len() {
+                        if reqs[j].call_id == call_id && hit == reqs.len() {
+                            hit = j
+                        }
+                        j += 1
+                    }
+                    if hit < reqs.len() {
+                        let header: EditHeader = reqs[hit].clone()
+                        let seen: bool = false
+                        for k in 0..out.len() {
+                            if out[k].call_id == header.call_id {
+                                seen = true
+                            }
+                        }
+                        if !seen {
+                            out.push(header)
+                        }
+                    }
+                }
+            }
+            .SubToolCompleted { call_id, ok, .. } => {
                 if ok {
                     let hit: u64 = reqs.len()
                     let j: u64 = 0
@@ -2232,7 +2269,7 @@ priv fn simulate_write_args(path: str, content: str) -> str {
 /// l'appelant) ; les événements émis servent au rendu — l'appelant décide
 /// de les journaliser ou non (la commande `/simulate` ne journalise pas :
 /// simulation éphémère, les fichiers sont ensuite supprimés par l'appelant).
-pub fn simulate_turn(move state: a1code.events.State) -> (a1code.events.State, Vec<a1code.events.Event>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { a1code.model.ModelError } {
+pub fn simulate_turn(move state: a1code.events.State) -> (a1code.events.State, Vec<a1code.events.Event>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { a1code.model.ModelError } {
     let script: Vec<a1code.model.Reply> = [
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "sim-w1", name: "write_file", args_json: simulate_write_args("server.py", SIMULATE_SERVER_PY) }] },
         .ToolCalls { calls: [
@@ -2946,7 +2983,7 @@ priv layer RecordingScriptedSubagents(recorded: view std.sync.Mutex<Vec<str>>, m
 /// propres `SessionProcs` refermés par defer et sans sous-agents imbriqués
 /// ([[NoSubagents]]). Réutilisé par [[InlineSubagentRunner]] et, côté hôte,
 /// par `HttpSubagentRunner`.
-pub fn run_subagent_turn(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
+pub fn run_subagent_turn(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let procs = new_session_procs()
     defer close_session_procs(move procs)
     provide { a1code.agent.NoSubagents, a1code.agent.SequentialReadBatch } {
@@ -2959,7 +2996,7 @@ pub fn run_subagent_turn(move state: a1code.events.State, prompt: str, limits: L
 /// parent (`parent_plan_mode`, y compris `general`), profondeur 1, prompt
 /// parent+mission fusionné en un seul message `user`, digest court, fichiers
 /// modifiés, tokens et coût estimé.
-priv fn run_subagent_inline(req: SubagentRequest) -> SubagentOutcome needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
+priv fn run_subagent_inline(req: SubagentRequest) -> SubagentOutcome needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let effective_model: str = if !req.model.is_empty() { req.model.clone() } else { req.parent_model.clone() }
     let dot_ws: str = "."
     let base_ws: str = if req.workspace.is_empty() { dot_ws } else { req.workspace.clone() }
@@ -3033,7 +3070,7 @@ priv fn run_subagent_inline(req: SubagentRequest) -> SubagentOutcome needs { a1c
 /// implicitement par les entrées historiques [[run_turn]],
 /// [[run_turn_parallel]], [[run_turn_parallel_with_procs]] et
 /// [[run_turn_parallel_with_procs_images]].
-pub layer InlineSubagentRunner: SubagentRunner needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+pub layer InlineSubagentRunner: SubagentRunner needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     fn run_one(req: SubagentRequest) -> SubagentOutcome fails { a1code.model.ModelError } {
         run_subagent_inline(req)?
     }
@@ -3075,20 +3112,20 @@ priv fn strip_history_images(move state: a1code.events.State) -> a1code.events.S
 /// message pendant tout le tour (outils, compaction), puis sont retirées de
 /// `state.history` avant de rendre la main. Signature historique inchangée :
 /// [[InlineSubagentRunner]] est fourni en interne pour les appels `task`.
-pub fn run_turn_parallel_with_procs_images(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
+pub fn run_turn_parallel_with_procs_images(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let (next, emitted) = provide { a1code.agent.InlineSubagentRunner, a1code.agent.ParallelReadBatch, a1code.agent.SpilledBashRunner } {
         run_turn_core(move state, prompt, limits, move images, mut procs)?
     }
     (strip_history_images(move next), emitted)
 }
 
-pub fn run_turn_parallel_with_procs(move state: a1code.events.State, prompt: str, limits: Limits, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
+pub fn run_turn_parallel_with_procs(move state: a1code.events.State, prompt: str, limits: Limits, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { a1code.model.ModelError } {
     provide { a1code.agent.InlineSubagentRunner, a1code.agent.ParallelReadBatch, a1code.agent.SpilledBashRunner } {
         run_turn_core(move state, prompt, limits, [], mut procs)?
     }
 }
 
-pub fn run_turn_parallel(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
+pub fn run_turn_parallel(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let procs = new_session_procs()
     defer close_session_procs(move procs)
     provide { a1code.agent.InlineSubagentRunner, a1code.agent.ParallelReadBatch, a1code.agent.SpilledBashRunner } {
@@ -3099,7 +3136,7 @@ pub fn run_turn_parallel(move state: a1code.events.State, prompt: str, limits: L
 /// Variante avec `SubagentRunner` explicite fourni par l'appelant (TUI/REPL) :
 /// les sous-agents `task` sont délégués au runner (HTTP en production), le pool
 /// de tâches restant celui de l'hôte.
-pub fn run_turn_parallel_with_procs_images_subagents(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.SubagentRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
+pub fn run_turn_parallel_with_procs_images_subagents(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.SubagentRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let (next, emitted) = provide { a1code.agent.ParallelReadBatch, a1code.agent.SpilledBashRunner } {
         run_turn_core(move state, prompt, limits, move images, mut procs)?
     }
@@ -3109,7 +3146,7 @@ pub fn run_turn_parallel_with_procs_images_subagents(move state: a1code.events.S
 /// Variante de [[run_turn_parallel_with_procs_images_subagents]] qui ne perd
 /// pas les événements déjà émis quand le modèle échoue (`TurnRunOutcome.Failed`)
 /// : la TUI journalise l'émis partiel et affiche l'erreur (`TurnFailed`).
-pub fn run_turn_parallel_with_procs_images_subagents_outcome(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> TurnRunOutcome needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.SubagentRunner, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+pub fn run_turn_parallel_with_procs_images_subagents_outcome(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> TurnRunOutcome needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.SubagentRunner, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     let outcome = provide { a1code.agent.ParallelReadBatch } {
         run_turn_core_outcome(move state, prompt, limits, move images, mut procs)
     }
@@ -3121,7 +3158,7 @@ pub fn run_turn_parallel_with_procs_images_subagents_outcome(move state: a1code.
 
 /// Entrée avec `SubagentRunner` explicite (tests ScriptedSubagents et hôte) :
 /// fournit `std.tasks.Tasks.Deterministic` (largeur 1) comme [[run_turn]].
-pub fn run_turn_with_subagents(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.SubagentRunner, std.sys.Fs, std.sys.Process, std.sys.Env } fails { a1code.model.ModelError } {
+pub fn run_turn_with_subagents(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.SubagentRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { a1code.model.ModelError } {
     let procs = new_session_procs()
     defer close_session_procs(move procs)
     provide { std.tasks.Tasks.Deterministic } {
@@ -3133,13 +3170,13 @@ pub fn run_turn_with_subagents(move state: a1code.events.State, prompt: str, lim
 /// exécution inline) pour que les tests et les chemins hors parallèle gardent
 /// les mêmes services. La production (TUI, REPL) appelle [[run_turn_parallel]]
 /// ou [[run_turn_parallel_with_procs]] avec le pool de tâches de l'hôte.
-pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env } fails { a1code.model.ModelError } {
+pub fn run_turn(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { a1code.model.ModelError } {
     provide { std.tasks.Tasks.Deterministic, a1code.agent.SpilledBashRunner } {
         run_turn_inner(move state, prompt, limits)?
     }
 }
 
-priv fn run_turn_inner(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
+priv fn run_turn_inner(move state: a1code.events.State, prompt: str, limits: Limits) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let procs = new_session_procs()
     defer close_session_procs(move procs)
     provide { a1code.agent.InlineSubagentRunner, a1code.agent.ParallelReadBatch } {
@@ -3173,15 +3210,275 @@ pub struct GatedToolOutcome {
     stat_nudge: bool
     stat_stop: bool
     emitted: Vec<a1code.events.Event>
+    subcalls_turn: u64 = 0u64
+}
+
+/// Arguments JSON de l'outil Code Mode `search`.
+@derive(std.Json)
+priv struct SearchCodeArgs {
+    query: Option<str> = Option.None
+}
+
+/// Arguments JSON de l'outil Code Mode `execute`.
+@derive(std.Json)
+priv struct ExecuteCodeArgs {
+    code: str
+}
+
+/// Issue formatée d'une exécution `execute` (résultat + traces SubTool*).
+priv struct ExecuteRunOutcome {
+    ok: bool
+    summary: str
+    sub_events: Vec<a1code.events.Event>
+    subcalls_turn: u64
+}
+
+priv fn js_error_kind_name(kind: a1code.runtime.JsErrorKind) -> str {
+    match kind {
+        .TypeError => "TypeError",
+        .ReferenceError => "ReferenceError",
+        .SyntaxError => "SyntaxError",
+        .RangeError => "RangeError",
+        .RuntimeError => "RuntimeError",
+        .LimitExceeded => "LimitExceeded",
+        .Cancelled => "Cancelled",
+        .PolicyDenied => "PolicyDenied",
+        .LoopDetected => "LoopDetected",
+    }
+}
+
+priv fn record_summary_for(records: Vec<a1code.runtime_bridge.SubToolRecord>, call_id: str, fallback: str, max_bytes: u64) -> str {
+    for i in 0..records.len() {
+        if records[i].call_id == call_id {
+            return records[i].summary.clone()
+        }
+    }
+    a1code.runtime_bridge.truncate_utf8_bytes(fallback, max_bytes, a1code.runtime_bridge.SUBTOOL_TRUNCATED_MARKER)
+}
+
+/// Récupère le `BridgeState` unique de la cellule partagée. En cas de
+/// référence résiduelle (anormal après la fin du `provide`), le fallback
+/// `release_mutex_with` remet les `SessionProcs` dans `procs_out` (le tour
+/// appelant ne perd pas ses sessions MCP/LSP) puis rend une erreur ; si le
+/// callback de libération n'est pas exécuté (une autre référence subsiste),
+/// le placeholder vide reste dans `procs_out` et le commentaire l'assume.
+@inline(never)
+priv fn recover_bridge_state(move cell: std.sync.Shared<std.sync.Mutex<a1code.runtime_bridge.BridgeState>>, mut procs_out: SessionProcs) -> Result<a1code.runtime_bridge.BridgeState, str> needs { std.sys.Process } {
+    match std.sync.Shared.try_unwrap_mutex<a1code.runtime_bridge.BridgeState>(move cell) {
+        .Ok(br) => Result<a1code.runtime_bridge.BridgeState, str>.Ok(br),
+        .Err(cell2) => {
+            std.sync.Shared.release_mutex_with<a1code.runtime_bridge.BridgeState>(move cell2) { move br2 => {
+                let a1code.runtime_bridge.BridgeState {
+                    state: _,
+                    procs,
+                    workspace: _,
+                    policy_cfg: _,
+                    outer_call_id: _,
+                    hook_pre: _,
+                    hook_post: _,
+                    limits: _,
+                    subcalls_exec: _,
+                    subcalls_turn: _,
+                    fail_key: _,
+                    fail_count: _,
+                    stat_key: _,
+                    stat_count: _,
+                    paused_ns: _,
+                    logs: _,
+                    log_bytes: _,
+                    records: _,
+                    raw_emitted: _,
+                } = move br2
+                let placeholder: SessionProcs = std.mem.replace(mut procs_out, procs)
+                a1code.agent.close_session_procs(move placeholder)
+            } }
+            Result<a1code.runtime_bridge.BridgeState, str>.Err("état du pont A1 inaccessible")
+        }
+    }
+}
+
+/// Exécute l'outil Code Mode `execute` : decode `{code}`, parse/compile,
+/// lance la VM A1 sous `BridgeJsHost`, récupère `BridgeState` (procs rendus au
+/// tour appelant, `state` parent jamais écrasé), convertit `raw_emitted` en
+/// `SubTool*` et formate la sortie bornee.
+@inline(never)
+priv fn run_execute_code(
+    move state: a1code.events.State,
+    args_json: str,
+    call_id: str,
+    workspace: str,
+    policy_cfg: a1code.policy.PolicyConfig,
+    hook_pre: Vec<str>,
+    hook_post: Vec<str>,
+    subcalls_turn_in: u64,
+    mut procs: SessionProcs,
+) -> ExecuteRunOutcome needs { a1code.agent.Approvals, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, a1code.agent.BashRunner, std.sys.Clock } {
+    let runtime_limits = a1code.runtime.default_limits()
+    let max_script: u64 = runtime_limits.max_script_bytes
+    let max_result: u64 = runtime_limits.max_subcall_result_bytes
+    let max_output: u64 = runtime_limits.max_output_bytes
+
+    let decoded: Result<ExecuteCodeArgs, std.json.Bad> = try {
+        Result<ExecuteCodeArgs, std.json.Bad>.Ok(std.json.decode<ExecuteCodeArgs>(args_json.clone())?)
+    } catch {
+        e => Result<ExecuteCodeArgs, std.json.Bad>.Err(e),
+    }
+    let code: str = match move decoded {
+        .Ok(a) => a.code.clone(),
+        .Err(_) => {
+            let msg: str = a1code.runtime_bridge.truncate_utf8_bytes("arguments invalides pour execute: ${args_json}", max_output, a1code.runtime_bridge.SUBTOOL_TRUNCATED_MARKER)
+            return ExecuteRunOutcome { ok: false, summary: msg, sub_events: [], subcalls_turn: subcalls_turn_in }
+        }
+    }
+    if code.len() > max_script {
+        let msg: str = "code trop volumineux (${code.len()} > ${max_script} octets)"
+        return ExecuteRunOutcome { ok: false, summary: msg, sub_events: [], subcalls_turn: subcalls_turn_in }
+    }
+    let ast_res: Result<a1code.runtime.AstProgram, a1code.runtime.SyntaxErr> = a1code.runtime.parse_js(code.clone(), max_script)
+    let ast: a1code.runtime.AstProgram = match move ast_res {
+        .Ok(a) => a,
+        .Err(e) => {
+            let msg: str = a1code.runtime_bridge.truncate_utf8_bytes("SyntaxError ligne ${e.line}:${e.col}: ${e.message}", max_output, a1code.runtime_bridge.SUBTOOL_TRUNCATED_MARKER)
+            return ExecuteRunOutcome { ok: false, summary: msg, sub_events: [], subcalls_turn: subcalls_turn_in }
+        }
+    }
+    let prog_res: Result<a1code.runtime.BytecodeProgram, a1code.runtime.SyntaxErr> = a1code.runtime.compile_program(ast)
+    let prog: a1code.runtime.BytecodeProgram = match move prog_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            let msg: str = a1code.runtime_bridge.truncate_utf8_bytes("SyntaxError (compilation) ligne ${e.line}:${e.col}: ${e.message}", max_output, a1code.runtime_bridge.SUBTOOL_TRUNCATED_MARKER)
+            return ExecuteRunOutcome { ok: false, summary: msg, sub_events: [], subcalls_turn: subcalls_turn_in }
+        }
+    }
+
+    let pre_hooks: Vec<Vec<str>> = if hook_pre.is_empty() { [] } else { [hook_pre.clone()] }
+    let post_hooks: Vec<Vec<str>> = if hook_post.is_empty() { [] } else { [hook_post.clone()] }
+    // Identifiant de pont unique et déterministe pour CET appel execute :
+    // deux execute successifs avec le même call_id parent (ex. call_text_0
+    // réutilisé par l'extracteur texte) produisent des call_id enfants
+    // distincts (SubTool*.call_id et checkpoints .bak/.created), tandis que
+    // SubTool*.parent_call_id garde le vrai call_id parent.
+    let bridge_outer_id: str = "${call_id.clone()}_x${state.history.len()}_${state.transcript.len()}_${subcalls_turn_in}"
+    let bridge_procs: SessionProcs = std.mem.replace(mut procs, a1code.agent.new_session_procs())
+    let br: a1code.runtime_bridge.BridgeState = a1code.runtime_bridge.new_bridge_state(
+        state,
+        bridge_procs,
+        workspace.clone(),
+        policy_cfg.clone(),
+        bridge_outer_id,
+        pre_hooks,
+        post_hooks,
+        runtime_limits.clone(),
+    )
+    br.subcalls_turn = subcalls_turn_in
+    let cell: std.sync.Shared<std.sync.Mutex<a1code.runtime_bridge.BridgeState>> = std.sync.Shared.new_mutex<a1code.runtime_bridge.BridgeState>(br)
+    let vm_result: Result<a1code.runtime.JsOutput, a1code.runtime.JsError> = provide {
+        a1code.runtime_bridge.BridgeJsHost(cell),
+    } {
+        let out_res: Result<a1code.runtime.JsOutput, a1code.runtime.JsError> = try {
+            let vm: a1code.runtime.Vm = a1code.runtime.vm_new(prog, runtime_limits.clone())?
+            Result<a1code.runtime.JsOutput, a1code.runtime.JsError>.Ok(a1code.runtime.vm_run(mut vm)?)
+        } catch {
+            e => Result<a1code.runtime.JsOutput, a1code.runtime.JsError>.Err(e),
+        }
+        // La VM met déjà l'horloge active en pause pendant `JsHost.call` ;
+        // on draine simplement le compteur d'attente mesuré par TimedApprovals.
+        let _paused: u64 = a1code.runtime_bridge.drain_shared_paused_ns(cell)
+        out_res
+    }
+    let recovered: Result<a1code.runtime_bridge.BridgeState, str> = recover_bridge_state(move cell, mut procs)
+    let br: a1code.runtime_bridge.BridgeState = match move recovered {
+        .Ok(b) => b,
+        .Err(msg) => {
+            return ExecuteRunOutcome { ok: false, summary: msg, sub_events: [], subcalls_turn: subcalls_turn_in }
+        }
+    }
+    let a1code.runtime_bridge.BridgeState {
+        state: _,
+        procs: returned_procs,
+        workspace: _,
+        policy_cfg: _,
+        outer_call_id: _,
+        hook_pre: _,
+        hook_post: _,
+        limits: _,
+        subcalls_exec: _,
+        subcalls_turn,
+        fail_key: _,
+        fail_count: _,
+        stat_key: _,
+        stat_count: _,
+        paused_ns: _,
+        logs: _,
+        log_bytes: _,
+        records,
+        raw_emitted,
+    } = move br
+    let placeholder: SessionProcs = std.mem.replace(mut procs, returned_procs)
+    a1code.agent.close_session_procs(move placeholder)
+
+    let sub_events: Vec<a1code.events.Event> = []
+    let parent_id: str = call_id.clone()
+    for ri in 0..raw_emitted.len() {
+        let raw: a1code.events.Event = raw_emitted[ri].clone()
+        match move raw {
+            .ToolRequested { call_id: cid_s, tool, args_json: args_sub } => {
+                sub_events.push(.SubToolRequested { parent_call_id: parent_id.clone(), call_id: cid_s, tool, args_json: args_sub })
+            }
+            .ApprovalDecided { call_id: cid_a, approved } => {
+                sub_events.push(.SubToolApprovalDecided { parent_call_id: parent_id.clone(), call_id: cid_a, approved })
+            }
+            .ToolCompleted { call_id: cid_c, ok, summary } => {
+                let bounded: str = record_summary_for(records, cid_c.clone(), summary, max_result)
+                sub_events.push(.SubToolCompleted { parent_call_id: parent_id.clone(), call_id: cid_c, ok, summary: bounded })
+            }
+            _ => {}
+        }
+    }
+
+    let (ok_code, summary_code): (bool, str) = match move vm_result {
+        .Ok(out) => {
+            let logs_join: str = std.text.join(out.logs.clone(), "\n")
+            let value_part: str = if out.value_text == "undefined" {
+                ""
+            } else if out.value_json.starts_with("{") || out.value_json.starts_with("[") {
+                "retour: ${out.value_json}"
+            } else {
+                "retour: ${out.value_text}"
+            }
+            let body: str = if !logs_join.is_empty() && !value_part.is_empty() {
+                "${logs_join}\n${value_part}"
+            } else if !logs_join.is_empty() {
+                logs_join
+            } else if !value_part.is_empty() {
+                value_part
+            } else {
+                "undefined"
+            }
+            (true, a1code.runtime_bridge.truncate_utf8_bytes(body, max_output, a1code.runtime_bridge.SUBTOOL_TRUNCATED_MARKER))
+        }
+        .Err(err) => {
+            let text: str = "${js_error_kind_name(err.kind)}: ${err.message}"
+            (false, a1code.runtime_bridge.truncate_utf8_bytes(text, max_output, a1code.runtime_bridge.SUBTOOL_TRUNCATED_MARKER))
+        }
+    }
+    ExecuteRunOutcome {
+        ok: ok_code,
+        summary: summary_code,
+        sub_events: sub_events,
+        subcalls_turn: subcalls_turn,
+    }
 }
 
 /// Exécute le chemin générique séquentiel d'un appel d'outil (tout sauf les
 /// outils spéciaux `ask_user_question`, `search_tool`, `todo_write`,
-/// `list_models`, `subagent_cancel`, `task`) : `ToolRequested`, pre-hook
-/// (`hook_deny`/`hook_force`), policy (`decide_with_config` + plan mode +
-/// `shell=true` -> Ask), approbation, exécution, hook post, puis mise à jour
-/// `fail_streak`/stationnarité. Primitive réutilisable par le futur runtime.
-pub fn dispatch_tool_gated(move state: a1code.events.State, call: a1code.model.ToolCallReq, hook_deny: Option<str>, hook_force: bool, hook_post: Vec<str>, workspace: str, policy_cfg: a1code.policy.PolicyConfig, fail_key_in: str, fail_count_in: u64, stat_key_in: str, stat_count_in: u64, mut procs: SessionProcs) -> GatedToolOutcome needs { a1code.agent.Approvals, std.sys.Fs, std.sys.Process, std.sys.Env, a1code.agent.BashRunner } {
+/// `list_models`, `subagent_cancel`, `task` et le Code Mode) : `ToolRequested`,
+/// pre-hook (`hook_deny`/`hook_force`), policy (`decide_with_config` + plan
+/// mode + `shell=true` -> Ask), approbation, exécution, hook post, puis mise à
+/// jour `fail_streak`/stationnarité. Primitive utilisée par le pont runtime
+/// (sans dépendance au Code Mode : pas de cycle de compilation).
+@inline(never)
+pub fn dispatch_tool_gated_basic(move state: a1code.events.State, call: a1code.model.ToolCallReq, hook_deny: Option<str>, hook_force: bool, hook_post: Vec<str>, workspace: str, policy_cfg: a1code.policy.PolicyConfig, fail_key_in: str, fail_count_in: u64, stat_key_in: str, stat_count_in: u64, mut procs: SessionProcs) -> GatedToolOutcome needs { a1code.agent.Approvals, std.sys.Fs, std.sys.Process, std.sys.Env, a1code.agent.BashRunner } {
     let emitted: Vec<a1code.events.Event> = []
     let call_id: str = call.id.clone()
     let tool_name: str = call.name.clone()
@@ -3209,7 +3506,7 @@ pub fn dispatch_tool_gated(move state: a1code.events.State, call: a1code.model.T
             stat_nudge = nudge
             stat_stop = stop
         }
-        return GatedToolOutcome { state, call_id, tool: tool_name, args_json, ok: false, summary: reason_owned, approved: false, denied: true, fail_key, fail_count, stat_key, stat_count, loop_hit, stat_nudge, stat_stop, emitted }
+        return GatedToolOutcome { state, call_id, tool: tool_name, args_json, ok: false, summary: reason_owned, approved: false, denied: true, fail_key, fail_count, stat_key, stat_count, loop_hit, stat_nudge, stat_stop, emitted, subcalls_turn: 0u64 }
     }
     let tpath: str = resolve_tool_path(workspace.clone(), tool_path(args_json.clone()))
     let effect_c = tool_effect(tool_name.clone())
@@ -3245,7 +3542,7 @@ pub fn dispatch_tool_gated(move state: a1code.events.State, call: a1code.model.T
                 stat_nudge = nudge
                 stat_stop = stop
             }
-            return GatedToolOutcome { state, call_id, tool: tool_name, args_json, ok: false, summary: reason, approved: false, denied: true, fail_key, fail_count, stat_key, stat_count, loop_hit, stat_nudge, stat_stop, emitted }
+            return GatedToolOutcome { state, call_id, tool: tool_name, args_json, ok: false, summary: reason, approved: false, denied: true, fail_key, fail_count, stat_key, stat_count, loop_hit, stat_nudge, stat_stop, emitted, subcalls_turn: 0u64 }
         }
         _ => {
             let (diff_preview, before_hint) = approval_diff_preview(tool_name.clone(), args_json.clone(), workspace.clone())
@@ -3278,9 +3575,206 @@ pub fn dispatch_tool_gated(move state: a1code.events.State, call: a1code.model.T
                 stat_nudge = nudge
                 stat_stop = stop
             }
-            return GatedToolOutcome { state, call_id, tool: tool_name, args_json, ok: ok_raw, summary: result, approved, denied: !approved, fail_key, fail_count, stat_key, stat_count, loop_hit, stat_nudge, stat_stop, emitted }
+            return GatedToolOutcome { state, call_id, tool: tool_name, args_json, ok: ok_raw, summary: result, approved, denied: !approved, fail_key, fail_count, stat_key, stat_count, loop_hit, stat_nudge, stat_stop, emitted, subcalls_turn: 0u64 }
         }
     }
+}
+
+/// Refus d'un outil Code Mode lorsque `code_mode=false` : aucune exécution,
+/// aucune approbation externe, même anti-boucle/stationnarité que `Deny`.
+@inline(never)
+priv fn dispatch_code_tool_disabled(move state: a1code.events.State, call: a1code.model.ToolCallReq, hook_deny: Option<str>, fail_key_in: str, fail_count_in: u64, stat_key_in: str, stat_count_in: u64) -> GatedToolOutcome {
+    let emitted: Vec<a1code.events.Event> = []
+    let call_id: str = call.id.clone()
+    let tool_name: str = call.name.clone()
+    let args_json: str = call.args_json.clone()
+    state = emit(move state, .ToolRequested { call_id: call_id.clone(), tool: tool_name.clone(), args_json: args_json.clone() }, mut emitted)
+    let fail_key: str = fail_key_in.clone()
+    let fail_count: u64 = fail_count_in
+    let stat_key: str = stat_key_in.clone()
+    let stat_count: u64 = stat_count_in
+    let call_ro: bool = true
+    if hook_deny is .Some(reason_h) {
+        let reason_owned: str = reason_h.clone()
+        state = emit(move state, .ApprovalDecided { call_id: call_id.clone(), approved: false }, mut emitted)
+        state = emit(move state, .ToolCompleted { call_id: call_id.clone(), ok: false, summary: reason_owned.clone() }, mut emitted)
+        let (next_key, next_count) = fail_streak(fail_key_in.clone(), fail_count_in, false, "${tool_name.clone()}\n${args_json.clone()}\n${reason_owned}")
+        fail_key = next_key
+        fail_count = next_count
+        let loop_hit: bool = fail_count >= 3u64
+        let stat_nudge: bool = false
+        let stat_stop: bool = false
+        if !loop_hit {
+            let (sk, sc, nudge, stop) = stationarity_update(stat_key_in.clone(), stat_count_in, "${tool_name.clone()}\n${args_json.clone()}", call_ro)
+            stat_key = sk
+            stat_count = sc
+            stat_nudge = nudge
+            stat_stop = stop
+        }
+        return GatedToolOutcome { state, call_id, tool: tool_name, args_json, ok: false, summary: reason_owned, approved: false, denied: true, fail_key, fail_count, stat_key, stat_count, loop_hit, stat_nudge, stat_stop, emitted, subcalls_turn: 0u64 }
+    }
+    let disabled: str = "outil désactivé (code_mode=false)"
+    state = emit(move state, .ApprovalDecided { call_id: call_id.clone(), approved: false }, mut emitted)
+    state = emit(move state, .ToolCompleted { call_id: call_id.clone(), ok: false, summary: disabled.clone() }, mut emitted)
+    let (next_key, next_count) = fail_streak(fail_key_in.clone(), fail_count_in, false, "${tool_name.clone()}\n${args_json.clone()}\n${disabled}")
+    fail_key = next_key
+    fail_count = next_count
+    let loop_hit: bool = fail_count >= 3u64
+    let stat_nudge: bool = false
+    let stat_stop: bool = false
+    if !loop_hit {
+        let (sk, sc, nudge, stop) = stationarity_update(stat_key_in.clone(), stat_count_in, "${tool_name.clone()}\n${args_json.clone()}", true)
+        stat_key = sk
+        stat_count = sc
+        stat_nudge = nudge
+        stat_stop = stop
+    }
+    GatedToolOutcome { state, call_id, tool: tool_name, args_json, ok: false, summary: disabled, approved: false, denied: true, fail_key, fail_count, stat_key, stat_count, loop_hit, stat_nudge, stat_stop, emitted, subcalls_turn: 0u64 }
+}
+
+/// Variante historique de [[dispatch_tool_gated_mode]] (code_mode=false,
+/// sans hook pre brut ni quota cumulé) : les outils `search`/`execute` sont
+/// refusés sans exécution ; les autres passent par [[dispatch_tool_gated_basic]].
+@inline(never)
+pub fn dispatch_tool_gated(move state: a1code.events.State, call: a1code.model.ToolCallReq, hook_deny: Option<str>, hook_force: bool, hook_post: Vec<str>, workspace: str, policy_cfg: a1code.policy.PolicyConfig, fail_key_in: str, fail_count_in: u64, stat_key_in: str, stat_count_in: u64, mut procs: SessionProcs) -> GatedToolOutcome needs { a1code.agent.Approvals, std.sys.Fs, std.sys.Process, std.sys.Env, a1code.agent.BashRunner } {
+    if call.name == "search" || call.name == "execute" {
+        return dispatch_code_tool_disabled(move state, call, hook_deny, fail_key_in, fail_count_in, stat_key_in, stat_count_in)
+    }
+    dispatch_tool_gated_basic(move state, call, hook_deny, hook_force, hook_post, workspace, policy_cfg, fail_key_in, fail_count_in, stat_key_in, stat_count_in, mut procs)
+}
+
+/// Variante complète de [[dispatch_tool_gated]] : porte `code_mode`, le hook
+/// `pre` brut (transmis aux sous-appels du pont) et le quota `subcalls_turn`
+/// cumulé à travers les appels `execute` d'un même tour agent.
+@inline(never)
+pub fn dispatch_tool_gated_mode(move state: a1code.events.State, call: a1code.model.ToolCallReq, hook_deny: Option<str>, hook_force: bool, hook_post: Vec<str>, hook_pre: Vec<str>, workspace: str, policy_cfg: a1code.policy.PolicyConfig, fail_key_in: str, fail_count_in: u64, stat_key_in: str, stat_count_in: u64, code_mode: bool, subcalls_turn_in: u64, mut procs: SessionProcs) -> GatedToolOutcome needs { a1code.agent.Approvals, a1code.agent.CancelToken, std.sys.Fs, std.sys.Process, std.sys.Env, a1code.agent.BashRunner, std.sys.Clock } {
+    if call.name == "search" || call.name == "execute" {
+    let emitted: Vec<a1code.events.Event> = []
+    let call_id: str = call.id.clone()
+    let tool_name: str = call.name.clone()
+    let args_json: str = call.args_json.clone()
+    state = emit(move state, .ToolRequested { call_id: call_id.clone(), tool: tool_name.clone(), args_json: args_json.clone() }, mut emitted)
+    let fail_key: str = fail_key_in.clone()
+    let fail_count: u64 = fail_count_in
+    let stat_key: str = stat_key_in.clone()
+    let stat_count: u64 = stat_count_in
+    let call_ro: bool = tool_effect(tool_name.clone()) == a1code.policy.Effect.Read || bash_readonly(tool_name.clone(), args_json.clone(), workspace.clone())
+    if hook_deny is .Some(reason_h) {
+        let reason_owned: str = reason_h.clone()
+        state = emit(move state, .ApprovalDecided { call_id: call_id.clone(), approved: false }, mut emitted)
+        state = emit(move state, .ToolCompleted { call_id: call_id.clone(), ok: false, summary: reason_owned.clone() }, mut emitted)
+        let (next_key, next_count) = fail_streak(fail_key_in.clone(), fail_count_in, false, "${tool_name.clone()}\n${args_json.clone()}\n${reason_owned}")
+        fail_key = next_key
+        fail_count = next_count
+        let loop_hit: bool = fail_count >= 3u64
+        let stat_nudge: bool = false
+        let stat_stop: bool = false
+        if !loop_hit {
+            let (sk, sc, nudge, stop) = stationarity_update(stat_key_in.clone(), stat_count_in, "${tool_name.clone()}\n${args_json.clone()}", call_ro)
+            stat_key = sk
+            stat_count = sc
+            stat_nudge = nudge
+            stat_stop = stop
+        }
+        return GatedToolOutcome { state, call_id, tool: tool_name, args_json, ok: false, summary: reason_owned, approved: false, denied: true, fail_key, fail_count, stat_key, stat_count, loop_hit, stat_nudge, stat_stop, emitted, subcalls_turn: subcalls_turn_in }
+    }
+    if tool_name == "search" || tool_name == "execute" {
+        if !code_mode {
+            let disabled: str = "outil désactivé (code_mode=false)"
+            state = emit(move state, .ApprovalDecided { call_id: call_id.clone(), approved: false }, mut emitted)
+            state = emit(move state, .ToolCompleted { call_id: call_id.clone(), ok: false, summary: disabled.clone() }, mut emitted)
+            let (next_key, next_count) = fail_streak(fail_key_in.clone(), fail_count_in, false, "${tool_name.clone()}\n${args_json.clone()}\n${disabled}")
+            fail_key = next_key
+            fail_count = next_count
+            let loop_hit: bool = fail_count >= 3u64
+            let stat_nudge: bool = false
+            let stat_stop: bool = false
+            if !loop_hit {
+                let (sk, sc, nudge, stop) = stationarity_update(stat_key_in.clone(), stat_count_in, "${tool_name.clone()}\n${args_json.clone()}", true)
+                stat_key = sk
+                stat_count = sc
+                stat_nudge = nudge
+                stat_stop = stop
+            }
+            return GatedToolOutcome { state, call_id, tool: tool_name, args_json, ok: false, summary: disabled, approved: false, denied: true, fail_key, fail_count, stat_key, stat_count, loop_hit, stat_nudge, stat_stop, emitted, subcalls_turn: subcalls_turn_in }
+        }
+        // Code Mode : aucune barrière d'approbation externe pour l'appel
+        // `search`/`execute` (les sous-appels internes passent par le pont et
+        // leur propre `dispatch_tool_gated`).
+        state = emit(move state, .ApprovalDecided { call_id: call_id.clone(), approved: true }, mut emitted)
+        let ok_code: bool = false
+        let raw_result: str = ""
+        let sub_events: Vec<a1code.events.Event> = []
+        let next_sub_turn: u64 = subcalls_turn_in
+        if tool_name == "search" {
+            let decoded_s: Result<SearchCodeArgs, std.json.Bad> = try {
+                Result<SearchCodeArgs, std.json.Bad>.Ok(std.json.decode<SearchCodeArgs>(args_json.clone())?)
+            } catch {
+                e => Result<SearchCodeArgs, std.json.Bad>.Err(e),
+            }
+            match move decoded_s {
+                .Ok(args_s) => {
+                    let q_s: str = match args_s.query.clone() {
+                        .Some(v) => v.clone(),
+                        .None => "",
+                    }
+                    let lim_s: a1code.runtime.Limits = a1code.runtime.default_limits()
+                    let found_tools: str = a1code.runtime_bridge.search_runtime_tools_limit(q_s, lim_s.max_subcall_result_bytes)
+                    raw_result = a1code.runtime_bridge.truncate_utf8_bytes(found_tools, lim_s.max_output_bytes, a1code.runtime_bridge.SUBTOOL_TRUNCATED_MARKER)
+                    ok_code = true
+                }
+                .Err(_) => {
+                    let max_out: u64 = a1code.runtime.default_limits().max_output_bytes
+                    raw_result = a1code.runtime_bridge.truncate_utf8_bytes("arguments invalides pour search: ${args_json}", max_out, a1code.runtime_bridge.SUBTOOL_TRUNCATED_MARKER)
+                    ok_code = false
+                }
+            }
+        } else {
+            let ex_run: ExecuteRunOutcome = run_execute_code(state.clone(), args_json.clone(), call_id.clone(), workspace.clone(), policy_cfg.clone(), hook_pre.clone(), hook_post.clone(), subcalls_turn_in, mut procs)
+            ok_code = ex_run.ok
+            raw_result = ex_run.summary.clone()
+            for si in 0..ex_run.sub_events.len() {
+                sub_events.push(ex_run.sub_events[si].clone())
+            }
+            next_sub_turn = ex_run.subcalls_turn
+        }
+        let result_raw_final: str = if !hook_post.is_empty() {
+            match hook_roundtrip(hook_post.clone(), "post", call_id.clone(), tool_name.clone(), args_json.clone(), ok_code, raw_result.clone()) {
+                .Some(reply_p) => match move reply_p.output {
+                    .Some(o_p) => o_p,
+                    .None => raw_result.clone(),
+                },
+                .None => raw_result.clone(),
+            }
+        } else {
+            raw_result.clone()
+        }
+        let max_output_code: u64 = a1code.runtime.default_limits().max_output_bytes
+        let result_final: str = a1code.runtime_bridge.truncate_utf8_bytes(result_raw_final, max_output_code, a1code.runtime_bridge.SUBTOOL_TRUNCATED_MARKER)
+        for si in 0..sub_events.len() {
+            let ev_s: a1code.events.Event = sub_events[si].clone()
+            state = emit(move state, move ev_s, mut emitted)
+        }
+        state = emit(move state, .ToolCompleted { call_id: call_id.clone(), ok: ok_code, summary: result_final.clone() }, mut emitted)
+        let (next_key, next_count) = fail_streak(fail_key_in.clone(), fail_count_in, ok_code, "${tool_name.clone()}\n${args_json.clone()}\n${result_final}")
+        fail_key = next_key
+        fail_count = next_count
+        let loop_hit: bool = fail_count >= 3u64
+        let stat_nudge: bool = false
+        let stat_stop: bool = false
+        if !loop_hit {
+            let (sk, sc, nudge, stop) = stationarity_update(stat_key_in.clone(), stat_count_in, "${tool_name.clone()}\n${args_json.clone()}", true)
+            stat_key = sk
+            stat_count = sc
+            stat_nudge = nudge
+            stat_stop = stop
+        }
+        return GatedToolOutcome { state, call_id, tool: tool_name, args_json, ok: ok_code, summary: result_final, approved: true, denied: false, fail_key, fail_count, stat_key, stat_count, loop_hit, stat_nudge, stat_stop, emitted, subcalls_turn: next_sub_turn }
+    }
+    }
+    let out: GatedToolOutcome = dispatch_tool_gated_basic(move state, call, hook_deny, hook_force, hook_post, workspace, policy_cfg, fail_key_in, fail_count_in, stat_key_in, stat_count_in, mut procs)
+    out.subcalls_turn = subcalls_turn_in
+    out
 }
 
 @inline(never)
@@ -3301,13 +3795,14 @@ priv fn compacted_with_turn_images(head_msg: a1code.chat.ApiMessage, summary: st
     compacted
 }
 
-priv fn run_turn_core_outcome(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> TurnRunOutcome needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.SubagentRunner, a1code.agent.ReadBatchRunner, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+priv fn run_turn_core_outcome(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> TurnRunOutcome needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.SubagentRunner, a1code.agent.ReadBatchRunner, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     let emitted: Vec<a1code.events.Event> = []
     // Répertoire de travail de la session (`/cd`, projeté dans l'état) :
     // policy, résolution des chemins d'outils, cwd bash par défaut et
     // section environnement du prompt système en dépendent. `"."` (défaut)
     // préserve le comportement historique (répertoire de lancement).
     let workspace: str = if state.workspace.is_empty() { "." } else { state.workspace.clone() }
+    let code_mode: bool = limits.code_mode
     let ws_for_batch: str = workspace.clone()
     let policy_cfg = a1code.config_file.load_policy_config(workspace.clone())
     // Mentions `@fichier` : le texte développé est journalisé et envoyé.
@@ -3328,15 +3823,18 @@ priv fn run_turn_core_outcome(move state: a1code.events.State, prompt: str, limi
         }
     }
     let messages: Vec<a1code.chat.ApiMessage> = state.history.clone()
-    let skills_text: str = if !state.cached_system_prompt.is_empty() {
+    let skills_text: str = if !state.cached_system_prompt.is_empty() && state.cached_system_prompt_code_mode == code_mode {
         state.cached_system_prompt.clone()
     } else {
-        let computed: str = if workspace == "." {
+        let computed: str = if code_mode {
+            a1code.prompt.system_prompt_in_mode(workspace.clone(), true)
+        } else if workspace == "." {
             a1code.prompt.system_prompt()
         } else {
-            a1code.prompt.system_prompt_in(workspace)
+            a1code.prompt.system_prompt_in(workspace.clone())
         }
         state.cached_system_prompt = computed.clone()
+        state.cached_system_prompt_code_mode = code_mode
         computed
     }
     if !skills_text.is_empty() {
@@ -3351,6 +3849,7 @@ priv fn run_turn_core_outcome(move state: a1code.events.State, prompt: str, limi
     let fail_count: u64 = 0
     let step_key: str = ""
     let step_count: u64 = 0
+    let subcalls_turn: u64 = 0u64
     // Tokens prompt du dernier usage rapporté (jauge + déclencheur de
     // compaction) : état projeté au départ, rafraîchi à chaque `Usage`.
     let last_prompt_tokens: u64 = state.last_prompt_tokens
@@ -3778,8 +4277,9 @@ priv fn run_turn_core_outcome(move state: a1code.events.State, prompt: str, limi
                     }
                     let special_call: bool = call.name == "ask_user_question" || call.name == "search_tool" || call.name == "todo_write" || call.name == "list_models" || call.name == "subagent_cancel" || call.name == "task"
                     if !special_call {
-                        let outcome = dispatch_tool_gated(move state, call, hook_deny, hook_force, hook_post, workspace, policy_cfg, fail_key, fail_count, step_key, step_count, mut procs)
+                        let outcome = dispatch_tool_gated_mode(move state, call, hook_deny, hook_force, hook_post, hook_pre, workspace, policy_cfg, fail_key, fail_count, step_key, step_count, code_mode, subcalls_turn, mut procs)
                         state = outcome.state
+                        subcalls_turn = outcome.subcalls_turn
                         messages.push(a1code.chat.tool_result(outcome.call_id.clone(), outcome.summary.clone()))
                         fail_key = outcome.fail_key.clone()
                         fail_count = outcome.fail_count
@@ -4101,7 +4601,7 @@ priv fn run_turn_core_outcome(move state: a1code.events.State, prompt: str, limi
 }
 
 
-priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.SubagentRunner, a1code.agent.ReadBatchRunner, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { a1code.model.ModelError } {
+priv fn run_turn_core(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> (a1code.events.State, Vec<a1code.events.Event>) needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.SubagentRunner, a1code.agent.ReadBatchRunner, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let outcome = run_turn_core_outcome(move state, prompt, limits, move images, mut procs)
     match move outcome {
         .Done { state, emitted } => (state, emitted),
@@ -4347,7 +4847,7 @@ priv fn nudge_after_all_tools(sent: Vec<str>, open_index: u64, expected_tools: u
 }
 
 test "agent: lot de lectures dans un même reply — événements ordonnés c1..c4 et résultats corrélés" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [
             a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
             a1code.model.ToolCallReq { id: "c2", name: "read_file", args_json: "{\"path\":\"b.txt\"}" },
@@ -4381,7 +4881,7 @@ test "agent: lot de lectures dans un même reply — événements ordonnés c1..
 }
 
 test "agent: réponse texte directe, un seul tour" {
-    provide { a1code.model.Scripted([.Text { text: "bonjour" }]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, a1code.model.Scripted([.Text { text: "bonjour" }]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, emitted) = run_turn(move a1code.events.initial(), "salut", default_limits())?
         assert s.turns == 1
         assert s.compactions == 0
@@ -4391,7 +4891,7 @@ test "agent: réponse texte directe, un seul tour" {
 }
 
 test "agent: les deltas ne doublent pas la réponse finale en AssistantText" {
-    provide { a1code.model.Scripted([.Text { text: "bonjour" }]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, a1code.model.Scripted([.Text { text: "bonjour" }]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, emitted) = run_turn(move a1code.events.initial(), "salut", default_limits())?
         let count: u64 = 0
         for i in 0..s.transcript.len() {
@@ -4427,7 +4927,7 @@ test "agent: chunks avant un finish ToolCalls jamais journalisés, deltas du tex
     // Ouverture 1 : deux chunks de texte brut (le JSON d'un pseudo-tool-call
     // textuel) puis `finish` en ToolCalls. Ouverture 2 : un chunk « fini »
     // puis `finish` en Text.
-    provide { ChunkedPull([
+    provide { std.sys.Clock.Live, ChunkedPull([
         ["{\"name\": \"read_file\", ", "\"arguments\": {\"path\": \"data.txt\"}}"],
         ["fini"],
     ], [
@@ -4470,7 +4970,7 @@ test "agent: chunks avant un finish ToolCalls jamais journalisés, deltas du tex
 }
 
 test "agent: read_file approuvé exécuté puis réponse finale" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] },
         .Text { text: "fichier lu" },
     ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
@@ -4499,6 +4999,9 @@ test "agent: read_file approuvé exécuté puis réponse finale" {
                 .TodoUpdated { .. } => "TodoUpdated",
                 .SubagentSpawned { .. } => "SubagentSpawned",
                 .SubagentFinished { .. } => "SubagentFinished",
+                .SubToolRequested { .. } => "SubToolRequested",
+                .SubToolApprovalDecided { .. } => "SubToolApprovalDecided",
+                .SubToolCompleted { .. } => "SubToolCompleted",
             }
             kinds.push(kind)
         }
@@ -4510,7 +5013,7 @@ test "agent: read_file approuvé exécuté puis réponse finale" {
 }
 
 test "agent: coupe-circuit après 3 échecs identiques consécutifs (boucle)" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"absent.txt\"}" }] },
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c2", name: "read_file", args_json: "{\"path\":\"absent.txt\"}" }] },
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c3", name: "read_file", args_json: "{\"path\":\"absent.txt\"}" }] },
@@ -4582,7 +5085,7 @@ test "agent: prune_tool_results purge les vieux résultats et trim les anciens g
 }
 
 test "agent: stationnarité coupe les succès identiques répétés (boucle)" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"a.txt\"}" }] },
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c2", name: "read_file", args_json: "{\"path\":\"a.txt\"}" }] },
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c3", name: "read_file", args_json: "{\"path\":\"a.txt\"}" }] },
@@ -4610,7 +5113,7 @@ test "agent: stationnarité coupe les succès identiques répétés (boucle)" {
 }
 
 test "agent: todo_write add/done/list projette les todos de session" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "t1", name: "todo_write", args_json: "{\"action\":\"add\",\"text\":\"première\"}" }] },
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "t2", name: "todo_write", args_json: "{\"action\":\"add\",\"text\":\"deuxième\"}" }] },
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "t3", name: "todo_write", args_json: "{\"action\":\"done\",\"index\":1}" }] },
@@ -4627,7 +5130,7 @@ test "agent: todo_write add/done/list projette les todos de session" {
 }
 
 test "agent: le mode plan bloque les écritures mais laisse lire" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"a.txt\",\"content\":\"x\"}" }] },
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "r1", name: "read_file", args_json: "{\"path\":\"b.txt\"}" }] },
         .Text { text: "compris" },
@@ -4643,7 +5146,7 @@ test "agent: le mode plan bloque les écritures mais laisse lire" {
 }
 
 test "agent: task lance un sous-agent lecture seule et rend son digest" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "k1", name: "task", args_json: "{\"prompt\":\"lis a.txt et résume\"}" }] },
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "ck1", name: "read_file", args_json: "{\"path\":\"a.txt\"}" }] },
         .Text { text: "digest enfant" },
@@ -4658,7 +5161,7 @@ test "agent: task lance un sous-agent lecture seule et rend son digest" {
 }
 
 test "agent: task refuse l'imbrication de sous-agents" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "k1", name: "task", args_json: "{\"prompt\":\"délègue encore\"}" }] },
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "ck1", name: "task", args_json: "{\"prompt\":\"encore\"}" }] },
         .Text { text: "digest" },
@@ -4675,7 +5178,7 @@ test "agent: task refuse l'imbrication de sous-agents" {
 
 test "agent: hook_pre_tool_use deny bloque l'appel malgré l'approbation" {
     let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml"), ("PATH", "/usr/bin:/bin")])?
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"x.txt\",\"content\":\"zut\"}" }] },
         .Text { text: "compris" },
     ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Fixed(env_map) } {
@@ -4693,7 +5196,7 @@ test "agent: un deny de hook qui ne lit pas son entrée reste appliqué (tube ro
     for _i in 0..13u64 {
         chunk.push(chunk.clone())
     }
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"x.txt\",\"content\":\"${chunk}\"}" }] },
         // Les arguments volumineux déclenchent aussi une compaction.
         .Text { text: "résumé" },
@@ -4709,7 +5212,7 @@ test "agent: un deny de hook qui ne lit pas son entrée reste appliqué (tube ro
 
 test "agent: hook_post_tool_use remplace le résultat vu par le modèle" {
     let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml"), ("PATH", "/usr/bin:/bin")])?
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "r1", name: "read_file", args_json: "{\"path\":\"a.txt\"}" }] },
         .Text { text: "compris" },
     ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Fixed(env_map) } {
@@ -4723,7 +5226,7 @@ test "agent: hook_post_tool_use remplace le résultat vu par le modèle" {
 }
 
 test "agent: ask_user_question rend la réponse de l'utilisateur au modèle" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "q1", name: "ask_user_question", args_json: "{\"question\":\"quel fichier ?\"}" }] },
         .Text { text: "compris" },
     ]), a1code.agent.AlwaysApprove, a1code.agent.FixedQuestions("src/main.blood"), a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
@@ -4735,7 +5238,7 @@ test "agent: ask_user_question rend la réponse de l'utilisateur au modèle" {
 
 test "agent: search_tool puis use_tool parlent au stub MCP" {
     let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml"), ("PATH", "/usr/bin:/bin")])?
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "s1", name: "search_tool", args_json: "{}" }] },
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "u1", name: "use_tool", args_json: "{\"name\":\"fake__echo_tool\",\"arguments\":{\"text\":\"bonjour mcp\"}}" }] },
         .Text { text: "fini" },
@@ -4751,7 +5254,7 @@ test "agent: search_tool puis use_tool parlent au stub MCP" {
 
 test "agent: lsp definition rend la location du stub LSP" {
     let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml"), ("PATH", "/usr/bin:/bin")])?
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "l1", name: "lsp", args_json: "{\"action\":\"definition\",\"path\":\"a.txt\",\"line\":1,\"character\":1}" }] },
         .Text { text: "compris" },
     ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Fixed(env_map) } {
@@ -4764,7 +5267,7 @@ test "agent: lsp definition rend la location du stub LSP" {
 }
 
 test "agent: un edit manqué rend le hint de ligne proche au modèle" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "e1", name: "edit", args_json: "{\"path\":\"a.txt\",\"old\":\"bonjour les monde\",\"new\":\"x\"}" }] },
         .Text { text: "corrigé" },
     ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
@@ -4775,7 +5278,7 @@ test "agent: un edit manqué rend le hint de ligne proche au modèle" {
 }
 
 test "agent: la policy refuse l'écriture sensible malgré AlwaysApprove" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\".env\",\"content\":\"SECRET=1\"}" }] },
         .Text { text: "compris" },
     ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
@@ -4787,7 +5290,7 @@ test "agent: la policy refuse l'écriture sensible malgré AlwaysApprove" {
 }
 
 test "agent: write_file puis edit approuvés transforment le fichier" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"a.txt\",\"content\":\"bonjour\"}" }] },
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "e1", name: "edit", args_json: "{\"path\":\"a.txt\",\"old\":\"bonjour\",\"new\":\"monde\"}" }] },
         .Text { text: "terminé" },
@@ -4799,7 +5302,7 @@ test "agent: write_file puis edit approuvés transforment le fichier" {
 }
 
 test "agent: approbation refusée, l'outil n'est jamais exécuté" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] },
         .Text { text: "terminé" },
     ]), a1code.agent.AlwaysDeny, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
@@ -4814,7 +5317,7 @@ test "agent: approbation refusée, l'outil n'est jamais exécuté" {
 }
 
 test "agent: bash en lecture seule est auto-approuvé malgré AlwaysDeny" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "b1", name: "bash", args_json: "{\"argv\":[\"echo\",\"bonjour-bash\"]}" }] },
         .Text { text: "fait" },
     ]), a1code.agent.AlwaysDeny, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
@@ -4826,7 +5329,7 @@ test "agent: bash en lecture seule est auto-approuvé malgré AlwaysDeny" {
 
 test "agent: profil auto-edit autorise une écriture workspace sans approbation, refuse .env" {
     let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"auto.txt\",\"content\":\"ok\"}" }] },
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w2", name: "write_file", args_json: "{\"path\":\".env\",\"content\":\"secret\"}" }] },
         .Text { text: "fait" },
@@ -4843,7 +5346,7 @@ test "agent: profil auto-edit autorise une écriture workspace sans approbation,
 
 test "agent: deux lectures dans un même reply ne contournent pas une règle deny" {
     let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [
             a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
             a1code.model.ToolCallReq { id: "c2", name: "read_file", args_json: "{\"path\":\"b.txt\"}" },
@@ -4864,7 +5367,7 @@ test "agent: deux lectures dans un même reply ne contournent pas une règle den
 
 test "agent: règle allow explicite auto-approuve aussi un lot de lectures parallèles" {
     let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [
             a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
             a1code.model.ToolCallReq { id: "c2", name: "read_file", args_json: "{\"path\":\"b.txt\"}" },
@@ -4889,7 +5392,7 @@ test "agent: annulation pendant un lot de lectures parallèles clôt chaque Tool
     let count: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
     defer { let _flag: bool = std.sync.Mutex.into_inner(move cell) }
     defer { let _count: u64 = std.sync.Mutex.into_inner(move count) }
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [
             a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
             a1code.model.ToolCallReq { id: "c2", name: "read_file", args_json: "{\"path\":\"b.txt\"}" },
@@ -4918,7 +5421,7 @@ test "agent: annulation pendant un lot de lectures parallèles clôt chaque Tool
 }
 
 test "agent: lot de lectures en échec — l'arrêt anti-boucle laisse un résultat pour chaque appel" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [
             a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"absent.txt\"}" },
             a1code.model.ToolCallReq { id: "c2", name: "read_file", args_json: "{\"path\":\"absent.txt\"}" },
@@ -4954,7 +5457,7 @@ test "agent: lot de lectures en échec — l'arrêt anti-boucle laisse un résul
 }
 
 test "agent: lot de lectures en stationnarité — l'arrêt à 8 laisse un résultat pour le 9e appel" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [
             a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
             a1code.model.ToolCallReq { id: "c2", name: "read_file", args_json: "{\"path\":\"a.txt\"}" },
@@ -4989,7 +5492,7 @@ test "agent: lot de lectures en stationnarité — l'arrêt à 8 laisse un résu
 test "agent: rappel anti-boucle d'un lot parallèle arrive après tous les résultats" {
     let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
     defer { let _ = std.sync.Mutex.into_inner(move recorded) }
-    provide { RecordingChunkedPull(recorded, [
+    provide { std.sys.Clock.Live, RecordingChunkedPull(recorded, [
         [],
         ["fini"],
     ], [
@@ -5013,7 +5516,7 @@ test "agent: rappel anti-boucle d'un lot parallèle arrive après tous les résu
 test "agent: rappel anti-boucle séquentiel arrive après tous les résultats" {
     let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
     defer { let _ = std.sync.Mutex.into_inner(move recorded) }
-    provide { RecordingChunkedPull(recorded, [
+    provide { std.sys.Clock.Live, RecordingChunkedPull(recorded, [
         [],
         ["fini"],
     ], [
@@ -5037,7 +5540,7 @@ test "agent: rappel anti-boucle séquentiel arrive après tous les résultats" {
 
 test "agent: bash shell=true ne dégrade pas une règle deny en ask" {
     let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "b1", name: "bash", args_json: "{\"argv\":[],\"shell\":true,\"command\":\"rm -rf /tmp/x\"}" }] },
         .Text { text: "fin" },
     ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Fixed(env_map) } {
@@ -5049,7 +5552,7 @@ test "agent: bash shell=true ne dégrade pas une règle deny en ask" {
 }
 
 test "agent: bash shell=true reste toujours soumis à approbation (AlwaysDeny refuse)" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "b1", name: "bash", args_json: "{\"argv\":[\"echo\",\"shell-refuse\"],\"shell\":true,\"command\":\"echo shell-refuse\"}" }] },
         .Text { text: "fait" },
     ]), a1code.agent.AlwaysDeny, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
@@ -5061,7 +5564,7 @@ test "agent: bash shell=true reste toujours soumis à approbation (AlwaysDeny re
 }
 
 test "agent: bash hors allowlist reste soumis à l'approbation" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "b1", name: "bash", args_json: "{\"argv\":[\"touch\",\"sentinel.txt\"]}" }] },
         .Text { text: "fait" },
     ]), a1code.agent.AlwaysDeny, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
@@ -5087,7 +5590,7 @@ test "agent: compaction v1 quand le contexte du tour dépasse le seuil" {
         script.push(a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "c${j}", name: "read_file", args_json: "{\"path\":\"gros.txt\",\"offset\":1,\"limit\":200${j % 10u64}}" }] })
     }
     script.push(a1code.model.Reply.Text { text: "fini" })
-    provide { a1code.model.Scripted(move script), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, a1code.model.Scripted(move script), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         std.sys.write_text("gros.txt", content)?
         let (s, _) = run_turn(move a1code.events.initial(), "lis gros.txt", default_limits())?
         assert s.compactions == 1
@@ -5118,7 +5621,7 @@ test "agent: compaction par résumé du modèle quand il répond en texte" {
     script.push(a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "c10", name: "read_file", args_json: "{\"path\":\"gros.txt\",\"offset\":1,\"limit\":2001}" }] })
     script.push(a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "c11", name: "read_file", args_json: "{\"path\":\"gros.txt\",\"offset\":1,\"limit\":2002}" }] })
     script.push(a1code.model.Reply.Text { text: "fini" })
-    provide { a1code.model.Scripted(move script), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, a1code.model.Scripted(move script), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         std.sys.write_text("gros.txt", content)?
         let (s, _) = run_turn(move a1code.events.initial(), "lis gros.txt", default_limits())?
         assert s.compactions == 1
@@ -5129,7 +5632,7 @@ test "agent: compaction par résumé du modèle quand il répond en texte" {
 }
 
 test "agent: mémoire inter-tours, deux tours cumulent user/assistant dans history" {
-    provide { a1code.model.Scripted([.Text { text: "réponse un" }, .Text { text: "réponse deux" }]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, a1code.model.Scripted([.Text { text: "réponse un" }, .Text { text: "réponse deux" }]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s1, _) = run_turn(move a1code.events.initial(), "question un", default_limits())?
         let (s2, _) = run_turn(move s1, "question deux", default_limits())?
         assert s2.history.len() == 4
@@ -5145,7 +5648,7 @@ test "agent: mémoire inter-tours, deux tours cumulent user/assistant dans histo
 }
 
 test "agent: le résultat d'outil du tour 1 entre dans history au tour 2 (assistant tool_calls puis tool corrélé rejoués)" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] },
         .Text { text: "fichier lu" },
         .Text { text: "deuxième réponse" },
@@ -5189,7 +5692,7 @@ test "agent: le résultat d'outil du tour 1 entre dans history au tour 2 (assist
 
 test "agent: RecordingDeltaSink reçoit exactement les chunks du texte scripté" {
     let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
-    provide { a1code.model.Scripted([.Text { text: "bonjour le monde" }]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, RecordingDeltaSink(recorded), a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, a1code.model.Scripted([.Text { text: "bonjour le monde" }]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, RecordingDeltaSink(recorded), a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = try { Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(run_turn(move a1code.events.initial(), "salut", default_limits())?) } catch { e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e) }
         match move outcome {
             .Ok(pair) => assert transcript_has(pair.0, "assistant: bonjour le monde"),
@@ -5203,7 +5706,7 @@ test "agent: RecordingDeltaSink reçoit exactement les chunks du texte scripté"
 test "agent: Thinking signalé une fois par fetch au DeltaSink, jamais journalisé, réponse finale présente" {
     let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
     defer { let _ = std.sync.Mutex.into_inner(move recorded) }
-    provide { ChunkedPull([
+    provide { std.sys.Clock.Live, ChunkedPull([
         ["<<THINKING>>", "<<THINKING>>", "bonjour"],
     ], [
         .Text { text: "bonjour" },
@@ -5234,7 +5737,7 @@ test "agent: Thinking signalé une fois par fetch au DeltaSink, jamais journalis
 }
 
 test "agent: un edit approuvé produit un résumé contenant le diff -/+ exact" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "e1", name: "edit", args_json: "{\"path\":\"a.txt\",\"old\":\"ancien\",\"new\":\"nouveau\"}" }] },
         .Text { text: "terminé" },
     ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
@@ -5248,7 +5751,7 @@ test "agent: un edit approuvé produit un résumé contenant le diff -/+ exact" 
 }
 
 test "agent: un write_file de création produit un diff que des +" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"neuf.txt\",\"content\":\"bonjour\\nmonde\"}" }] },
         .Text { text: "fait" },
     ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
@@ -5260,7 +5763,7 @@ test "agent: un write_file de création produit un diff que des +" {
 }
 
 test "agent: un write_file qui écrase montre -/+ depuis l'avant-image lue avant exécution" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"a.txt\",\"content\":\"début\\nnouveau\\nfin\"}" }] },
         .Text { text: "fait" },
     ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
@@ -5312,7 +5815,7 @@ test "agent: edit_headers corrèle les écritures réussies par call_id et dédu
 
 test "agent: RecordingApprovals reçoit le diff avant exécution pour un edit scripté" {
     let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "e1", name: "edit", args_json: "{\"path\":\"a.txt\",\"old\":\"ancien\",\"new\":\"nouveau\"}" }] },
         .Text { text: "terminé" },
     ]), RecordingApprovals(recorded), a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
@@ -5335,7 +5838,7 @@ test "agent: RecordingApprovals reçoit le diff avant exécution pour un edit sc
 }
 
 test "agent: un tour avec une compétence projet détecte l'index sans échouer" {
-    provide { a1code.model.Scripted([.Text { text: "vu" }]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, a1code.model.Scripted([.Text { text: "vu" }]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         std.sys.Fs.make_dir_all(".a1code/skills/demo")?
         std.sys.write_text(".a1code/skills/demo/SKILL.md", "---\nname: demo\ndescription: Démo de compétence\n---\nCorps\n")?
         let (s, _) = run_turn(move a1code.events.initial(), "salut", default_limits())?
@@ -5345,7 +5848,7 @@ test "agent: un tour avec une compétence projet détecte l'index sans échouer"
 }
 
 test "agent: before_state distingue existant (vide compris), création et illisible ; before_image inchangé" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
         assert before_state("absent.txt") == .Some(.None)
         assert before_image("absent.txt") == .Some("")
         std.sys.write_text("present.txt", "contenu")?
@@ -5363,7 +5866,7 @@ test "agent: before_state distingue existant (vide compris), création et illisi
 }
 
 test "agent: un edit approuvé mentionne son checkpoint dans le résumé et l'avant-image est restaurable" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "e1", name: "edit", args_json: "{\"path\":\"a.txt\",\"old\":\"ancien\",\"new\":\"nouveau\"}" }] },
         .Text { text: "terminé" },
     ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
@@ -5379,7 +5882,7 @@ test "agent: un edit approuvé mentionne son checkpoint dans le résumé et l'av
 }
 
 test "agent: un write_file de création mentionne le marqueur .created et sa restauration supprime le fichier" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "w1", name: "write_file", args_json: "{\"path\":\"neuf.txt\",\"content\":\"bonjour\\nmonde\"}" }] },
         .Text { text: "fait" },
     ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
@@ -5418,7 +5921,7 @@ priv layer CancelRecordingDeltaSink(cell: view std.sync.Mutex<bool>, recorded: v
 test "agent: context_limits_from_spec (80 %) et défauts sans cache catalogue" {
     let spec = a1code.model_http.ModelInfo { id: "m", name: "m", context_tokens: 1_000_000u64, max_output_tokens: 128_000u64 }
     assert context_limits_from_spec(spec) == (3_200_000u64, 800_000u64)
-    provide { std.sys.MemFs, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.Env.Empty } {
         assert context_limits("modele-quelconque") == (CONTEXT_CHAR_LIMIT, TOKEN_CONTEXT_LIMIT)
         assert context_limits("") == (CONTEXT_CHAR_LIMIT, TOKEN_CONTEXT_LIMIT)
     }
@@ -5437,7 +5940,7 @@ test "agent: annulation entre chunks — tour annulé, deltas bufferisés non jo
     defer { let _flag: bool = std.sync.Mutex.into_inner(move cell) }
     let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
     defer { let _seen: Vec<str> = std.sync.Mutex.into_inner(move recorded) }
-    provide { ChunkedPull([["un", "deux", "trois"]], [.Text { text: "untrois" }]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, CancelRecordingDeltaSink(cell, recorded), a1code.agent.FlagCancelToken(cell), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, ChunkedPull([["un", "deux", "trois"]], [.Text { text: "untrois" }]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, CancelRecordingDeltaSink(cell, recorded), a1code.agent.FlagCancelToken(cell), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, emitted) = run_turn(move a1code.events.initial(), "salut", default_limits())?
         assert s.turns == 1
         assert transcript_has(s, "tour terminé (annulé)")
@@ -5461,6 +5964,9 @@ test "agent: annulation entre chunks — tour annulé, deltas bufferisés non jo
                 .TodoUpdated { .. } => "TodoUpdated",
                 .SubagentSpawned { .. } => "SubagentSpawned",
                 .SubagentFinished { .. } => "SubagentFinished",
+                .SubToolRequested { .. } => "SubToolRequested",
+                .SubToolApprovalDecided { .. } => "SubToolApprovalDecided",
+                .SubToolCompleted { .. } => "SubToolCompleted",
             }
             kinds.push(kind)
         }
@@ -5472,7 +5978,7 @@ test "agent: annulation entre chunks — tour annulé, deltas bufferisés non jo
 test "agent: annulation avant le premier chunk — aucun appel modèle consommé utilement, tour annulé" {
     let cell: std.sync.Mutex<bool> = std.sync.Mutex.new<bool>(true)
     defer { let _flag: bool = std.sync.Mutex.into_inner(move cell) }
-    provide { a1code.model.Scripted([.Text { text: "jamais vue" }]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.FlagCancelToken(cell), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, a1code.model.Scripted([.Text { text: "jamais vue" }]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.FlagCancelToken(cell), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, emitted) = run_turn(move a1code.events.initial(), "salut", default_limits())?
         assert s.turns == 1
         assert transcript_has(s, "tour terminé (annulé)")
@@ -5482,7 +5988,7 @@ test "agent: annulation avant le premier chunk — aucun appel modèle consommé
 }
 
 test "agent: mention @fichier injecte le contenu borné, sensible/absent/hors workspace jamais lus" {
-    provide { a1code.model.Scripted([.Text { text: "vu" }]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, a1code.model.Scripted([.Text { text: "vu" }]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         std.sys.write_text("data.txt", "CONTENU_MENTION\n")?
         std.sys.write_text(".env", "SECRET_MENTION\n")?
         let (s, _) = run_turn(move a1code.events.initial(), "lis @data.txt et @.env et @absent.txt et @/etc/passwd", default_limits())?
@@ -5496,7 +6002,7 @@ test "agent: mention @fichier injecte le contenu borné, sensible/absent/hors wo
 }
 
 test "agent: workspace de session — un chemin relatif d'outil est résolu contre le workspace" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] },
         .Text { text: "lu" },
     ]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
@@ -5511,7 +6017,7 @@ test "agent: workspace de session — un chemin relatif d'outil est résolu cont
 }
 
 test "agent: usage rapporté journalisé (UsageRecorded) et projeté dans l'état" {
-    provide { ChunkedPull([["<<USAGE:30000,10>>", "réponse un"]], [.Text { text: "réponse un" }]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, ChunkedPull([["<<USAGE:30000,10>>", "réponse un"]], [.Text { text: "réponse un" }]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, emitted) = run_turn(move a1code.events.initial(), "salut", default_limits())?
         assert s.tokens_prompt == 30000u64
         assert s.tokens_completion == 10u64
@@ -5529,11 +6035,11 @@ test "agent: usage rapporté journalisé (UsageRecorded) et projeté dans l'éta
 
 test "agent: compaction déclenchée par le budget tokens (usage du tour précédent)" {
     let state0 = a1code.events.initial()
-    provide { ChunkedPull([["<<USAGE:30000,10>>", "réponse un"]], [.Text { text: "réponse un" }]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, ChunkedPull([["<<USAGE:30000,10>>", "réponse un"]], [.Text { text: "réponse un" }]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s1, _) = run_turn(move state0, "premier prompt", default_limits())?
         state0 = s1
     }
-    provide { a1code.model.Scripted([.Text { text: "résumé du contexte" }, .Text { text: "réponse finale" }]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, a1code.model.Scripted([.Text { text: "résumé du contexte" }, .Text { text: "réponse finale" }]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s2, _) = run_turn(move state0, "second prompt", default_limits())?
         assert transcript_has(s2, "compacté")
         assert transcript_has(s2, "assistant: réponse finale")
@@ -5575,7 +6081,7 @@ test "agent: prune dédoublonne nom+args identiques (dernier gardé)" {
 test "agent: bash prouvé lecture-seule ne demande aucune approbation" {
     let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
     let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "b1", name: "bash", args_json: "{\"argv\":[\"ls\"]}" }] },
         .Text { text: "compris" },
     ]), RecordingApprovals(recorded), a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Fixed(env_map) } {
@@ -5594,7 +6100,7 @@ test "agent: bash prouvé lecture-seule ne demande aucune approbation" {
 
 test "agent: AlwaysDeny refuse un bash non prouvé lecture-seule" {
     let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "b1", name: "bash", args_json: "{\"argv\":[\"cat\",\".env\"]}" }] },
         .Text { text: "compris" },
     ]), a1code.agent.AlwaysDeny, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Fixed(env_map) } {
@@ -5606,7 +6112,7 @@ test "agent: AlwaysDeny refuse un bash non prouvé lecture-seule" {
 
 test "agent: résumé bash préfixe exit code et timed out" {
     let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "b1", name: "bash", args_json: "{\"argv\":[\"false\"]}" }] },
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "b2", name: "bash", args_json: "{\"argv\":[\"sleep\",\"5\"],\"timeout_s\":1}" }] },
         .Text { text: "compris" },
@@ -5618,7 +6124,7 @@ test "agent: résumé bash préfixe exit code et timed out" {
 }
 
 test "agent: job_poll sur un job inconnu est une erreur claire" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "j1", name: "job_poll", args_json: "{\"id\":\"inconnu\"}" }] },
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "j2", name: "job_list", args_json: "{}" }] },
         .Text { text: "compris" },
@@ -5635,7 +6141,7 @@ test "agent: search_tool puis deux use_tool sur le même serveur dans un tour" {
     // la réutilisation de session est prouvée unitairement dans tools
     // (stdio_begin/rpc/end sur la même session).
     let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml"), ("PATH", "/usr/bin:/bin")])?
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "s1", name: "search_tool", args_json: "{}" }] },
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "u1", name: "use_tool", args_json: "{\"name\":\"fake__echo_tool\",\"arguments\":{\"text\":\"premier\"}}" }] },
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "u2", name: "use_tool", args_json: "{\"name\":\"fake__echo_tool\",\"arguments\":{\"text\":\"second\"}}" }] },
@@ -5786,7 +6292,7 @@ test "agent: list_models délègue au SubagentRunner et pousse le résultat" {
         .Text { text: "fini" },
     ]
     let models_text: str = "CATALOGUE_LM_MARKER"
-    provide { a1code.model.Scripted(move script), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, a1code.agent.ScriptedSubagents(move no_outcomes, models_text), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, a1code.model.Scripted(move script), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, a1code.agent.ScriptedSubagents(move no_outcomes, models_text), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, emitted) = run_turn_with_subagents(move a1code.events.initial(), "liste les modèles", default_limits())?
         assert transcript_has(s, "CATALOGUE_LM_MARKER")
         let done_ok: bool = false
@@ -5812,7 +6318,7 @@ test "agent: subagent_cancel appelle SubagentRunner.cancel et rend le résultat"
         .Text { text: "fini" },
     ]
     let models_text: str = ""
-    provide { a1code.model.Scripted(move script), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, a1code.agent.ScriptedSubagents(move no_outcomes_sc, models_text), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, a1code.model.Scripted(move script), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, a1code.agent.ScriptedSubagents(move no_outcomes_sc, models_text), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, emitted) = run_turn_with_subagents(move a1code.events.initial(), "annule sa1", default_limits())?
         assert transcript_has(s, "sous-agent sa1 annulé")
         assert transcript_has(s, "sous-agent sa1 introuvable ou déjà terminé")
@@ -5845,7 +6351,7 @@ test "agent: task general transmet agent, model, effort, session_id, background 
         .Text { text: "lancé" },
     ]
     let models_text: str = ""
-    provide { a1code.model.Scripted(move script), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, RecordingScriptedSubagents(recorded, move no_outcomes_bg, models_text), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, a1code.model.Scripted(move script), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, RecordingScriptedSubagents(recorded, move no_outcomes_bg, models_text), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, emitted) = run_turn_with_subagents(move a1code.events.initial(), "délègue en fond", default_limits())?
         assert transcript_has(s, "running")
         let spawn_ok: bool = false
@@ -5900,7 +6406,7 @@ test "agent: lot de 3 task multi-modèles — ordre, échec isolé, spawn/finish
         .Text { text: "final parent" },
     ]
     let models_text: str = ""
-    provide { a1code.model.Scripted(move script), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, a1code.agent.ScriptedSubagents(move outcomes, models_text), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, a1code.model.Scripted(move script), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, a1code.agent.ScriptedSubagents(move outcomes, models_text), std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let (s, emitted) = run_turn_with_subagents(move a1code.events.initial(), "lot de trois", default_limits())?
         assert transcript_has(s, "final parent")
         assert s.subagents.len() == 3u64
@@ -5940,7 +6446,7 @@ test "agent: lot de 3 task multi-modèles — ordre, échec isolé, spawn/finish
 test "agent: task inline remonte fichiers, tokens et coût et fusionne contexte+mission en un seul user" {
     let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
     defer { let _sent: Vec<str> = std.sync.Mutex.into_inner(move recorded) }
-    provide { RecordingChunkedPull(recorded, [
+    provide { std.sys.Clock.Live, RecordingChunkedPull(recorded, [
         [],
         [],
         ["<<USAGE:1000000,500000>>", "fait enfant"],
@@ -6008,7 +6514,7 @@ test "agent: tool_effect lit ToolSpec.effect et replie sur Exec pour un nom inco
 }
 
 test "agent: task general hérite du mode plan du parent" {
-    provide { a1code.model.Scripted([
+    provide { std.sys.Clock.Live, a1code.model.Scripted([
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "k1", name: "task", args_json: "{\"prompt\":\"écris a.txt\",\"agent\":\"general\"}" }] },
         .ToolCalls { calls: [a1code.model.ToolCallReq { id: "cw1", name: "write_file", args_json: "{\"path\":\"a.txt\",\"content\":\"interdit\"}" }] },
         .Text { text: "enfant bloqué" },
@@ -6024,7 +6530,7 @@ test "agent: task general hérite du mode plan du parent" {
 }
 
 test "agent: dispatch_tool_gated refuse .env en Deny sans exécuter" {
-    provide { a1code.agent.AlwaysApprove, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, a1code.agent.NeverCancelled, a1code.agent.AlwaysApprove, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let policy_cfg = a1code.config_file.load_policy_config(".")
         let procs = new_session_procs()
         defer close_session_procs(move procs)
@@ -6039,7 +6545,7 @@ test "agent: dispatch_tool_gated refuse .env en Deny sans exécuter" {
 }
 
 test "agent: dispatch_tool_gated bloque Write en mode plan" {
-    provide { a1code.agent.AlwaysApprove, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, a1code.agent.NeverCancelled, a1code.agent.AlwaysApprove, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let policy_cfg = a1code.config_file.load_policy_config(".")
         let procs = new_session_procs()
         defer close_session_procs(move procs)
@@ -6054,7 +6560,7 @@ test "agent: dispatch_tool_gated bloque Write en mode plan" {
 }
 
 test "agent: dispatch_tool_gated force Ask pour bash shell=true" {
-    provide { a1code.agent.AlwaysDeny, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, a1code.agent.NeverCancelled, a1code.agent.AlwaysDeny, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let policy_cfg = a1code.config_file.load_policy_config(".")
         let procs = new_session_procs()
         defer close_session_procs(move procs)
@@ -6067,7 +6573,7 @@ test "agent: dispatch_tool_gated force Ask pour bash shell=true" {
 }
 
 test "agent: dispatch_tool_gated détecte la boucle après 3 échecs identiques" {
-    provide { a1code.agent.AlwaysApprove, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, a1code.agent.NeverCancelled, a1code.agent.AlwaysApprove, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let policy_cfg = a1code.config_file.load_policy_config(".")
         let procs = new_session_procs()
         defer close_session_procs(move procs)
@@ -6097,7 +6603,7 @@ test "agent: dispatch_tool_gated détecte la boucle après 3 échecs identiques"
 }
 
 test "agent: run_turn_core_outcome conserve les événements émis sur ModelError" {
-    provide { a1code.model.Scripted([]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.Clock.Live, a1code.model.Scripted([]), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
         let procs = new_session_procs()
         defer close_session_procs(move procs)
         let outcome = provide { a1code.agent.InlineSubagentRunner, a1code.agent.ParallelReadBatch } {
@@ -6138,7 +6644,7 @@ priv layer RecordingGrantApprovals(recorded: view std.sync.Mutex<Vec<str>>): App
 }
 
 test "agent: dispatch_tool_gated hook_deny refuse sans exécuter" {
-    provide { a1code.agent.AlwaysApprove, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+    provide { std.sys.Clock.Live, a1code.agent.NeverCancelled, a1code.agent.AlwaysApprove, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         let policy_cfg = a1code.config_file.load_policy_config(".")
         let procs = new_session_procs()
         defer close_session_procs(move procs)
@@ -6166,7 +6672,7 @@ test "agent: dispatch_tool_gated hook_deny refuse sans exécuter" {
 
 test "agent: dispatch_tool_gated hook_post remplace le résultat" {
     let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
-    provide { a1code.agent.AlwaysApprove, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Fixed(env_map) } {
+    provide { std.sys.Clock.Live, a1code.agent.NeverCancelled, a1code.agent.AlwaysApprove, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Fixed(env_map) } {
         std.sys.write_text("a.txt", "original")?
         let policy_cfg = a1code.config_file.load_policy_config(".")
         let procs = new_session_procs()
@@ -6183,7 +6689,7 @@ test "agent: dispatch_tool_gated hook_post remplace le résultat" {
 test "agent: dispatch_tool_gated grant_path vide pour bash" {
     let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
     let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
-    provide { RecordingGrantApprovals(recorded), a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Fixed(env_map) } {
+    provide { std.sys.Clock.Live, a1code.agent.NeverCancelled, RecordingGrantApprovals(recorded), a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Fixed(env_map) } {
         let policy_cfg = a1code.config_file.load_policy_config(".")
         let procs = new_session_procs()
         defer close_session_procs(move procs)
@@ -6228,5 +6734,390 @@ test "agent: InterruptibleBashRunner + CancelToken stoppe un bash long dans un s
         let elapsed_ns: u64 = std.sys.Clock.now() - start_ns
         assert elapsed_ns < 3_000_000_000u64
         assert transcript_has(s, "commande annulée")
+    }
+}
+
+
+test "agent: edit_headers et modified_files incluent les SubTool write/edit" {
+    let emitted: Vec<a1code.events.Event> = [
+        .ToolRequested { call_id: "outer", tool: "execute", args_json: "{}" },
+        .SubToolRequested { parent_call_id: "outer", call_id: "outer_1_x", tool: "write_file", args_json: "{\"path\":\"sub.txt\"}" },
+        .SubToolCompleted { parent_call_id: "outer", call_id: "outer_1_x", ok: true, summary: "écrit" },
+        .SubToolRequested { parent_call_id: "outer", call_id: "outer_2_x", tool: "edit", args_json: "{\"path\":\"sub2.txt\"}" },
+        .SubToolCompleted { parent_call_id: "outer", call_id: "outer_2_x", ok: false, summary: "échec" },
+        .SubToolRequested { parent_call_id: "outer", call_id: "outer_3_x", tool: "read_file", args_json: "{\"path\":\"sub.txt\"}" },
+        .SubToolCompleted { parent_call_id: "outer", call_id: "outer_3_x", ok: true, summary: "lu" },
+        .SubToolRequested { parent_call_id: "outer", call_id: "outer_4_x", tool: "edit", args_json: "{\"path\":\"sub2.txt\"}" },
+        .SubToolCompleted { parent_call_id: "outer", call_id: "outer_4_x", ok: true, summary: "édité" },
+        .ToolCompleted { call_id: "outer", ok: true, summary: "ok" },
+    ]
+    let headers: Vec<EditHeader> = edit_headers(emitted.clone())
+    assert headers.len() == 2u64
+    assert headers[0].call_id == "outer_1_x"
+    assert headers[0].tool == "write_file"
+    assert headers[0].path == "sub.txt"
+    assert headers[1].call_id == "outer_4_x"
+    assert headers[1].tool == "edit"
+    assert headers[1].path == "sub2.txt"
+    assert modified_files(emitted) == ["sub.txt", "sub2.txt"]
+}
+
+
+/// Limites Code Mode pour les tests agent.
+priv fn code_mode_limits() -> Limits {
+    let lim = default_limits()
+    lim.code_mode = true
+    lim
+}
+
+test "agent: code_mode execute/search — aucune approbation externe, >=1 sous-appel" {
+    let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    let checked: bool = provide { RecordingGrantApprovals(recorded), a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live, a1code.model.Scripted([
+        .ToolCalls { calls: [
+            a1code.model.ToolCallReq { id: "call_text_0", name: "execute", args_json: "{\"code\":\"return tools.fs.write({path: 'approuve.txt', content: 'ok'});\"}" },
+            a1code.model.ToolCallReq { id: "call_text_1", name: "search", args_json: "{\"query\":\"fs\"}" },
+        ] },
+        .Text { text: "ok" },
+    ]) } {
+        let outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = try {
+            Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Ok(run_turn(move a1code.events.initial(), "code", code_mode_limits())?)
+        } catch {
+            e => Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError>.Err(e),
+        }
+        match move outcome {
+            .Ok(pair) => {
+                let (s, emitted) = pair
+                let content_ok: bool = try { a1code.tools.read_file("approuve.txt", 1, 10)? == "ok" } catch {
+                    std.sys.IoError { .. } => false,
+                    std.Malformed { .. } => false,
+                }
+                assert content_ok
+                let saw_sub: bool = false
+                for ev in emitted.clone() {
+                    match ev {
+                        .SubToolCompleted { call_id, ok, .. } => {
+                            if ok && call_id.contains("call_text_0_x") {
+                                saw_sub = true
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                assert saw_sub
+                assert edit_headers(emitted.clone()).len() == 1u64
+                assert modified_files(emitted.clone()) == ["approuve.txt"]
+                let headers = edit_headers(emitted)
+                assert headers[0].tool == "write_file"
+                assert headers[0].path == "approuve.txt"
+                let _ = s
+                true
+            }
+            .Err(_) => false,
+        }
+    }
+    assert checked
+    let reqs: Vec<str> = std.sync.Mutex.into_inner(move recorded)
+    let saw_write: bool = false
+    for r in reqs {
+        assert !r.starts_with("execute|")
+        assert !r.starts_with("search|")
+        if r.starts_with("write_file|") {
+            saw_write = true
+        }
+    }
+    assert saw_write
+}
+
+test "agent: code_mode execute + AlwaysDeny — le script tourne, sous-appel refusé proprement" {
+    provide { std.sys.Clock.Live, a1code.agent.AlwaysDeny, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "exd", name: "execute", args_json: "{\"code\":\"tools.fs.write({path: 'refuse.txt', content: 'x'}); return 'script tourne';\"}" }] },
+        .Text { text: "fin" },
+    ]) } {
+        let (s, emitted) = run_turn(move a1code.events.initial(), "code", code_mode_limits())?
+        assert !std.sys.Fs.exists("refuse.txt")?
+        assert transcript_has(s, "script tourne")
+        let saw_sub_denied: bool = false
+        let saw_ext: bool = false
+        for ev in emitted.clone() {
+            match ev {
+                .SubToolCompleted { ok, summary, .. } => {
+                    if !ok && summary.contains("approbation refusée") {
+                        saw_sub_denied = true
+                    }
+                }
+                .ToolCompleted { call_id, ok, summary } => {
+                    if call_id == "exd" {
+                        saw_ext = true
+                        assert ok || summary.contains("approbation refusée")
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert saw_sub_denied
+        assert saw_ext
+    }
+}
+
+test "agent: deux execute dans le même tour — quota cumulé dépassé, puis remis à zéro au tour suivant" {
+    let code32: str = "let i = 0; while (i < 32) { tools.search(); i = i + 1; } return i;"
+    let code40: str = "let i = 0; while (i < 40) { tools.search(); i = i + 1; } return i;"
+    let args32: str = "{\"code\":${std.json.encode(code32)}}"
+    let args40: str = "{\"code\":${std.json.encode(code40)}}"
+    let s1: a1code.events.State = provide {
+        std.sys.Clock.Live, a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled,
+        std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty,
+        a1code.model.Scripted([
+            .ToolCalls { calls: [a1code.model.ToolCallReq { id: "q1", name: "execute", args_json: args32 }] },
+            .ToolCalls { calls: [a1code.model.ToolCallReq { id: "q2", name: "execute", args_json: args40 }] },
+            .Text { text: "quota" },
+        ]),
+    } {
+        let (s, emitted) = run_turn(move a1code.events.initial(), "quota", code_mode_limits())?
+        let first_ok: bool = false
+        let second_limit: bool = false
+        for ev in emitted.clone() {
+            match ev {
+                .ToolCompleted { call_id, ok, summary } => {
+                    if call_id == "q1" && ok {
+                        first_ok = true
+                    }
+                    if call_id == "q2" && !ok && summary.contains("LimitExceeded") {
+                        second_limit = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert first_ok
+        assert second_limit
+        s
+    }
+    // Nouveau tour : le quota par tour est remis à zéro.
+    provide {
+        std.sys.Clock.Live, a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled,
+        std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty,
+        a1code.model.Scripted([
+            .ToolCalls { calls: [a1code.model.ToolCallReq { id: "q3", name: "execute", args_json: "{\"code\":\"tools.search(); return 'ok';\"}" }] },
+            .Text { text: "reset" },
+        ]),
+    } {
+        let (_s2, emitted2) = run_turn(move s1, "reset", code_mode_limits())?
+        let reset_ok: bool = false
+        for ev in emitted2 {
+            match ev {
+                .ToolCompleted { call_id, ok, .. } => {
+                    if call_id == "q3" && ok {
+                        reset_ok = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert reset_ok
+    }
+}
+
+test "agent: plan_mode bloque les sous-appels execute (fichier absent, history propre)" {
+    provide { std.sys.Clock.Live, a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "pex", name: "execute", args_json: "{\"code\":\"return tools.fs.write({path: 'plan.txt', content: 'x'});\"}" }] },
+        .Text { text: "fin" },
+    ]) } {
+        let s0 = a1code.events.initial()
+        s0.plan_mode = true
+        let (s, emitted) = run_turn(move s0, "plan", code_mode_limits())?
+        assert !std.sys.Fs.exists("plan.txt")?
+        let saw_sub_fail: bool = false
+        let saw_ext: bool = false
+        for ev in emitted.clone() {
+            match ev {
+                .SubToolCompleted { ok, summary, .. } => {
+                    if !ok && summary.contains("mode plan") {
+                        saw_sub_fail = true
+                    }
+                }
+                .ToolCompleted { call_id, ok, summary } => {
+                    if call_id == "pex" {
+                        saw_ext = true
+                        assert !ok || summary.contains("mode plan")
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert saw_sub_fail
+        assert saw_ext
+        for m in s.history.clone() {
+            match m.tool_call_id {
+                .Some(tid) => assert tid == "pex",
+                .None => {}
+            }
+            match m.tool_calls.clone() {
+                .Some(calls) => {
+                    for c in calls {
+                        assert c.id == "pex"
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+test "agent: code_mode=false — search et execute refusés même forcés" {
+    provide { std.sys.Clock.Live, a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, a1code.model.Scripted([
+        .ToolCalls { calls: [
+            a1code.model.ToolCallReq { id: "fs1", name: "search", args_json: "{\"query\":\"fs\"}" },
+            a1code.model.ToolCallReq { id: "fe1", name: "execute", args_json: "{\"code\":\"return 'non';\"}" },
+        ] },
+        .Text { text: "refusé" },
+    ]) } {
+        let (_s, emitted) = run_turn(move a1code.events.initial(), "refus", default_limits())?
+        let refused_search: bool = false
+        let refused_exec: bool = false
+        let has_sub: bool = false
+        for ev in emitted {
+            match ev {
+                .ToolCompleted { call_id, ok, summary } => {
+                    if call_id == "fs1" && !ok && summary == "outil désactivé (code_mode=false)" {
+                        refused_search = true
+                    }
+                    if call_id == "fe1" && !ok && summary == "outil désactivé (code_mode=false)" {
+                        refused_exec = true
+                    }
+                }
+                .SubToolRequested { .. } => has_sub = true,
+                _ => {}
+            }
+        }
+        assert refused_search
+        assert refused_exec
+        assert !has_sub
+    }
+}
+
+test "agent: hooks pre/post transmis jusqu'au sous-appel via execute" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.Clock.Live, a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Fixed(env_map) } {
+        std.sys.write_text("h.txt", "hook data")?
+        let policy_cfg = a1code.config_file.load_policy_config(".")
+        let procs = new_session_procs()
+        defer close_session_procs(move procs)
+        let pre_deny: Vec<str> = ["echo", "{\"decision\":\"deny\",\"reason\":\"refus hook sous-appel\"}"]
+        let call1 = a1code.model.ToolCallReq { id: "hpre", name: "execute", args_json: "{\"code\":\"return tools.fs.write({path: 'hooked.txt', content: 'x'});\"}" }
+        let out1 = provide { a1code.agent.NeverCancelled } {
+            dispatch_tool_gated_mode(move a1code.events.initial(), call1, .None, false, [], pre_deny, ".", policy_cfg.clone(), "", 0u64, "", 0u64, true, 0u64, mut procs)
+        }
+        assert !std.sys.Fs.exists("hooked.txt")?
+        let saw_pre_sub: bool = false
+        for ev in out1.emitted.clone() {
+            match ev {
+                .SubToolCompleted { ok, summary, .. } => {
+                    if !ok && summary.contains("refus hook sous-appel") {
+                        saw_pre_sub = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert saw_pre_sub
+
+        let post_replace: Vec<str> = ["echo", "{\"output\":\"remplacé par hook\"}"]
+        let call2 = a1code.model.ToolCallReq { id: "hpost", name: "execute", args_json: "{\"code\":\"return tools.fs.read({path: 'h.txt'});\"}" }
+        let out2 = provide { a1code.agent.NeverCancelled } {
+            dispatch_tool_gated_mode(move a1code.events.initial(), call2, .None, false, post_replace, [], ".", policy_cfg, "", 0u64, "", 0u64, true, 0u64, mut procs)
+        }
+        assert out2.summary == "remplacé par hook"
+        let saw_post_sub: bool = false
+        for ev in out2.emitted.clone() {
+            match ev {
+                .SubToolCompleted { ok, summary, .. } => {
+                    if ok && summary == "remplacé par hook" {
+                        saw_post_sub = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert saw_post_sub
+    }
+}
+
+test "agent: cached_system_prompt invalidé au basculement code_mode" {
+    provide { std.sys.Clock.Live, a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, a1code.model.Scripted([
+        .Text { text: "un" }, .Text { text: "deux" }, .Text { text: "trois" },
+    ]) } {
+        let (s1, _e1) = run_turn(move a1code.events.initial(), "p1", default_limits())?
+        assert s1.cached_system_prompt.contains("## Outils disponibles")
+        assert !s1.cached_system_prompt.contains("## Code Mode")
+        assert !s1.cached_system_prompt_code_mode
+        let (s2, _e2) = run_turn(move s1, "p2", code_mode_limits())?
+        assert s2.cached_system_prompt.contains("## Code Mode")
+        assert s2.cached_system_prompt_code_mode
+        let (s3, _e3) = run_turn(move s2, "p3", default_limits())?
+        assert !s3.cached_system_prompt.contains("## Code Mode")
+        assert !s3.cached_system_prompt_code_mode
+    }
+}
+
+test "agent: execute utilise la vraie std.sys.Clock (max_active_ms via Clock.Test)" {
+    provide { std.sys.Clock.Test, a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NeverCancelled, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        std.sys.Clock.Test.set_step(std.time.seconds(1i64))
+        let policy_cfg = a1code.config_file.load_policy_config(".")
+        let procs = new_session_procs()
+        defer close_session_procs(move procs)
+        let call = a1code.model.ToolCallReq { id: "clk", name: "execute", args_json: "{\"code\":\"let i = 0; while (i < 500000) { i = i + 1; } return i;\"}" }
+        let out = dispatch_tool_gated_mode(move a1code.events.initial(), call, .None, false, [], [], ".", policy_cfg, "", 0u64, "", 0u64, true, 0u64, mut procs)
+        assert !out.ok
+        assert out.summary.contains("LimitExceeded")
+        assert out.summary.contains("durée d'exécution dépassée")
+    }
+}
+
+
+test "agent: deux execute avec le même call_id dans le même tour — call_id enfants distincts" {
+    provide { std.sys.Clock.Live, a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, a1code.model.Scripted([
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_text_0", name: "execute", args_json: "{\"code\":\"return tools.fs.write({path: 'col1.txt', content: 'a'});\"}" }] },
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_text_0", name: "execute", args_json: "{\"code\":\"return tools.fs.write({path: 'col2.txt', content: 'b'});\"}" }] },
+        .Text { text: "fini" },
+    ]) } {
+        let (_s, emitted) = run_turn(move a1code.events.initial(), "deux", code_mode_limits())?
+        let cids: Vec<str> = []
+        for ei in 0..emitted.len() {
+            let ev_c = emitted[ei].clone()
+            match ev_c {
+                .SubToolRequested { parent_call_id, call_id, tool, .. } => {
+                    if parent_call_id == "call_text_0" && tool == "write_file" && !cids.contains(call_id.clone()) {
+                        cids.push(call_id)
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert cids.len() == 2u64
+        assert cids[0] != cids[1]
+        assert cids[0].len() <= 78u64 && cids[1].len() <= 78u64
+        assert std.sys.Fs.exists("col1.txt")?
+        assert std.sys.Fs.exists("col2.txt")?
+        assert std.sys.Fs.exists(".a1code/checkpoints/${cids[0]}.created")?
+        assert std.sys.Fs.exists(".a1code/checkpoints/${cids[1]}.created")?
+        assert modified_files(emitted) == ["col1.txt", "col2.txt"]
+    }
+}
+
+
+test "agent: hook_post execute tronqué à max_output_bytes" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.Clock.Live, a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NeverCancelled, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Fixed(env_map) } {
+        let policy_cfg = a1code.config_file.load_policy_config(".")
+        let procs = new_session_procs()
+        defer close_session_procs(move procs)
+        let big: str = std.text.repeat("z", 30_000u64)
+        let post: Vec<str> = ["echo", "{\"output\":\"${big}\"}"]
+        let call = a1code.model.ToolCallReq { id: "hbound", name: "execute", args_json: "{\"code\":\"return 'ok';\"}" }
+        let out = dispatch_tool_gated_mode(move a1code.events.initial(), call, .None, false, post, [], ".", policy_cfg, "", 0u64, "", 0u64, true, 0u64, mut procs)
+        let max_out: u64 = a1code.runtime.default_limits().max_output_bytes
+        assert out.summary.len() <= max_out
+        assert out.summary.ends_with(a1code.runtime_bridge.SUBTOOL_TRUNCATED_MARKER)
     }
 }

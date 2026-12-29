@@ -1212,9 +1212,11 @@ pub const TOOL_OUTPUT_DIR: str = ".a1code/tool-outputs"
 pub const MAX_BASH_CAPTURE_BYTES: u64 = 16_777_216u64
 
 /// Rendu borné d'un flot spillé selon `limit` : inchangé si ≤ `limit`, sinon
-/// tête + marqueur nommant le total et le fichier de spill + queue, frontières
-/// UTF-8 respectées (au plus 12 000 de tête et 12 000 de queue). Pur.
-priv fn render_spilled_stream(s: str, spill_path: str, limit: u64) -> str {
+/// tête + marqueur nommant le total, la borne réelle de capture et le fichier
+/// de spill + queue, frontières UTF-8 respectées (au plus 12 000 de tête et de
+/// queue). `capped_16m` distingue la capture interruptible plafonnée à
+/// [[MAX_BASH_CAPTURE_BYTES]] par flot de la capture complète de [[bash_raw]]. Pur.
+priv fn render_spilled_stream(s: str, spill_path: str, limit: u64, capped_16m: bool) -> str {
     let eff_limit: u64 = if limit == 0u64 { MAX_BASH_OUTPUT } else { limit }
     if s.len() <= eff_limit {
         return s.clone()
@@ -1226,12 +1228,13 @@ priv fn render_spilled_stream(s: str, spill_path: str, limit: u64) -> str {
     let tail: str = s[tail_from..s.len()].clone()
     let rejected: u64 = if s.len() > keep + keep { s.len() - keep - keep } else { 0u64 }
     let where_part: str = if spill_path.is_empty() { "perdue (copie impossible)" } else { spill_path }
-    "${head}\n…[tronqué : ${rejected} caractères rejetés sur ${s.len()} au total, sortie complète : ${where_part}]…\n${tail}"
+    let bound_note: str = if capped_16m { "sortie capturée (≤ 16 Mio/flot)" } else { "sortie complète" }
+    "${head}\n…[tronqué : ${rejected} caractères rejetés sur ${s.len()} au total, ${bound_note} : ${where_part}]…\n${tail}"
 }
 
 /// Spill commun : si un flot dépasse `max_bytes`, écrit stdout puis stderr dans
 /// `${TOOL_OUTPUT_DIR}/<call_id>.log` (best-effort) et rend chaque flot borné.
-priv fn spill_bash_output(move raw: BashResult, call_id: str, max_bytes: u64) -> BashResult needs { std.sys.Fs } {
+priv fn spill_bash_output(move raw: BashResult, call_id: str, max_bytes: u64, capped_16m: bool) -> BashResult needs { std.sys.Fs } {
     let limit: u64 = if max_bytes == 0u64 { MAX_BASH_OUTPUT } else { max_bytes }
     if raw.stdout.len() <= limit && raw.stderr.len() <= limit {
         return raw
@@ -1246,7 +1249,7 @@ priv fn spill_bash_output(move raw: BashResult, call_id: str, max_bytes: u64) ->
         std.sys.IoError { .. } => false,
     }
     let effective_spill: str = if written { spill_path } else { "" }
-    BashResult { ok: raw.ok, stdout: render_spilled_stream(raw.stdout, effective_spill.clone(), limit), stderr: render_spilled_stream(raw.stderr, effective_spill.clone(), limit), spill: effective_spill, code: raw.code, timed_out: raw.timed_out, cancelled: raw.cancelled }
+    BashResult { ok: raw.ok, stdout: render_spilled_stream(raw.stdout, effective_spill.clone(), limit, capped_16m), stderr: render_spilled_stream(raw.stderr, effective_spill.clone(), limit, capped_16m), spill: effective_spill, code: raw.code, timed_out: raw.timed_out, cancelled: raw.cancelled }
 }
 
 /// Comme [[bash]] mais pour le modèle : si un flot dépasse
@@ -1258,18 +1261,21 @@ priv fn spill_bash_output(move raw: BashResult, call_id: str, max_bytes: u64) ->
 /// `spill` du résultat porte le chemin écrit ("" si aucun spill).
 pub fn bash_spilled(argv: Vec<str>, cwd: str, timeout_s: u64, call_id: str) -> BashResult needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let raw = bash_raw(argv, cwd, timeout_s)?
-    spill_bash_output(move raw, call_id, MAX_BASH_OUTPUT)
+    spill_bash_output(move raw, call_id, MAX_BASH_OUTPUT, false)
 }
 
 /// Variante interruptible de [[bash_spilled]] (Lot 6 runtime) : même spill
-/// complet dans `${TOOL_OUTPUT_DIR}/<call_id>.log` et rendu tête+queue dès
+/// dans `${TOOL_OUTPUT_DIR}/<call_id>.log` et rendu tête+queue dès
 /// qu'un flot dépasse `max_bytes` (`0` = [[MAX_BASH_OUTPUT]]), mais processus
 /// dans son propre groupe, consultations de `a1code.wire.Cancel` à chaque
 /// tranche courte, timeout normalisé (`0` -> [[DEFAULT_BASH_TIMEOUT_S]],
 /// plafonné à [[MAX_BASH_TIMEOUT_S]]) et groupe tué sur annulation/timeout.
+/// La capture est plafonnée à [[MAX_BASH_CAPTURE_BYTES]] (16 Mio) PAR FLOT :
+/// le spill et le marqueur le disent honnêtement (au-delà, la fin du flot
+/// n'est pas capturée).
 pub fn bash_spilled_interruptible(argv: Vec<str>, cwd: str, timeout_s: u64, call_id: str, max_bytes: u64) -> BashResult needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, a1code.wire.Cancel, a1code.tools.CancelProbe } fails { std.sys.IoError } {
     let raw = bash_interruptible_capture(argv, cwd, timeout_s, MAX_BASH_CAPTURE_BYTES)?
-    spill_bash_output(move raw, call_id, max_bytes)
+    spill_bash_output(move raw, call_id, max_bytes, true)
 }
 
 /// Backend de sandbox disponible pour `bash` (Linux/WSL2).
@@ -2031,11 +2037,47 @@ pub fn tool_specs() -> Vec<ToolSpec> {
     ]
 }
 
+/// Descripteurs des outils exposés au modèle selon le mode : `false` rend
+/// les 18 outils historiques inchangés ; `true` (Code Mode A1 Runtime) rend
+/// uniquement `search` + `execute` (sous-appels JS via `tools.*`).
+pub fn tool_specs_for(code_mode: bool) -> Vec<ToolSpec> {
+    if !code_mode {
+        return tool_specs()
+    }
+    [
+        ToolSpec {
+            name: "search",
+            description: "Recherche les outils A1 Runtime disponibles (filtre optionnel query, insensible à la casse)",
+            parameters_json: r#"{"type":"object","properties":{"query":{"type":"string","description":"filtre texte optionnel"}},"required":[],"additionalProperties":false}"#,
+            effect: .Read,
+        },
+        ToolSpec {
+            name: "execute",
+            description: "Exécute un programme JavaScript A1 (code) : tools.search(query), tools.fs.read/write/edit/list, tools.grep, tools.glob, tools.shell.exec ; return pour la valeur, console.log pour les logs",
+            parameters_json: r#"{"type":"object","properties":{"code":{"type":"string","description":"programme JavaScript A1 à exécuter"}},"required":["code"],"additionalProperties":false}"#,
+            effect: .Read,
+        },
+    ]
+}
+
 /// Descripteurs d'outils exposés au modèle (phase 1 : branchement dans la boucle agent).
 /// Noms d'outils du harness, exposés tels quels au modèle.
 pub fn tool_names() -> Vec<str> {
     let names: Vec<str> = []
     for spec in tool_specs() {
+        names.push(spec.name.clone())
+    }
+    names
+}
+
+/// Noms des outils exposés au modèle selon `code_mode` (même source unique que
+/// [[tool_specs_for]]).
+pub fn tool_names_for(code_mode: bool) -> Vec<str> {
+    if !code_mode {
+        return tool_names()
+    }
+    let names: Vec<str> = []
+    for spec in tool_specs_for(true) {
         names.push(spec.name.clone())
     }
     names
@@ -2513,7 +2555,7 @@ test "bash_spilled_interruptible : spill complet au-delà de max_bytes" {
         assert r.spill == ".a1code/tool-outputs/c200.log"
         assert r.stdout.len() < 500u64
         assert r.stdout.contains("tronqué")
-        assert r.stdout.contains("sortie complète : .a1code/tool-outputs/c200.log")
+        assert r.stdout.contains("sortie capturée (≤ 16 Mio/flot) : .a1code/tool-outputs/c200.log")
         let full = std.sys.Fs.read_text(".a1code/tool-outputs/c200.log")?
         assert full.contains("1000")
         assert full.len() > 2000u64
@@ -2788,4 +2830,22 @@ test "glob_match : ** consécutifs et chemins profonds restent bornés et correc
     assert glob_match("a/**/b", "a/b")
     assert glob_match("a/**/b", "a/x/y/b")
     assert !glob_match("a/**/b", "a/x/y/c")
+}
+
+
+test "tool_specs_for et tool_names_for : 18 outils par défaut, search+execute en Code Mode" {
+    let def_specs = tool_specs_for(false)
+    assert def_specs.len() == 18u64
+    assert tool_names_for(false) == tool_names()
+    let cm_specs = tool_specs_for(true)
+    assert cm_specs.len() == 2u64
+    assert cm_specs[0].name == "search"
+    assert cm_specs[0].effect is .Read
+    assert cm_specs[0].parameters_json.contains("\"query\"")
+    assert cm_specs[1].name == "execute"
+    assert cm_specs[1].effect is .Read
+    assert cm_specs[1].parameters_json.contains("\"code\"")
+    assert cm_specs[1].description.contains("tools.fs.read")
+    assert cm_specs[1].description.contains("console.log")
+    assert tool_names_for(true) == ["search", "execute"]
 }
