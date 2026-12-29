@@ -1,0 +1,633 @@
+namespace a1code.runtime_bridge
+
+// Pont sécurisé entre le runtime JS A1 et les outils natifs du harness.
+// Ce lot est purement additif : la découverte lit `a1code.tools.tool_specs`
+// (source unique de vérité), l'exécution passe exclusivement par
+// `a1code.agent.dispatch_tool_gated` (policy, approbation, hooks, anti-boucle)
+// et tout outil hors de l'allowlist v1 est refusé sans exécution.
+//
+// Côté JS, `tools.search(...)` arrive au pont sous le nom canonique `"search"`
+// (la VM passe le suffixe après `tools.`), comme `fs.read` ou `shell.exec`.
+
+/// Marqueur ajouté aux sorties d'outils tronquées à
+/// `Limits.max_subcall_result_bytes` (frontière UTF-8 respectée).
+pub const SUBTOOL_TRUNCATED_MARKER: str = "…[tronqué]"
+
+/// Table unique de l'allowlist v1 : (nom JS exposé, nom d'outil harness).
+/// `search` n'y figure pas : il est traité à part par [[search_runtime_tools_limit]]
+/// et n'entre jamais dans `dispatch_tool_gated`.
+priv const ALLOWLIST: [(str, str); 7] = [
+    ("fs.read", "read_file"),
+    ("fs.write", "write_file"),
+    ("fs.edit", "edit"),
+    ("fs.list", "list_dir"),
+    ("grep", "grep"),
+    ("glob", "glob"),
+    ("shell.exec", "bash"),
+]
+
+/// Mapping allowlist v1 nom JS -> nom d'outil du harness. `.None` = refusé
+/// (`PolicyDenied`, sans exécution).
+pub fn map_js_tool_name(js_name: str) -> Option<str> {
+    for i in 0..ALLOWLIST.len() {
+        let entry: (str, str) = ALLOWLIST[i].clone()
+        if entry.0 == js_name {
+            return .Some(entry.1)
+        }
+    }
+    .None
+}
+
+/// Inverse du mapping allowlist (nom harness -> nom JS exposé), dérivé de la
+/// même table [[ALLOWLIST]].
+priv fn js_name_for_tool(tool: str) -> Option<str> {
+    for i in 0..ALLOWLIST.len() {
+        let entry: (str, str) = ALLOWLIST[i].clone()
+        if entry.1 == tool {
+            return .Some(entry.0)
+        }
+    }
+    .None
+}
+
+priv fn effect_name(effect: a1code.policy.Effect) -> str {
+    match effect {
+        .Read => "read",
+        .Write => "write",
+        .Exec => "exec",
+        .Net => "net",
+    }
+}
+
+/// Tronque `s` à au plus `max_bytes` octets sans couper un caractère UTF-8 et
+/// sans jamais appeler l'indexation qui trape `utf8_boundary`. Si `s` dépasse
+/// la borne, `marker` est ajouté en suffixe dans le budget (tronqué lui aussi
+/// UTF-8-safe si `max_bytes` est plus petit que lui). Le résultat a
+/// `len() <= max_bytes`.
+pub fn truncate_utf8_bytes(s: str, max_bytes: u64, marker: str) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    if max_bytes == 0u64 {
+        return ""
+    }
+    let marker_out: str = if marker.len() > max_bytes {
+        let cut_m: u64 = marker.floor_char_boundary(max_bytes)
+        marker[0u64..cut_m].clone()
+    } else {
+        marker.clone()
+    }
+    let budget: u64 = max_bytes - marker_out.len()
+    let cut: u64 = s.floor_char_boundary(budget)
+    let head: str = s[0u64..cut].clone()
+    std.text.concat(head, marker_out)
+}
+
+/// Découverte dynamique des outils autorisés (allowlist v1) lue depuis
+/// `a1code.tools.tool_specs()` : aucune duplication de schéma. Rend un tableau
+/// JSON compact `[{ js_name, tool, effect, description, parameters }]` filtré
+/// par `query` (insensible à la casse, sous-chaîne sur js_name/tool/description)
+/// et inclut l'entrée synthétique `search` (pour `tools.search(query)`) quand
+/// elle correspond. La sortie est strictement bornée à `max_bytes` (JSON
+/// toujours valide : les entrées qui ne tiennent pas sont omises).
+pub fn search_runtime_tools_limit(query: str, max_bytes: u64) -> str {
+    if max_bytes < 2u64 {
+        return ""
+    }
+    let q: str = std.text.lower(query.trim())
+    let entries: Vec<str> = []
+    for spec in a1code.tools.tool_specs() {
+        let js_opt: Option<str> = js_name_for_tool(spec.name.clone())
+        if js_opt is .Some(js) {
+            let desc: str = spec.description.clone()
+            let js_l: str = std.text.lower(js.clone())
+            let tool_l: str = std.text.lower(spec.name.clone())
+            let desc_l: str = std.text.lower(desc.clone())
+            if q.is_empty() || js_l.contains(q) || tool_l.contains(q) || desc_l.contains(q) {
+                let tool_q: str = std.json.encode(spec.name.clone())
+                let js_q: str = std.json.encode(js.clone())
+                let eff_q: str = std.json.encode(effect_name(spec.effect))
+                let desc_q: str = std.json.encode(desc.clone())
+                entries.push("{\"js_name\":${js_q},\"tool\":${tool_q},\"effect\":${eff_q},\"description\":${desc_q},\"parameters\":${spec.parameters_json.clone()}}")
+            }
+        }
+    }
+    let syn_js: str = "search"
+    let syn_tool: str = "search"
+    let syn_desc: str = "Recherche les outils A1 Runtime disponibles via tools.search(query) (filtre optionnel, insensible à la casse)"
+    let syn_js_l: str = std.text.lower(syn_js.clone())
+    let syn_tool_l: str = std.text.lower(syn_tool.clone())
+    let syn_desc_l: str = std.text.lower(syn_desc.clone())
+    if q.is_empty() || syn_js_l.contains(q) || syn_tool_l.contains(q) || syn_desc_l.contains(q) {
+        let js_q: str = std.json.encode(syn_js.clone())
+        let tool_q: str = std.json.encode(syn_tool.clone())
+        let desc_q: str = std.json.encode(syn_desc.clone())
+        let params: str = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"filtre texte optionnel\"}},\"required\":[],\"additionalProperties\":false}"
+        entries.push("{\"js_name\":${js_q},\"tool\":${tool_q},\"effect\":\"read\",\"description\":${desc_q},\"parameters\":${params}}")
+    }
+    let out: str = "["
+    let any: bool = false
+    for i in 0..entries.len() {
+        let e: str = entries[i].clone()
+        let sep: u64 = if any { 1u64 } else { 0u64 }
+        if out.len() + sep + e.len() + 1u64 <= max_bytes {
+            if any {
+                out.push(",")
+            }
+            out.push(e)
+            any = true
+        }
+    }
+    out.push("]")
+    out
+}
+
+/// Découverte dynamique bornée par `default_limits().max_subcall_result_bytes`.
+pub fn search_runtime_tools(query: str) -> str {
+    search_runtime_tools_limit(query, a1code.runtime.default_limits().max_subcall_result_bytes)
+}
+
+/// Trace d'un sous-appel exécuté par le pont (convertible en `SubTool*` par
+/// le Lot 7 à partir de `BridgeState.raw_emitted`).
+@derive(Eq, Show)
+pub struct SubToolRecord {
+    pub parent_call_id: str
+    pub call_id: str
+    pub tool: str
+    pub args_json: str
+    pub approved: bool
+    pub denied: bool
+    pub ok: bool
+    pub summary: str
+}
+
+/// État complet d'une exécution de script A1 côté pont outils : session/état
+/// journal projeté, processus persistants, politique, hooks, budgets, compteurs
+/// de sous-appels, attentes d'approbation cumulées, journaux et traces.
+pub struct BridgeState {
+    pub state: a1code.events.State
+    pub procs: a1code.agent.SessionProcs
+    pub workspace: str
+    pub policy_cfg: a1code.policy.PolicyConfig
+    pub outer_call_id: str
+    pub hook_pre: Vec<Vec<str>>
+    pub hook_post: Vec<Vec<str>>
+    pub limits: a1code.runtime.Limits
+    pub subcalls_exec: u64
+    pub subcalls_turn: u64
+    pub fail_key: str
+    pub fail_count: u64
+    pub stat_key: str
+    pub stat_count: u64
+    pub paused_ns: u64
+    pub logs: Vec<str>
+    pub log_bytes: u64
+    pub records: Vec<SubToolRecord>
+    pub raw_emitted: Vec<a1code.events.Event>
+}
+
+/// Construit l'état du pont (compteurs et traces à zéro).
+pub fn new_bridge_state(
+    move state: a1code.events.State,
+    move procs: a1code.agent.SessionProcs,
+    move workspace: str,
+    move policy_cfg: a1code.policy.PolicyConfig,
+    move outer_call_id: str,
+    move hook_pre: Vec<Vec<str>>,
+    move hook_post: Vec<Vec<str>>,
+    move limits: a1code.runtime.Limits,
+) -> BridgeState {
+    BridgeState {
+        state: state,
+        procs: procs,
+        workspace: workspace,
+        policy_cfg: policy_cfg,
+        outer_call_id: outer_call_id,
+        hook_pre: hook_pre,
+        hook_post: hook_post,
+        limits: limits,
+        subcalls_exec: 0u64,
+        subcalls_turn: 0u64,
+        fail_key: "",
+        fail_count: 0u64,
+        stat_key: "",
+        stat_count: 0u64,
+        paused_ns: 0u64,
+        logs: [],
+        log_bytes: 0u64,
+        records: [],
+        raw_emitted: [],
+    }
+}
+
+/// Hash FNV-1a 64 bits de l'identifiant original, rendu en 8 caractères
+/// hexadécimaux minuscules (32 bits bas). Sert à distinguer des `outer_call_id`
+/// qui se réduisent au même nom assaini (séparateurs, troncature, non-ASCII…).
+priv fn fnv1a_hex8(s: str) -> str {
+    let hash: u64 = 14_695_981_039_346_656_037u64
+    let prime: u64 = 1_099_511_628_211u64
+    for i in 0..s.len() {
+        let b: u64 = s.byte(i).to_u64()
+        hash = hash ^ b
+        hash = std.u64.wrapping_mul(hash, prime)
+    }
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    let v: u64 = hash & 0xFFFF_FFFFu64
+    for i in 0..8u64 {
+        let shift: u64 = (7u64 - i) * 4u64
+        let nib: u64 = (v >> shift) & 15u64
+        out.push(digits[nib..nib + 1u64].clone())
+    }
+    out
+}
+
+/// `call_id` enfant sûr pour `save_checkpoint`/spill : seuls
+/// `[A-Za-z0-9_-]` sont conservés, tout autre octet devient `_`, jamais vide
+/// ni `.`/`..`, base tronquée à 48 octets, suffixe `_<seq>_<hash8>` où le hash
+/// FNV-1a porte sur l'`outer_call_id` original (pas de collision entre
+/// `"a/b"`/`"a_b"`, non-ASCII ou troncatures à 48 octets).
+pub fn subcall_id(outer_call_id: str, seq: u64) -> str {
+    let raw: str = ""
+    for i in 0..outer_call_id.len() {
+        let b: u8 = outer_call_id.byte(i)
+        let okc: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if okc {
+            raw.push(outer_call_id[i..i + 1u64].clone())
+        } else {
+            raw.push("_")
+        }
+    }
+    let base_ok: str = if raw.is_empty() || raw == "." || raw == ".." {
+        "call"
+    } else {
+        raw
+    }
+    let base: str = if base_ok.len() > 48u64 {
+        base_ok[0u64..48u64].clone()
+    } else {
+        base_ok
+    }
+    let h: str = fnv1a_hex8(outer_call_id)
+    "${base}_${seq}_${h}"
+}
+
+/// Extrait le premier argv de hook non vide. `config_file.load_hooks()` ne
+/// produit qu'un seul argv par événement (pre/post) ; le champ `Vec<Vec<str>>`
+/// reste une liste pour le Lot 7 et seul le premier argv non vide est transmis
+/// à `run_pre_hook_for_call`/`dispatch_tool_gated`.
+priv fn first_hook(hooks: Vec<Vec<str>>) -> Vec<str> {
+    for h in hooks {
+        if !h.is_empty() {
+            return h.clone()
+        }
+    }
+    []
+}
+
+/// Valide des arguments JSON : taille déjà contrôlée, profondeur bornée par
+/// `max_depth`, racine objet obligatoire. Erreurs rattrapables (sauf profondeur
+/// dépassée, fatale comme dans le runtime).
+priv fn parse_args_object(args_json: str, max_depth: u64) -> Result<std.json.Value, a1code.runtime.JsError> {
+    let bytes: Vec<u8> = std.bytes.of_str(args_json.clone())
+    let depth_hit: bool = false
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.decode_value_bytes(bytes, max_depth)?)
+    } catch {
+        std.json.Bad { expected, .. } => {
+            if expected.contains("levels of nesting") || expected.contains("depth") {
+                depth_hit = true
+            }
+            .None
+        }
+    }
+    if depth_hit {
+        return .Err(a1code.runtime.js_fatal(.LimitExceeded, "profondeur JSON des arguments dépassée"))
+    }
+    let .Some(root) = parsed else {
+        return .Err(a1code.runtime.js_err(.SyntaxError, "arguments JSON invalides"))
+    }
+    if root.is_object() {
+        .Ok(root)
+    } else {
+        .Err(a1code.runtime.js_err(.TypeError, "arguments JSON : objet attendu"))
+    }
+}
+
+/// Contrôles `shell.exec` v1 et réécriture des arguments avec un `timeout_s`
+/// effectif normalisé (`0`/absent -> `DEFAULT_BASH_TIMEOUT_S`, plafonné à
+/// `MAX_BASH_TIMEOUT_S`). `background: true` est refusé (`PolicyDenied`).
+priv fn prepare_shell_exec_args(root: std.json.Value) -> Result<str, a1code.runtime.JsError> {
+    match root.get_view("background") {
+        .Some(raw_bg) => {
+            if !raw_bg.is_bool() {
+                return .Err(a1code.runtime.js_err(.TypeError, "background doit être un booléen"))
+            }
+            let is_bg: bool = raw_bg.as_bool() ?? false
+            if is_bg {
+                return .Err(a1code.runtime.js_err(.PolicyDenied, "background interdit dans A1 Runtime v1"))
+            }
+        }
+        .None => {}
+    }
+    let requested: u64 = match root.get_view("timeout_s") {
+        .Some(raw_t) => match raw_t.as_u64() {
+            .Some(n) => n,
+            .None => return .Err(a1code.runtime.js_err(.TypeError, "timeout_s doit être un entier >= 0")),
+        },
+        .None => 0u64,
+    }
+    let effective: u64 = a1code.tools.effective_bash_timeout_s(requested)
+    let new_keys: buf<str> = std.buf.new()
+    let new_values: buf<std.json.Value> = std.buf.new()
+    let found: bool = false
+    let .Object { keys, values } = root else {
+        return .Err(a1code.runtime.js_err(.TypeError, "arguments JSON : objet attendu"))
+    }
+    for i in 0..keys.len() {
+        let k: str = keys.get(i).clone()
+        if k == "timeout_s" {
+            new_keys.push(k)
+            new_values.push(std.json.Value.from_u64(effective))
+            found = true
+        } else {
+            let v: std.json.Value = values.get(i).clone()
+            new_keys.push(k)
+            new_values.push(move v)
+        }
+    }
+    if !found {
+        new_keys.push("timeout_s")
+        new_values.push(std.json.Value.from_u64(effective))
+    }
+    let rebuilt: std.json.Value = .Object { keys: new_keys, values: new_values }
+    .Ok(rebuilt.encode())
+}
+
+/// Layer d'approbation qui mesure exactement le temps passé dans
+/// `Approvals.approve` (attente utilisateur) et l'ajoute à `cell` en ns.
+pub layer TimedApprovals(cell: view std.sync.Mutex<u64>): a1code.agent.Approvals needs { a1code.agent.Approvals, std.sys.Clock } {
+    fn approve(call_id: str, tool: str, path: str, args_json: str, diff_preview: str) -> bool {
+        let start_ns: u64 = std.sys.Clock.now()
+        let decision: bool = a1code.agent.Approvals.approve(call_id, tool, path, args_json, diff_preview)
+        let end_ns: u64 = std.sys.Clock.now()
+        let elapsed: u64 = if end_ns >= start_ns { end_ns - start_ns } else { 0u64 }
+        cell.with(|mut v: u64| -> () {
+            if v > std.u64.MAX - elapsed {
+                v = std.u64.MAX
+            } else {
+                v += elapsed
+            }
+        })
+        decision
+    }
+}
+
+/// Récupère et remet à zéro les nanosecondes d'attente cumulées (à appeler
+/// par le timer de la VM après chaque sous-appel).
+pub fn drain_paused_ns(mut br: BridgeState) -> u64 {
+    let v: u64 = br.paused_ns
+    br.paused_ns = 0u64
+    v
+}
+
+/// Variante pour le Lot 7 : draine l'attente cumulée directement depuis la
+/// cellule partagée du `BridgeJsHost` (sous son mutex, non réentrant).
+pub fn drain_shared_paused_ns(cell: view std.sync.Shared<std.sync.Mutex<BridgeState>>) -> u64 {
+    std.sync.Shared.with_mutex<BridgeState, u64>(cell, |mut br: BridgeState| -> u64 {
+        drain_paused_ns(mut br)
+    })
+}
+
+/// Journalise une ligne dans `br.logs` sans dépasser
+/// `limites.max_output_bytes` cumulés (troncature UTF-8-safe). Chaque entrée
+/// ajoutée coûte `len(kept) + 1` octets (1 octet séparateur `\n` par entrée) :
+/// le nombre d'entrées est donc lui aussi strictement borné. Une ligne vide
+/// (ou tronquée à vide) n'est jamais poussée.
+pub fn bridge_log(mut br: BridgeState, line: str) {
+    let max_log: u64 = br.limits.max_output_bytes
+    if br.log_bytes >= max_log {
+        return
+    }
+    let remaining: u64 = max_log - br.log_bytes
+    // Réserve le séparateur `\n` de cette entrée.
+    if remaining <= 1u64 {
+        return
+    }
+    let kept: str = truncate_utf8_bytes(line.clone(), remaining - 1u64, "")
+    if kept.is_empty() {
+        return
+    }
+    br.log_bytes += kept.len() + 1u64
+    br.logs.push(kept)
+}
+
+/// Exécute un sous-appel JS via le chemin gaté unique du harness. Toute erreur
+/// d'allowlist/arguments/plan/approbation est rattrapable ; annulation, quotas
+/// et anti-boucle sont fatals (`catchable: false`). Un `SubToolRecord` et les
+/// événements bruts sont toujours enregistrés pour les appels réellement
+/// parvenus au dispatcher (succès ou refus). `search` est direct (jamais
+/// dispatcher), validé/borné avant la branche et compté dans les quotas.
+pub fn bridge_call(mut br: BridgeState, name: str, args_json: str) -> Result<str, a1code.runtime.JsError> needs { a1code.agent.Approvals, a1code.agent.CancelToken, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if a1code.agent.CancelToken.cancelled() {
+        return .Err(a1code.runtime.js_fatal(.Cancelled, "exécution annulée"))
+    }
+    let mapped_opt: Option<str> = map_js_tool_name(name.clone())
+    // Allowlist d'abord pour tout sauf `search` (canonique, traité après
+    // validation complète des arguments) : un outil interdit n'est jamais
+    // exécuté et échoue en PolicyDenied rattrapable.
+    if name != "search" && mapped_opt.is_none() {
+        return .Err(a1code.runtime.js_err(.PolicyDenied, "outil non autorisé dans A1 Runtime v1 : ${name}"))
+    }
+    let is_write: bool = match mapped_opt {
+        .Some(t) => t == "write_file",
+        .None => false,
+    }
+    let max_args: u64 = if is_write {
+        if br.limits.max_subcall_args_bytes > std.u64.MAX / 4u64 {
+            std.u64.MAX
+        } else {
+            br.limits.max_subcall_args_bytes * 4u64
+        }
+    } else {
+        br.limits.max_subcall_args_bytes
+    }
+    // Validation commune AVANT la branche `search` : taille, profondeur JSON
+    // bornée par max_json_depth, racine objet.
+    if args_json.len() > max_args {
+        return .Err(a1code.runtime.js_err(.RangeError, "arguments trop volumineux (${args_json.len()} > ${max_args} octets)"))
+    }
+    let root: std.json.Value = parse_args_object(args_json.clone(), br.limits.max_json_depth)?
+    if name == "search" {
+        let query: str = match root.get_view("query") {
+            .Some(raw_q) => match raw_q.as_str_view() {
+                .Some(q) => q.to_owned(),
+                .None => return .Err(a1code.runtime.js_err(.TypeError, "query doit être une chaîne")),
+            },
+            .None => "",
+        }
+        if br.limits.max_subcall_result_bytes < 2u64 {
+            return .Err(a1code.runtime.js_err(.RangeError, "max_subcall_result_bytes insuffisant pour search (${br.limits.max_subcall_result_bytes} < 2)"))
+        }
+        if br.subcalls_exec >= br.limits.max_subcalls_per_exec {
+            return .Err(a1code.runtime.js_fatal(.LimitExceeded, "quota de sous-appels par exécution atteint (${br.limits.max_subcalls_per_exec})"))
+        }
+        if br.subcalls_turn >= br.limits.max_subcalls_per_turn {
+            return .Err(a1code.runtime.js_fatal(.LimitExceeded, "quota de sous-appels par tour atteint (${br.limits.max_subcalls_per_turn})"))
+        }
+        br.subcalls_exec += 1u64
+        br.subcalls_turn += 1u64
+        return .Ok(search_runtime_tools_limit(query, br.limits.max_subcall_result_bytes))
+    }
+    let .Some(mapped) = mapped_opt else {
+        return .Err(a1code.runtime.js_err(.PolicyDenied, "outil non autorisé dans A1 Runtime v1 : ${name}"))
+    }
+    let dispatch_args0: str = if mapped == "bash" {
+        prepare_shell_exec_args(root)?
+    } else {
+        args_json.clone()
+    }
+    if br.subcalls_exec >= br.limits.max_subcalls_per_exec {
+        return .Err(a1code.runtime.js_fatal(.LimitExceeded, "quota de sous-appels par exécution atteint (${br.limits.max_subcalls_per_exec})"))
+    }
+    if br.subcalls_turn >= br.limits.max_subcalls_per_turn {
+        return .Err(a1code.runtime.js_fatal(.LimitExceeded, "quota de sous-appels par tour atteint (${br.limits.max_subcalls_per_turn})"))
+    }
+    br.subcalls_exec += 1u64
+    br.subcalls_turn += 1u64
+    let cid: str = subcall_id(br.outer_call_id.clone(), br.subcalls_exec)
+    let pre_cmds: Vec<str> = first_hook(br.hook_pre.clone())
+    let post_cmds: Vec<str> = first_hook(br.hook_post.clone())
+    let req0: a1code.model.ToolCallReq = a1code.model.ToolCallReq {
+        id: cid.clone(),
+        name: mapped.clone(),
+        args_json: dispatch_args0.clone(),
+    }
+    let (pending_call, req_c, hook_deny, hook_force) = a1code.agent.run_pre_hook_for_call(req0, pre_cmds)
+    let _pending: a1code.chat.ToolCall = pending_call
+    if a1code.agent.CancelToken.cancelled() {
+        return .Err(a1code.runtime.js_fatal(.Cancelled, "exécution annulée"))
+    }
+    // Revalidation B3 : un hook `pre` peut réécrire les arguments. On reborne
+    // la taille, on reparse (profondeur/objet) et on réapplique les garde-fous
+    // `shell.exec` (background interdit, timeout_s renormalisé).
+    let rewritten: str = req_c.args_json.clone()
+    if rewritten.len() > max_args {
+        return .Err(a1code.runtime.js_err(.RangeError, "arguments trop volumineux après hook pre (${rewritten.len()} > ${max_args} octets)"))
+    }
+    let root_pre: std.json.Value = parse_args_object(rewritten.clone(), br.limits.max_json_depth)?
+    let final_args: str = if mapped == "bash" {
+        prepare_shell_exec_args(root_pre)?
+    } else {
+        rewritten.clone()
+    }
+    req_c.args_json = final_args.clone()
+    let state_out: a1code.events.State = std.mem.replace(mut br.state, a1code.events.initial())
+    let paused_cell: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0u64)
+    let out: a1code.agent.GatedToolOutcome = provide { TimedApprovals(paused_cell) } {
+        a1code.agent.dispatch_tool_gated(
+            move state_out,
+            req_c,
+            hook_deny,
+            hook_force,
+            post_cmds,
+            br.workspace.clone(),
+            br.policy_cfg.clone(),
+            br.fail_key.clone(),
+            br.fail_count,
+            br.stat_key.clone(),
+            br.stat_count,
+            mut br.procs,
+        )
+    }
+    let waited: u64 = std.sync.Mutex.into_inner(move paused_cell)
+    if br.paused_ns > std.u64.MAX - waited {
+        br.paused_ns = std.u64.MAX
+    } else {
+        br.paused_ns += waited
+    }
+    // `stat_nudge` (rappel de stationnarité) est ignoré en v1 : seuls
+    // `loop_hit`/`stat_stop` sont propagés en `LoopDetected` fatal.
+    let a1code.agent.GatedToolOutcome {
+        state: next_state,
+        call_id: out_call_id,
+        tool: out_tool,
+        args_json: out_args,
+        ok,
+        summary,
+        approved,
+        denied,
+        fail_key: next_fail_key,
+        fail_count: next_fail_count,
+        stat_key: next_stat_key,
+        stat_count: next_stat_count,
+        loop_hit,
+        stat_nudge: _,
+        stat_stop,
+        emitted,
+    } = out
+    br.state = next_state
+    br.fail_key = next_fail_key
+    br.fail_count = next_fail_count
+    br.stat_key = next_stat_key
+    br.stat_count = next_stat_count
+    for ev in move emitted {
+        br.raw_emitted.push(move ev)
+    }
+    let truncated: str = truncate_utf8_bytes(summary.clone(), br.limits.max_subcall_result_bytes, SUBTOOL_TRUNCATED_MARKER)
+    br.records.push(SubToolRecord {
+        parent_call_id: br.outer_call_id.clone(),
+        call_id: if out_call_id.is_empty() { cid.clone() } else { out_call_id.clone() },
+        tool: if out_tool.is_empty() { mapped.clone() } else { out_tool.clone() },
+        args_json: if out_args.is_empty() { final_args.clone() } else { out_args.clone() },
+        approved: approved,
+        denied: denied,
+        ok: ok,
+        summary: truncated.clone(),
+    })
+    // Annulation pendant l'approbation ou l'exécution : toujours fatale,
+    // prioritaire sur les retours ordinaires (Ok/PolicyDenied/RuntimeError).
+    if a1code.agent.CancelToken.cancelled() {
+        return .Err(a1code.runtime.js_fatal(.Cancelled, "exécution annulée"))
+    }
+    if loop_hit || stat_stop {
+        return .Err(a1code.runtime.js_fatal(.LoopDetected, "boucle d'outils détectée : ${truncated}"))
+    }
+    if denied {
+        return .Err(a1code.runtime.js_err(.PolicyDenied, truncated))
+    }
+    if !ok {
+        return .Err(a1code.runtime.js_err(.RuntimeError, truncated))
+    }
+    .Ok(truncated)
+}
+
+/// Hôte `JsHost` adossé à un `Shared<Mutex<BridgeState>>` : Blood 0.0.22
+/// accepte `SessionProcs` dans `Shared<Mutex<...>>` (`?Discard + Portable`).
+///
+/// Invariants :
+/// - le mutex du `Shared` est **non réentrant** : `call`/`log`/`drain` prennent
+///   le verrou le temps de l'appel synchrone ; aucune couche/rappels
+///   (`Approvals`, hooks, `BashRunner`, `JsHost.log`) ne doit rappeler
+///   `JsHost.call` sur la même cellule pendant un appel actif (deadlock) ;
+/// - libération côté Lot 7 : le `Shared` est linéaire et `SessionProcs` aussi ;
+///   libérer via `Shared.try_unwrap_mutex<BridgeState>` ou
+///   `Shared.release_mutex_with` et fermer les procs avec
+///   `a1code.agent.close_session_procs` (jamais un simple drop).
+pub layer BridgeJsHost(cell: view std.sync.Shared<std.sync.Mutex<BridgeState>>): a1code.runtime.JsHost needs { a1code.agent.Approvals, a1code.agent.CancelToken, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    fn call(name: str, args_json: str) -> Result<str, a1code.runtime.JsError> {
+        std.sync.Shared.with_mutex<BridgeState, Result<str, a1code.runtime.JsError>>(cell, |mut br: BridgeState| -> Result<str, a1code.runtime.JsError> {
+            bridge_call(mut br, name, args_json)
+        })
+    }
+
+    fn log(line: str) {
+        std.sync.Shared.with_mutex<BridgeState, ()>(cell, |mut br: BridgeState| -> () {
+            bridge_log(mut br, line)
+        })
+    }
+
+    fn cancelled() -> bool {
+        a1code.agent.CancelToken.cancelled()
+    }
+}

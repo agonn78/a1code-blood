@@ -1,0 +1,1049 @@
+namespace a1code.runtime_bridge
+
+// Tests du pont host A1 Runtime : allowlist v1, découverte dynamique,
+// assainissement des call_id, budgets d'arguments, garde-fous shell.exec,
+// exécution réellement gatée (policy, plan mode, approbations, anti-boucle,
+// quotas, annulation, mesure d'attente) et BridgeJsHost sur Shared<Mutex<...>>.
+
+/// Libère les processus persistants d'un BridgeState (SessionProcs linéaire).
+priv fn finish_bridge(move br: BridgeState) needs { std.sys.Process } {
+    let BridgeState {
+        state: _,
+        procs,
+        workspace: _,
+        policy_cfg: _,
+        outer_call_id: _,
+        hook_pre: _,
+        hook_post: _,
+        limits: _,
+        subcalls_exec: _,
+        subcalls_turn: _,
+        fail_key: _,
+        fail_count: _,
+        stat_key: _,
+        stat_count: _,
+        paused_ns: _,
+        logs: _,
+        log_bytes: _,
+        records: _,
+        raw_emitted: _,
+    } = move br
+    a1code.agent.close_session_procs(move procs)
+}
+
+priv fn default_policy() -> a1code.policy.PolicyConfig {
+    a1code.policy.PolicyConfig { profile: .Default, rules: [] }
+}
+
+priv fn make_bridge(
+    move state: a1code.events.State,
+    outer_id: str,
+    limits: a1code.runtime.Limits,
+) -> BridgeState {
+    new_bridge_state(
+        move state,
+        move a1code.agent.new_session_procs(),
+        ".",
+        default_policy(),
+        outer_id.clone(),
+        [],
+        [],
+        limits.clone(),
+    )
+}
+
+priv fn safe_id_chars(s: str) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let okc: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !okc {
+            return false
+        }
+    }
+    true
+}
+
+priv fn jstr(v: view std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(raw) => match raw.as_str_view() {
+            .Some(s) => s.to_owned(),
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+/// Approbation de test qui simule une attente utilisateur en avançant
+/// l'horloge de test (`Clock.Test`) de `delay_ns`.
+priv layer SlowApprove(delay_ns: i64): a1code.agent.Approvals needs { std.sys.Clock } {
+    fn approve(_call_id: str, _tool: str, _path: str, _args_json: str, _diff_preview: str) -> bool {
+        std.sys.Clock.sleep(std.time.Duration { ns: delay_ns })
+        true
+    }
+}
+
+/// Runner bash factice qui capture `timeout_s|call_id` et réussit toujours.
+priv layer CapturingBashRunner(recorded: view std.sync.Mutex<Vec<str>>): a1code.agent.BashRunner {
+    fn run(_argv: Vec<str>, _cwd: str, timeout_s: u64, call_id: str) -> a1code.tools.BashResult {
+        recorded.with(|mut v: Vec<str>| -> () { v.push("${timeout_s}|${call_id}") })
+        a1code.tools.BashResult { ok: true, stdout: "ok", stderr: "" }
+    }
+}
+
+/// Jeton d'annulation toujours actif.
+priv layer AlwaysCancelled: a1code.agent.CancelToken {
+    fn cancelled() -> bool { true }
+}
+
+/// Runner bash factice sans état qui réussit toujours.
+priv layer OkBashRunner: a1code.agent.BashRunner {
+    fn run(_argv: Vec<str>, _cwd: str, _timeout_s: u64, _call_id: str) -> a1code.tools.BashResult {
+        a1code.tools.BashResult { ok: true, stdout: "ok", stderr: "" }
+    }
+}
+
+/// Approbation de test qui lève le drapeau d'annulation partagé pendant
+/// l'attente utilisateur simulée.
+priv layer CancelDuringApprove(cell: view std.sync.Mutex<bool>): a1code.agent.Approvals {
+    fn approve(_call_id: str, _tool: str, _path: str, _args_json: str, _diff_preview: str) -> bool {
+        cell.with(|mut v: bool| -> () { v = true })
+        true
+    }
+}
+
+/// Runner bash de test qui lève le drapeau d'annulation partagé pendant
+/// l'exécution.
+priv layer CancelDuringBashRunner(cell: view std.sync.Mutex<bool>): a1code.agent.BashRunner {
+    fn run(_argv: Vec<str>, _cwd: str, _timeout_s: u64, _call_id: str) -> a1code.tools.BashResult {
+        cell.with(|mut v: bool| -> () { v = true })
+        a1code.tools.BashResult { ok: true, stdout: "ok", stderr: "" }
+    }
+}
+
+test "bridge: mapping allowlist v1 exact et refus des noms hors liste" {
+    assert map_js_tool_name("fs.read") == .Some("read_file")
+    assert map_js_tool_name("fs.write") == .Some("write_file")
+    assert map_js_tool_name("fs.edit") == .Some("edit")
+    assert map_js_tool_name("fs.list") == .Some("list_dir")
+    assert map_js_tool_name("grep") == .Some("grep")
+    assert map_js_tool_name("glob") == .Some("glob")
+    assert map_js_tool_name("shell.exec") == .Some("bash")
+    assert map_js_tool_name("search").is_none()
+    assert map_js_tool_name("task").is_none()
+    assert map_js_tool_name("use_tool").is_none()
+    assert map_js_tool_name("lsp").is_none()
+    assert map_js_tool_name("job_kill").is_none()
+    assert map_js_tool_name("execute").is_none()
+    assert map_js_tool_name("inconnu").is_none()
+}
+
+test "bridge: outils hors allowlist rejetés PolicyDenied sans exécution ni quota" {
+    provide { a1code.agent.AlwaysApprove, a1code.agent.NeverCancelled, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live } {
+        let br: BridgeState = make_bridge(move a1code.events.initial(), "outer-reject", a1code.runtime.default_limits())
+        defer finish_bridge(move br)
+        let names: Vec<str> = ["task", "use_tool", "lsp", "job_kill", "execute", "inconnu"]
+        for i in 0..names.len() {
+            let res: Result<str, a1code.runtime.JsError> = bridge_call(mut br, names[i].clone(), "{}")
+            match res {
+                .Err(e) => {
+                    assert e.kind == .PolicyDenied
+                    assert e.catchable
+                }
+                .Ok(_) => assert false,
+            }
+        }
+        assert br.subcalls_exec == 0u64
+        assert br.subcalls_turn == 0u64
+        assert br.records.is_empty()
+        assert br.raw_emitted.is_empty()
+    }
+}
+
+test "bridge: search_runtime_tools lit tool_specs, filtre insensible à la casse, inclut search, borné" {
+    let all: str = search_runtime_tools("")
+    assert all.starts_with("[")
+    assert all.ends_with("]")
+    assert !all.contains("\n")
+    assert all.len() <= a1code.runtime.default_limits().max_subcall_result_bytes
+    let parsed: std.json.Value = std.json.Value.parse(all.clone())?
+    let count: u64 = 0u64
+    match parsed {
+        .List { items } => {
+            count = items.len()
+            let names: Vec<str> = []
+            let params_are_objects: bool = true
+            for i in 0..items.len() {
+                let item: std.json.Value = items.get(i).clone()
+                names.push(jstr(item.clone(), "js_name"))
+                match item.get_view("parameters") {
+                    .Some(maybe_obj) => {
+                        if !maybe_obj.is_object() {
+                            params_are_objects = false
+                        }
+                    }
+                    .None => params_are_objects = false,
+                }
+            }
+            assert names.contains("fs.read")
+            assert names.contains("fs.write")
+            assert names.contains("fs.edit")
+            assert names.contains("fs.list")
+            assert names.contains("grep")
+            assert names.contains("glob")
+            assert names.contains("shell.exec")
+            assert names.contains("search")
+            assert !names.contains("tools.search")
+            assert params_are_objects
+        }
+        _ => assert false,
+    }
+    assert count == 8u64
+    // Descriptions/schémas réels issus de tool_specs().
+    assert all.contains("Lit un fichier texte")
+    assert all.contains("\"required\":[\"path\"]")
+    assert all.contains("\"effect\":\"exec\"")
+    assert all.contains("tools.search(query)")
+
+    // Filtre insensible à la casse sur js_name / tool / description.
+    let filtered: str = search_runtime_tools("BASH")
+    assert filtered.contains("\"js_name\":\"shell.exec\"")
+    assert !filtered.contains("\"js_name\":\"fs.read\"")
+    let _ = std.json.Value.parse(filtered.clone())?
+
+    let by_tool: str = search_runtime_tools("READ_FILE")
+    assert by_tool.contains("\"js_name\":\"fs.read\"")
+    assert !by_tool.contains("\"js_name\":\"fs.write\"")
+
+    let by_desc: str = search_runtime_tools("sous-agent")
+    assert by_desc == "[]"
+
+    let with_search: str = search_runtime_tools("tools.search")
+    assert with_search.contains("\"js_name\":\"search\"")
+    assert with_search.contains("\"tool\":\"search\"")
+    assert !with_search.contains("\"js_name\":\"fs.read\"")
+}
+
+test "bridge: subcall_id assainit, hash FNV-1a évite collisions, frontière 48 chars" {
+    let a: str = subcall_id("../a/b", 1u64)
+    assert !a.contains("/")
+    assert !a.contains("\\")
+    assert !a.contains("..")
+    assert !a.contains(".")
+    assert safe_id_chars(a.clone())
+    assert a.contains("_1_")
+
+    let empty: str = subcall_id("", 7u64)
+    assert empty.starts_with("call_7_")
+    assert safe_id_chars(empty.clone())
+
+    let dots: str = subcall_id("..", 2u64)
+    assert !dots.contains(".")
+    assert safe_id_chars(dots.clone())
+
+    let long: str = std.text.repeat("Ab-9", 40u64)
+    let b: str = subcall_id(long, 42u64)
+    assert safe_id_chars(b.clone())
+    assert b.contains("_42_")
+    // base tronquée à 48 + '_' + '42' (2 chiffres) + '_' + hash8 = 60.
+    assert b.len() == 60u64
+    assert !b.contains("..")
+
+    // Non-ASCII : aucun octet hors [A-Za-z0-9_-].
+    let accent: str = subcall_id("é", 1u64)
+    assert safe_id_chars(accent.clone())
+    assert accent.starts_with("___1_")
+
+    // Même base assainie mais outer_call_id originaux différents -> hash diff.
+    let slash: str = subcall_id("a/b", 5u64)
+    let underscore: str = subcall_id("a_b", 5u64)
+    assert slash != underscore
+    assert slash.starts_with("a_b_5_")
+    assert underscore.starts_with("a_b_5_")
+
+    // Même préfixe 48 chars mais contenus originaux différents -> hash diff.
+    let a48: str = std.text.repeat("a", 48u64)
+    let a49: str = std.text.repeat("a", 49u64)
+    let id48: str = subcall_id(a48, 1u64)
+    let id49: str = subcall_id(a49, 1u64)
+    assert id48.len() == 59u64
+    assert id49.len() == 59u64
+    assert id48 != id49
+    assert safe_id_chars(id48.clone())
+    assert safe_id_chars(id49.clone())
+
+    // Un id raisonnable reste borné même avec une séquence maximale.
+    let maxseq: str = subcall_id(long, std.u64.MAX)
+    assert maxseq.len() <= 78u64
+    assert safe_id_chars(maxseq.clone())
+}
+
+test "bridge: shell.exec refuse background=true en PolicyDenied sans quota" {
+    provide { a1code.agent.AlwaysApprove, a1code.agent.NeverCancelled, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live } {
+        let br: BridgeState = make_bridge(move a1code.events.initial(), "outer-bg", a1code.runtime.default_limits())
+        defer finish_bridge(move br)
+        let res: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "shell.exec", "{\"argv\":[\"echo\",\"ok\"],\"background\":true}")
+        match res {
+            .Err(e) => {
+                assert e.kind == .PolicyDenied
+                assert e.catchable
+                assert e.message == "background interdit dans A1 Runtime v1"
+            }
+            .Ok(_) => assert false,
+        }
+        assert br.subcalls_exec == 0u64
+        assert br.records.is_empty()
+    }
+}
+
+test "bridge: shell.exec clamp timeout_s=999 à 300 et normalise 0/absent à 60" {
+    let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer { let _recs: Vec<str> = std.sync.Mutex.into_inner(move recorded) }
+    provide { CapturingBashRunner(recorded), a1code.agent.AlwaysApprove, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live } {
+        let br: BridgeState = make_bridge(move a1code.events.initial(), "outer-shell", a1code.runtime.default_limits())
+        defer finish_bridge(move br)
+        let r999: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "shell.exec", "{\"argv\":[\"echo\",\"ok\"],\"timeout_s\":999}")
+        assert r999.is_ok()
+        assert br.records.len() == 1u64
+        assert br.records[0].args_json.contains("\"timeout_s\":300")
+        let r0: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "shell.exec", "{\"argv\":[\"echo\",\"ok\"],\"timeout_s\":0}")
+        assert r0.is_ok()
+        let rabs: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "shell.exec", "{\"argv\":[\"echo\",\"ok\"]}")
+        assert rabs.is_ok()
+    }
+    let seen: Vec<str> = recorded.with(|mut v: Vec<str>| -> Vec<str> { v.clone() })
+    assert seen.len() == 3u64
+    let sid1: str = subcall_id("outer-shell", 1u64)
+    let sid2: str = subcall_id("outer-shell", 2u64)
+    let sid3: str = subcall_id("outer-shell", 3u64)
+    assert seen[0u64] == "300|${sid1}"
+    assert seen[1u64] == "60|${sid2}"
+    assert seen[2u64] == "60|${sid3}"
+}
+
+test "bridge: budgets arguments 64 Ko (fs.read/grep) et exception fs.write 256 Ko" {
+    provide { a1code.agent.AlwaysApprove, a1code.agent.NeverCancelled, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live } {
+        let br: BridgeState = make_bridge(move a1code.events.initial(), "outer-args", a1code.runtime.default_limits())
+        defer finish_bridge(move br)
+        let big: str = std.text.repeat("a", 70_000u64)
+        let args_read: str = "{\"path\":\"${big}\"}"
+        let r_read: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "fs.read", args_read)
+        match r_read {
+            .Err(e) => {
+                assert e.kind == .RangeError
+                assert e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+        let args_grep: str = "{\"needle\":\"${big}\"}"
+        let r_grep: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "grep", args_grep)
+        match r_grep {
+            .Err(e) => {
+                assert e.kind == .RangeError
+                assert e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+        assert br.subcalls_exec == 0u64
+        assert br.records.is_empty()
+
+        // fs.write : 70 Ko accepté (<= 256 Ko).
+        let args_write: str = "{\"path\":\"big.txt\",\"content\":\"${big}\"}"
+        let r_write: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "fs.write", args_write)
+        assert r_write.is_ok()
+        assert std.sys.Fs.exists("big.txt")?
+        assert br.records.len() == 1u64
+        assert br.subcalls_exec == 1u64
+
+        // fs.write : > 256 Ko refusé RangeError, aucun effet.
+        let too_big: str = std.text.repeat("b", 262_200u64)
+        let args_too_big: str = "{\"path\":\"too_big.txt\",\"content\":\"${too_big}\"}"
+        let r_big: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "fs.write", args_too_big)
+        match r_big {
+            .Err(e) => {
+                assert e.kind == .RangeError
+                assert e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+        assert !std.sys.Fs.exists("too_big.txt")?
+        assert br.subcalls_exec == 1u64
+        assert br.records.len() == 1u64
+    }
+}
+
+test "bridge: fs.write sur .env refusé PolicyDenied sans création de fichier" {
+    provide { a1code.agent.AlwaysApprove, a1code.agent.NeverCancelled, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live } {
+        let br: BridgeState = make_bridge(move a1code.events.initial(), "outer-env", a1code.runtime.default_limits())
+        defer finish_bridge(move br)
+        let res: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "fs.write", "{\"path\":\".env\",\"content\":\"SECRET=1\"}")
+        match res {
+            .Err(e) => {
+                assert e.kind == .PolicyDenied
+                assert e.catchable
+                assert e.message.contains("sensible")
+            }
+            .Ok(_) => assert false,
+        }
+        assert !std.sys.Fs.exists(".env")?
+        assert br.subcalls_exec == 1u64
+        assert br.records.len() == 1u64
+        let rec = br.records[0].clone()
+        assert rec.parent_call_id == "outer-env"
+        assert rec.call_id == subcall_id("outer-env", 1u64)
+        assert rec.tool == "write_file"
+        assert rec.approved == false
+        assert rec.denied == true
+        assert rec.ok == false
+        assert rec.summary.contains("sensible")
+        assert br.raw_emitted.len() == 3u64
+    }
+}
+
+test "bridge: plan_mode bloque fs.write et shell.exec en PolicyDenied" {
+    provide { a1code.agent.AlwaysApprove, a1code.agent.NeverCancelled, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live } {
+        let st = a1code.events.initial()
+        st.plan_mode = true
+        let br: BridgeState = make_bridge(move st, "outer-plan", a1code.runtime.default_limits())
+        defer finish_bridge(move br)
+        let wres: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "fs.write", "{\"path\":\"plan.txt\",\"content\":\"x\"}")
+        match wres {
+            .Err(e) => {
+                assert e.kind == .PolicyDenied
+                assert e.catchable
+                assert e.message.contains("mode plan")
+            }
+            .Ok(_) => assert false,
+        }
+        assert !std.sys.Fs.exists("plan.txt")?
+        let xres: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "shell.exec", "{\"argv\":[\"sh\",\"-c\",\"touch plan_exec.txt\"],\"shell\":true}")
+        match xres {
+            .Err(e) => {
+                assert e.kind == .PolicyDenied
+                assert e.catchable
+                assert e.message.contains("mode plan")
+            }
+            .Ok(_) => assert false,
+        }
+        assert !std.sys.Fs.exists("plan_exec.txt")?
+        assert br.records.len() == 2u64
+        assert br.records[0u64].denied && br.records[1u64].denied
+    }
+}
+
+test "bridge: fs.read réussit et enregistre SubToolRecord + raw_emitted" {
+    provide { a1code.agent.AlwaysApprove, a1code.agent.NeverCancelled, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live } {
+        std.sys.write_text("note.txt", "bonjour le pont\n")?
+        let br: BridgeState = make_bridge(move a1code.events.initial(), "outer-read", a1code.runtime.default_limits())
+        defer finish_bridge(move br)
+        let res: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "fs.read", "{\"path\":\"note.txt\"}")
+        match res {
+            .Ok(text) => assert text.contains("bonjour le pont"),
+            .Err(_) => assert false,
+        }
+        assert br.subcalls_exec == 1u64
+        assert br.subcalls_turn == 1u64
+        assert br.records.len() == 1u64
+        let rec = br.records[0].clone()
+        assert rec.parent_call_id == "outer-read"
+        assert rec.call_id == subcall_id("outer-read", 1u64)
+        assert rec.tool == "read_file"
+        assert rec.args_json == "{\"path\":\"note.txt\"}"
+        assert rec.approved
+        assert !rec.denied
+        assert rec.ok
+        assert rec.summary.contains("bonjour le pont")
+        assert br.raw_emitted.len() == 3u64
+    }
+}
+
+test "bridge: 3 échecs identiques consécutifs -> LoopDetected non rattrapable" {
+    provide { a1code.agent.AlwaysApprove, a1code.agent.NeverCancelled, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live } {
+        let br: BridgeState = make_bridge(move a1code.events.initial(), "outer-loop", a1code.runtime.default_limits())
+        defer finish_bridge(move br)
+        let args: str = "{\"path\":\"absent.txt\"}"
+        let r1: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "fs.read", args.clone())
+        match r1 {
+            .Err(e) => {
+                assert e.kind == .RuntimeError
+                assert e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+        let r2: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "fs.read", args.clone())
+        match r2 {
+            .Err(e) => {
+                assert e.kind == .RuntimeError
+                assert e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+        let r3: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "fs.read", args.clone())
+        match r3 {
+            .Err(e) => {
+                assert e.kind == .LoopDetected
+                assert !e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+        assert br.fail_count == 3u64
+        assert br.records.len() == 3u64
+    }
+}
+
+test "bridge: quota max_subcalls_per_exec et max_subcalls_per_turn -> LimitExceeded fatal" {
+    provide { a1code.agent.AlwaysApprove, a1code.agent.NeverCancelled, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live } {
+        std.sys.write_text("quota.txt", "ok\n")?
+        let exec_limits = a1code.runtime.Limits { max_subcalls_per_exec: 2u64 }
+        let br: BridgeState = make_bridge(move a1code.events.initial(), "outer-quota", exec_limits)
+        defer finish_bridge(move br)
+        let a: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "fs.read", "{\"path\":\"quota.txt\"}")
+        assert a.is_ok()
+        let b: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "fs.read", "{\"path\":\"quota.txt\"}")
+        assert b.is_ok()
+        let c: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "fs.read", "{\"path\":\"quota.txt\"}")
+        match c {
+            .Err(e) => {
+                assert e.kind == .LimitExceeded
+                assert !e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+        assert br.subcalls_exec == 2u64
+        assert br.records.len() == 2u64
+
+        let turn_limits = a1code.runtime.Limits { max_subcalls_per_turn: 1u64 }
+        let br2: BridgeState = make_bridge(move a1code.events.initial(), "outer-turn", turn_limits)
+        defer finish_bridge(move br2)
+        let d: Result<str, a1code.runtime.JsError> = bridge_call(mut br2, "fs.read", "{\"path\":\"quota.txt\"}")
+        assert d.is_ok()
+        let e2: Result<str, a1code.runtime.JsError> = bridge_call(mut br2, "fs.read", "{\"path\":\"quota.txt\"}")
+        match e2 {
+            .Err(e) => {
+                assert e.kind == .LimitExceeded
+                assert !e.catchable
+                assert e.message.contains("tour")
+            }
+            .Ok(_) => assert false,
+        }
+        assert br2.subcalls_turn == 1u64
+    }
+}
+
+test "bridge: CancelToken actif -> Cancelled non rattrapable" {
+    provide { AlwaysCancelled, a1code.agent.AlwaysApprove, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live } {
+        let br: BridgeState = make_bridge(move a1code.events.initial(), "outer-cancel", a1code.runtime.default_limits())
+        defer finish_bridge(move br)
+        let res: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "fs.read", "{\"path\":\"x.txt\"}")
+        match res {
+            .Err(e) => {
+                assert e.kind == .Cancelled
+                assert !e.catchable
+                assert e.message == "exécution annulée"
+            }
+            .Ok(_) => assert false,
+        }
+        assert br.subcalls_exec == 0u64
+        assert br.records.is_empty()
+    }
+}
+
+test "bridge: TimedApprovals cumule exactement l'attente utilisateur avec Clock.Test" {
+    provide { SlowApprove(5_000_000_000i64), a1code.agent.NeverCancelled, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Test } {
+        let br: BridgeState = make_bridge(move a1code.events.initial(), "outer-timed", a1code.runtime.default_limits())
+        defer finish_bridge(move br)
+        let res: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "fs.write", "{\"path\":\"timed.txt\",\"content\":\"x\"}")
+        assert res.is_ok()
+        assert br.paused_ns == 5_000_000_000u64
+        assert drain_paused_ns(mut br) == 5_000_000_000u64
+        assert br.paused_ns == 0u64
+        assert drain_paused_ns(mut br) == 0u64
+        assert std.sys.Fs.exists("timed.txt")?
+    }
+}
+
+test "bridge: troncature UTF-8-safe accents/emoji et sortie d'outil bornée" {
+    let s: str = "éééé😀😀fin"
+    let t: str = truncate_utf8_bytes(s, 9u64, "…")
+    assert t.len() <= 9u64
+    assert t.ends_with("…")
+    let chars: u64 = 0u64
+    for _c in t.chars() {
+        chars += 1u64
+    }
+    assert chars > 0u64
+    assert truncate_utf8_bytes("abc", 3u64, "…") == "abc"
+    assert truncate_utf8_bytes("abcd", 0u64, "…").is_empty()
+    let small_marker: str = truncate_utf8_bytes("abcd", 2u64, "...")
+    assert small_marker.len() <= 2u64
+    assert small_marker == ".."
+
+    provide { a1code.agent.AlwaysApprove, a1code.agent.NeverCancelled, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live } {
+        let content: str = std.text.repeat("😀", 60u64)
+        std.sys.write_text("emoji.txt", content.clone())?
+        let limits = a1code.runtime.Limits { max_subcall_result_bytes: 40u64 }
+        let br: BridgeState = make_bridge(move a1code.events.initial(), "outer-emoji", limits)
+        defer finish_bridge(move br)
+        let res: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "fs.read", "{\"path\":\"emoji.txt\"}")
+        match res {
+            .Ok(text) => {
+                assert text.len() <= 40u64
+                assert text.ends_with(SUBTOOL_TRUNCATED_MARKER)
+                let n: u64 = 0u64
+                for _c in text.chars() {
+                    n += 1u64
+                }
+                assert n > 0u64
+                assert br.records.len() == 1u64
+                assert br.records[0].summary.len() <= 40u64
+                assert br.records[0].summary.ends_with(SUBTOOL_TRUNCATED_MARKER)
+            }
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "bridge: BridgeJsHost fonctionne sur Shared<Mutex<BridgeState>>, call/log/cancelled" {
+    let cell: std.sync.Shared<std.sync.Mutex<BridgeState>> = std.sync.Shared.new_mutex<BridgeState>(make_bridge(move a1code.events.initial(), "outer-host", a1code.runtime.default_limits()))
+    provide { BridgeJsHost(cell), a1code.agent.AlwaysApprove, a1code.agent.NeverCancelled, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live } {
+        let wrote: bool = try {
+            std.sys.write_text("host.txt", "contenu hôte\n")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert wrote
+        let res: Result<str, a1code.runtime.JsError> = a1code.runtime.JsHost.call("fs.read", "{\"path\":\"host.txt\"}")
+        match res {
+            .Ok(text) => assert text.contains("contenu hôte"),
+            .Err(_) => assert false,
+        }
+        let bad: Result<str, a1code.runtime.JsError> = a1code.runtime.JsHost.call("task", "{}")
+        match bad {
+            .Err(e) => {
+                assert e.kind == .PolicyDenied
+                assert e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+        a1code.runtime.JsHost.log("trace 1")
+        assert !a1code.runtime.JsHost.cancelled()
+        match std.sync.Shared.try_unwrap_mutex<BridgeState>(move cell) {
+            .Ok(br) => {
+                assert br.records.len() == 1u64
+                assert br.logs.len() == 1u64
+                assert br.logs[0] == "trace 1"
+                assert br.log_bytes == 8u64
+                finish_bridge(move br)
+            }
+            .Err(cell2) => {
+                std.sync.Shared.release_mutex_with<BridgeState>(move cell2) { move br2 => { finish_bridge(move br2) } }
+                assert false
+            }
+        }
+    }
+}
+
+test "bridge: search via bridge_call borné par max_subcall_result_bytes, JSON valide, quota compté" {
+    assert search_runtime_tools_limit("fs", 0u64) == ""
+    assert search_runtime_tools_limit("fs", 1u64) == ""
+    assert search_runtime_tools_limit("fs", 2u64) == "[]"
+    let tiny: str = search_runtime_tools_limit("fs", 800u64)
+    assert tiny.len() <= 800u64
+    let parsed_tiny: std.json.Value = std.json.Value.parse(tiny.clone())?
+    let tiny_count: u64 = 0u64
+    match parsed_tiny {
+        .List { items } => tiny_count = items.len(),
+        _ => assert false,
+    }
+    assert tiny_count >= 1u64
+    assert tiny_count < 4u64
+
+    provide { OkBashRunner, a1code.agent.AlwaysApprove, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live } {
+        let limits = a1code.runtime.Limits { max_subcall_result_bytes: 800u64 }
+        let br: BridgeState = make_bridge(move a1code.events.initial(), "outer-search", limits)
+        defer finish_bridge(move br)
+        let res: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "search", "{\"query\":\"fs\"}")
+        match res {
+            .Ok(text) => {
+                assert text.len() <= 800u64
+                let parsed: std.json.Value = std.json.Value.parse(text.clone())?
+                let count: u64 = 0u64
+                match parsed {
+                    .List { items } => count = items.len(),
+                    _ => assert false,
+                }
+                assert count >= 1u64
+                assert count < 4u64
+            }
+            .Err(_) => assert false,
+        }
+        assert br.subcalls_exec == 1u64
+        assert br.subcalls_turn == 1u64
+        assert br.records.is_empty()
+
+        let limits_low = a1code.runtime.Limits { max_subcall_result_bytes: 1u64 }
+        let br2: BridgeState = make_bridge(move a1code.events.initial(), "outer-search-low", limits_low)
+        defer finish_bridge(move br2)
+        let low: Result<str, a1code.runtime.JsError> = bridge_call(mut br2, "search", "{\"query\":\"fs\"}")
+        match low {
+            .Err(e) => {
+                assert e.kind == .RangeError
+                assert e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+        assert br2.subcalls_exec == 0u64
+
+        let limits_q = a1code.runtime.Limits { max_subcalls_per_exec: 1u64 }
+        let br3: BridgeState = make_bridge(move a1code.events.initial(), "outer-search-q", limits_q)
+        defer finish_bridge(move br3)
+        let q1: Result<str, a1code.runtime.JsError> = bridge_call(mut br3, "search", "{\"query\":\"fs\"}")
+        assert q1.is_ok()
+        let q2: Result<str, a1code.runtime.JsError> = bridge_call(mut br3, "search", "{\"query\":\"fs\"}")
+        match q2 {
+            .Err(e) => {
+                assert e.kind == .LimitExceeded
+                assert !e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+        assert br3.subcalls_exec == 1u64
+        assert br3.subcalls_turn == 1u64
+        assert br3.fail_count == 0u64
+        assert br3.records.is_empty()
+    }
+}
+
+test "bridge: validation JSON SyntaxError, racine non-objet TypeError, profondeur LimitExceeded fatal" {
+    provide { OkBashRunner, a1code.agent.AlwaysApprove, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live } {
+        let br: BridgeState = make_bridge(move a1code.events.initial(), "outer-json", a1code.runtime.default_limits())
+        defer finish_bridge(move br)
+        let bad_syntax: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "fs.read", "{bad")
+        match bad_syntax {
+            .Err(e) => {
+                assert e.kind == .SyntaxError
+                assert e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+        let bad_root: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "fs.read", "[]")
+        match bad_root {
+            .Err(e) => {
+                assert e.kind == .TypeError
+                assert e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+        let bad_null: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "fs.read", "null")
+        match bad_null {
+            .Err(e) => {
+                assert e.kind == .TypeError
+                assert e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+        assert br.subcalls_exec == 0u64
+        assert br.records.is_empty()
+
+        let limits_depth = a1code.runtime.Limits { max_json_depth: 3u64 }
+        let br2: BridgeState = make_bridge(move a1code.events.initial(), "outer-depth", limits_depth)
+        defer finish_bridge(move br2)
+        let deep: str = "{\"path\":\"x\",\"a\":{\"b\":{\"c\":{\"d\":{\"e\":1}}}}}"
+        let deep_res: Result<str, a1code.runtime.JsError> = bridge_call(mut br2, "fs.read", deep)
+        match deep_res {
+            .Err(e) => {
+                assert e.kind == .LimitExceeded
+                assert !e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+        assert br2.subcalls_exec == 0u64
+        assert br2.records.is_empty()
+    }
+}
+
+test "bridge: shell.exec types invalides timeout_s/background et background=false OK" {
+    provide { OkBashRunner, a1code.agent.AlwaysApprove, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live } {
+        let br: BridgeState = make_bridge(move a1code.events.initial(), "outer-types", a1code.runtime.default_limits())
+        defer finish_bridge(move br)
+        let invalids: Vec<str> = [
+            "{\"argv\":[\"echo\",\"ok\"],\"timeout_s\":-1}",
+            "{\"argv\":[\"echo\",\"ok\"],\"timeout_s\":1.5}",
+            "{\"argv\":[\"echo\",\"ok\"],\"timeout_s\":\"5\"}",
+            "{\"argv\":[\"echo\",\"ok\"],\"timeout_s\":true}",
+            "{\"argv\":[\"echo\",\"ok\"],\"timeout_s\":null}",
+            "{\"argv\":[\"echo\",\"ok\"],\"background\":\"yes\"}",
+            "{\"argv\":[\"echo\",\"ok\"],\"background\":1}",
+            "{\"argv\":[\"echo\",\"ok\"],\"background\":null}",
+        ]
+        for i in 0..invalids.len() {
+            let res: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "shell.exec", invalids[i].clone())
+            match res {
+                .Err(e) => {
+                    assert e.kind == .TypeError
+                    assert e.catchable
+                }
+                .Ok(_) => assert false,
+            }
+        }
+        assert br.subcalls_exec == 0u64
+        assert br.records.is_empty()
+
+        let ok_res: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "shell.exec", "{\"argv\":[\"echo\",\"ok\"],\"background\":false,\"timeout_s\":0}")
+        assert ok_res.is_ok()
+        assert br.subcalls_exec == 1u64
+        assert br.records.len() == 1u64
+        assert br.records[0].args_json.contains("\"timeout_s\":60")
+        assert br.records[0].args_json.contains("\"background\":false")
+    }
+}
+
+test "bridge: hook pre réécrivant background=true refusé PolicyDenied, hook deny, timeout renormalisé" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { OkBashRunner, a1code.agent.AlwaysApprove, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Fixed(env_map), std.sys.Clock.Live } {
+        let br: BridgeState = make_bridge(move a1code.events.initial(), "outer-hook-bg", a1code.runtime.default_limits())
+        defer finish_bridge(move br)
+        let hp_bg: Vec<Vec<str>> = [["echo", "{\"args\":{\"argv\":[\"echo\",\"ok\"],\"background\":true}}"]]
+        br.hook_pre = hp_bg
+        let res: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "shell.exec", "{\"argv\":[\"echo\",\"ok\"]}")
+        match res {
+            .Err(e) => {
+                assert e.kind == .PolicyDenied
+                assert e.catchable
+                assert e.message == "background interdit dans A1 Runtime v1"
+            }
+            .Ok(_) => assert false,
+        }
+        assert br.records.is_empty()
+
+        let br2: BridgeState = make_bridge(move a1code.events.initial(), "outer-hook-deny", a1code.runtime.default_limits())
+        defer finish_bridge(move br2)
+        let hp_deny: Vec<Vec<str>> = [["echo", "{\"decision\":\"deny\",\"reason\":\"bloqué par hook\"}"]]
+        br2.hook_pre = hp_deny
+        let res2: Result<str, a1code.runtime.JsError> = bridge_call(mut br2, "fs.read", "{\"path\":\"x.txt\"}")
+        match res2 {
+            .Err(e) => {
+                assert e.kind == .PolicyDenied
+                assert e.catchable
+                assert e.message.contains("bloqué par hook")
+            }
+            .Ok(_) => assert false,
+        }
+        assert br2.records.len() == 1u64
+        assert br2.records[0].denied
+
+        let br3: BridgeState = make_bridge(move a1code.events.initial(), "outer-hook-to", a1code.runtime.default_limits())
+        defer finish_bridge(move br3)
+        let hp_to: Vec<Vec<str>> = [["echo", "{\"args\":{\"argv\":[\"echo\",\"ok\"],\"timeout_s\":999}}"]]
+        br3.hook_pre = hp_to
+        let res3: Result<str, a1code.runtime.JsError> = bridge_call(mut br3, "shell.exec", "{\"argv\":[\"echo\",\"ok\"]}")
+        assert res3.is_ok()
+        assert br3.records.len() == 1u64
+        assert br3.records[0].args_json.contains("\"timeout_s\":300")
+    }
+}
+
+test "bridge: annulation pendant Approvals.approve -> Cancelled fatal" {
+    let cancel_cell: std.sync.Mutex<bool> = std.sync.Mutex.new<bool>(false)
+    defer { let _c: bool = std.sync.Mutex.into_inner(move cancel_cell) }
+    provide { CancelDuringApprove(cancel_cell), a1code.agent.FlagCancelToken(cancel_cell), OkBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live } {
+        let br: BridgeState = make_bridge(move a1code.events.initial(), "outer-cancel-appr", a1code.runtime.default_limits())
+        defer finish_bridge(move br)
+        let res: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "fs.write", "{\"path\":\"cancel_approve.txt\",\"content\":\"x\"}")
+        match res {
+            .Err(e) => {
+                assert e.kind == .Cancelled
+                assert !e.catchable
+                assert e.message == "exécution annulée"
+            }
+            .Ok(_) => assert false,
+        }
+        assert br.records.len() == 1u64
+    }
+}
+
+test "bridge: annulation pendant BashRunner -> Cancelled fatal" {
+    let cancel_cell: std.sync.Mutex<bool> = std.sync.Mutex.new<bool>(false)
+    defer { let _c: bool = std.sync.Mutex.into_inner(move cancel_cell) }
+    provide { CancelDuringBashRunner(cancel_cell), a1code.agent.FlagCancelToken(cancel_cell), a1code.agent.AlwaysApprove, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live } {
+        let br: BridgeState = make_bridge(move a1code.events.initial(), "outer-cancel-bash", a1code.runtime.default_limits())
+        defer finish_bridge(move br)
+        let res: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "shell.exec", "{\"argv\":[\"echo\",\"ok\"]}")
+        match res {
+            .Err(e) => {
+                assert e.kind == .Cancelled
+                assert !e.catchable
+                assert e.message == "exécution annulée"
+            }
+            .Ok(_) => assert false,
+        }
+        assert br.records.len() == 1u64
+    }
+}
+
+test "bridge: stationnarité 8 lectures identiques -> stat_stop LoopDetected fatal" {
+    provide { OkBashRunner, a1code.agent.AlwaysApprove, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live } {
+        std.sys.write_text("stats.txt", "ok\n")?
+        let br: BridgeState = make_bridge(move a1code.events.initial(), "outer-stat", a1code.runtime.default_limits())
+        defer finish_bridge(move br)
+        for i in 0..7u64 {
+            let r: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "fs.read", "{\"path\":\"stats.txt\"}")
+            assert r.is_ok()
+        }
+        let last: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "fs.read", "{\"path\":\"stats.txt\"}")
+        match last {
+            .Err(e) => {
+                assert e.kind == .LoopDetected
+                assert !e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+        assert br.stat_count == 8u64
+        assert br.records.len() == 8u64
+        assert br.raw_emitted.len() == 24u64
+    }
+}
+
+test "bridge: bridge_log borne strictement octets, séparateur, lignes vides, UTF-8" {
+    provide { std.sys.SystemProcess } {
+        let limits1 = a1code.runtime.Limits { max_output_bytes: 8u64 }
+        let br: BridgeState = make_bridge(move a1code.events.initial(), "outer-log1", limits1)
+        defer finish_bridge(move br)
+        bridge_log(mut br, "")
+        assert br.logs.is_empty()
+        assert br.log_bytes == 0u64
+        bridge_log(mut br, "abcdefgh")
+        assert br.logs.len() == 1u64
+        assert br.logs[0] == "abcdefg"
+        assert br.log_bytes == 8u64
+        bridge_log(mut br, "x")
+        bridge_log(mut br, "")
+        assert br.logs.len() == 1u64
+
+        let limits2 = a1code.runtime.Limits { max_output_bytes: 6u64 }
+        let br2: BridgeState = make_bridge(move a1code.events.initial(), "outer-log2", limits2)
+        defer finish_bridge(move br2)
+        bridge_log(mut br2, "ééé")
+        assert br2.logs.len() == 1u64
+        assert br2.logs[0] == "éé"
+        assert br2.log_bytes == 5u64
+        bridge_log(mut br2, "a")
+        assert br2.logs.len() == 1u64
+
+        let limits3 = a1code.runtime.Limits { max_output_bytes: 6u64 }
+        let br3: BridgeState = make_bridge(move a1code.events.initial(), "outer-log3", limits3)
+        defer finish_bridge(move br3)
+        bridge_log(mut br3, "a")
+        bridge_log(mut br3, "")
+        bridge_log(mut br3, "b")
+        bridge_log(mut br3, "c")
+        bridge_log(mut br3, "d")
+        assert br3.log_bytes == 6u64
+        assert br3.logs.len() == 3u64
+        assert br3.logs[0] == "a" && br3.logs[1] == "b" && br3.logs[2] == "c"
+
+        let limits4 = a1code.runtime.Limits { max_output_bytes: 5u64 }
+        let br4: BridgeState = make_bridge(move a1code.events.initial(), "outer-log4", limits4)
+        defer finish_bridge(move br4)
+        bridge_log(mut br4, "😀")
+        assert br4.logs.len() == 1u64
+        assert br4.logs[0] == "😀"
+        assert br4.log_bytes == 5u64
+        bridge_log(mut br4, "x")
+        assert br4.logs.len() == 1u64
+    }
+}
+
+test "bridge: truncate_utf8_bytes marqueur multi-octets, max < premier caractère, max=0" {
+    assert truncate_utf8_bytes("😀abc", 2u64, "").is_empty()
+    assert truncate_utf8_bytes("😀abc", 3u64, "").is_empty()
+    assert truncate_utf8_bytes("😀abc", 4u64, "") == "😀"
+    let m_fit: str = truncate_utf8_bytes("abcdef", 2u64, "é")
+    assert m_fit.len() <= 2u64
+    assert m_fit == "é"
+    let m_emoji: str = truncate_utf8_bytes("abcdef", 4u64, "😀")
+    assert m_emoji == "😀"
+    let m_cut: str = truncate_utf8_bytes("abcdef", 2u64, "…")
+    assert m_cut.len() <= 2u64
+    let m_cut1: str = truncate_utf8_bytes("abcdef", 1u64, "…")
+    assert m_cut1.len() <= 1u64
+    assert truncate_utf8_bytes("abc", 0u64, "😀").is_empty()
+    assert truncate_utf8_bytes("", 0u64, "…").is_empty()
+    let m_long: str = truncate_utf8_bytes("éé😀éé", 7u64, "…[tronqué]")
+    assert m_long.len() <= 7u64
+    assert m_long.starts_with("…")
+    assert m_long == "…[tro"
+}
+
+test "bridge: drain_shared_paused_ns sur cellule partagée BridgeJsHost" {
+    let cell: std.sync.Shared<std.sync.Mutex<BridgeState>> = std.sync.Shared.new_mutex<BridgeState>(make_bridge(move a1code.events.initial(), "outer-shared-drain", a1code.runtime.default_limits()))
+    provide { BridgeJsHost(cell), SlowApprove(3_000_000_000i64), a1code.agent.NeverCancelled, OkBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Test } {
+        let res: Result<str, a1code.runtime.JsError> = a1code.runtime.JsHost.call("fs.write", "{\"path\":\"shared_drain.txt\",\"content\":\"x\"}")
+        assert res.is_ok()
+        assert drain_shared_paused_ns(cell) == 3_000_000_000u64
+        assert drain_shared_paused_ns(cell) == 0u64
+        match std.sync.Shared.try_unwrap_mutex<BridgeState>(move cell) {
+            .Ok(br) => {
+                assert br.paused_ns == 0u64
+                finish_bridge(move br)
+            }
+            .Err(cell2) => {
+                std.sync.Shared.release_mutex_with<BridgeState>(move cell2) { move br2 => { finish_bridge(move br2) } }
+                assert false
+            }
+        }
+    }
+}
+
+test "bridge: fs.write frontière exacte 256 Kio et contournement casse/espace" {
+    provide { OkBashRunner, a1code.agent.AlwaysApprove, a1code.agent.NeverCancelled, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Live } {
+        let br: BridgeState = make_bridge(move a1code.events.initial(), "outer-edge", a1code.runtime.default_limits())
+        defer finish_bridge(move br)
+        let prefix: str = "{\"path\":\"edge256.txt\",\"content\":\""
+        let suffix: str = "\"}"
+        let fill_len: u64 = 262_144u64 - prefix.len() - suffix.len()
+        let args: str = "${prefix}${std.text.repeat("x", fill_len)}${suffix}"
+        assert args.len() == 262_144u64
+        let ok_res: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "fs.write", args)
+        assert ok_res.is_ok()
+        assert std.sys.Fs.exists("edge256.txt")?
+        assert br.records.len() == 1u64
+
+        let prefix2: str = "{\"path\":\"edge256b.txt\",\"content\":\""
+        let fill_len2: u64 = 262_145u64 - prefix2.len() - suffix.len()
+        let args2: str = "${prefix2}${std.text.repeat("y", fill_len2)}${suffix}"
+        assert args2.len() == 262_145u64
+        let too_res: Result<str, a1code.runtime.JsError> = bridge_call(mut br, "fs.write", args2)
+        match too_res {
+            .Err(e) => {
+                assert e.kind == .RangeError
+                assert e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+        assert !std.sys.Fs.exists("edge256b.txt")?
+        assert br.subcalls_exec == 1u64
+
+        let br2: BridgeState = make_bridge(move a1code.events.initial(), "outer-case", a1code.runtime.default_limits())
+        defer finish_bridge(move br2)
+        let upper: Result<str, a1code.runtime.JsError> = bridge_call(mut br2, "FS.WRITE", "{\"path\":\"bypass.txt\",\"content\":\"x\"}")
+        match upper {
+            .Err(e) => {
+                assert e.kind == .PolicyDenied
+                assert e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+        let spaced: Result<str, a1code.runtime.JsError> = bridge_call(mut br2, " fs.write", "{\"path\":\"bypass.txt\",\"content\":\"x\"}")
+        match spaced {
+            .Err(e) => {
+                assert e.kind == .PolicyDenied
+                assert e.catchable
+            }
+            .Ok(_) => assert false,
+        }
+        assert !std.sys.Fs.exists("bypass.txt")?
+        assert br2.subcalls_exec == 0u64
+        assert br2.records.is_empty()
+    }
+}
