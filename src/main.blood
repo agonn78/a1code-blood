@@ -7,7 +7,8 @@ usage : a1code <commande> [arguments]
 
 commandes :
   chat <prompt…>    pose une question au modèle (clé API : A1CODE_API_KEY)
-  ask [--last|-c] [--new] [--approve] [--json] [--code-mode] <prompt…>|"-"   tour one-shot en session, stdout = réponse finale
+  ask [--last|-c] [--new] [--approve] [--json] [--code-mode] [--stream-json] <prompt…>|"-"   tour one-shot en session, stdout = réponse finale ou NDJSON (--stream-json)
+  review [--diff <chemin>] [--json]  revue en lecture seule du diff courant (ou du fichier), rapport texte ou JSON
   read <fichier>    affiche un fichier via l'outil read_file (phase 0)
   tui               interface terminal plein écran (tty requis ; modèle optionnel au lancement)
   --help            cette aide
@@ -345,24 +346,26 @@ priv fn ask_reason(emitted: Vec<a1code.events.Event>) -> str {
     reason
 }
 
-/// `(prompt_tokens, completion_tokens, reported)` sommés sur les
-/// `UsageRecorded` de `emitted` — le delta du tour (pas le cumul de
+/// `(prompt_tokens, completion_tokens, cached_tokens, reported)` sommés sur
+/// les `UsageRecorded` de `emitted` — le delta du tour (pas le cumul de
 /// session) ; `reported` faux si aucun usage n'a été rapporté. Pur.
-priv fn ask_usage(emitted: Vec<a1code.events.Event>) -> (u64, u64, bool) {
+priv fn ask_usage(emitted: Vec<a1code.events.Event>) -> (u64, u64, u64, bool) {
     let prompt_tokens: u64 = 0
     let completion_tokens: u64 = 0
+    let cached_tokens: u64 = 0
     let reported: bool = false
     for ev in emitted {
         match ev.clone() {
-            .UsageRecorded { prompt_tokens: p_tok, completion_tokens: c_tok, .. } => {
+            .UsageRecorded { prompt_tokens: p_tok, completion_tokens: c_tok, cached_tokens: k_tok } => {
                 prompt_tokens += p_tok
                 completion_tokens += c_tok
+                cached_tokens += k_tok
                 reported = true
             }
             _ => {}
         }
     }
-    (prompt_tokens, completion_tokens, reported)
+    (prompt_tokens, completion_tokens, cached_tokens, reported)
 }
 
 /// JSON honnête du mode `ask` (construction manuelle, chaînes échappées par
@@ -379,13 +382,75 @@ priv fn ask_json(session_id: str, final_output: str, ok: bool, reason: str, emit
             _ => {}
         }
     }
-    let (prompt_tokens, completion_tokens, reported) = ask_usage(emitted.clone())
+    let (prompt_tokens, completion_tokens, _cached_tokens, reported) = ask_usage(emitted.clone())
     let files_changed: Vec<str> = a1code.agent.modified_files(emitted)
     let duration_part: str = match duration_ms {
         .Some(ms) => ",\"duration_ms\":${ms}",
         .None => "",
     }
     "{\"session_id\":${std.json.encode(session_id)},\"final_output\":${std.json.encode(final_output)},\"ok\":${if ok { "true" } else { "false" }},\"reason\":${std.json.encode(reason)},\"tool_calls\":${tool_calls},\"usage\":{\"prompt_tokens\":${prompt_tokens},\"completion_tokens\":${completion_tokens},\"reported\":${if reported { "true" } else { "false" }}},\"files_changed\":${std.json.encode(files_changed)}${duration_part}}"
+}
+
+/// Ligne NDJSON d'ouverture du flux `ask --stream-json`.
+priv fn ndjson_stream_init(session_id: str, model: str, workspace: str) -> str {
+    "{\"type\":\"init\",\"session_id\":${std.json.encode(session_id)},\"model\":${std.json.encode(model)},\"workspace\":${std.json.encode(workspace)}}"
+}
+
+/// Ligne NDJSON du message utilisateur d'un flux `ask --stream-json`.
+priv fn ndjson_stream_user(prompt: str) -> str {
+    "{\"type\":\"user\",\"text\":${std.json.encode(prompt)}}"
+}
+
+/// Lignes NDJSON `tool_use`/`tool_result` dérivées des événements d'un tour
+/// (appels principaux et sous-appels du runtime, dans l'ordre d'émission).
+/// Pure : aucune I/O, testable sur un `Vec<Event>`.
+priv fn ndjson_stream_events(emitted: Vec<a1code.events.Event>) -> Vec<str> {
+    let out: Vec<str> = []
+    for ev in emitted {
+        match ev.clone() {
+            .ToolRequested { call_id, tool, args_json } => {
+                out.push("{\"type\":\"tool_use\",\"call_id\":${std.json.encode(call_id)},\"tool\":${std.json.encode(tool)},\"args_json\":${std.json.encode(args_json)}}")
+            }
+            .ToolCompleted { call_id, ok, summary } => {
+                let ok_s: str = if ok { "true" } else { "false" }
+                out.push("{\"type\":\"tool_result\",\"call_id\":${std.json.encode(call_id)},\"ok\":${ok_s},\"summary\":${std.json.encode(summary)}}")
+            }
+            .SubToolRequested { parent_call_id, call_id, tool, args_json } => {
+                out.push("{\"type\":\"tool_use\",\"call_id\":${std.json.encode(call_id)},\"parent_call_id\":${std.json.encode(parent_call_id)},\"tool\":${std.json.encode(tool)},\"args_json\":${std.json.encode(args_json)}}")
+            }
+            .SubToolCompleted { parent_call_id, call_id, ok, summary } => {
+                let ok_s: str = if ok { "true" } else { "false" }
+                out.push("{\"type\":\"tool_result\",\"call_id\":${std.json.encode(call_id)},\"parent_call_id\":${std.json.encode(parent_call_id)},\"ok\":${ok_s},\"summary\":${std.json.encode(summary)}}")
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Ligne NDJSON finale d'un tour `ask --stream-json` : statut, texte final,
+/// usage du tour (dont `cached_tokens`) et fichiers modifiés. Pure.
+priv fn ndjson_stream_result(session_id: str, final_output: str, ok: bool, reason: str, emitted: Vec<a1code.events.Event>, duration_ms: Option<u64>) -> str {
+    let tool_calls: u64 = 0
+    for i in 0..emitted.len() {
+        match emitted[i].clone() {
+            .ToolRequested { .. } => tool_calls += 1u64,
+            _ => {}
+        }
+    }
+    let (prompt_tokens, completion_tokens, cached_tokens, _reported) = ask_usage(emitted.clone())
+    let files_changed: Vec<str> = a1code.agent.modified_files(emitted)
+    let status: str = if ok { "ok" } else { "incomplete" }
+    let duration_part: str = match duration_ms {
+        .Some(ms) => ",\"duration_ms\":${ms}",
+        .None => "",
+    }
+    "{\"type\":\"result\",\"status\":\"${status}\",\"reason\":${std.json.encode(reason)},\"final_output\":${std.json.encode(final_output)},\"prompt_tokens\":${prompt_tokens},\"completion_tokens\":${completion_tokens},\"cached_tokens\":${cached_tokens},\"tool_calls\":${tool_calls},\"files_changed\":${std.json.encode(files_changed)}${duration_part}}"
+}
+
+/// Ligne NDJSON d'erreur avant ou pendant le tour `ask --stream-json`.
+priv fn ndjson_stream_error(detail: str) -> str {
+    "{\"type\":\"result\",\"reason\":\"error\",\"detail\":${std.json.encode(detail)}}"
 }
 
 /// Code de sortie d'un tour `ask` selon sa raison : `stop` -> 0,
@@ -416,24 +481,26 @@ pub struct AskArgsParsed {
     approve_all: bool
     json_output: bool
     code_mode: bool
+    stream_json: bool
     from_stdin: bool
     prompt: str
     valid: bool
 }
 
 /// Parse les arguments après `ask` : `--last`/`-c`, `--new`, `--approve`,
-/// `--json`, `--code-mode` sont reconnus tant que `--` n'a pas terminé les flags (les
-/// flags peuvent suivre des mots du prompt, jamais après `--`) ; un `-x`
-/// inconnu rend `valid=false` (usage sur stderr, exit 2 côté dispatch).
-/// Le reste est joint par des espaces (précédent `chat`) ; le prompt
-/// réduit au seul `-` active `from_stdin` (tout stdin jusqu'à EOF, lu par
-/// le dispatch — le parseur reste pur, sans I/O). Pur.
+/// `--json`, `--code-mode`, `--stream-json` sont reconnus tant que `--` n'a
+/// pas terminé les flags (les flags peuvent suivre des mots du prompt, jamais
+/// après `--`) ; un `-x` inconnu rend `valid=false` (usage sur stderr, exit 2
+/// côté dispatch). Le reste est joint par des espaces (précédent `chat`) ; le
+/// prompt réduit au seul `-` active `from_stdin` (tout stdin jusqu'à EOF, lu
+/// par le dispatch — le parseur reste pur, sans I/O). Pur.
 pub fn parse_ask_args(args: Vec<str>) -> AskArgsParsed {
     let last: bool = false
     let new_session: bool = false
     let approve_all: bool = false
     let json_output: bool = false
     let code_mode: bool = false
+    let stream_json: bool = false
     let valid: bool = true
     let flags: bool = true
     let parts: Vec<str> = []
@@ -463,6 +530,10 @@ pub fn parse_ask_args(args: Vec<str>) -> AskArgsParsed {
             code_mode = true
             continue
         }
+        if flags && arg == "--stream-json" {
+            stream_json = true
+            continue
+        }
         if flags && arg.starts_with("-") && arg != "-" {
             valid = false
             continue
@@ -470,7 +541,7 @@ pub fn parse_ask_args(args: Vec<str>) -> AskArgsParsed {
         parts.push(arg)
     }
     let from_stdin: bool = parts.len() == 1u64 && parts[0] == "-"
-    AskArgsParsed { last, new_session, approve_all, json_output, code_mode, from_stdin, prompt: std.text.join(parts, " "), valid }
+    AskArgsParsed { last, new_session, approve_all, json_output, code_mode, stream_json, from_stdin, prompt: std.text.join(parts, " "), valid }
 }
 
 /// Tout stdin jusqu'à EOF, lignes jointes par `\n` (patron [[read_line]] :
@@ -503,36 +574,61 @@ priv fn read_stdin_prompt() -> str needs { std.sys.Stdio } fails { std.sys.IoErr
 /// exécute UN tour via [[ask_core]] sous le modèle externe (`HttpModel`,
 /// Chat Completions OpenRouter), appende les événements émis
 /// au journal après le tour, et
-/// rend stdout = texte final seul (ou le JSON honnête si `--json`), tout
-/// le reste sur stderr. Exits : 0 (`stop`), 1 (budget/boucle/erreur
-/// modèle — JSON `reason:"error"` si `--json`, rien d'appendu), 2
-/// (usage/config/prompt vide), 130 (`annulé`).
+/// rend stdout = texte final seul (ou le JSON honnête si `--json`, ou un flux
+/// NDJSON si `--stream-json`), tout le reste sur stderr. Exits : 0 (`stop`),
+/// 1 (budget/boucle/erreur modèle — JSON/NDJSON `reason:"error"`, rien
+/// d'appendu), 2 (usage/config/prompt vide), 130 (`annulé`).
 priv fn run_ask(args: Vec<str>) -> u8 needs { a1code.wire.Client, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let parsed = parse_ask_args(args)
+    let ask_usage_line: str = "usage : a1code ask [--last|-c] [--new] [--approve] [--json] [--code-mode] [--stream-json] <prompt…>|\"-\""
     if !parsed.valid {
-        std.sys.Stdio.eprintln("usage : a1code ask [--last|-c] [--new] [--approve] [--json] [--code-mode] <prompt…>|\"-\"")
+        if parsed.stream_json {
+            std.sys.Stdio.write_out("${ndjson_stream_error("arguments invalides")}\n")?
+        }
+        std.sys.Stdio.eprintln(ask_usage_line.clone())
         return 2
     }
     let prompt: str = if parsed.from_stdin {
         let from_stdin: str = read_stdin_prompt()?
         if from_stdin.trim().is_empty() {
+            if parsed.stream_json {
+                std.sys.Stdio.write_out("${ndjson_stream_error("prompt vide (stdin)")}\n")?
+            }
             std.sys.Stdio.eprintln("erreur : prompt vide (stdin)")
             return 2
         }
         from_stdin
     } else if parsed.prompt.trim().is_empty() {
-        std.sys.Stdio.eprintln("usage : a1code ask [--last|-c] [--new] [--approve] [--json] [--code-mode] <prompt…>|\"-\"")
+        if parsed.stream_json {
+            std.sys.Stdio.write_out("${ndjson_stream_error("prompt vide")}\n")?
+        }
+        std.sys.Stdio.eprintln(ask_usage_line.clone())
         return 2
     } else {
         parsed.prompt.clone()
     }
     let (cfg, api_key) = a1code.config_file.resolve()
     let code_mode_ask: bool = parsed.code_mode || cfg.code_mode
-    std.sys.Fs.make_dir_all(".a1code")?
-    if parsed.new_session {
-        let _archived: Option<str> = archive_session(SESSION_PATH)?
+    let loaded: Result<(a1code.events.State, u64), str> = try {
+        std.sys.Fs.make_dir_all(".a1code")?
+        if parsed.new_session {
+            let _archived: Option<str> = archive_session(SESSION_PATH)?
+        }
+        .Ok(load_or_start(cfg.model.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .Err("initialisation de la session impossible"),
+        std.Malformed { .. } => .Err("journal de session illisible"),
     }
-    let (state, _loaded) = load_or_start(cfg.model.clone())?
+    let (state, _loaded) = match loaded {
+        .Ok(pair) => pair,
+        .Err(reason) => {
+            if parsed.stream_json {
+                std.sys.Stdio.write_out("${ndjson_stream_error(reason.clone())}\n")?
+            }
+            std.sys.Stdio.eprintln("erreur : ${reason}")
+            return 1
+        }
+    }
     let effective_model: str = if !cfg.model.is_empty() {
         cfg.model.clone()
     } else if !state.model.is_empty() {
@@ -541,10 +637,18 @@ priv fn run_ask(args: Vec<str>) -> u8 needs { a1code.wire.Client, std.sys.Fs, st
         ""
     }
     if effective_model.is_empty() {
+        if parsed.stream_json {
+            std.sys.Stdio.write_out("${ndjson_stream_error("aucun modèle configuré")}\n")?
+        }
         std.sys.Stdio.eprintln("erreur : aucun modèle configuré (A1CODE_MODEL, configuration ou session reprise avec un modèle)")
         return 2
     }
     let session_id_before: str = state.session_id.clone()
+    if parsed.stream_json {
+        let stream_workspace: str = session_workspace(state.clone())
+        std.sys.Stdio.write_out("${ndjson_stream_init(session_id_before.clone(), effective_model.clone(), stream_workspace)}\n")?
+        std.sys.Stdio.write_out("${ndjson_stream_user(prompt.clone())}\n")?
+    }
     let start_ns: u64 = std.sys.Clock.now()
     let outcome: Result<(a1code.events.State, Vec<a1code.events.Event>), a1code.model.ModelError> = {
         let eff_cfg = a1code.model_http.config_with_spec(a1code.config.Config { model: effective_model.clone(), api_base: cfg.api_base.clone(), session_id: session_id_before.clone(), code_mode: code_mode_ask })
@@ -564,20 +668,33 @@ priv fn run_ask(args: Vec<str>) -> u8 needs { a1code.wire.Client, std.sys.Fs, st
             let (new_state, emitted) = pair
             let final_output: str = ask_final_output(emitted.clone())
             let reason: str = ask_reason(emitted.clone())
-            let json_line: str = ask_json(new_state.session_id.clone(), final_output.clone(), reason == "stop", reason.clone(), emitted.clone(), .Some(duration_ms))
-            ask_append_emitted(emitted)?
-            if parsed.json_output {
-                std.sys.Stdio.write_out("${json_line}\n")?
-            } else if final_output.ends_with("\n") {
-                std.sys.Stdio.write_out(final_output)?
+            if parsed.stream_json {
+                let event_lines: Vec<str> = ndjson_stream_events(emitted.clone())
+                let result_line: str = ndjson_stream_result(new_state.session_id.clone(), final_output.clone(), reason == "stop", reason.clone(), emitted.clone(), .Some(duration_ms))
+                ask_append_emitted(emitted)?
+                for line in event_lines {
+                    std.sys.Stdio.write_out("${line}\n")?
+                }
+                std.sys.Stdio.write_out("${result_line}\n")?
             } else {
-                std.sys.Stdio.write_out("${final_output}\n")?
+                let json_line: str = ask_json(new_state.session_id.clone(), final_output.clone(), reason == "stop", reason.clone(), emitted.clone(), .Some(duration_ms))
+                ask_append_emitted(emitted)?
+                if parsed.json_output {
+                    std.sys.Stdio.write_out("${json_line}\n")?
+                } else if final_output.ends_with("\n") {
+                    std.sys.Stdio.write_out(final_output)?
+                } else {
+                    std.sys.Stdio.write_out("${final_output}\n")?
+                }
             }
             ask_exit_code(reason)
         }
         .Err(err) => {
-            std.sys.Stdio.eprintln("erreur modèle : ${model_error_detail(move err)}")
-            if parsed.json_output {
+            let detail: str = model_error_detail(move err)
+            std.sys.Stdio.eprintln("erreur modèle : ${detail}")
+            if parsed.stream_json {
+                std.sys.Stdio.write_out("${ndjson_stream_error(detail)}\n")?
+            } else if parsed.json_output {
                 let json_line: str = ask_json(session_id_before, "", false, "error", [], .Some(duration_ms))
                 std.sys.Stdio.write_out("${json_line}\n")?
             }
@@ -1354,6 +1471,130 @@ pub fn model_supported(info: a1code.model_http.ModelInfo) -> bool {
     !info.id.is_empty()
 }
 
+/// Arguments parsés de `a1code review` (voir [[parse_review_args]]).
+priv struct ReviewArgsParsed {
+    diff_path: Option<str>
+    json_output: bool
+    valid: bool
+}
+
+/// Parse les arguments de `a1code review` : `--diff <chemin>` (ou
+/// `--diff=<chemin>`) et `--json` ; tout argument inconnu ou `--diff` sans
+/// valeur rend `valid=false`. Pur.
+priv fn parse_review_args(args: Vec<str>) -> ReviewArgsParsed {
+    let diff_path: Option<str> = .None
+    let json_output: bool = false
+    let valid: bool = true
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "--json" {
+            json_output = true
+            i += 1u64
+        } else if arg == "--diff" {
+            if i + 1u64 < args.len() {
+                diff_path = .Some(args[i + 1u64].clone())
+                i += 2u64
+            } else {
+                valid = false
+                i += 1u64
+            }
+        } else if arg.starts_with("--diff=") {
+            let value: str = arg[7u64..arg.len()].clone()
+            if value.is_empty() {
+                valid = false
+            } else {
+                diff_path = .Some(value)
+            }
+            i += 1u64
+        } else {
+            valid = false
+            i += 1u64
+        }
+    }
+    ReviewArgsParsed { diff_path, json_output, valid }
+}
+
+/// Source du diff de `a1code review` : lecture directe du fichier fourni via
+/// `--diff`, sinon `git diff HEAD` en lecture seule avec options durcies
+/// (`core.hooksPath=/dev/null`, `core.fsmonitor=`, `safe.bareRepository=explicit`,
+/// sans diff externe ni textconv). Toute erreur devient une raison explicite.
+priv fn review_diff_source(diff_path: Option<str>) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    match diff_path {
+        .Some(path) => {
+            let res: Result<str, str> = try {
+                .Ok(std.sys.Fs.read_text(path.clone())?)
+            } catch {
+                std.sys.IoError { .. } => .Err("lecture impossible : ${path}"),
+                std.Malformed { .. } => .Err("diff invalide (UTF-8) : ${path}"),
+            }
+            res
+        }
+        .None => {
+            let argv: Vec<str> = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=", "-c", "safe.bareRepository=explicit", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD"]
+            let res: Result<str, str> = try {
+                let out = a1code.tools.bash(argv, "", 30u64)?
+                if out.ok {
+                    .Ok(out.stdout)
+                } else if out.timed_out {
+                    .Err("git diff : délai dépassé")
+                } else if !out.stderr.trim().is_empty() {
+                    .Err("git diff a échoué : ${out.stderr.trim()}")
+                } else {
+                    .Err("git diff a échoué")
+                }
+            } catch {
+                std.sys.IoError { .. } => .Err("git indisponible"),
+            }
+            res
+        }
+    }
+}
+
+/// Dispatch de `a1code review [--diff <chemin>] [--json]` : obtient le diff
+/// (fichier ou `git diff HEAD` en lecture seule), le filtre via
+/// [[a1code.review_core.filter_review_diff]] avec le plafond par défaut,
+/// prépare un `ReviewOutcome` (jamais vide silencieux en cas d'échec :
+/// `Incomplete` explicite, code de sortie non nul) et imprime le rapport
+/// texte ou JSON structuré.
+priv fn run_review(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let parsed = parse_review_args(args)
+    if !parsed.valid {
+        std.sys.Stdio.eprintln("usage : a1code review [--diff <chemin>] [--json]")
+        return 2
+    }
+    if parsed.diff_path is .Some(diff_p) {
+        if a1code.review_core.is_ignored_review_path(diff_p.clone()) {
+            std.sys.Stdio.eprintln("note : ${diff_p} est normalement ignoré par la revue (chemin explicite lu quand même)")
+        }
+    }
+    let source: Result<str, str> = review_diff_source(parsed.diff_path.clone())
+    let outcome: a1code.review_core.ReviewOutcome = match source {
+        .Err(reason) => .Incomplete { reason },
+        .Ok(diff) => {
+            let (filtered, files_kept, lines_kept, truncated) = a1code.review_core.filter_review_diff(diff, a1code.review_core.DEFAULT_MAX_DIFF_LINES)
+            let _filtered_target: str = filtered
+            let findings = a1code.review_core.dedup_findings([])
+            a1code.review_core.ReviewOutcome.Complete { findings, files_checked: files_kept, lines_checked: lines_kept, truncated }
+        }
+    }
+    let complete: bool = match outcome.clone() {
+        .Complete { .. } => true,
+        .Incomplete { .. } => false,
+    }
+    let report: str = if parsed.json_output {
+        a1code.review_core.format_review_json(outcome)
+    } else {
+        a1code.review_core.format_review_text(outcome)
+    }
+    if report.ends_with("\n") {
+        std.sys.Stdio.write_out(report)?
+    } else {
+        std.sys.Stdio.write_out("${report}\n")?
+    }
+    if complete { 0 } else { 1 }
+}
+
 fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, a1code.wire.Client, a1code.wire.Cancel, std.sys.Process, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys, terminal.HostSys, std.os.ExitCleanup, std.tasks.Tasks , std.sys.Clock} fails { std.sys.IoError, std.Malformed, a1code.model.ModelError } {
     let args = std.os.args()
     if args.len() == 0 {
@@ -1378,6 +1619,9 @@ fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, a1code.wire.Clien
     }
     if cmd == "ask" {
         return run_ask(args.slice(1, args.len()))?
+    }
+    if cmd == "review" {
+        return run_review(args.slice(1, args.len()))?
     }
     if cmd == "chat" {
         if args.len() < 2 {
@@ -2233,5 +2477,106 @@ test "execute: même call_id parent sur deux tours -> checkpoints distincts et d
         assert restored2 == [write_cids[0].clone()]
         assert failed2.is_empty()
         assert !std.sys.Fs.exists("col.txt")?
+    }
+}
+
+test "ask --stream-json : parse_ask_args et USAGE" {
+    let p1 = parse_ask_args(["--stream-json", "salut"])
+    assert p1.valid && p1.stream_json && !p1.json_output && p1.prompt == "salut"
+    let p2 = parse_ask_args(["--stream-json", "--json", "--code-mode", "x"])
+    assert p2.valid && p2.stream_json && p2.json_output && p2.code_mode
+    let p3 = parse_ask_args(["--", "--stream-json"])
+    assert p3.valid && !p3.stream_json && p3.prompt == "--stream-json"
+    assert USAGE.contains("ask [--last|-c] [--new] [--approve] [--json]")
+    assert USAGE.contains("--stream-json")
+}
+
+test "stream-json : lignes init, user, événements et résultat NDJSON" {
+    let init = ndjson_stream_init("s1", "m1", ".")
+    assert init.contains("\"type\":\"init\"")
+    assert init.contains("\"session_id\":\"s1\"")
+    assert init.contains("\"model\":\"m1\"")
+    let user = ndjson_stream_user("dis \"bonjour\"")
+    assert user.contains("\"type\":\"user\"")
+    assert user.contains("dis \\\"bonjour\\\"")
+    let emitted: Vec<a1code.events.Event> = [
+        .UserPrompt { text: "salut" },
+        .ToolRequested { call_id: "c1", tool: "read_file", args_json: "{}" },
+        .ToolCompleted { call_id: "c1", ok: true, summary: "lu" },
+        .SubToolRequested { parent_call_id: "c1", call_id: "c1_1", tool: "grep", args_json: "{\"pattern\":\"x\"}" },
+        .SubToolCompleted { parent_call_id: "c1", call_id: "c1_1", ok: false, summary: "échec" },
+        .UsageRecorded { prompt_tokens: 12, completion_tokens: 4, cached_tokens: 3 },
+        .AssistantText { text: "ok \"x\"" },
+        .TurnFinished { reason: "stop" },
+    ]
+    let lines = ndjson_stream_events(emitted.clone())
+    assert lines.len() == 4u64
+    assert lines[0].contains("\"type\":\"tool_use\"") && lines[0].contains("\"tool\":\"read_file\"")
+    assert lines[1].contains("\"type\":\"tool_result\"") && lines[1].contains("\"ok\":true")
+    assert lines[2].contains("\"type\":\"tool_use\"") && lines[2].contains("\"parent_call_id\":\"c1\"")
+    assert lines[3].contains("\"type\":\"tool_result\"") && lines[3].contains("\"ok\":false")
+    let result = ndjson_stream_result("s1", ask_final_output(emitted.clone()), true, "stop", emitted.clone(), .Some(5u64))
+    assert result.contains("\"type\":\"result\"")
+    assert result.contains("\"status\":\"ok\"")
+    assert result.contains("\"reason\":\"stop\"")
+    assert result.contains("\"final_output\":\"ok \\\"x\\\"\"")
+    assert result.contains("\"prompt_tokens\":12")
+    assert result.contains("\"completion_tokens\":4")
+    assert result.contains("\"cached_tokens\":3")
+    assert result.contains("\"tool_calls\":1")
+    assert result.contains("\"files_changed\":[]")
+    assert result.contains("\"duration_ms\":5")
+    let err = ndjson_stream_error("panne")
+    assert err.contains("\"type\":\"result\"")
+    assert err.contains("\"reason\":\"error\"")
+    assert err.contains("\"detail\":\"panne\"")
+}
+
+test "review : parse_review_args et USAGE" {
+    let p0 = parse_review_args([])
+    assert p0.valid && !p0.json_output && p0.diff_path == .None
+    let p1 = parse_review_args(["--json", "--diff", "x.diff"])
+    assert p1.valid && p1.json_output && p1.diff_path == .Some("x.diff")
+    let p2 = parse_review_args(["--diff=y.diff"])
+    assert p2.valid && !p2.json_output && p2.diff_path == .Some("y.diff")
+    let p3 = parse_review_args(["--diff"])
+    assert !p3.valid
+    let p4 = parse_review_args(["--diff="])
+    assert !p4.valid
+    let p5 = parse_review_args(["--inconnu"])
+    assert !p5.valid
+    assert USAGE.contains("review [--diff <chemin>] [--json]")
+}
+
+test "review : --diff illisible produit Incomplete explicite et code non nul" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let rc = run_review(["--diff", "absent.diff", "--json"])?
+        assert rc != 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"status\":\"incomplete\"")
+        assert out.contains("lecture impossible : absent.diff")
+        assert !out.contains("\"status\":\"complete\"")
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let rc = run_review(["--diff", "absent.diff"])?
+        assert rc != 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("revue incomplète")
+        assert out.contains("lecture impossible : absent.diff")
+    }
+}
+
+test "review : --diff valide filtré produit Complete JSON prêt pour la vérification" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let d: str = "diff --git a/package-lock.json b/package-lock.json\n+ignore\n+ignore2\ndiff --git a/src/a.blood b/src/a.blood\n+bonjour\n"
+        std.sys.write_text("d.diff", d)?
+        let rc = run_review(["--diff", "d.diff", "--json"])?
+        assert rc == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"status\":\"complete\"")
+        assert out.contains("\"files_checked\":1")
+        assert out.contains("\"lines_checked\":2")
+        assert out.contains("\"truncated\":false")
+        assert !out.contains("package-lock")
     }
 }

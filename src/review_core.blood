@@ -1,0 +1,322 @@
+namespace a1code.review_core
+
+/// Plafond par défaut du diff transmis à la revue (lignes conservées).
+pub const DEFAULT_MAX_DIFF_LINES: u64 = 8_000
+
+/// Un constat de revue : localisation, nature, gravité sécurité, problème,
+/// entrée concernée et preuve. Pur, sérialisable en JSON.
+@derive(std.Json, Eq, Show)
+pub struct ReviewFinding {
+    file: str
+    line: u64
+    kind: str
+    security: bool
+    problem: str
+    input: str
+    proof: str
+}
+
+/// Issue d'une revue : `Complete` porte les constats et les compteurs de la
+/// cible filtrée ; `Incomplete` porte toujours une raison explicite — un
+/// échec de lecture ou d'analyse ne produit jamais une liste vide silencieuse.
+@derive(std.Json, Eq, Show)
+pub enum ReviewOutcome {
+    Complete { findings: Vec<ReviewFinding>, files_checked: u64, lines_checked: u64, truncated: bool }
+    Incomplete { reason: str }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn base_name(path: str) -> str {
+    let slash: u64 = 0
+    let found: bool = false
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            slash = i
+            found = true
+        }
+    }
+    if found {
+        path[slash + 1u64..path.len()].clone()
+    } else {
+        path.clone()
+    }
+}
+
+/// Vrai si le chemin désigne un fichier de bruit à ignorer pendant la revue :
+/// lockfiles, fichiers minifiés, générés courants et dossiers de dépendances
+/// ou de sortie. Comparaison insensible à la casse, séparateurs `/` ou `\`.
+pub fn is_ignored_review_path(path: str) -> bool {
+    let normalized: str = ascii_lower(path.trim().replace("\\", "/"))
+    if normalized.is_empty() {
+        return false
+    }
+    let base: str = base_name(normalized.clone())
+    if base == "package-lock.json" || base == "cargo.lock" || base == "pnpm-lock.yaml" || base == "yarn.lock" || base == "poetry.lock" || base == "package.lock" || base == "composer.lock" || base == "gemfile.lock" || base == "go.sum" {
+        return true
+    }
+    if base.ends_with(".lock") {
+        return true
+    }
+    if base.ends_with(".min.js") || base.ends_with(".min.css") || base.ends_with(".js.map") || base.ends_with(".css.map") || base.ends_with(".map") {
+        return true
+    }
+    if base.ends_with(".pb.go") || base.ends_with(".pb.cc") || base.ends_with(".pb.h") || base.ends_with("_pb2.py") || base.ends_with(".g.dart") || base.ends_with(".freezed.dart") || base.ends_with(".generated.ts") || base.ends_with(".generated.go") || base.contains(".generated.") || base.contains(".gen.") {
+        return true
+    }
+    let wrapped: str = "/${normalized}/"
+    if wrapped.contains("/node_modules/") || wrapped.contains("/vendor/") || wrapped.contains("/dist/") || wrapped.contains("/build/") || wrapped.contains("/target/") || wrapped.contains("/__pycache__/") || wrapped.contains("/coverage/") || wrapped.contains("/generated/") || wrapped.contains("/.a1code/") {
+        return true
+    }
+    false
+}
+
+/// Chemin du fichier cible d'une ligne d'en-tête `diff --git a/... b/...`
+/// (préfère la forme `b/`, repli sur `a/`).
+priv fn diff_header_path(line: str) -> str {
+    if line.len() <= 11u64 {
+        return ""
+    }
+    let rest: str = line[11u64..line.len()].clone()
+    let fallback: str = ""
+    for tok in rest.split(" ") {
+        let cleaned: str = tok.replace("\"", "")
+        if cleaned.starts_with("b/") && cleaned.len() > 2u64 {
+            return cleaned[2u64..cleaned.len()].clone()
+        }
+        if cleaned.starts_with("a/") && cleaned.len() > 2u64 {
+            fallback = cleaned[2u64..cleaned.len()].clone()
+        }
+    }
+    fallback
+}
+
+/// Filtre un diff unifié : les sections `diff --git` des fichiers ignorés
+/// ([[is_ignored_review_path]]) sont retirées, la sortie est bornée
+/// strictement à `max_lines` lignes utiles, et les compteurs
+/// `(fichiers conservés, lignes conservées, tronqué)` décrivent la cible.
+pub fn filter_review_diff(diff: str, max_lines: u64) -> (str, u64, u64, bool) {
+    if diff.is_empty() {
+        return ("", 0u64, 0u64, false)
+    }
+    let lines = diff.lines()
+    if lines.is_empty() {
+        return ("", 0u64, 0u64, false)
+    }
+    let out: Vec<str> = []
+    let files_kept: u64 = 0u64
+    let lines_kept: u64 = 0u64
+    let truncated: bool = false
+    let skipping: bool = false
+    let at_kept_header: bool = false
+    for line in lines {
+        let line_s: str = line.clone()
+        at_kept_header = false
+        if line_s.starts_with("diff --git ") {
+            skipping = false
+            let path: str = diff_header_path(line_s.clone())
+            if !path.is_empty() && is_ignored_review_path(path) {
+                skipping = true
+            } else {
+                at_kept_header = true
+            }
+        }
+        if skipping {
+            continue
+        }
+        if lines_kept >= max_lines {
+            truncated = true
+            break
+        }
+        out.push(line_s)
+        lines_kept += 1u64
+        if at_kept_header {
+            files_kept += 1u64
+        }
+    }
+    if out.is_empty() {
+        return ("", 0u64, 0u64, truncated)
+    }
+    let filtered: str = "${std.text.join(out, "\n")}\n"
+    (filtered, files_kept, lines_kept, truncated)
+}
+
+/// Déduplique les constats par clé `(file, line, kind, problem trim + minuscule)`
+/// en conservant la première occurrence dans l'ordre d'entrée.
+pub fn dedup_findings(findings: Vec<ReviewFinding>) -> Vec<ReviewFinding> {
+    let out: Vec<ReviewFinding> = []
+    let seen: Set<str> = Set.new<str>()
+    for f in findings {
+        let key: str = "${f.file}\n${f.line}\n${f.kind}\n${ascii_lower(f.problem.trim())}"
+        if seen.insert(key) {
+            out.push(f.clone())
+        }
+    }
+    out
+}
+
+priv fn bool_json(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn finding_json(f: ReviewFinding) -> str {
+    "{\"file\":${std.json.encode(f.file)},\"line\":${f.line},\"kind\":${std.json.encode(f.kind)},\"security\":${bool_json(f.security)},\"problem\":${std.json.encode(f.problem)},\"input\":${std.json.encode(f.input)},\"proof\":${std.json.encode(f.proof)}}"
+}
+
+/// Rendu JSON structuré d'une issue de revue : `status` (`complete` ou
+/// `incomplete`), constats et compteurs de cible, ou raison explicite.
+pub fn format_review_json(outcome: ReviewOutcome) -> str {
+    match outcome {
+        .Complete { findings, files_checked, lines_checked, truncated } => {
+            let items: Vec<str> = []
+            for f in findings {
+                items.push(finding_json(f.clone()))
+            }
+            "{\"status\":\"complete\",\"findings\":[${std.text.join(items, ",")}],\"files_checked\":${files_checked},\"lines_checked\":${lines_checked},\"truncated\":${bool_json(truncated)}}"
+        }
+        .Incomplete { reason } => {
+            "{\"status\":\"incomplete\",\"reason\":${std.json.encode(reason)}}"
+        }
+    }
+}
+
+/// Rendu texte lisible d'une issue de revue. `Incomplete` affiche toujours la
+/// raison de l'échec ; `Complete` liste les constats ou signale qu'aucun
+/// problème n'a été relevé.
+pub fn format_review_text(outcome: ReviewOutcome) -> str {
+    match outcome {
+        .Incomplete { reason } => "revue incomplète : ${reason}\n",
+        .Complete { findings, files_checked, lines_checked, truncated } => {
+            let out: str = "revue complète : ${files_checked} fichier(s), ${lines_checked} ligne(s)\n"
+            if truncated {
+                out.push("diff tronqué (plafond de lignes atteint)\n")
+            }
+            if findings.is_empty() {
+                out.push("aucun problème détecté\n")
+            } else {
+                for f in findings {
+                    let sec: str = if f.security { " [sécurité]" } else { "" }
+                    out.push("${f.file}:${f.line} [${f.kind}]${sec} ${f.problem}\n")
+                    out.push("  entrée : ${f.input}\n")
+                    out.push("  preuve : ${f.proof}\n")
+                }
+            }
+            out
+        }
+    }
+}
+
+test "is_ignored_review_path : lockfiles, minifiés, générés et dossiers de bruit" {
+    assert is_ignored_review_path("package-lock.json")
+    assert is_ignored_review_path("front/package-lock.json")
+    assert is_ignored_review_path("Cargo.lock")
+    assert is_ignored_review_path("pnpm-lock.yaml")
+    assert is_ignored_review_path("yarn.lock")
+    assert is_ignored_review_path("poetry.lock")
+    assert is_ignored_review_path("package.lock")
+    assert is_ignored_review_path("assets/app.min.js")
+    assert is_ignored_review_path("assets/app.min.css")
+    assert is_ignored_review_path("dist/index.js")
+    assert is_ignored_review_path("node_modules/pkg/index.js")
+    assert is_ignored_review_path("src/api.pb.go")
+    assert is_ignored_review_path("src/model.g.dart")
+    assert is_ignored_review_path("src/schema.generated.ts")
+    assert is_ignored_review_path("src\\generated\\client.ts")
+    assert !is_ignored_review_path("src/main.blood")
+    assert !is_ignored_review_path("README.md")
+    assert !is_ignored_review_path("src/minifier.rs")
+    assert !is_ignored_review_path("")
+}
+
+test "filter_review_diff : sections ignorées retirées, compteurs, plafond strict" {
+    let diff: str = "diff --git a/package-lock.json b/package-lock.json\nindex 1..2 100644\n--- a/package-lock.json\n+++ b/package-lock.json\n@@ -1 +1 @@\n-ancien\n+nouveau\ndiff --git a/src/main.blood b/src/main.blood\n--- a/src/main.blood\n+++ b/src/main.blood\n@@ -1 +1 @@\n-a\n+b\n"
+    let (filtered, files_kept, lines_kept, truncated) = filter_review_diff(diff, 8_000u64)
+    assert !filtered.contains("package-lock.json")
+    assert filtered.contains("diff --git a/src/main.blood b/src/main.blood")
+    assert filtered.contains("+b")
+    assert files_kept == 1u64
+    assert !truncated
+    assert lines_kept == 6u64
+    assert filtered.lines().len() == lines_kept
+
+    let (cut, files_cut, lines_cut, trunc_cut) = filter_review_diff(diff, 2u64)
+    assert trunc_cut
+    assert lines_cut == 2u64
+    assert files_cut == 1u64
+    assert cut.lines().len() <= 2u64
+    assert cut.starts_with("diff --git a/src/main.blood")
+
+    let (zero, files_zero, lines_zero, trunc_zero) = filter_review_diff(diff, 0u64)
+    assert zero == ""
+    assert files_zero == 0u64 && lines_zero == 0u64 && trunc_zero
+
+    let (empty, ef, el, et) = filter_review_diff("", 10u64)
+    assert empty == "" && ef == 0u64 && el == 0u64 && !et
+}
+
+test "filter_review_diff : diff sans section ou uniquement ignoré" {
+    let only_ignored: str = "diff --git a/yarn.lock b/yarn.lock\n--- a/yarn.lock\n+++ b/yarn.lock\n@@ -1 +1 @@\n-a\n+b\n"
+    let (out1, f1, l1, t1) = filter_review_diff(only_ignored, 100u64)
+    assert out1 == ""
+    assert f1 == 0u64 && l1 == 0u64 && !t1
+    let raw: str = "juste du texte\nsans en-tête\n"
+    let (out2, f2, l2, t2) = filter_review_diff(raw, 100u64)
+    assert out2 == "juste du texte\nsans en-tête\n"
+    assert f2 == 0u64 && l2 == 2u64 && !t2
+}
+
+test "dedup_findings : clé file/line/kind/problem normalisée, premier conservé" {
+    let a = ReviewFinding { file: "src/a.blood", line: 10u64, kind: "bug", security: false, problem: "Division par zéro", input: "x / y", proof: "y == 0" }
+    let b = ReviewFinding { file: "src/a.blood", line: 10u64, kind: "bug", security: false, problem: "  division par zéro ", input: "x / y", proof: "y == 0" }
+    let c = ReviewFinding { file: "src/a.blood", line: 11u64, kind: "bug", security: false, problem: "Division par zéro", input: "x / y", proof: "y == 0" }
+    let d = ReviewFinding { file: "src/a.blood", line: 10u64, kind: "sec", security: true, problem: "Division par zéro", input: "x / y", proof: "y == 0" }
+    let out = dedup_findings([a, b, c, d])
+    assert out.len() == 3u64
+    assert out[0].input == "x / y"
+    assert out[0].security == false
+    assert out[1].line == 11u64
+    assert out[2].kind == "sec" && out[2].security
+}
+
+test "format_review_json et format_review_text : Complete et Incomplete explicite" {
+    let f = ReviewFinding { file: "src/a.blood", line: 4u64, kind: "injection", security: true, problem: "Entrée non échappée", input: "cmd \"x\"", proof: "ligne 4 concatène" }
+    let complete = ReviewOutcome.Complete { findings: dedup_findings([f.clone(), f.clone()]), files_checked: 2u64, lines_checked: 15u64, truncated: true }
+    let js = format_review_json(complete.clone())
+    assert js.contains("\"status\":\"complete\"")
+    assert js.contains("\"files_checked\":2")
+    assert js.contains("\"lines_checked\":15")
+    assert js.contains("\"truncated\":true")
+    assert js.contains("\"security\":true")
+    assert js.contains("Entrée non échappée")
+    assert js.contains("cmd \\\"x\\\"")
+    let txt = format_review_text(complete)
+    assert txt.contains("revue complète : 2 fichier(s), 15 ligne(s)")
+    assert txt.contains("diff tronqué")
+    assert txt.contains("src/a.blood:4 [injection] [sécurité] Entrée non échappée")
+    assert txt.contains("entrée : cmd \"x\"")
+    assert txt.contains("preuve : ligne 4 concatène")
+
+    let vide = ReviewOutcome.Complete { findings: [], files_checked: 0u64, lines_checked: 0u64, truncated: false }
+    assert format_review_json(vide.clone()).contains("\"findings\":[]")
+    assert format_review_text(vide).contains("aucun problème détecté")
+
+    let inc = ReviewOutcome.Incomplete { reason: "lecture impossible : absent.diff" }
+    let inc_js = format_review_json(inc.clone())
+    assert inc_js.contains("\"status\":\"incomplete\"")
+    assert inc_js.contains("lecture impossible : absent.diff")
+    let inc_txt = format_review_text(inc)
+    assert inc_txt.contains("revue incomplète")
+    assert inc_txt.contains("lecture impossible : absent.diff")
+    assert !inc_txt.contains("aucun problème détecté")
+}
