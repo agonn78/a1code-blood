@@ -97,6 +97,10 @@ priv struct ClipboardRequest {
 
 pub const QUEUE_CAP: u64 = 20
 
+/// Durée de vie des notices temporaires de la barre de statut (2,5 s ; avec
+/// un tick de 500 ms, la disparition est observée entre 2,5 s et 3,0 s).
+priv const NOTICE_TTL_NS: u64 = 2_500_000_000u64
+
 /// Genre du menu unique façon typ0 (entre deux lignes `─`).
 @derive(Copy, Eq, Show)
 priv enum MenuKind {
@@ -254,6 +258,10 @@ pub struct App {
     live: str
     pending_echo: str
     notice: str
+    /// Dernière notice observée par `sync_notice_ttl` (détection de changement).
+    notice_seen: str
+    /// Échéance absolue (ns) de la notice temporaire courante ; 0 = non armée.
+    notice_expires_ns: u64
     scroll_back: u64
     turn_generation: u64
     turn_started_ns: u64
@@ -387,6 +395,8 @@ pub fn new_app(move session: a1code.events.State, cfg: AppConfig) -> App {
         live: "",
         pending_echo: "",
         notice: "",
+        notice_seen: "",
+        notice_expires_ns: 0u64,
         scroll_back: 0u64,
         turn_generation: 0u64,
         turn_started_ns: 0u64,
@@ -514,6 +524,9 @@ priv fn switch_session_context(mut app: App, move s: a1code.events.State) -> u64
     app.subagent_view = .None
     app.expanded_compactions = []
     app.hit_zones = []
+    app.notice = ""
+    app.notice_seen = ""
+    app.notice_expires_ns = 0u64
     reset_thinking_ephemeral(mut app)
     set_session(mut app, s)
     dropped
@@ -1026,6 +1039,60 @@ priv fn update_model_selection(mut app: App, model_name: str) needs { std.sys.En
 
 pub fn is_error_notice(line: str) -> bool {
     line.starts_with("erreur") || line.starts_with("attention")
+}
+
+/// Vrai si la notice est une confirmation/bascule temporaire destinée à
+/// disparaître automatiquement. Restent visibles : erreurs, avertissements,
+/// opérations en cours (suffixe `…`) et état de file (`en file (`).
+priv fn is_transient_notice(msg: str) -> bool {
+    if msg.is_empty() {
+        return false
+    }
+    if is_error_notice(msg.clone()) {
+        return false
+    }
+    if msg.starts_with("attention") || msg.starts_with("avertissement") {
+        return false
+    }
+    if msg.ends_with("…") {
+        return false
+    }
+    if msg.starts_with("en file (") {
+        return false
+    }
+    true
+}
+
+/// Synchronise l'échéance de la notice courante avec `now_ns`.
+/// Arme `now_ns + NOTICE_TTL_NS` pour les notices temporaires ; efface la
+/// notice et rend `true` quand elle est expirée. Ne fait rien et rend `false`
+/// sinon.
+priv fn sync_notice_ttl(mut app: App, now_ns: u64) -> bool {
+    if app.notice.is_empty() {
+        app.notice_seen = ""
+        app.notice_expires_ns = 0u64
+        return false
+    }
+    if app.notice != app.notice_seen {
+        app.notice_seen = app.notice.clone()
+        app.notice_expires_ns = if is_transient_notice(app.notice.clone()) && now_ns > 0u64 {
+            now_ns + NOTICE_TTL_NS
+        } else {
+            0u64
+        }
+        return false
+    }
+    if app.notice_expires_ns == 0u64 && is_transient_notice(app.notice.clone()) && now_ns > 0u64 {
+        app.notice_expires_ns = now_ns + NOTICE_TTL_NS
+        return false
+    }
+    if app.notice_expires_ns > 0u64 && now_ns >= app.notice_expires_ns {
+        app.notice = ""
+        app.notice_seen = ""
+        app.notice_expires_ns = 0u64
+        return true
+    }
+    false
 }
 
 @derive(Copy, Eq)
@@ -8008,6 +8075,10 @@ priv fn draw_subagent_view(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme, t
 
 pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
     app.last_now_ns = v.now()
+    // Le tick de `pkg/tui` (500 ms) marque le runtime dirty puis rappelle
+    // `draw_app` sans événement clavier/souris : l'expiration est donc
+    // appliquée ici pour que la notice disparaisse au prochain tick.
+    let _ = sync_notice_ttl(mut app, app.last_now_ns)
     let raw_w = v.width().to_u64()
     let raw_h = v.height().to_u64()
     let (pad_x, pad_y) = ui_padding(raw_w, raw_h)
@@ -12097,4 +12168,114 @@ test "tui: souris — sous-agents, groupes d'outils, approbation et menus" {
     std.sync.Shared.release_mutex<u64>(move cancel_cell)
     release_question_cell(move question_cell)
     std.sync.Shared.release_mutex<Vec<(str, bool)>>(move ctl_reg)
+}
+
+test "tui: notices temporaires effacées après 2,5 s" {
+    let transients: Vec<str> = [
+        "thinking en temps réel activé",
+        "thinking en temps réel désactivé",
+        "outils web activés (web_search + web_fetch, moteur Exa)",
+        "outils web désactivés",
+        "outils dépliés (ctrl+o)",
+        "outils repliés (ctrl+o)",
+        "autorisation de session activée (hors écritures sensibles)",
+        "modèle : foo",
+        "effort : high",
+        "copié (12 caractères, presse-papiers du terminal)",
+    ]
+    let t0: u64 = 1_000_000_000u64
+    for i in 0..transients.len() {
+        let msg = transients[i].clone()
+        assert is_transient_notice(msg.clone())
+        let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        app.notice = msg.clone()
+        assert !sync_notice_ttl(mut app, t0)
+        assert app.notice_expires_ns == t0 + NOTICE_TTL_NS
+        assert !sync_notice_ttl(mut app, t0 + 2_000_000_000u64)
+        assert app.notice == msg
+        assert sync_notice_ttl(mut app, t0 + NOTICE_TTL_NS)
+        assert app.notice.is_empty()
+        assert app.notice_seen.is_empty()
+        assert app.notice_expires_ns == 0u64
+        assert !sync_notice_ttl(mut app, t0 + NOTICE_TTL_NS + 1u64)
+    }
+}
+
+test "tui: changement de notice avant expiration réarme le timer" {
+    let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+    let t0: u64 = 5_000_000_000u64
+    app.notice = "modèle : foo"
+    assert !sync_notice_ttl(mut app, t0)
+    assert app.notice_expires_ns == t0 + NOTICE_TTL_NS
+    let t1: u64 = t0 + 2_000_000_000u64
+    app.notice = "effort : high"
+    assert !sync_notice_ttl(mut app, t1)
+    assert app.notice_expires_ns == t1 + NOTICE_TTL_NS
+    assert !sync_notice_ttl(mut app, t1 + 2_400_000_000u64)
+    assert app.notice == "effort : high"
+    assert sync_notice_ttl(mut app, t1 + NOTICE_TTL_NS)
+    assert app.notice.is_empty()
+}
+
+test "tui: notices erreur, avertissement et en cours ne disparaissent jamais" {
+    let persistents: Vec<str> = [
+        "erreur : boom",
+        "attention : danger",
+        "avertissement : prudence",
+        "compaction en cours…",
+        "lecture du presse-papiers…",
+        "presse-papiers : lecture en cours…",
+        "en file (2) — envoyé après la réponse",
+    ]
+    let t0: u64 = 1_000_000_000u64
+    for i in 0..persistents.len() {
+        let msg = persistents[i].clone()
+        assert !is_transient_notice(msg.clone())
+        let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        app.notice = msg.clone()
+        assert !sync_notice_ttl(mut app, t0)
+        assert app.notice_expires_ns == 0u64
+        assert !sync_notice_ttl(mut app, t0 + 10_000_000_000u64)
+        assert app.notice == msg
+    }
+    assert !is_transient_notice("")
+}
+
+test "tui: draw_app efface la notice expirée sans événement clavier/souris (tick)" {
+    let app = new_app(sample_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+    app.notice = "thinking en temps réel activé"
+    let t = tui.TestApp.new<Msg>(80, 24)
+    t.tick(1_000_000_000u64)
+    t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+    assert t.contains("thinking en temps réel activé")
+    assert app.notice_expires_ns == 3_500_000_000u64
+    // À t + 2,0 s (3,0 s absolu) : encore visible.
+    t.tick(2_000_000_000u64)
+    t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+    assert app.notice == "thinking en temps réel activé"
+    assert t.contains("thinking en temps réel activé")
+    // Au tick suivant, t + 2,5 s (3,5 s absolu) : disparue.
+    t.tick(500_000_000u64)
+    t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+    assert app.notice.is_empty()
+    assert !t.contains("thinking en temps réel")
+    // Une notice d'erreur reste affichée après le même délai.
+    app.notice = "erreur : boom"
+    t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+    t.tick(10_000_000_000u64)
+    t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+    assert app.notice == "erreur : boom"
+    assert t.contains("erreur : boom")
+}
+
+test "tui: status bar — espace entre notice et première pilule" {
+    let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+    app.display_cwd = "/tmp/demo"
+    app.notice = "modèle : foo"
+    let l = status_bar_layout(app, 100u64)
+    assert !l.notice_part.is_empty()
+    assert !l.pills.is_empty()
+    let left_w: u64 = display_width(l.left_core.clone()) + display_width(l.notice_part.clone())
+    assert l.pills[0u64].start >= left_w + 1u64
+    assert l.pills[0u64].start - left_w >= 1u64
 }
