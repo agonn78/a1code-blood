@@ -203,7 +203,7 @@ pub fn ClientResponse.filter_status_ok(move r: ClientResponse) -> ClientResponse
 
 pub fn ClientResponse.text(r: ClientResponse) -> str fails { ClientError } {
     try { std.text.from_utf8(r.body.clone())? } catch {
-        std.Malformed { .. } => fail ClientError.Request { url: "", kind: RequestError.Transport { detail: "corps de réponse non UTF-8" } },
+        std.Malformed { .. } => fail request_error("", RequestError.Transport { detail: "corps de réponse non UTF-8" }),
     }
 }
 
@@ -293,6 +293,51 @@ pub fn Client.close_body_quiet(move handle: BodyHandle) needs { a1code.wire.Clie
         e => .Err(e),
     }
     let _ = res
+}
+
+// ---------------------------------------------------------------------------
+// Assainissement des erreurs (secrets et userinfo/query sensibles)
+// ---------------------------------------------------------------------------
+
+priv fn redact_client_error(err: ClientError) -> ClientError {
+    match err {
+        ClientError.Request { url, kind } => {
+            let safe_url: str = a1code.secrets.redact_url(url)
+            let safe_kind: RequestError = match kind {
+                RequestError.InvalidUrl { detail } => RequestError.InvalidUrl { detail: a1code.secrets.redact_secrets(detail) },
+                RequestError.Connect { detail } => RequestError.Connect { detail: a1code.secrets.redact_secrets(detail) },
+                RequestError.Transport { detail } => RequestError.Transport { detail: a1code.secrets.redact_secrets(detail) },
+                RequestError.TooLarge { detail } => RequestError.TooLarge { detail: a1code.secrets.redact_secrets(detail) },
+                RequestError.InvalidHeader { err: header_err } => RequestError.InvalidHeader { err: header_err.clone() },
+                RequestError.Timeout { phase } => RequestError.Timeout { phase },
+                RequestError.Cancelled => RequestError.Cancelled,
+            }
+            ClientError.Request { url: safe_url, kind: safe_kind }
+        },
+        ClientError.Response { status, body } => ClientError.Response { status, body: body.clone() },
+    }
+}
+
+priv fn request_error(url: str, kind: RequestError) -> ClientError {
+    redact_client_error(ClientError.Request { url: url.clone(), kind: kind.clone() })
+}
+
+/// Partie autorité/chemin initiale de l'URL (`hote[:port]` sans `/`, `?`, `#`).
+priv fn url_host_part(url: str) -> str {
+    let start: u64 = try { std.text.find(url.clone(), "://")? + 3u64 } catch { std.NotFound { .. } => return "" }
+    let n: u64 = url.len()
+    let end: u64 = if start <= n { start } else { return "" }
+    while end < n {
+        let b: u8 = url.byte(end)
+        if b == '/' || b == '?' || b == '#' {
+            break
+        }
+        end += 1u64
+    }
+    if end <= start {
+        return ""
+    }
+    url[start..end].clone()
 }
 
 // ---------------------------------------------------------------------------
@@ -424,6 +469,13 @@ pub fn curl_timeout_secs(ms: u64) -> u64 {
 /// Construit la config curl à envoyer sur stdin (`curl -q --config -`).
 /// `GET` n'émet pas de corps ; seules les méthodes `GET` et `POST` sont admises.
 pub fn curl_config(req: ClientRequest) -> Result<str, ClientError> {
+    match curl_config_checked(req) {
+        .Ok(cfg) => .Ok(cfg),
+        .Err(e) => .Err(redact_client_error(e)),
+    }
+}
+
+priv fn curl_config_checked(req: ClientRequest) -> Result<str, ClientError> {
     if !req.url.starts_with("http://") && !req.url.starts_with("https://") {
         return .Err(ClientError.Request { url: req.url.clone(), kind: RequestError.InvalidUrl { detail: "URL http(s) requise" } })
     }
@@ -431,6 +483,15 @@ pub fn curl_config(req: ClientRequest) -> Result<str, ClientError> {
         if c == 10u32 || c == 13u32 {
             return .Err(ClientError.Request { url: req.url.clone(), kind: RequestError.InvalidUrl { detail: "URL multiligne interdite" } })
         }
+    }
+    if !a1code.secrets.is_safe_api_base(req.url.clone()) {
+        let host: str = url_host_part(req.url.clone())
+        let detail: str = if req.url.starts_with("http://") && !a1code.secrets.is_loopback_host(host) {
+            "URL http refusée : hôte loopback requis (utiliser https)"
+        } else {
+            "URL non sûre refusée : https requis (ou http vers un hôte loopback)"
+        }
+        return .Err(ClientError.Request { url: req.url.clone(), kind: RequestError.InvalidUrl { detail } })
     }
     let is_get: bool = req.method == "GET"
     if req.method != "GET" && req.method != "POST" {
@@ -665,7 +726,7 @@ priv fn curl_spawn(req: ClientRequest, env_entries: Vec<str>) -> Result<std.sys.
     }
     let child = match move child_opt {
         .Some(c) => c,
-        .None => return .Err(ClientError.Request { url: req.url.clone(), kind: RequestError.Transport { detail: "curl introuvable ou lancement impossible" } }),
+        .None => return .Err(request_error(req.url.clone(), RequestError.Transport { detail: "curl introuvable ou lancement impossible" })),
     }
     let werr: Option<std.sys.IoError> = try {
         child.write_all(std.bytes.of_str(cfg))?
@@ -675,7 +736,7 @@ priv fn curl_spawn(req: ClientRequest, env_entries: Vec<str>) -> Result<std.sys.
     }
     if werr is .Some(_) {
         child.abort()
-        return .Err(ClientError.Request { url: req.url.clone(), kind: RequestError.Transport { detail: "écriture de la requête vers curl impossible" } })
+        return .Err(request_error(req.url.clone(), RequestError.Transport { detail: "écriture de la requête vers curl impossible" }))
     }
     child.close_stdin()
     .Ok(child)
@@ -729,7 +790,7 @@ priv fn curl_body_read(move body: CurlBody, max_bytes: u64) -> (CurlBody, Result
     let body: CurlBody = body
     let limit: u64 = if max_bytes == 0u64 { 16_384u64 } else { max_bytes }
     if a1code.wire.Cancel.cancelled() || std.tasks.scope_cancelled() {
-        return (body, .Err(ClientError.Request { url: body.url.clone(), kind: RequestError.Cancelled }))
+        return (body, .Err(request_error(body.url.clone(), RequestError.Cancelled)))
     }
     if !body.buf.is_empty() {
         let take: u64 = if body.buf.len() > limit { limit } else { body.buf.len() }
@@ -747,7 +808,7 @@ priv fn curl_body_read(move body: CurlBody, max_bytes: u64) -> (CurlBody, Result
     }
     loop {
         if a1code.wire.Cancel.cancelled() || std.tasks.scope_cancelled() {
-            return (body, .Err(ClientError.Request { url: body.url.clone(), kind: RequestError.Cancelled }))
+            return (body, .Err(request_error(body.url.clone(), RequestError.Cancelled)))
         }
         let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
         let n: Result<u64, std.sys.IoError> = try { .Ok(body.child.read_stdout_within(mut tmp, 50_000_000u64)?) } catch {
@@ -758,14 +819,14 @@ priv fn curl_body_read(move body: CurlBody, max_bytes: u64) -> (CurlBody, Result
             .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) => 0u64,
             .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => 0u64,
             .Err(std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, .. }) => 0u64,
-            .Err(_) => return (body, .Err(ClientError.Request { url: body.url.clone(), kind: RequestError.Transport { detail: "lecture du flux curl impossible" } })),
+            .Err(_) => return (body, .Err(request_error(body.url.clone(), RequestError.Transport { detail: "lecture du flux curl impossible" }))),
         }
         if got > 0u64 {
             // Vérification après la tranche de lecture : sous BLOOD_THREADS=1
             // (sans tâche veilleuse), une annulation tombée pendant le read
             // court ne doit pas rendre un chunk supplémentaire.
             if a1code.wire.Cancel.cancelled() || std.tasks.scope_cancelled() {
-                return (body, .Err(ClientError.Request { url: body.url.clone(), kind: RequestError.Cancelled }))
+                return (body, .Err(request_error(body.url.clone(), RequestError.Cancelled)))
             }
             let now: u64 = std.sys.Clock.now()
             body.buf.push_bytes(tmp.view_of())
@@ -783,25 +844,25 @@ priv fn curl_body_read(move body: CurlBody, max_bytes: u64) -> (CurlBody, Result
             e => .Err(e),
         }
         match status_opt {
-            .Err(_) => return (body, .Err(ClientError.Request { url: body.url.clone(), kind: RequestError.Transport { detail: "état de curl indisponible" } })),
+            .Err(_) => return (body, .Err(request_error(body.url.clone(), RequestError.Transport { detail: "état de curl indisponible" }))),
             .Ok(.Some(exit)) => {
                 body.eof = true
                 match exit {
                     .Code { code } => {
                         if code != 0u8 {
                             let err_text: str = drain_child_stderr(mut body.child, 512u64)
-                            return (body, .Err(ClientError.Request { url: body.url.clone(), kind: RequestError.Transport { detail: exit_detail(code, err_text) } }))
+                            return (body, .Err(request_error(body.url.clone(), RequestError.Transport { detail: exit_detail(code, err_text) })))
                         }
                     }
-                    .Signal { number } => return (body, .Err(ClientError.Request { url: body.url.clone(), kind: RequestError.Transport { detail: "curl tué par signal ${number}" } })),
-                    .Unknown => return (body, .Err(ClientError.Request { url: body.url.clone(), kind: RequestError.Transport { detail: "curl terminé sans statut" } })),
+                    .Signal { number } => return (body, .Err(request_error(body.url.clone(), RequestError.Transport { detail: "curl tué par signal ${number}" }))),
+                    .Unknown => return (body, .Err(request_error(body.url.clone(), RequestError.Transport { detail: "curl terminé sans statut" }))),
                 }
                 return (body, .Ok(ClientBodyChunk { data: [], done: true }))
             }
             .Ok(.None) => {
                 let now: u64 = std.sys.Clock.now()
                 if body.idle_ms > 0u64 && now >= body.last_ns && now - body.last_ns >= body.idle_ms * 1_000_000u64 {
-                    return (body, .Err(ClientError.Request { url: body.url.clone(), kind: RequestError.Timeout { phase: TimeoutPhase.Idle } }))
+                    return (body, .Err(request_error(body.url.clone(), RequestError.Timeout { phase: TimeoutPhase.Idle })))
                 }
             }
         }
@@ -818,7 +879,7 @@ pub layer CurlClient(move env_entries: Vec<str>): Client needs { std.sys.Process
 
     fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
         if a1code.wire.Cancel.cancelled() || std.tasks.scope_cancelled() {
-            fail ClientError.Request { url: req.url.clone(), kind: RequestError.Cancelled }
+            fail request_error(req.url.clone(), RequestError.Cancelled)
         }
         let child: std.sys.IoChild = curl_spawn(req.clone(), env_entries.clone())?
         let start_ns: u64 = std.sys.Clock.now()
@@ -827,12 +888,12 @@ pub layer CurlClient(move env_entries: Vec<str>): Client needs { std.sys.Process
         while parsed.is_none() {
             if a1code.wire.Cancel.cancelled() || std.tasks.scope_cancelled() {
                 child.abort()
-                fail ClientError.Request { url: req.url.clone(), kind: RequestError.Cancelled }
+                fail request_error(req.url.clone(), RequestError.Cancelled)
             }
             let now: u64 = std.sys.Clock.now()
             if req.timeout.headers_ms > 0u64 && now >= start_ns && now - start_ns >= req.timeout.headers_ms * 1_000_000u64 {
                 child.abort()
-                fail ClientError.Request { url: req.url.clone(), kind: RequestError.Timeout { phase: TimeoutPhase.Header } }
+                fail request_error(req.url.clone(), RequestError.Timeout { phase: TimeoutPhase.Header })
             }
             let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
             let n_res: Result<u64, std.sys.IoError> = try { .Ok(child.read_stdout_within(mut tmp, 50_000_000u64)?) } catch {
@@ -845,7 +906,7 @@ pub layer CurlClient(move env_entries: Vec<str>): Client needs { std.sys.Process
                 .Err(std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, .. }) => 0u64,
                 .Err(_) => {
                     child.abort()
-                    fail ClientError.Request { url: req.url.clone(), kind: RequestError.Transport { detail: "lecture des en-têtes curl impossible" } }
+                    fail request_error(req.url.clone(), RequestError.Transport { detail: "lecture des en-têtes curl impossible" })
                 }
             }
             if n > 0u64 {
@@ -865,14 +926,14 @@ pub layer CurlClient(move env_entries: Vec<str>): Client needs { std.sys.Process
                             .None => {
                                 let err_text: str = drain_child_stderr(mut child, 512u64)
                                 child.abort()
-                                fail ClientError.Request { url: req.url.clone(), kind: open_exit_error(exit, err_text) }
+                                fail request_error(req.url.clone(), open_exit_error(exit, err_text))
                             }
                         }
                     }
                     .Ok(.None) => {}
                     .Err(_) => {
                         child.abort()
-                        fail ClientError.Request { url: req.url.clone(), kind: RequestError.Transport { detail: "état de curl indisponible" } }
+                        fail request_error(req.url.clone(), RequestError.Transport { detail: "état de curl indisponible" })
                     }
                 }
             }
@@ -882,13 +943,13 @@ pub layer CurlClient(move env_entries: Vec<str>): Client needs { std.sys.Process
         // compris, où `wire.Cancel` est consulté directement dans la boucle).
         if a1code.wire.Cancel.cancelled() || std.tasks.scope_cancelled() {
             child.abort()
-            fail ClientError.Request { url: req.url.clone(), kind: RequestError.Cancelled }
+            fail request_error(req.url.clone(), RequestError.Cancelled)
         }
         let (status, headers, body_offset) = match parsed {
             .Some(head) => head,
             .None => {
                 child.abort()
-                fail ClientError.Request { url: req.url.clone(), kind: RequestError.Transport { detail: "réponse curl illisible" } }
+                fail request_error(req.url.clone(), RequestError.Transport { detail: "réponse curl illisible" })
             }
         }
         let leftover: Vec<u8> = []
@@ -915,7 +976,7 @@ pub layer CurlClient(move env_entries: Vec<str>): Client needs { std.sys.Process
         })
         let body: CurlBody = match taken {
             .Some(b) => b,
-            .None => fail ClientError.Request { url: "", kind: RequestError.Transport { detail: "handle de corps curl invalide" } },
+            .None => fail request_error("", RequestError.Transport { detail: "handle de corps curl invalide" }),
         }
         let (next_body, chunk_res): (CurlBody, Result<ClientBodyChunk, ClientError>) = curl_body_read(move body, max_bytes)
         std.sync.Shared.with_mutex<CurlState, ()>(store, |mut st: CurlState| {
