@@ -239,10 +239,191 @@ pub fn clean_path_arg(raw: str) -> str {
     s
 }
 
+priv fn parse_png_dimensions(bytes: Vec<u8>) -> Option<(u64, u64)> {
+    if bytes.len() < 24u64 {
+        return .None
+    }
+    if bytes[0] != 137u8 || bytes[1] != 80u8 || bytes[2] != 78u8 || bytes[3] != 71u8
+        || bytes[4] != 13u8 || bytes[5] != 10u8 || bytes[6] != 26u8 || bytes[7] != 10u8 {
+        return .None
+    }
+    if bytes[12] != 73u8 || bytes[13] != 72u8 || bytes[14] != 68u8 || bytes[15] != 82u8 {
+        return .None
+    }
+    let w: u64 = (bytes[16].to_u64() << 24u64) | (bytes[17].to_u64() << 16u64)
+        | (bytes[18].to_u64() << 8u64) | bytes[19].to_u64()
+    let h: u64 = (bytes[20].to_u64() << 24u64) | (bytes[21].to_u64() << 16u64)
+        | (bytes[22].to_u64() << 8u64) | bytes[23].to_u64()
+    if w == 0u64 || h == 0u64 {
+        return .None
+    }
+    .Some((w, h))
+}
+
+priv fn parse_gif_dimensions(bytes: Vec<u8>) -> Option<(u64, u64)> {
+    if bytes.len() < 10u64 {
+        return .None
+    }
+    if bytes[0] != 71u8 || bytes[1] != 73u8 || bytes[2] != 70u8 || bytes[3] != 56u8
+        || (bytes[4] != 55u8 && bytes[4] != 57u8) || bytes[5] != 97u8 {
+        return .None
+    }
+    let w: u64 = bytes[6].to_u64() | (bytes[7].to_u64() << 8u64)
+    let h: u64 = bytes[8].to_u64() | (bytes[9].to_u64() << 8u64)
+    if w == 0u64 || h == 0u64 {
+        return .None
+    }
+    .Some((w, h))
+}
+
+priv fn parse_jpeg_dimensions(bytes: Vec<u8>) -> Option<(u64, u64)> {
+    let n: u64 = bytes.len()
+    if n < 4u64 || bytes[0] != 255u8 || bytes[1] != 216u8 {
+        return .None
+    }
+    let pos: u64 = 2u64
+    while pos < n {
+        if bytes[pos] != 255u8 {
+            return .None
+        }
+        while pos < n && bytes[pos] == 255u8 {
+            pos += 1u64
+        }
+        if pos >= n {
+            return .None
+        }
+        let marker: u8 = bytes[pos]
+        pos += 1u64
+        if marker == 216u8 || marker == 1u8 || (marker >= 208u8 && marker <= 215u8) {
+            continue
+        }
+        if marker == 0u8 || marker == 217u8 || marker == 218u8 {
+            return .None
+        }
+        if pos + 2u64 > n {
+            return .None
+        }
+        let seg_len: u64 = (bytes[pos].to_u64() << 8u64) | bytes[pos + 1u64].to_u64()
+        if seg_len < 2u64 || pos + seg_len > n {
+            return .None
+        }
+        if marker == 192u8 || marker == 193u8 || marker == 194u8 {
+            if seg_len < 7u64 {
+                return .None
+            }
+            let h: u64 = (bytes[pos + 3u64].to_u64() << 8u64) | bytes[pos + 4u64].to_u64()
+            let w: u64 = (bytes[pos + 5u64].to_u64() << 8u64) | bytes[pos + 6u64].to_u64()
+            if w == 0u64 || h == 0u64 {
+                return .None
+            }
+            return .Some((w, h))
+        }
+        pos += seg_len
+    }
+    .None
+}
+
+/// Extrait les dimensions (largeur, hauteur) d'un PNG, GIF ou JPEG sans
+/// allouer ni décoder les pixels. Retourne `.None` sur buffer tronqué,
+/// dimensions nulles ou format non reconnu.
+priv fn parse_image_dimensions(bytes: Vec<u8>) -> Option<(u64, u64)> {
+    let n: u64 = bytes.len()
+    if n >= 8u64 && bytes[0] == 137u8 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8
+        && bytes[4] == 13u8 && bytes[5] == 10u8 && bytes[6] == 26u8 && bytes[7] == 10u8 {
+        return parse_png_dimensions(bytes)
+    }
+    if n >= 6u64 && bytes[0] == 71u8 && bytes[1] == 73u8 && bytes[2] == 70u8 && bytes[3] == 56u8
+        && (bytes[4] == 55u8 || bytes[4] == 57u8) && bytes[5] == 97u8 {
+        return parse_gif_dimensions(bytes)
+    }
+    if n >= 2u64 && bytes[0] == 255u8 && bytes[1] == 216u8 {
+        return parse_jpeg_dimensions(bytes)
+    }
+    .None
+}
+
+/// Calcule la cible d'un redimensionnement proportionnel borné par `max_edge`
+/// sur le plus grand côté. Ne grandit jamais, conserve le ratio d'aspect et
+/// retourne au moins `(1, 1)`.
+priv fn plan_image_resize(w: u64, h: u64, max_edge: u64) -> (u64, u64) {
+    if w == 0u64 || h == 0u64 || max_edge == 0u64 {
+        return (1u64, 1u64)
+    }
+    if w <= max_edge && h <= max_edge {
+        return (w, h)
+    }
+    if w >= h {
+        let nh: u64 = (h * max_edge) / w
+        (max_edge, if nh == 0u64 { 1u64 } else { nh })
+    } else {
+        let nw: u64 = (w * max_edge) / h
+        (if nw == 0u64 { 1u64 } else { nw }, max_edge)
+    }
+}
+
+/// Rend un aperçu inline en demi-blocs (`▀`) avec couleurs vraies ANSI : chaque
+/// cellule associe deux pixels verticaux, largeur sous-échantillonnée au plus
+/// proche voisin si `w > max_cols`, hauteur bornée à 24 lignes terminal.
+/// Retourne une liste vide si les octets RGB sont trop courts ou dimensions nulles.
+priv fn render_halfblock_preview(rgb: Vec<u8>, w: u64, h: u64, max_cols: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    if w == 0u64 || h == 0u64 || max_cols == 0u64 || rgb.len() < 3u64 {
+        return lines
+    }
+    if w > rgb.len() / 3u64 {
+        return lines
+    }
+    if h > (rgb.len() / 3u64) / w {
+        return lines
+    }
+    let out_cols: u64 = if w > max_cols { max_cols } else { w }
+    let total_rows: u64 = (h + 1u64) / 2u64
+    let rows: u64 = if total_rows > 24u64 { 24u64 } else { total_rows }
+    for row in 0..rows {
+        let top_y: u64 = row * 2u64
+        let bot_y: u64 = top_y + 1u64
+        let line: str = ""
+        for col in 0..out_cols {
+            let src_x: u64 = (col * w) / out_cols
+            let top_i: u64 = (top_y * w + src_x) * 3u64
+            let tr: u8 = rgb[top_i]
+            let tg: u8 = rgb[top_i + 1u64]
+            let tb: u8 = rgb[top_i + 2u64]
+            let br: u8 = if bot_y < h { rgb[(bot_y * w + src_x) * 3u64] } else { 0u8 }
+            let bg: u8 = if bot_y < h { rgb[(bot_y * w + src_x) * 3u64 + 1u64] } else { 0u8 }
+            let bb: u8 = if bot_y < h { rgb[(bot_y * w + src_x) * 3u64 + 2u64] } else { 0u8 }
+            line.push("\x1b[38;2;${tr};${tg};${tb}m\x1b[48;2;${br};${bg};${bb}m▀\x1b[0m")
+        }
+        lines.push(line)
+    }
+    lines
+}
+
+/// Nettoie un chemin glissé-déposé : guillemets simples/doubles enveloppants,
+/// espaces backslashés (`\ ` -> ` `), préfixe `file://` local et espaces ou
+/// retours de ligne extérieurs.
+pub fn clean_dropped_path(raw: str) -> str {
+    let base: str = raw.trim().clone()
+    let quoted: str = clean_path_arg(base)
+    let trimmed: str = quoted.trim().clone()
+    let local: str = if trimmed.starts_with("file://") {
+        let rest: str = trimmed[7u64..trimmed.len()].trim().clone()
+        if rest.starts_with("localhost/") {
+            let tail: str = rest[10u64..rest.len()].clone()
+            "/${tail}"
+        } else {
+            rest
+        }
+    } else {
+        trimmed
+    }
+    local.replace("\\ ", " ").trim().clone()
+}
+
 /// Charge un fichier image local (relatif au workspace ou absolu) via une
 /// lecture bornée à 4 Mio, puis valide son format. Aucune écriture.
 pub fn load_file(workspace: str, raw_path: str) -> Result<ImageAttachment, str> needs { std.sys.Env, std.sys.Fs } {
-    let p: str = clean_path_arg(raw_path)
+    let p: str = clean_dropped_path(raw_path)
     if p.is_empty() {
         return .Err("chemin vide")
     }
