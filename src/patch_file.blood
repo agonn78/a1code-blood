@@ -1,0 +1,970 @@
+namespace a1code.patch_file
+
+/// Décalage maximal toléré (en lignes) pour retrouver le contexte d'un hunk
+/// lorsque la ligne de départ annoncée ne correspond plus exactement.
+pub const MAX_SHIFT: u64 = 15
+
+/// Ligne d'un hunk de diff unifié.
+@derive(Eq, Show)
+pub enum HunkLine {
+    Context { text: str }
+    Add { text: str }
+    Remove { text: str }
+}
+
+/// Hunk `@@ -old_start,old_count +new_start,new_count @@`.
+@derive(Eq, Show)
+pub struct DiffHunk {
+    old_start: u64
+    old_count: u64
+    new_start: u64
+    new_count: u64
+    lines: Vec<HunkLine>
+}
+
+/// Nature d'une modification de fichier dans un patch.
+@derive(Copy, Eq, Show)
+pub enum FilePatchKind {
+    Create
+    Modify
+    Delete
+    Rename
+}
+
+/// Opération sur un fichier extraite d'un diff unifié multi-fichiers.
+@derive(Eq, Show)
+pub struct FilePatch {
+    old_path: str
+    new_path: str
+    kind: FilePatchKind
+    hunks: Vec<DiffHunk>
+}
+
+/// Erreur de parsing ou d'application d'un patch (message lisible).
+@derive(Eq, Show)
+pub struct PatchError {
+    detail: str
+}
+
+priv fn patch_err(detail: str) -> PatchError {
+    PatchError { detail: detail.clone() }
+}
+
+/// Vrai si `path` contient un segment réservé `.git` ou `.a1code`
+/// (comparaison insensible à la casse), à n'importe quelle profondeur.
+priv fn has_reserved_segment(path: str) -> bool {
+    let lower: str = std.text.lower(path.clone())
+    for seg in lower.split("/") {
+        if seg == ".git" || seg == ".a1code" {
+            return true
+        }
+    }
+    false
+}
+
+/// Refuse les chemins vides, absolus, les traversées `..`, les séparateurs
+/// Windows et tout chemin touchant `.git/` ou `.a1code/`. Accepte `/dev/null`.
+pub fn validate_patch_path(path: str) -> Result<(), PatchError> {
+    if path.is_empty() {
+        return .Err(patch_err("chemin vide refusé"))
+    }
+    if path == "/dev/null" {
+        return .Ok(())
+    }
+    if path.starts_with("/") {
+        return .Err(patch_err("chemin absolu refusé : ${path}"))
+    }
+    if path.contains("\\") {
+        return .Err(patch_err("séparateur inverse refusé : ${path}"))
+    }
+    if path.len() >= 2u64 && path.byte(1) == ':' {
+        let b: u8 = path.byte(0)
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') {
+            return .Err(patch_err("lecteur Windows refusé : ${path}"))
+        }
+    }
+    let has_component: bool = false
+    for seg in path.split("/") {
+        if seg == ".." {
+            return .Err(patch_err("traversée '..' refusée : ${path}"))
+        }
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        has_component = true
+    }
+    if !has_component {
+        return .Err(patch_err("chemin sans composant refusé : ${path}"))
+    }
+    if has_reserved_segment(path) {
+        return .Err(patch_err("chemin réservé (.git/.a1code) refusé : ${path}"))
+    }
+    .Ok(())
+}
+
+priv fn strip_diff_prefix(path: str, prefix: str) -> str {
+    if path.starts_with(prefix) && path.len() > prefix.len() {
+        path[prefix.len()..path.len()].clone()
+    } else {
+        path.clone()
+    }
+}
+
+/// Extrait le chemin d'un en-tête `--- ...` / `+++ ...` (suffixe après
+/// tabulation ignoré, espaces de bord retirés).
+priv fn parse_header_path(line: str, marker: str) -> Result<str, PatchError> {
+    if !line.starts_with(marker) {
+        return .Err(patch_err("en-tête de fichier invalide : ${line}"))
+    }
+    let rest: str = line[marker.len()..line.len()].clone()
+    let cut: Option<u64> = try {
+        .Some(rest.find("\t")?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let raw: str = match cut {
+        .Some(idx) => rest[0..idx].clone(),
+        .None => rest.clone(),
+    }
+    let trimmed: str = raw.trim().clone()
+    if trimmed.is_empty() {
+        .Err(patch_err("chemin d'en-tête vide"))
+    } else {
+        .Ok(trimmed)
+    }
+}
+
+/// Parse `start,count` ou `start` (count implicite = 1).
+priv fn parse_range(piece: str) -> Option<(u64, u64)> {
+    let comma: Option<u64> = try {
+        .Some(piece.find(",")?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let (start_s, count_s) = match comma {
+        .Some(idx) => (piece[0..idx].clone(), piece[idx + 1u64..piece.len()].clone()),
+        .None => (piece.clone(), "1"),
+    }
+    if start_s.is_empty() || count_s.is_empty() {
+        return .None
+    }
+    let start: Option<u64> = try {
+        .Some(std.num.parse_u64(start_s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let count: Option<u64> = try {
+        .Some(std.num.parse_u64(count_s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let .Some(s) = start else { return .None }
+    let .Some(c) = count else { return .None }
+    .Some((s, c))
+}
+
+/// Parse `@@ -s,c +s,c @@ ...` en quatre entiers.
+priv fn parse_hunk_header(line: str) -> Option<(u64, u64, u64, u64)> {
+    if !line.starts_with("@@ -") {
+        return .None
+    }
+    let rest: str = line[4u64..line.len()].clone()
+    let space_plus: Option<u64> = try {
+        .Some(rest.find(" +")?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(plus_idx) = space_plus else { return .None }
+    let old_piece: str = rest[0..plus_idx].clone()
+    let after_plus: str = rest[plus_idx + 2u64..rest.len()].clone()
+    let close_marker: Option<u64> = try {
+        .Some(after_plus.find(" @@")?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(close_idx) = close_marker else { return .None }
+    let new_piece: str = after_plus[0..close_idx].clone()
+    let old_range: Option<(u64, u64)> = parse_range(old_piece)
+    let new_range: Option<(u64, u64)> = parse_range(new_piece)
+    let .Some((old_start, old_count)) = old_range else { return .None }
+    let .Some((new_start, new_count)) = new_range else { return .None }
+    .Some((old_start, old_count, new_start, new_count))
+}
+
+/// Extrait un diff unifié multi-fichiers en opérations structurées.
+/// Gère `---`/`+++`, les préfixes git `a/` et `b/`, `/dev/null` (création,
+/// suppression), les renommages (`old_path != new_path`, y compris les
+/// métadonnées `rename from`/`rename to` sans hunk) et plusieurs fichiers.
+pub fn parse_unified_diff(diff: str) -> Result<Vec<FilePatch>, PatchError> {
+    let patches: Vec<FilePatch> = []
+    let lines = diff.lines()
+    let i: u64 = 0u64
+    let active: bool = false
+    let cur_old: str = ""
+    let cur_new: str = ""
+    let cur_kind: FilePatchKind = .Modify
+    let cur_hunks: Vec<DiffHunk> = []
+    let pending_from: str = ""
+    let pending_to: str = ""
+
+    while i < lines.len() {
+        let line: str = lines[i].clone()
+        if line.starts_with("--- ") {
+            if !active && !pending_from.is_empty() && !pending_to.is_empty() && pending_from != pending_to {
+                let old_m: str = strip_diff_prefix(pending_from.clone(), "a/")
+                let new_m: str = strip_diff_prefix(pending_to.clone(), "b/")
+                match validate_patch_path(old_m.clone()) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e),
+                }
+                match validate_patch_path(new_m.clone()) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e),
+                }
+                patches.push(FilePatch {
+                    old_path: old_m,
+                    new_path: new_m,
+                    kind: .Rename,
+                    hunks: [],
+                })
+                pending_from = ""
+                pending_to = ""
+            }
+            if i + 1u64 >= lines.len() || !lines[i + 1u64].starts_with("+++ ") {
+                return .Err(patch_err("en-tête +++ manquant après --- : ${line}"))
+            }
+            if active {
+                patches.push(FilePatch {
+                    old_path: cur_old.clone(),
+                    new_path: cur_new.clone(),
+                    kind: cur_kind,
+                    hunks: cur_hunks.clone(),
+                })
+                cur_hunks.clear()
+            }
+            pending_from = ""
+            pending_to = ""
+            let old_raw: str = match parse_header_path(line.clone(), "--- ") {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let new_raw: str = match parse_header_path(lines[i + 1u64].clone(), "+++ ") {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let old_null: bool = old_raw == "/dev/null"
+            let new_null: bool = new_raw == "/dev/null"
+            if old_null && new_null {
+                return .Err(patch_err("patch sans fichier source ni destination"))
+            }
+            let old_p: str = if old_null { "/dev/null" } else { strip_diff_prefix(old_raw, "a/") }
+            let new_p: str = if new_null { "/dev/null" } else { strip_diff_prefix(new_raw, "b/") }
+            if !old_null {
+                match validate_patch_path(old_p.clone()) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e),
+                }
+            }
+            if !new_null {
+                match validate_patch_path(new_p.clone()) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e),
+                }
+            }
+            cur_kind = if old_null {
+                .Create
+            } else if new_null {
+                .Delete
+            } else if old_p != new_p {
+                .Rename
+            } else {
+                .Modify
+            }
+            cur_old = old_p
+            cur_new = new_p
+            active = true
+            cur_hunks.clear()
+            i += 2u64
+            continue
+        }
+        if line.starts_with("@@ ") || line == "@@" {
+            if !active {
+                return .Err(patch_err("hunk sans en-tête de fichier : ${line}"))
+            }
+            let parsed_h: Option<(u64, u64, u64, u64)> = parse_hunk_header(line.clone())
+            let .Some((old_start, old_count, new_start, new_count)) = parsed_h else {
+                return .Err(patch_err("en-tête de hunk invalide : ${line}"))
+            }
+            i += 1u64
+            let hlines: Vec<HunkLine> = []
+            let old_seen: u64 = 0u64
+            let new_seen: u64 = 0u64
+            while old_seen < old_count || new_seen < new_count {
+                if i >= lines.len() {
+                    return .Err(patch_err("hunk incomplet : ${old_count} lignes anciennes / ${new_count} nouvelles attendues"))
+                }
+                let hl: str = lines[i].clone()
+                if hl.starts_with("\\") {
+                    i += 1u64
+                    continue
+                }
+                if hl.is_empty() {
+                    return .Err(patch_err("ligne de hunk vide sans préfixe"))
+                }
+                let prefix: u8 = hl.byte(0)
+                if prefix == ' ' {
+                    if old_seen >= old_count || new_seen >= new_count {
+                        return .Err(patch_err("hunk dépasse les compteurs annoncés"))
+                    }
+                    let text: str = hl[1u64..hl.len()].clone()
+                    hlines.push(HunkLine.Context { text })
+                    old_seen += 1u64
+                    new_seen += 1u64
+                } else if prefix == '+' {
+                    if new_seen >= new_count {
+                        return .Err(patch_err("hunk dépasse le compteur de nouvelles lignes"))
+                    }
+                    let text: str = hl[1u64..hl.len()].clone()
+                    hlines.push(HunkLine.Add { text })
+                    new_seen += 1u64
+                } else if prefix == '-' {
+                    if old_seen >= old_count {
+                        return .Err(patch_err("hunk dépasse le compteur d'anciennes lignes"))
+                    }
+                    let text: str = hl[1u64..hl.len()].clone()
+                    hlines.push(HunkLine.Remove { text })
+                    old_seen += 1u64
+                } else {
+                    return .Err(patch_err("préfixe de ligne de hunk invalide : ${hl}"))
+                }
+                i += 1u64
+            }
+            if i < lines.len() && lines[i].starts_with("\\") {
+                i += 1u64
+            }
+            if hlines.len() == 0u64 && (old_count != 0u64 || new_count != 0u64) {
+                return .Err(patch_err("hunk vide incohérent"))
+            }
+            cur_hunks.push(DiffHunk {
+                old_start,
+                old_count,
+                new_start,
+                new_count,
+                lines: hlines,
+            })
+            continue
+        }
+        if line.starts_with("rename from ") {
+            if active {
+                patches.push(FilePatch {
+                    old_path: cur_old.clone(),
+                    new_path: cur_new.clone(),
+                    kind: cur_kind,
+                    hunks: cur_hunks.clone(),
+                })
+                cur_hunks.clear()
+                active = false
+            }
+            pending_from = line[12u64..line.len()].trim().clone()
+            i += 1u64
+            continue
+        }
+        if line.starts_with("rename to ") {
+            if active {
+                patches.push(FilePatch {
+                    old_path: cur_old.clone(),
+                    new_path: cur_new.clone(),
+                    kind: cur_kind,
+                    hunks: cur_hunks.clone(),
+                })
+                cur_hunks.clear()
+                active = false
+            }
+            pending_to = line[10u64..line.len()].trim().clone()
+            i += 1u64
+            continue
+        }
+        if line.starts_with("diff --git ") {
+            if active {
+                patches.push(FilePatch {
+                    old_path: cur_old.clone(),
+                    new_path: cur_new.clone(),
+                    kind: cur_kind,
+                    hunks: cur_hunks.clone(),
+                })
+                cur_hunks.clear()
+                active = false
+            }
+            if !pending_from.is_empty() && !pending_to.is_empty() && pending_from != pending_to {
+                let old_m2: str = strip_diff_prefix(pending_from.clone(), "a/")
+                let new_m2: str = strip_diff_prefix(pending_to.clone(), "b/")
+                match validate_patch_path(old_m2.clone()) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e),
+                }
+                match validate_patch_path(new_m2.clone()) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e),
+                }
+                patches.push(FilePatch {
+                    old_path: old_m2,
+                    new_path: new_m2,
+                    kind: .Rename,
+                    hunks: [],
+                })
+            }
+            pending_from = ""
+            pending_to = ""
+            i += 1u64
+            continue
+        }
+        i += 1u64
+    }
+    if active {
+        patches.push(FilePatch {
+            old_path: cur_old.clone(),
+            new_path: cur_new.clone(),
+            kind: cur_kind,
+            hunks: cur_hunks.clone(),
+        })
+        cur_hunks.clear()
+        active = false
+    }
+    if !pending_from.is_empty() && !pending_to.is_empty() && pending_from != pending_to {
+        let old_f: str = strip_diff_prefix(pending_from.clone(), "a/")
+        let new_f: str = strip_diff_prefix(pending_to.clone(), "b/")
+        match validate_patch_path(old_f.clone()) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e),
+        }
+        match validate_patch_path(new_f.clone()) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e),
+        }
+        patches.push(FilePatch {
+            old_path: old_f,
+            new_path: new_f,
+            kind: .Rename,
+            hunks: [],
+        })
+    }
+    .Ok(patches)
+}
+
+priv fn split_content_lines(content: str) -> Vec<str> {
+    if content.is_empty() {
+        return []
+    }
+    let parts = content.split("\n")
+    let count: u64 = if content.ends_with("\n") { parts.len() - 1u64 } else { parts.len() }
+    let out: Vec<str> = []
+    for k in 0..count {
+        out.push(parts[k].clone())
+    }
+    out
+}
+
+priv fn hunk_matches_at(lines: Vec<str>, pos: u64, wanted: Vec<str>) -> bool {
+    if pos > lines.len() || wanted.len() > lines.len() - pos {
+        return false
+    }
+    for k in 0..wanted.len() {
+        if lines[pos + k] != wanted[k] {
+            return false
+        }
+    }
+    true
+}
+
+/// Cherche `wanted` dans `lines` à la position exacte `expected`, puis par
+/// décalages croissants de ±1 jusqu'à ±`max_shift` (borne positive/négative).
+priv fn locate_hunk(lines: Vec<str>, wanted: Vec<str>, expected: u64, max_shift: u64) -> Option<u64> {
+    if hunk_matches_at(lines, expected, wanted) {
+        return .Some(expected)
+    }
+    let d: u64 = 1u64
+    while d <= max_shift {
+        if expected >= d {
+            let p: u64 = expected - d
+            if hunk_matches_at(lines, p, wanted) {
+                return .Some(p)
+            }
+        }
+        let p2: u64 = expected + d
+        if p2 <= lines.len() && hunk_matches_at(lines, p2, wanted) {
+            return .Some(p2)
+        }
+        d += 1u64
+    }
+    .None
+}
+
+/// Applique des hunks à `content` : correspondance exacte de la position
+/// annoncée d'abord, puis tolérance de décalage ±`max_shift` (typiquement
+/// [[MAX_SHIFT]]). Aucune écriture disque ; retourne le nouveau contenu ou
+/// une erreur si un hunk est introuvable, chevauche le précédent ou si ses
+/// compteurs ne correspondent pas à ses lignes.
+pub fn apply_hunks(content: str, hunks: Vec<DiffHunk>, max_shift: u64) -> Result<str, PatchError> {
+    if hunks.len() == 0u64 {
+        return .Ok(content.clone())
+    }
+    let has_nl: bool = content.ends_with("\n")
+    let lines = split_content_lines(content.clone())
+    let out_lines: Vec<str> = []
+    let cursor: u64 = 0u64
+    for h in hunks {
+        let old_seq: Vec<str> = []
+        let new_seq: Vec<str> = []
+        for hl in h.lines.clone() {
+            match hl {
+                .Context { text } => {
+                    old_seq.push(text.clone())
+                    new_seq.push(text.clone())
+                }
+                .Add { text } => new_seq.push(text.clone()),
+                .Remove { text } => old_seq.push(text.clone()),
+            }
+        }
+        if old_seq.len() != h.old_count {
+            return .Err(patch_err("compteur old_count incohérent (${h.old_count} annoncé, ${old_seq.len()} lignes)"))
+        }
+        if new_seq.len() != h.new_count {
+            return .Err(patch_err("compteur new_count incohérent (${h.new_count} annoncé, ${new_seq.len()} lignes)"))
+        }
+        let expected: u64 = if h.old_count == 0u64 {
+            h.old_start
+        } else if h.old_start == 0u64 {
+            return .Err(patch_err("old_start nul avec old_count > 0"))
+        } else {
+            h.old_start - 1u64
+        }
+        let pos_opt: Option<u64> = locate_hunk(lines, old_seq, expected, max_shift)
+        let .Some(pos) = pos_opt else {
+            return .Err(patch_err("hunk introuvable à la ligne ${h.old_start} (décalage max ${max_shift})"))
+        }
+        if pos < cursor {
+            return .Err(patch_err("hunks qui se chevauchent ou désordonnés à la ligne ${h.old_start}"))
+        }
+        for k in cursor..pos {
+            out_lines.push(lines[k].clone())
+        }
+        for nl in new_seq {
+            out_lines.push(nl.clone())
+        }
+        cursor = pos + old_seq.len()
+    }
+    for k in cursor..lines.len() {
+        out_lines.push(lines[k].clone())
+    }
+    if out_lines.len() == 0u64 {
+        return .Ok("")
+    }
+    let joined: str = std.text.join(out_lines, "\n")
+    if has_nl || content.is_empty() {
+        .Ok("${joined}\n")
+    } else {
+        .Ok(joined)
+    }
+}
+
+/// Plan d'écriture validé en mémoire avant toute mutation disque.
+priv struct PlannedWrite {
+    path: str
+    existed: bool
+    before: str
+    after: str
+    delete: bool
+}
+
+priv fn join_workspace(workspace: str, rel: str) -> str {
+    if workspace.is_empty() || workspace == "." {
+        rel.clone()
+    } else {
+        std.path.join(workspace, rel.clone())
+    }
+}
+
+priv fn check_patch_path_allowed(rel: str, workspace: str) -> Result<(), PatchError> {
+    if rel == "/dev/null" {
+        return .Ok(())
+    }
+    let full: str = join_workspace(workspace.clone(), rel.clone())
+    if a1code.policy.is_sensitive(rel.clone())
+        || a1code.policy.is_sensitive(full.clone())
+        || has_reserved_segment(rel.clone())
+        || has_reserved_segment(full.clone())
+    {
+        return .Err(patch_err("chemin sensible refusé : ${rel}"))
+    }
+    if !a1code.policy.is_inside_workspace(rel.clone(), workspace.clone())
+        || !a1code.policy.is_inside_workspace(full.clone(), workspace.clone())
+    {
+        return .Err(patch_err("chemin hors workspace refusé : ${rel}"))
+    }
+    .Ok(())
+}
+
+priv fn read_existing(path: str) -> Result<str, PatchError> needs { std.sys.Fs } {
+    let text: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    match text {
+        .Some(t) => .Ok(t),
+        .None => .Err(patch_err("fichier introuvable ou illisible : ${path}")),
+    }
+}
+
+priv fn path_exists_safe(path: str) -> Result<bool, PatchError> needs { std.sys.Fs } {
+    let ex: bool = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => return .Err(patch_err("vérification impossible : ${path}")),
+    }
+    .Ok(ex)
+}
+
+priv fn ensure_parent_dir(path: str) -> bool needs { std.sys.Fs } {
+    if path.starts_with("/") {
+        return true
+    }
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path.clone())?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(parent) = parent_opt else { return true }
+    if parent.is_empty() || parent == "." || parent == "/" {
+        return true
+    }
+    try {
+        std.sys.Fs.make_dir_all(parent.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn rollback_writes(plans: Vec<PlannedWrite>) needs { std.sys.Fs } {
+    for p in plans {
+        if p.existed {
+            let restored: bool = try {
+                std.sys.write_text(p.path.clone(), p.before.clone())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = restored
+        } else {
+            let gone: bool = try {
+                if std.sys.Fs.exists(p.path.clone())? {
+                    std.sys.Fs.remove(p.path.clone())?
+                }
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = gone
+        }
+    }
+}
+
+/// Parse et applique un diff unifié multi-fichiers dans `workspace` de façon
+/// transactionnelle : tous les fichiers sont validés (chemins, policy,
+/// contenu résultant) en mémoire avant la première écriture ; les contenus
+/// initiaux sont conservés et un rollback complet restaure les fichiers
+/// modifiés/supprimés et efface les fichiers créés si une écriture échoue.
+/// Retourne les chemins relatifs touchés (destination pour un renommage).
+pub fn apply_patch_atomic(diff: str, workspace: str) -> Result<Vec<str>, PatchError> needs { std.sys.Fs } {
+    let patches: Vec<FilePatch> = parse_unified_diff(diff)?
+    let plans: Vec<PlannedWrite> = []
+    let touched: Vec<str> = []
+    let seen: Vec<str> = []
+    for p in patches {
+        match p.kind {
+            .Create => {
+                let _ = check_patch_path_allowed(p.new_path, workspace)?
+                if seen.contains(p.new_path.clone()) {
+                    return .Err(patch_err("chemin touché plusieurs fois : ${p.new_path}"))
+                }
+                seen.push(p.new_path.clone())
+                let full: str = join_workspace(workspace, p.new_path)
+                if path_exists_safe(full)? {
+                    return .Err(patch_err("création sur fichier déjà existant : ${p.new_path}"))
+                }
+                let after: str = match apply_hunks("", p.hunks, MAX_SHIFT) {
+                    .Ok(s) => s,
+                    .Err(e) => return .Err(e),
+                }
+                plans.push(PlannedWrite {
+                    path: full,
+                    existed: false,
+                    before: "",
+                    after,
+                    delete: false,
+                })
+                touched.push(p.new_path.clone())
+            }
+            .Modify => {
+                let _ = check_patch_path_allowed(p.new_path, workspace)?
+                if seen.contains(p.new_path.clone()) {
+                    return .Err(patch_err("chemin touché plusieurs fois : ${p.new_path}"))
+                }
+                seen.push(p.new_path.clone())
+                let full: str = join_workspace(workspace, p.new_path)
+                let before: str = read_existing(full)?
+                let after: str = match apply_hunks(before, p.hunks, MAX_SHIFT) {
+                    .Ok(s) => s,
+                    .Err(e) => return .Err(e),
+                }
+                plans.push(PlannedWrite {
+                    path: full,
+                    existed: true,
+                    before,
+                    after,
+                    delete: false,
+                })
+                touched.push(p.new_path.clone())
+            }
+            .Delete => {
+                let _ = check_patch_path_allowed(p.old_path, workspace)?
+                if seen.contains(p.old_path.clone()) {
+                    return .Err(patch_err("chemin touché plusieurs fois : ${p.old_path}"))
+                }
+                seen.push(p.old_path.clone())
+                let full: str = join_workspace(workspace, p.old_path)
+                let before: str = read_existing(full)?
+                plans.push(PlannedWrite {
+                    path: full,
+                    existed: true,
+                    before,
+                    after: "",
+                    delete: true,
+                })
+                touched.push(p.old_path.clone())
+            }
+            .Rename => {
+                let _ = check_patch_path_allowed(p.old_path, workspace)?
+                let _ = check_patch_path_allowed(p.new_path, workspace)?
+                if seen.contains(p.old_path.clone()) || seen.contains(p.new_path.clone()) {
+                    return .Err(patch_err("chemin touché plusieurs fois dans le renommage ${p.old_path} -> ${p.new_path}"))
+                }
+                seen.push(p.old_path.clone())
+                seen.push(p.new_path.clone())
+                let old_full: str = join_workspace(workspace, p.old_path)
+                let new_full: str = join_workspace(workspace, p.new_path)
+                let before: str = read_existing(old_full)?
+                if path_exists_safe(new_full)? {
+                    return .Err(patch_err("renommage vers un fichier existant : ${p.new_path}"))
+                }
+                let after: str = match apply_hunks(before, p.hunks, MAX_SHIFT) {
+                    .Ok(s) => s,
+                    .Err(e) => return .Err(e),
+                }
+                plans.push(PlannedWrite {
+                    path: old_full,
+                    existed: true,
+                    before: before.clone(),
+                    after: "",
+                    delete: true,
+                })
+                plans.push(PlannedWrite {
+                    path: new_full,
+                    existed: false,
+                    before: "",
+                    after,
+                    delete: false,
+                })
+                touched.push(p.new_path.clone())
+            }
+        }
+    }
+
+    let idx: u64 = 0u64
+    let failure: Option<PatchError> = .None
+    while idx < plans.len() {
+        let p = plans[idx].clone()
+        let ok: bool = if p.delete {
+            try {
+                std.sys.Fs.remove(p.path.clone())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        } else if !ensure_parent_dir(p.path.clone()) {
+            false
+        } else {
+            try {
+                std.sys.write_text(p.path.clone(), p.after.clone())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+        if !ok {
+            failure = .Some(patch_err("échec d'écriture en cours de patch : ${p.path}"))
+            break
+        }
+        idx += 1u64
+    }
+    let .None = failure else {
+        rollback_writes(plans)
+        let .Some(err) = failure else { return .Err(patch_err("échec d'application du patch")) }
+        return .Err(err)
+    }
+    .Ok(touched)
+}
+
+test "parse_unified_diff : création, modification, suppression et renommage multi-fichiers" {
+    let diff: str = "--- /dev/null\n+++ b/neuf.txt\n@@ -0,0 +1,2 @@\n+bonjour\n+monde\n--- a/mod.txt\n+++ b/mod.txt\n@@ -2,1 +2,1 @@\n-deux\n+DEUX\n--- a/supp.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-a\n--- a/ancien.txt\n+++ b/nouveau.txt\n@@ -1,1 +1,1 @@\n-a\n+b\n"
+    let patches: Vec<FilePatch> = match parse_unified_diff(diff) {
+        .Ok(v) => v,
+        .Err(e) => { assert false; [] }
+    }
+    assert patches.len() == 4u64
+    assert patches[0].kind == .Create
+    assert patches[0].old_path == "/dev/null"
+    assert patches[0].new_path == "neuf.txt"
+    assert patches[1].kind == .Modify
+    assert patches[1].old_path == "mod.txt"
+    assert patches[1].new_path == "mod.txt"
+    assert patches[2].kind == .Delete
+    assert patches[2].old_path == "supp.txt"
+    assert patches[2].new_path == "/dev/null"
+    assert patches[3].kind == .Rename
+    assert patches[3].old_path == "ancien.txt"
+    assert patches[3].new_path == "nouveau.txt"
+    assert patches[3].hunks.len() == 1u64
+}
+
+test "parse_unified_diff : refus chemins absolus, traversées et .git/.a1code" {
+    let abs_diff: str = "--- /etc/passwd\n+++ /etc/passwd\n@@ -1 +1 @@\n-a\n+b\n"
+    let bad_abs: bool = try { let _ = parse_unified_diff(abs_diff)?; false } catch { e => e.detail.contains("absolu") }
+    assert bad_abs
+    let up_diff: str = "--- a/../secret\n+++ b/../secret\n@@ -1 +1 @@\n-a\n+b\n"
+    let bad_up: bool = try { let _ = parse_unified_diff(up_diff)?; false } catch { e => e.detail.contains("..") }
+    assert bad_up
+    let git_diff: str = "--- a/.git/config\n+++ b/.git/config\n@@ -1 +1 @@\n-a\n+b\n"
+    let bad_git: bool = try { let _ = parse_unified_diff(git_diff)?; false } catch { e => e.detail.contains(".git") }
+    assert bad_git
+    let a1_diff: str = "--- a/.a1code/session.jsonl\n+++ b/.a1code/session.jsonl\n@@ -1 +1 @@\n-a\n+b\n"
+    let bad_a1: bool = try { let _ = parse_unified_diff(a1_diff)?; false } catch { e => e.detail.contains(".a1code") }
+    assert bad_a1
+    let nested_git: str = "--- a/src/.git/hooks/pre-commit\n+++ b/src/.git/hooks/pre-commit\n@@ -1 +1 @@\n-a\n+b\n"
+    let bad_nested: bool = try { let _ = parse_unified_diff(nested_git)?; false } catch { e => e.detail.contains(".git") }
+    assert bad_nested
+}
+
+test "parse_unified_diff : en-tête de hunk malformé ou compteurs incohérents refusés" {
+    let malformed: str = "--- a/x.txt\n+++ b/x.txt\n@@ -1,zz +1,1 @@\n-a\n+b\n"
+    let bad_header: bool = try { let _ = parse_unified_diff(malformed)?; false } catch { e => e.detail.contains("hunk") }
+    assert bad_header
+    let counts: str = "--- a/x.txt\n+++ b/x.txt\n@@ -1,2 +1,2 @@\n-a\n+b\n"
+    let bad_counts: bool = try { let _ = parse_unified_diff(counts)?; false } catch { e => !e.detail.is_empty() }
+    assert bad_counts
+}
+
+test "apply_hunks : correspondance exacte puis décalage +15 et -15, refus à 16" {
+    let lines: Vec<str> = []
+    for k in 0..30u64 {
+        lines.push("L${k}")
+    }
+    let content: str = "${std.text.join(lines, "\n")}\n"
+    let shift_plus = DiffHunk {
+        old_start: 1u64,
+        old_count: 1u64,
+        new_start: 1u64,
+        new_count: 1u64,
+        lines: [HunkLine.Remove { text: "L15" }, HunkLine.Add { text: "X15" }],
+    }
+    let out_plus = apply_hunks(content.clone(), [shift_plus.clone()], MAX_SHIFT)?
+    assert out_plus.split("\n")[15u64] == "X15"
+    let shift_minus = DiffHunk {
+        old_start: 30u64,
+        old_count: 1u64,
+        new_start: 30u64,
+        new_count: 1u64,
+        lines: [HunkLine.Remove { text: "L14" }, HunkLine.Add { text: "X14" }],
+    }
+    let out_minus = apply_hunks(content.clone(), [shift_minus], MAX_SHIFT)?
+    assert out_minus.split("\n")[14u64] == "X14"
+    let too_far = DiffHunk {
+        old_start: 30u64,
+        old_count: 1u64,
+        new_start: 30u64,
+        new_count: 1u64,
+        lines: [HunkLine.Remove { text: "L13" }, HunkLine.Add { text: "X13" }],
+    }
+    let rejected: bool = try { let _ = apply_hunks(content.clone(), [too_far], MAX_SHIFT)?; false } catch { e => e.detail.contains("introuvable") }
+    assert rejected
+    let clamped: bool = try { let _ = apply_hunks(content.clone(), [shift_plus], 5u64)?; false } catch { e => e.detail.contains("introuvable") }
+    assert clamped
+}
+
+test "apply_patch_atomic : create, modify, delete et rename sur MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("mod.txt", "un\ndeux\ntrois\n")?
+        std.sys.write_text("supp.txt", "a\n")?
+        std.sys.write_text("ancien.txt", "a\n")?
+        let diff: str = "--- /dev/null\n+++ b/neuf.txt\n@@ -0,0 +1,2 @@\n+bonjour\n+monde\n--- a/mod.txt\n+++ b/mod.txt\n@@ -2,1 +2,1 @@\n-deux\n+DEUX\n--- a/supp.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-a\n--- a/ancien.txt\n+++ b/nouveau.txt\n@@ -1,1 +1,1 @@\n-a\n+b\n"
+        let applied = apply_patch_atomic(diff, ".")?
+        assert applied == ["neuf.txt", "mod.txt", "supp.txt", "nouveau.txt"]
+        assert std.sys.Fs.read_text("neuf.txt")? == "bonjour\nmonde\n"
+        assert std.sys.Fs.read_text("mod.txt")? == "un\nDEUX\ntrois\n"
+        assert !std.sys.Fs.exists("supp.txt")?
+        assert !std.sys.Fs.exists("ancien.txt")?
+        assert std.sys.Fs.read_text("nouveau.txt")? == "b\n"
+    }
+}
+
+test "apply_patch_atomic : refus .env sensible et hors workspace sans toucher aux fichiers" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt", "avant\n")?
+        let secret_diff: str = "--- a/.env\n+++ b/.env\n@@ -1,1 +1,1 @@\n-TOKEN=1\n+TOKEN=2\n"
+        let denied: bool = try { let _ = apply_patch_atomic(secret_diff, ".")?; false } catch { e => e.detail.contains("sensible") }
+        assert denied
+        assert std.sys.Fs.read_text("a.txt")? == "avant\n"
+        let env_local: str = "--- a/config/.env.local\n+++ b/config/.env.local\n@@ -1 +1 @@\n-a\n+b\n"
+        let denied2: bool = try { let _ = apply_patch_atomic(env_local, ".")?; false } catch { e => e.detail.contains("sensible") }
+        assert denied2
+        let outside: str = "--- a/ws/a.txt\n+++ b/ws/a.txt\n@@ -1 +1 @@\n-avant\n+apres\n"
+        let denied3: bool = try { let _ = apply_patch_atomic(outside, "/autre/ws")?; false } catch { e => e.detail.contains("hors workspace") || e.detail.contains("illisible") }
+        assert denied3
+    }
+}
+
+test "apply_patch_atomic : rollback complet quand une écriture échoue au milieu" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt", "avant\n")?
+        std.sys.write_text("bloqueur", "fichier")?
+        let diff: str = "--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-avant\n+apres\n--- /dev/null\n+++ b/cree.txt\n@@ -0,0 +1,1 @@\n+neuf\n--- /dev/null\n+++ b/bloqueur/impossible.txt\n@@ -0,0 +1,1 @@\n+x\n"
+        let failed: bool = try { let _ = apply_patch_atomic(diff, ".")?; false } catch { e => !e.detail.is_empty() }
+        assert failed
+        assert std.sys.Fs.read_text("a.txt")? == "avant\n"
+        assert !std.sys.Fs.exists("cree.txt")?
+        assert !std.sys.Fs.exists("bloqueur/impossible.txt")?
+        assert std.sys.Fs.read_text("bloqueur")? == "fichier"
+    }
+}
+
+test "validate_patch_path : refuse vide, lecteur Windows et accepte /dev/null" {
+    assert validate_patch_path("").is_err()
+    assert validate_patch_path("C:/secret.txt").is_err()
+    assert validate_patch_path("/dev/null").is_ok()
+    assert validate_patch_path("src/ok.txt").is_ok()
+    assert validate_patch_path("src\\ok.txt").is_err()
+}
+
+test "parse_unified_diff : renommage pur via métadonnées git sans hunk" {
+    let diff: str = "diff --git a/old.txt b/new.txt\nsimilarity index 100%\nrename from old.txt\nrename to new.txt\n"
+    let patches = parse_unified_diff(diff)?
+    assert patches.len() == 1u64
+    assert patches[0].kind == .Rename
+    assert patches[0].old_path == "old.txt"
+    assert patches[0].new_path == "new.txt"
+    assert patches[0].hunks.len() == 0u64
+}

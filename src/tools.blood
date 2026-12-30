@@ -137,10 +137,34 @@ pub fn nearest_line_hint(text: str, old: str) -> str {
     "ligne ${best_idx + 1u64} proche : ${shown}"
 }
 
+/// Point d'entrée outillage du patch unifié transactionnel : délègue à
+/// [[a1code.patch_file.apply_patch_atomic]] (validation complète en mémoire,
+/// policy, rollback atomique en cas d'échec d'écriture).
+pub fn apply_patch_file(diff: str, workspace: str) -> Result<Vec<str>, a1code.patch_file.PatchError> needs { std.sys.Fs } {
+    a1code.patch_file.apply_patch_atomic(diff, workspace)
+}
+
 /// Écrit `content` dans `path` (crée ou écrase le fichier) et retourne
-/// la longueur en octets de `content`. La création des dossiers parents
-/// n'est pas assurée en v1 : si un parent manque, l'`IoError` remonte.
+/// la longueur en octets de `content`. Si `path` est un dossier et que
+/// `content` est un diff unifié, applique le patch atomiquement dans ce
+/// dossier. La création des dossiers parents n'est pas assurée en v1 : si un
+/// parent manque, l'`IoError` remonte.
 pub fn write_file(path: str, content: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let is_patch: bool = content.starts_with("--- ") || content.starts_with("diff --git ")
+    if is_patch {
+        let is_dir: bool = try {
+            std.sys.Fs.lstat(path.clone())?.kind is std.sys.FileKind.Dir
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if is_dir {
+            let ws: str = if path.is_empty() { "." } else { path.clone() }
+            match apply_patch_file(content.clone(), ws) {
+                .Ok(_paths) => return content.len(),
+                .Err(e) => fail std.sys.IoError { kind: .Invalid, path: e.detail },
+            }
+        }
+    }
     std.sys.write_text(path, content)?
     content.len()
 }
@@ -704,11 +728,144 @@ priv fn join_rel(a: str, b: str) -> str {
     if a.is_empty() { b.clone() } else { "${a}/${b}" }
 }
 
+/// Vrai si `path` porte un composant réservé `.git` ou `.a1code`
+/// (comparaison insensible à la casse) ou tout motif sensible de la policy.
+priv fn read_guard_sensitive(path: str) -> bool {
+    if a1code.policy.is_sensitive(path) {
+        return true
+    }
+    let lower: str = std.text.lower(path)
+    for seg in lower.split("/") {
+        if seg == ".git" || seg == ".a1code" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolved_path_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.path.resolve(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// ReadGuard racine : refuse un chemin sensible, un lien symbolique racine
+/// (fail-closed) ou une racine relative qui sort du dossier courant après
+/// résolution ; retourne la racine canonique absolue sinon.
+priv fn read_guard_root(root: str) -> Option<str> needs { std.sys.Fs } {
+    if read_guard_sensitive(root) {
+        return .None
+    }
+    let meta_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(root)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(meta) = meta_opt else { return .None }
+    if meta.kind is std.sys.FileKind.Symlink {
+        return .None
+    }
+    let abs_opt: Option<str> = resolved_path_opt(root)
+    let .Some(abs) = abs_opt else { return .None }
+    if abs.is_empty() || read_guard_sensitive(abs.clone()) {
+        return .None
+    }
+    if !root.starts_with("/") {
+        let cwd_opt: Option<str> = resolved_path_opt(".")
+        let .Some(cwd) = cwd_opt else { return .None }
+        if !a1code.policy.is_inside_workspace(abs.clone(), cwd) {
+            return .None
+        }
+    }
+    .Some(abs)
+}
+
+priv fn scan_full_path(root: str, rel: str) -> str {
+    if root.is_empty() || root == "." {
+        rel.clone()
+    } else {
+        std.path.join(root, rel.clone())
+    }
+}
+
+/// Vérifie un lien symbolique rencontré sous `root_abs` : cible résolue dans
+/// la racine, non sensible, et fichier régulier ; sinon `None` (ignoré).
+priv fn read_guard_symlink_target(full: str, rel: str, root_abs: str) -> Option<str> needs { std.sys.Fs } {
+    if read_guard_sensitive(rel) {
+        return .None
+    }
+    let target_opt: Option<str> = resolved_path_opt(full)
+    let .Some(target) = target_opt else { return .None }
+    if target.is_empty() || read_guard_sensitive(target.clone()) {
+        return .None
+    }
+    if root_abs.is_empty() || !a1code.policy.is_inside_workspace(target.clone(), root_abs.clone()) {
+        return .None
+    }
+    let meta_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(target.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(meta) = meta_opt else { return .None }
+    if meta.kind is std.sys.FileKind.File {
+        .Some(target)
+    } else {
+        .None
+    }
+}
+
+/// ReadGuard d'une entrée de parcours : fichier régulier non sensible ou lien
+/// symbolique résolu sûr ; tout le reste est refusé (fail-closed).
+priv fn read_guard_entry_ok(root: str, rel: str, root_abs: str) -> bool needs { std.sys.Fs } {
+    if read_guard_sensitive(rel) {
+        return false
+    }
+    let full: str = scan_full_path(root, rel.clone())
+    if read_guard_sensitive(full.clone()) {
+        return false
+    }
+    let meta_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(full.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(meta) = meta_opt else { return false }
+    match meta.kind {
+        .File => true,
+        .Symlink => match read_guard_symlink_target(full, rel, root_abs) {
+            .Some(_) => true,
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn walk_include_match(include: str, rel: str) -> bool {
+    if include.is_empty() {
+        return true
+    }
+    if include.contains("/") {
+        return glob_match(include, rel)
+    }
+    let cut: u64 = 0u64
+    for k in 0..rel.len() {
+        if rel.byte(k) == '/' {
+            cut = k + 1u64
+        }
+    }
+    let last: str = rel[cut..rel.len()].clone()
+    glob_match(include, last)
+}
+
 /// Parcours récursif borné d'un dossier : collecte les chemins relatifs des
-/// fichiers (hors dossiers ignorés, `.git`, `node_modules`…). `include` vide
-/// = tous ; sinon motif glob testé sur le chemin relatif (ou basename si le
-/// motif ne contient pas de `/`).
-priv fn walk_files_rel(root: str, dir_rel: str, include: str, hidden: bool, depth: u64, mut out: Vec<str>, mut visited: u64, mut truncated: bool) needs { std.sys.Fs } {
+/// fichiers (hors dossiers ignorés, `.git`, `node_modules`, secrets
+/// ReadGuard et liens symboliques dangereux). `include` vide = tous ; sinon
+/// motif glob testé sur le chemin relatif (ou basename si le motif ne
+/// contient pas de `/`).
+priv fn walk_files_rel(root: str, root_abs: str, dir_rel: str, include: str, hidden: bool, depth: u64, mut out: Vec<str>, mut visited: u64, mut truncated: bool) needs { std.sys.Fs } {
     let dir_path: str = if dir_rel.is_empty() { root.clone() } else { std.path.join(root, dir_rel) }
     let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir_path)? } catch {
         std.sys.IoError { .. } => return,
@@ -722,10 +879,13 @@ priv fn walk_files_rel(root: str, dir_rel: str, include: str, hidden: bool, dept
             continue
         }
         let rel: str = join_rel(dir_rel, name.clone())
+        if read_guard_sensitive(rel) {
+            continue
+        }
         match e.kind {
             .Dir => {
-                if depth < MAX_WALK_DEPTH && !ignored_walk_dir(name.clone()) {
-                    walk_files_rel(root, rel, include, hidden, depth + 1u64, mut out, mut visited, mut truncated)
+                if depth < MAX_WALK_DEPTH && !ignored_walk_dir(name) {
+                    walk_files_rel(root, root_abs, rel, include, hidden, depth + 1u64, mut out, mut visited, mut truncated)
                 }
             }
             .File => {
@@ -734,22 +894,24 @@ priv fn walk_files_rel(root: str, dir_rel: str, include: str, hidden: bool, dept
                     truncated = true
                     return
                 }
-                let keep: bool = if include.is_empty() {
-                    true
-                } else if include.contains("/") {
-                    glob_match(include, rel.clone())
-                } else {
-                    let cut: u64 = 0u64
-                    for k in 0..rel.len() {
-                        if rel.byte(k) == '/' {
-                            cut = k + 1u64
+                if walk_include_match(include, rel.clone()) {
+                    out.push(rel)
+                }
+            }
+            .Symlink => {
+                let full: str = scan_full_path(root, rel.clone())
+                match read_guard_symlink_target(full, rel, root_abs) {
+                    .Some(_) => {
+                        visited += 1u64
+                        if visited > MAX_WALK_FILES {
+                            truncated = true
+                            return
+                        }
+                        if walk_include_match(include, rel.clone()) {
+                            out.push(rel)
                         }
                     }
-                    let last: str = rel[cut..rel.len()].clone()
-                    glob_match(include, last)
-                }
-                if keep {
-                    out.push(rel.clone())
+                    .None => {}
                 }
             }
             _ => {}
@@ -760,28 +922,40 @@ priv fn walk_files_rel(root: str, dir_rel: str, include: str, hidden: bool, dept
 /// Collecte les fichiers d'un dossier (triés) avec filtre `include` éventuel.
 pub fn collect_files(root: str, include: str, hidden: bool) -> (Vec<str>, bool) needs { std.sys.Fs } {
     let out: Vec<str> = []
-    let tr_flag: bool = false
+    let trunc_flag: bool = false
     let visited: u64 = 0u64
-    walk_files_rel(root, "", include.clone(), hidden, 0u64, mut out, mut visited, mut tr_flag)
+    let root_abs_opt: Option<str> = read_guard_root(root)
+    let .Some(root_abs) = root_abs_opt else {
+        return ([], false)
+    }
+    walk_files_rel(root, root_abs, "", include, hidden, 0u64, mut out, mut visited, mut trunc_flag)
     out.sort()
-    (out, tr_flag)
+    (out, trunc_flag)
 }
 
 /// Outil `glob` : chemins (relatifs à `root`, préfixés par `root` si différent
 /// de `.`) correspondant au motif, triés, bornés à [[MAX_GLOB_RESULTS]].
+/// ReadGuard : secrets, `.git`/`.a1code` et liens symboliques dangereux exclus.
 pub fn glob_files(root: str, pattern: str, hidden: bool) -> (Vec<str>, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     let rels: Vec<str> = []
-    let tr_flag: bool = false
+    let trunc_flag: bool = false
     let visited: u64 = 0u64
-    walk_files_rel(root.clone(), "", "", hidden, 0u64, mut rels, mut visited, mut tr_flag)
+    let root_abs_opt: Option<str> = read_guard_root(root)
+    let .Some(root_abs) = root_abs_opt else {
+        return ([], false)
+    }
+    walk_files_rel(root, root_abs.clone(), "", "", hidden, 0u64, mut rels, mut visited, mut trunc_flag)
     rels.sort()
     let out: Vec<str> = []
-    let truncated: bool = tr_flag
+    let truncated: bool = trunc_flag
     for rel in rels {
-        if a1code.policy.is_sensitive(rel.clone()) {
+        if read_guard_sensitive(rel) {
             continue
         }
-        if glob_match(pattern, rel.clone()) {
+        if !read_guard_entry_ok(root, rel, root_abs) {
+            continue
+        }
+        if glob_match(pattern, rel) {
             if out.len() >= MAX_GLOB_RESULTS {
                 truncated = true
                 break
@@ -848,25 +1022,43 @@ priv fn grep_text_into(path_display: str, text: str, needle: str, case_insensiti
 
 /// Recherche multi-fichiers (ou fichier unique) : `target` peut être un
 /// répertoire (parcours borné, filtre `include`, ignore les fichiers
-/// sensibles et binaires) ou un fichier. Retourne `(lignes, tronqué)`.
+/// sensibles et binaires) ou un fichier. ReadGuard : cible sensible, `.git`/
+/// `.a1code`, lien symbolique direct ou entrée dangereuse exclus. Retourne
+/// `(lignes, tronqué)`.
 pub fn grep_search(target: str, needle: str, include: str, case_insensitive: bool, context_lines: u64) -> (Vec<str>, bool) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let out: Vec<str> = []
-    let st = std.sys.Fs.lstat(target)?
+    if read_guard_sensitive(target.clone()) {
+        return (out, false)
+    }
+    let st = std.sys.Fs.lstat(target.clone())?
+    if st.kind is std.sys.FileKind.Symlink {
+        return (out, false)
+    }
     if st.kind is std.sys.FileKind.Dir {
+        let root_abs_opt: Option<str> = read_guard_root(target.clone())
+        let .Some(root_abs) = root_abs_opt else {
+            return (out, false)
+        }
         let files: Vec<str> = []
         let tr_flag: bool = false
         let visited: u64 = 0u64
-        walk_files_rel(target.clone(), "", include.clone(), false, 0u64, mut files, mut visited, mut tr_flag)
+        walk_files_rel(target.clone(), root_abs.clone(), "", include.clone(), false, 0u64, mut files, mut visited, mut tr_flag)
         files.sort()
         let truncated: bool = tr_flag
         for rel in files {
             if out.len() >= MAX_GREP_LINES {
                 return (out, true)
             }
-            if a1code.policy.is_sensitive(rel.clone()) {
+            if read_guard_sensitive(rel) {
+                continue
+            }
+            if !read_guard_entry_ok(target, rel, root_abs) {
                 continue
             }
             let full: str = std.path.join(target, rel.clone())
+            if read_guard_sensitive(full.clone()) {
+                continue
+            }
             let fst = try { std.sys.Fs.lstat(full.clone())? } catch {
                 std.sys.IoError { .. } => continue,
             }
@@ -885,7 +1077,19 @@ pub fn grep_search(target: str, needle: str, include: str, case_insensitive: boo
             }
         }
         (out, truncated)
-    } else {
+    } else if st.kind is std.sys.FileKind.File {
+        let abs_opt: Option<str> = resolved_path_opt(target.clone())
+        let .Some(abs) = abs_opt else { return (out, false) }
+        if read_guard_sensitive(abs.clone()) {
+            return (out, false)
+        }
+        if !target.starts_with("/") {
+            let cwd_opt: Option<str> = resolved_path_opt(".")
+            let .Some(cwd) = cwd_opt else { return (out, false) }
+            if !a1code.policy.is_inside_workspace(abs, cwd) {
+                return (out, false)
+            }
+        }
         let fst = try { std.sys.Fs.lstat(target.clone())? } catch {
             std.sys.IoError { .. } => return (out, false),
         }
@@ -895,6 +1099,8 @@ pub fn grep_search(target: str, needle: str, include: str, case_insensitive: boo
         let text = std.sys.Fs.read_text(target.clone())?
         let (_added, hit_trunc) = grep_text_into(target, text, needle, case_insensitive, context_lines, mut out, MAX_GREP_LINES)
         (out, hit_trunc)
+    } else {
+        (out, false)
     }
 }
 
@@ -970,18 +1176,53 @@ priv fn is_sensitive_env_key(key: str) -> bool {
         || upper == "PAGER"
 }
 
+/// Clé d'une entrée "K=V" (texte avant le premier `=`, ou l'entrée entière).
+priv fn env_entry_key(entry: str) -> str {
+    let idx: Option<u64> = try { .Some(entry.find("=")?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    match idx {
+        .Some(i) => entry[0..i].clone(),
+        .None => entry.clone(),
+    }
+}
+
+/// Vrai si `key` figure dans `keys`.
+priv fn env_key_in(key: str, keys: Vec<str>) -> bool {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            return true
+        }
+    }
+    false
+}
+
 /// Entrées "K=V" de l'environnement courant (`std.sys.Env.vars()`), filtrées
-/// des clés sensibles (`is_sensitive_env_key`). Les entrées non UTF-8 sont
-/// déjà écartées par `vars()`.
-priv fn sanitized_env_entries() -> Vec<str> needs { std.sys.Env } {
+/// des clés sensibles (`is_sensitive_env_key`), puis surchargées par
+/// `extra` : les clés déjà présentes dans l'environnement hérité et
+/// redéfinies dans `extra` sont retirées avant d'ajouter les entrées extra.
+/// Les entrées non UTF-8 sont déjà écartées par `vars()`.
+priv fn sanitized_env_entries_with(extra: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let extra_keys: Vec<str> = []
+    for i in 0..extra.len() {
+        extra_keys.push(env_entry_key(extra[i].clone()))
+    }
     let vars = std.sys.Env.vars()
     let entries: Vec<str> = []
     for i in 0..vars.len() {
-        if !is_sensitive_env_key(vars[i].0) {
+        if !is_sensitive_env_key(vars[i].0) && !env_key_in(vars[i].0.clone(), extra_keys.clone()) {
             entries.push("${vars[i].0}=${vars[i].1}")
         }
     }
+    for i in 0..extra.len() {
+        entries.push(extra[i].clone())
+    }
     entries
+}
+
+/// Entrées "K=V" assainies sans surcharge.
+priv fn sanitized_env_entries() -> Vec<str> needs { std.sys.Env } {
+    sanitized_env_entries_with([])
 }
 
 /// Exécute `argv[0]` avec `argv[1..]` comme arguments, SANS shell : les arguments
@@ -1002,7 +1243,7 @@ priv fn sanitized_env_entries() -> Vec<str> needs { std.sys.Env } {
 /// `*_API_KEY` filtrées, voir `is_sensitive_env_key`). Conséquence : les
 /// appelants doivent fournir un provider `std.sys.Env` (en test, ex.
 /// `std.sys.Env.Fixed(EnvMap.from([("PATH", "...")])?)`).
-priv fn bash_raw(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResult needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+priv fn bash_raw_env(argv: Vec<str>, cwd: str, timeout_s: u64, extra_env: Vec<str>) -> BashResult needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     if argv.is_empty() {
         return BashResult { ok: false, stdout: "", stderr: "argv vide" }
     }
@@ -1015,7 +1256,7 @@ priv fn bash_raw(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResult needs {
     }
     let timeout_safe: u64 = effective_bash_timeout_s(timeout_s)
     std.sys.timeout(mut cmd, timeout_safe * 1_000_000_000u64)
-    cmd.env = .Some(sanitized_env_entries())
+    cmd.env = .Some(sanitized_env_entries_with(extra_env))
     try {
         let output = std.sys.Process.run(cmd)?
         BashResult { ok: true, stdout: output.stdout, stderr: output.stderr, code: Option.Some(0u8) }
@@ -1028,9 +1269,21 @@ priv fn bash_raw(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResult needs {
     }
 }
 
-pub fn bash(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResult needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
-    let raw = bash_raw(argv, cwd, timeout_s)?
+priv fn bash_raw(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResult needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    bash_raw_env(argv, cwd, timeout_s, [])?
+}
+
+/// Variante de [[bash]] avec entrées d'environnement supplémentaires
+/// (`K=V`) ajoutées après le filtrage assaini : une clé déjà présente dans
+/// l'environnement hérité est remplacée, jamais dupliquée. Les clés
+/// sensibles restent toujours filtrées.
+pub fn bash_with_env(argv: Vec<str>, cwd: str, timeout_s: u64, extra_env: Vec<str>) -> BashResult needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let raw = bash_raw_env(argv, cwd, timeout_s, extra_env)?
     BashResult { ok: raw.ok, stdout: truncate_bash_output(raw.stdout.clone()), stderr: truncate_bash_output(raw.stderr.clone()), code: raw.code, timed_out: raw.timed_out, cancelled: raw.cancelled }
+}
+
+pub fn bash(argv: Vec<str>, cwd: str, timeout_s: u64) -> BashResult needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    bash_with_env(argv, cwd, timeout_s, [])?
 }
 
 priv fn append_bounded(mut dst: std.bytes.Bytes, tmp: std.bytes.Bytes, max_bytes: u64) {
@@ -1285,28 +1538,92 @@ pub enum SandboxKind {
     Bwrap
 }
 
-/// Détecte `bwrap` dans le PATH puis vérifie qu'il fonctionne réellement
-/// (namespace utilisateur accessible : Ubuntu AppArmor/WSL2 peuvent le bloquer).
-pub fn detect_sandbox() -> SandboxKind needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+/// Dossiers sensibles sous `$HOME` masqués par un `--tmpfs` dans la sandbox.
+priv const SANDBOX_SECRET_DIRS: [str; 5] = [
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".config/gcloud",
+    ".kube",
+]
+
+/// Fichiers sensibles sous `$HOME` masqués par `--ro-bind /dev/null`.
+priv const SANDBOX_SECRET_FILES: [str; 5] = [
+    ".docker/config.json",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+]
+
+/// Chemins de métadonnées du workspace remontés en lecture seule après le
+/// bind lecture/écriture du workspace.
+priv const SANDBOX_WORKSPACE_RO: [str; 5] = [
+    ".git/hooks",
+    ".git/config",
+    ".git/info",
+    ".git/commondir",
+    ".a1code",
+]
+
+/// Plan de montage prêt pour [[build_sandbox_argv_hardened]] : seuls les
+/// chemins réellement présents côté hôte y figurent.
+@derive(Eq, Show)
+pub struct SandboxPlan {
+    kind: SandboxKind
+    unshare_user: bool
+    mask_dirs: Vec<str>
+    mask_files: Vec<str>
+    ro_paths: Vec<str>
+}
+
+/// Chemin absolu de `bwrap` dans le PATH ; refuse un résultat vide, relatif,
+/// ou contenant une remontée `..`.
+priv fn absolute_bwrap_path() -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     match std.sys.which("bwrap", std.sys.WhichMode.BinaryOnly) {
-        .Some(bwrap_path) => {
-            let cmd: std.sys.Command = std.sys.command(bwrap_path)
-            std.sys.arg(mut cmd, "--ro-bind")
-            std.sys.arg(mut cmd, "/")
-            std.sys.arg(mut cmd, "/")
-            std.sys.arg(mut cmd, "/bin/true")
-            std.sys.timeout(mut cmd, 2_000_000_000)
-            let ok: bool = try {
-                let _out = std.sys.Process.run(cmd)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-                std.sys.Nonzero { .. } => false,
+        .Some(raw_path) => {
+            let path: str = raw_path.trim().clone()
+            if path.is_empty() || !path.starts_with("/") || path.contains("/../") || path.ends_with("/..") || path == ".." {
+                return .None
             }
-            if ok { .Bwrap } else { .None }
+            .Some(path)
         }
         .None => .None,
     }
+}
+
+/// Sonde réelle d'exécution de `bwrap` : `bwrap [--unshare-user] --ro-bind / / /bin/true`.
+priv fn bwrap_probe(bwrap_path: str, unshare_user: bool) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(bwrap_path)
+    if unshare_user {
+        std.sys.arg(mut cmd, "--unshare-user")
+    }
+    std.sys.arg(mut cmd, "--ro-bind")
+    std.sys.arg(mut cmd, "/")
+    std.sys.arg(mut cmd, "/")
+    std.sys.arg(mut cmd, "/bin/true")
+    std.sys.timeout(mut cmd, 2_000_000_000)
+    try {
+        let _out = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
+/// Vrai si `bwrap` accepte `--unshare-user` sur cette machine (Ubuntu
+/// AppArmor/WSL2 peuvent le refuser). Sonde exécutée à chaque construction.
+priv fn bwrap_supports_unshare_user() -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let .Some(bwrap_path) = absolute_bwrap_path() else { return false }
+    bwrap_probe(bwrap_path, true)
+}
+
+/// Détecte `bwrap` dans le PATH (chemin absolu uniquement) puis vérifie
+/// qu'il fonctionne réellement (`--ro-bind / / /bin/true`).
+pub fn detect_sandbox() -> SandboxKind needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let .Some(bwrap_path) = absolute_bwrap_path() else { return .None }
+    if bwrap_probe(bwrap_path, false) { .Bwrap } else { .None }
 }
 
 /// Mode configuré (`sandbox = "off" | "auto" | "strict"`) -> backend effectif.
@@ -1319,14 +1636,132 @@ pub fn sandbox_kind_for_mode(mode: str) -> SandboxKind needs { std.sys.Process, 
     }
 }
 
-/// Construit l'argv `bwrap` minimal : réseau coupé, système en lecture seule,
-/// workspace monté en lecture/écriture, `/tmp` temporaire, `cwd` à l'intérieur.
-/// Pur (testable) ; `argv_v` est la commande à exécuter.
-pub fn build_sandbox_argv(kind: SandboxKind, argv_v: Vec<str>, cwd: str, workspace_abs: str) -> Vec<str> {
+/// Chemin enfant sûr sous `base_abs` : `base_abs` doit être absolu non vide,
+/// `rel` relatif sans `..`, et le résultat différent de `base_abs`.
+priv fn sandbox_child_path(base_abs: str, rel: str) -> Option<str> {
+    if base_abs.is_empty() || !base_abs.starts_with("/") || rel.is_empty() || rel.starts_with("/") {
+        return .None
+    }
+    if rel.contains("..") {
+        return .None
+    }
+    let target: str = std.path.join(base_abs.clone(), rel.clone())
+    if target.is_empty() || !target.starts_with("/") || target == base_abs {
+        return .None
+    }
+    .Some(target)
+}
+
+/// Existence côté hôte via `lstat` (sans suivre un lien symbolique) : un lien
+/// symbolique existant est vu comme présent, puis le montage sur sa
+/// destination échouera côté bwrap (fail-closed) au lieu de le suivre.
+priv fn sandbox_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _st = std.sys.Fs.lstat(path.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// `$HOME` absolu normalisé, sinon `None` (vide, absent ou relatif).
+priv fn sandbox_home_abs() -> Option<str> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("HOME") else { return .None }
+    let home: str = raw.trim().clone()
+    if home.is_empty() || !home.starts_with("/") {
+        return .None
+    }
+    let normalized: str = std.path.normalize(home)
+    if normalized.is_empty() || !normalized.starts_with("/") {
+        return .None
+    }
+    .Some(normalized)
+}
+
+/// Collecte les masques secrets sous `$HOME` qui existent réellement.
+priv fn collect_sandbox_secret_masks(home_opt: Option<str>) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    let files: Vec<str> = []
+    let .Some(home) = home_opt else { return (dirs, files) }
+    for i in 0..SANDBOX_SECRET_DIRS.len() {
+        let rel: str = SANDBOX_SECRET_DIRS[i].clone()
+        let .Some(target) = sandbox_child_path(home, rel) else { continue }
+        if sandbox_path_exists(target.clone()) {
+            dirs.push(target)
+        }
+    }
+    for i in 0..SANDBOX_SECRET_FILES.len() {
+        let rel: str = SANDBOX_SECRET_FILES[i].clone()
+        let .Some(target) = sandbox_child_path(home, rel) else { continue }
+        if sandbox_path_exists(target.clone()) {
+            files.push(target)
+        }
+    }
+    (dirs, files)
+}
+
+/// Collecte les métadonnées du workspace à remonter en lecture seule.
+priv fn collect_sandbox_ro_paths(workspace_abs: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if workspace_abs.is_empty() || !workspace_abs.starts_with("/") {
+        return out
+    }
+    for i in 0..SANDBOX_WORKSPACE_RO.len() {
+        let rel: str = SANDBOX_WORKSPACE_RO[i].clone()
+        let .Some(target) = sandbox_child_path(workspace_abs, rel) else { continue }
+        if sandbox_path_exists(target.clone()) {
+            out.push(target)
+        }
+    }
+    out
+}
+
+/// Découvre le plan de sandbox effectif (sonde unshare-user, chemins existants).
+priv fn collect_sandbox_plan(kind: SandboxKind, workspace_abs: str) -> SandboxPlan needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     match kind {
+        .None => SandboxPlan { kind: .None, unshare_user: false, mask_dirs: [], mask_files: [], ro_paths: [] },
+        .Bwrap => {
+            let unshare_user: bool = bwrap_supports_unshare_user()
+            let home_opt: Option<str> = sandbox_home_abs()
+            let (mask_dirs, mask_files) = collect_sandbox_secret_masks(home_opt)
+            let ro_paths: Vec<str> = collect_sandbox_ro_paths(workspace_abs.clone())
+            SandboxPlan { kind: .Bwrap, unshare_user: unshare_user, mask_dirs: mask_dirs, mask_files: mask_files, ro_paths: ro_paths }
+        }
+    }
+}
+
+/// Construit l'argv `bwrap` durci à partir d'un plan explicite (pur, testable) :
+/// namespaces réseau/pid/ipc/uts (+ user si `unshare_user`), capacités
+/// supprimées, `/proc/sys` et `/run` verrouillés, variables de session
+/// retirées, workspace monté en lecture/écriture, secrets `$HOME` masqués
+/// après ce bind, métadonnées du workspace remontées en lecture seule, puis
+/// `chdir` et commande. `argv_v` est la commande à exécuter.
+pub fn build_sandbox_argv_hardened(plan: SandboxPlan, argv_v: Vec<str>, cwd: str, workspace_abs: str) -> Vec<str> {
+    match plan.kind {
         .None => argv_v.clone(),
         .Bwrap => {
-            let out: Vec<str> = ["bwrap", "--unshare-net", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--bind", workspace_abs.clone(), workspace_abs.clone()]
+            let out: Vec<str> = ["bwrap", "--unshare-net"]
+            if plan.unshare_user {
+                out.push("--unshare-user")
+            }
+            let base: Vec<str> = ["--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--ro-bind", "/proc/sys", "/proc/sys", "--tmpfs", "/tmp", "--tmpfs", "/run", "--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--unsetenv", "SSH_AUTH_SOCK", "--unsetenv", "XDG_RUNTIME_DIR", "--unsetenv", "TMUX", "--bind", workspace_abs.clone(), workspace_abs.clone()]
+            for i in 0..base.len() {
+                out.push(base[i].clone())
+            }
+            for i in 0..plan.mask_dirs.len() {
+                out.push("--tmpfs")
+                out.push(plan.mask_dirs[i].clone())
+            }
+            for i in 0..plan.mask_files.len() {
+                out.push("--ro-bind")
+                out.push("/dev/null")
+                out.push(plan.mask_files[i].clone())
+            }
+            for i in 0..plan.ro_paths.len() {
+                out.push("--ro-bind")
+                out.push(plan.ro_paths[i].clone())
+                out.push(plan.ro_paths[i].clone())
+            }
             let inside_cwd: str = if cwd.is_empty() { workspace_abs.clone() } else if cwd.starts_with("/") { cwd.clone() } else { std.path.join(workspace_abs.clone(), cwd) }
             out.push("--chdir")
             out.push(inside_cwd)
@@ -1337,6 +1772,14 @@ pub fn build_sandbox_argv(kind: SandboxKind, argv_v: Vec<str>, cwd: str, workspa
             out
         }
     }
+}
+
+/// Découvre l'état hôte (sonde `--unshare-user`, secrets et métadonnées
+/// existants) puis construit l'argv `bwrap` durci via
+/// [[build_sandbox_argv_hardened]]. `argv_v` est la commande à exécuter.
+pub fn build_sandbox_argv(kind: SandboxKind, argv_v: Vec<str>, cwd: str, workspace_abs: str) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let plan: SandboxPlan = collect_sandbox_plan(kind, workspace_abs.clone())
+    build_sandbox_argv_hardened(plan, argv_v, cwd, workspace_abs)
 }
 
 /// job_id sûr pour un nom de fichier : [A-Za-z0-9_-] conservés, autres -> '_'.
@@ -1556,6 +1999,155 @@ priv struct StdioRpcResp {
     id: Option<u64> = Option.None
 }
 
+priv const MCP_MAX_RESPONSE_TEXT_BYTES: u64 = 16_000u64
+priv const MCP_MAX_RESPONSE_LINE_BYTES: u64 = 32_000u64
+
+/// Remplace (ou ajoute) un champ d'un objet JSON en conservant l'ordre clés
+/// et valeurs des autres champs. Rend l'objet inchangé s'il n'est pas un objet.
+priv fn rebuild_json_field(obj: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    if !obj.is_object() {
+        return obj.clone()
+    }
+    let owned: std.json.Value = obj.clone()
+    let .Object { keys, values } = move owned else {
+        return obj.clone()
+    }
+    let new_keys: buf<str> = std.buf.new()
+    let new_values: buf<std.json.Value> = std.buf.new()
+    let replaced: bool = false
+    for i in 0..keys.len() {
+        let k: str = keys.get(i).clone()
+        if k == key && !replaced {
+            new_keys.push(k)
+            new_values.push(value.clone())
+            replaced = true
+        } else {
+            let v: std.json.Value = values.get(i).clone()
+            new_keys.push(k)
+            new_values.push(move v)
+        }
+    }
+    if !replaced {
+        new_keys.push(key.clone())
+        new_values.push(value.clone())
+    }
+    .Object { keys: new_keys, values: new_values }
+}
+
+/// Normalise une requête MCP `tools/call` dont `params.name` porte un nom
+/// direct `mcp__serveur__outil` : le serveur ciblé ne reçoit que la partie
+/// outil après validation canonique ([[a1code.mcp_lsp_helpers.parse_mcp_tool_name]]).
+/// Toute trame non concernée ou invalide est rendue telle quelle.
+priv fn normalize_mcp_call_frame(frame: str) -> str {
+    if !frame.contains("\"method\":\"tools/call\"") || !frame.contains("mcp__") {
+        return frame.clone()
+    }
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(frame)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(root) = parsed_opt else {
+        return frame.clone()
+    }
+    if !root.is_object() {
+        return frame.clone()
+    }
+    let .Some(params_v) = root.get_view("params") else {
+        return frame.clone()
+    }
+    if !params_v.is_object() {
+        return frame.clone()
+    }
+    let .Some(name_v) = params_v.get_view("name") else {
+        return frame.clone()
+    }
+    let name_owned: str = match name_v.as_str_view() {
+        .Some(s) => s.to_owned(),
+        .None => return frame.clone(),
+    }
+    if !name_owned.starts_with("mcp__") {
+        return frame.clone()
+    }
+    let pair_opt: Option<(str, str)> = a1code.mcp_lsp_helpers.parse_mcp_tool_name(name_owned)
+    let .Some(pair) = pair_opt else {
+        return frame.clone()
+    }
+    let (_server, tool) = pair
+    let new_params: std.json.Value = rebuild_json_field(params_v.to_owned(), "name", std.json.Value.Str { value: tool })
+    let new_root: std.json.Value = rebuild_json_field(root, "params", new_params)
+    std.json.encode(new_root)
+}
+
+/// Borne les textes d'une réponse MCP `tools/call` (`result.content[].text`)
+/// à [[MCP_MAX_RESPONSE_TEXT_BYTES]] sur frontière UTF-8 ; les petites lignes
+/// ou les réponses d'une autre forme sont inchangées.
+priv fn bound_mcp_response_line(line: str) -> str {
+    if line.len() <= MCP_MAX_RESPONSE_LINE_BYTES {
+        return line.clone()
+    }
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(line)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(root) = parsed_opt else {
+        return line.clone()
+    }
+    if !root.is_object() {
+        return line.clone()
+    }
+    let .Some(result_v) = root.get_view("result") else {
+        return line.clone()
+    }
+    if !result_v.is_object() {
+        return line.clone()
+    }
+    let .Some(content_v) = result_v.get_view("content") else {
+        return line.clone()
+    }
+    if !content_v.is_array() {
+        return line.clone()
+    }
+    let items: std.json.Value = content_v.to_owned()
+    let new_items: buf<std.json.Value> = std.buf.new()
+    let changed: bool = false
+    for i in 0..items.len() {
+        let .Some(item_v) = items.at_view(i) else {
+            continue
+        }
+        let item_owned: std.json.Value = item_v.to_owned()
+        let .Some(text_v) = item_owned.get_view("text") else {
+            new_items.push(item_owned)
+            continue
+        }
+        let text_opt: Option<str> = match text_v.as_str_view() {
+            .Some(s) => .Some(s.to_owned()),
+            .None => .None,
+        }
+        match text_opt {
+            .Some(original) => {
+                let bounded: str = a1code.mcp_lsp_helpers.truncate_mcp_text(original, MCP_MAX_RESPONSE_TEXT_BYTES)
+                if bounded.len() != original.len() {
+                    changed = true
+                    let updated: std.json.Value = rebuild_json_field(item_owned, "text", std.json.Value.Str { value: bounded })
+                    new_items.push(updated)
+                } else {
+                    new_items.push(item_owned)
+                }
+            }
+            .None => new_items.push(item_owned),
+        }
+    }
+    if !changed {
+        return line.clone()
+    }
+    let new_content: std.json.Value = .List { items: new_items }
+    let new_result: std.json.Value = rebuild_json_field(result_v.to_owned(), "content", new_content)
+    let new_root: std.json.Value = rebuild_json_field(root, "result", new_result)
+    std.json.encode(new_root)
+}
+
 /// Début d'une session stdio interactive (MCP par tour) : spawn piped
 /// (stderr jeté, groupe propre), tampon de lignes vide. `None` si échec.
 pub fn stdio_begin(argv: Vec<str>) -> Option<(std.sys.IoChild, str)> needs { std.sys.Process, std.sys.Env } {
@@ -1585,8 +2177,9 @@ pub fn stdio_begin(argv: Vec<str>) -> Option<(std.sys.IoChild, str)> needs { std
 /// non terminé) est mis à jour en place. `None` si écriture/lecture échoue
 /// ou si rien ne vient (3 tranches vides d'1 s).
 pub fn stdio_rpc(mut child: std.sys.IoChild, mut buf: str, frame: str, id: u64) -> Option<str> {
+    let out_frame: str = normalize_mcp_call_frame(frame)
     let werr: Option<std.sys.IoError> = try {
-        child.write_all(std.bytes.of_str("${frame}\n"))?
+        child.write_all(std.bytes.of_str("${out_frame}\n"))?
         Option.None
     } catch {
         e => Option.Some(e),
@@ -1642,7 +2235,10 @@ pub fn stdio_rpc(mut child: std.sys.IoChild, mut buf: str, frame: str, id: u64) 
             }
         }
     }
-    found
+    match move found {
+        .Some(line_f) => .Some(bound_mcp_response_line(line_f)),
+        .None => .None,
+    }
 }
 
 /// Écriture seule sur une session stdio (notification sans réponse attendue).
@@ -1812,14 +2408,25 @@ priv fn stdio_framed_rpc(argv: Vec<str>, frames: Vec<str>) -> Option<Vec<str>> n
 }
 
 /// Démarre un serveur LSP persistant (stdio piped, env filtré, sans timeout de lancement).
+/// Un unique argument qui est un chemin de fichier reconnu est résolu via
+/// [[a1code.mcp_lsp_helpers.detect_lsp_command]] (ex. `src/main.blood` ->
+/// `["blood", "lsp"]`).
 pub fn lsp_begin(argv: Vec<str>) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Env } {
     if argv.is_empty() {
         return .None
     }
+    let resolved: Vec<str> = if argv.len() == 1u64 {
+        match a1code.mcp_lsp_helpers.detect_lsp_command(argv[0u64].clone()) {
+            .Some(detected) => detected,
+            .None => argv.clone(),
+        }
+    } else {
+        argv.clone()
+    }
     std.sys.Process.ignore_sigpipe()
-    let cmd: std.sys.Command = std.sys.command(argv[0].clone())
-    for i in 1..argv.len() {
-        std.sys.arg(mut cmd, argv[i].clone())
+    let cmd: std.sys.Command = std.sys.command(resolved[0u64].clone())
+    for i in 1..resolved.len() {
+        std.sys.arg(mut cmd, resolved[i].clone())
     }
     cmd.env = .Some(sanitized_env_entries())
     let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
@@ -1845,6 +2452,9 @@ pub fn lsp_send(mut child: std.sys.IoChild, frame: str) -> bool {
 /// Échange un message LSP encadré : écrit `frame` puis lit jusqu'à la réponse
 /// JSON-RPC d'`id` attendu (`wait_id`), en conservant les octets restants dans
 /// `buf`. Rend `(corps, buf_restant)`, ou `None` en cas d'échec.
+/// Cas particulier `wait_id == 0` : attend la prochaine notification
+/// `textDocument/publishDiagnostics` et rend ses diagnostics formatés par
+/// [[a1code.mcp_lsp_helpers.format_lsp_diagnostics]] (100 entrées max).
 pub fn lsp_exchange(mut child: std.sys.IoChild, move buf: std.bytes.Bytes, frame: str, wait_id: u64) -> Option<(str, std.bytes.Bytes)> {
     if !lsp_send(mut child, frame) {
         return .None
@@ -1884,7 +2494,12 @@ pub fn lsp_exchange(mut child: std.sys.IoChild, move buf: std.bytes.Bytes, frame
                                     },
                                     .None => .None,
                                 }
-                                if resp_id == .Some(wait_id) {
+                                if wait_id == 0u64 {
+                                    let formatted: str = a1code.mcp_lsp_helpers.format_lsp_diagnostics(body_f.clone(), 100u64)
+                                    if !formatted.is_empty() {
+                                        found = .Some(formatted.clone())
+                                    }
+                                } else if resp_id == .Some(wait_id) {
                                     found = .Some(body_f.clone())
                                 }
                             }
@@ -2448,6 +3063,27 @@ test "stdio_begin/rpc/end : deux appels sur la même session MCP" {
     }
 }
 
+test "stdio helpers MCP : nom direct normalisé et réponse texte bornée" {
+    let direct: str = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"mcp__srv__echo\",\"arguments\":{\"text\":\"x\"}}}"
+    let norm: str = normalize_mcp_call_frame(direct)
+    assert norm.contains("\"name\":\"echo\"")
+    assert !norm.contains("mcp__srv__echo")
+    let plain: str = "{\"id\":1,\"method\":\"initialize\",\"params\":{}}"
+    assert normalize_mcp_call_frame(plain) == plain
+    let ambiguous: str = "{\"method\":\"tools/call\",\"params\":{\"name\":\"mcp__a__b__c\"}}"
+    assert normalize_mcp_call_frame(ambiguous) == ambiguous
+    let big: str = ""
+    let i: u64 = 0u64
+    while i < 40_000u64 {
+        big.push("a")
+        i += 1u64
+    }
+    let resp: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"${big}\"}]}}"
+    let bounded: str = bound_mcp_response_line(resp)
+    assert bounded.len() < 20_000u64
+    assert bounded.contains("tronqué")
+}
+
 test "bash transmet un environnement assaini sans les clés API" {
     let env_map = std.sys.EnvMap.from([("A1CODE_API_KEY", "secret-harness"), ("OPENAI_API_KEY", "secret-openai"), ("RIPGREP_CONFIG_PATH", "/tmp/rg.conf"), ("GIT_EXTERNAL_DIFF", "/tmp/diff"), ("GIT_PAGER", "less"), ("PAGER", "less"), ("PATH", "/usr/bin:/bin"), ("A1CODE_MODELE", "test")])?
     provide { std.sys.Env.Fixed(env_map), std.sys.SystemProcess } {
@@ -2463,6 +3099,21 @@ test "bash transmet un environnement assaini sans les clés API" {
         assert !r.stdout.contains("PAGER=")
         assert r.stdout.contains("PATH=/usr/bin:/bin")
         assert r.stdout.contains("A1CODE_MODELE=test")
+    }
+}
+
+test "bash_with_env : surcharge une variable et conserve le filtrage des clés sensibles" {
+    let env_map = std.sys.EnvMap.from([("GIT_ALLOW_PROTOCOL", "file"), ("OPENAI_API_KEY", "secret-openai"), ("A1CODE_API_KEY", "secret-harness"), ("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.Env.Fixed(env_map), std.sys.SystemProcess } {
+        let r = bash_with_env(["env"], "", 0, ["GIT_ALLOW_PROTOCOL=none"])?
+        assert r.ok
+        assert r.stdout.contains("GIT_ALLOW_PROTOCOL=none")
+        assert !r.stdout.contains("GIT_ALLOW_PROTOCOL=file")
+        assert !r.stdout.contains("OPENAI_API_KEY")
+        assert !r.stdout.contains("secret-openai")
+        assert !r.stdout.contains("A1CODE_API_KEY")
+        assert !r.stdout.contains("secret-harness")
+        assert r.stdout.contains("PATH=/usr/bin:/bin")
     }
 }
 
@@ -2730,16 +3381,213 @@ test "save_checkpoint : call_id invalide refusé sans échec, restore d'un check
     }
 }
 
-test "build_sandbox_argv : bwrap coupe le réseau, ro-bind /, bind le workspace et chdir" {
-    let a = build_sandbox_argv(.Bwrap, ["echo", "ok"], "src", "/ws")
-    assert a.contains("--unshare-net")
-    assert a.contains("--die-with-parent")
-    assert a.contains("--ro-bind")
-    assert a.contains("--bind")
-    assert a.contains("--chdir")
-    assert a.contains("/ws/src")
-    assert a[a.len() - 1u64] == "ok"
-    assert build_sandbox_argv(.None, ["echo", "ok"], "", "/ws") == ["echo", "ok"]
+test "build_sandbox_argv : bwrap durci coupe le réseau, monte le workspace et chdir" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test } {
+        let a = build_sandbox_argv(.Bwrap, ["echo", "ok"], "src", "/ws")
+        assert a.contains("--unshare-net")
+        assert a.contains("--unshare-pid")
+        assert a.contains("--unshare-ipc")
+        assert a.contains("--unshare-uts")
+        assert a.contains("--die-with-parent")
+        assert a.contains("--new-session")
+        assert a.contains("--cap-drop")
+        assert a.contains("ALL")
+        assert a.contains("--ro-bind")
+        assert a.contains("--dev")
+        assert a.contains("--proc")
+        assert a.contains("/proc/sys")
+        assert a.contains("--tmpfs")
+        assert a.contains("/run")
+        assert a.contains("--unsetenv")
+        assert a.contains("DBUS_SESSION_BUS_ADDRESS")
+        assert a.contains("SSH_AUTH_SOCK")
+        assert a.contains("XDG_RUNTIME_DIR")
+        assert a.contains("TMUX")
+        assert a.contains("--bind")
+        assert a.contains("--chdir")
+        assert a.contains("/ws/src")
+        assert a[a.len() - 1u64] == "ok"
+        assert build_sandbox_argv(.None, ["echo", "ok"], "", "/ws") == ["echo", "ok"]
+    }
+}
+
+test "build_sandbox_argv_hardened : unshare-user avec/sans support et masques après le bind" {
+    let a = build_sandbox_argv_hardened(
+        SandboxPlan { kind: .Bwrap, unshare_user: true, mask_dirs: [], mask_files: [], ro_paths: [] },
+        ["echo", "ok"],
+        "src",
+        "/ws",
+    )
+    assert a == [
+        "bwrap",
+        "--unshare-net",
+        "--unshare-user",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--die-with-parent",
+        "--new-session",
+        "--cap-drop",
+        "ALL",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--ro-bind",
+        "/proc/sys",
+        "/proc/sys",
+        "--tmpfs",
+        "/tmp",
+        "--tmpfs",
+        "/run",
+        "--unsetenv",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "--unsetenv",
+        "SSH_AUTH_SOCK",
+        "--unsetenv",
+        "XDG_RUNTIME_DIR",
+        "--unsetenv",
+        "TMUX",
+        "--bind",
+        "/ws",
+        "/ws",
+        "--chdir",
+        "/ws/src",
+        "--",
+        "echo",
+        "ok",
+    ]
+    let b = build_sandbox_argv_hardened(
+        SandboxPlan { kind: .Bwrap, unshare_user: false, mask_dirs: [], mask_files: [], ro_paths: [] },
+        ["echo"],
+        "",
+        "/ws",
+    )
+    assert !b.contains("--unshare-user")
+    assert b.contains("--unshare-net")
+    let c = build_sandbox_argv_hardened(
+        SandboxPlan {
+            kind: .Bwrap,
+            unshare_user: false,
+            mask_dirs: ["/home/u/.ssh"],
+            mask_files: ["/home/u/.npmrc"],
+            ro_paths: ["/ws/.git/hooks", "/ws/.a1code", "/ws/.git/config", "/ws/.git/info"],
+        },
+        ["true"],
+        "",
+        "/ws",
+    )
+    assert c.contains("/home/u/.ssh")
+    assert c.contains("/home/u/.npmrc")
+    assert c.contains("/dev/null")
+    assert c.contains("/ws/.git/hooks")
+    assert c.contains("/ws/.a1code")
+    let bind_idx: u64 = 999_999u64
+    let ssh_idx: u64 = 999_999u64
+    let hooks_idx: u64 = 999_999u64
+    let npmrc_idx: u64 = 999_999u64
+    for i in 0..c.len() {
+        if c[i] == "--bind" && i + 1u64 < c.len() && c[i + 1u64] == "/ws" {
+            bind_idx = i
+        }
+        if c[i] == "/home/u/.ssh" {
+            ssh_idx = i
+        }
+        if c[i] == "/home/u/.npmrc" {
+            npmrc_idx = i
+        }
+        if c[i] == "/ws/.git/hooks" && i >= 2u64 && c[i - 2u64] == "--ro-bind" {
+            hooks_idx = i
+        }
+    }
+    assert bind_idx < ssh_idx
+    assert bind_idx < npmrc_idx
+    assert bind_idx < hooks_idx
+    assert c[hooks_idx - 2u64] == "--ro-bind"
+    assert c[hooks_idx - 1u64] == "/ws/.git/hooks"
+    assert c[hooks_idx] == "/ws/.git/hooks"
+    assert c[npmrc_idx - 2u64] == "--ro-bind"
+    assert c[npmrc_idx - 1u64] == "/dev/null"
+    assert c[npmrc_idx] == "/home/u/.npmrc"
+    assert c[ssh_idx - 1u64] == "--tmpfs"
+    assert build_sandbox_argv_hardened(
+        SandboxPlan { kind: .None, unshare_user: true, mask_dirs: ["/home/u/.ssh"], mask_files: [], ro_paths: [] },
+        ["echo", "ok"],
+        "src",
+        "/ws",
+    ) == ["echo", "ok"]
+}
+
+test "build_sandbox_argv : masque les secrets HOME existants et protège les métadonnées du workspace" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/home/u/.ssh")?
+        std.sys.Fs.make_dir_all("/home/u/.config/gcloud")?
+        std.sys.Fs.make_dir_all("/home/u/.docker")?
+        std.sys.write_text("/home/u/.docker/config.json", "{\"auths\":{}}")?
+        std.sys.write_text("/home/u/.npmrc", "registry=...")?
+        std.sys.write_text("/home/u/.netrc", "machine ...")?
+        std.sys.Fs.make_dir_all("/ws/.git/hooks")?
+        std.sys.write_text("/ws/.git/config", "[core]\n")?
+        std.sys.Fs.make_dir_all("/ws/.a1code")?
+        let a = build_sandbox_argv(.Bwrap, ["echo", "ok"], "", "/ws")
+        let has_ssh_tmpfs: bool = false
+        let has_gcloud_tmpfs: bool = false
+        let has_npmrc_null: bool = false
+        let has_netrc_null: bool = false
+        let has_docker_null: bool = false
+        let has_hooks_ro: bool = false
+        let has_git_config_ro: bool = false
+        let has_a1code_ro: bool = false
+        for i in 0..a.len() - 2u64 {
+            if a[i] == "--tmpfs" && a[i + 1u64] == "/home/u/.ssh" {
+                has_ssh_tmpfs = true
+            }
+            if a[i] == "--tmpfs" && a[i + 1u64] == "/home/u/.config/gcloud" {
+                has_gcloud_tmpfs = true
+            }
+            if a[i] == "--ro-bind" && a[i + 1u64] == "/dev/null" && a[i + 2u64] == "/home/u/.npmrc" {
+                has_npmrc_null = true
+            }
+            if a[i] == "--ro-bind" && a[i + 1u64] == "/dev/null" && a[i + 2u64] == "/home/u/.netrc" {
+                has_netrc_null = true
+            }
+            if a[i] == "--ro-bind" && a[i + 1u64] == "/dev/null" && a[i + 2u64] == "/home/u/.docker/config.json" {
+                has_docker_null = true
+            }
+            if a[i] == "--ro-bind" && a[i + 1u64] == "/ws/.git/hooks" && a[i + 2u64] == "/ws/.git/hooks" {
+                has_hooks_ro = true
+            }
+            if a[i] == "--ro-bind" && a[i + 1u64] == "/ws/.git/config" && a[i + 2u64] == "/ws/.git/config" {
+                has_git_config_ro = true
+            }
+            if a[i] == "--ro-bind" && a[i + 1u64] == "/ws/.a1code" && a[i + 2u64] == "/ws/.a1code" {
+                has_a1code_ro = true
+            }
+        }
+        assert has_ssh_tmpfs
+        assert has_gcloud_tmpfs
+        assert has_npmrc_null
+        assert has_netrc_null
+        assert has_docker_null
+        assert has_hooks_ro
+        assert has_git_config_ro
+        assert has_a1code_ro
+        assert !a.contains("/home/u/.aws")
+        assert !a.contains("/home/u/.kube")
+        assert !a.contains("/home/u/.pypirc")
+        assert !a.contains("/ws/.git/info")
+        assert !a.contains("/ws/.git/commondir")
+    }
+    let env_rel = std.sys.EnvMap.from([("HOME", "relatif")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_rel), std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/relatif/.ssh")?
+        let a = build_sandbox_argv(.Bwrap, ["true"], "", "/ws")
+        assert !a.contains("/relatif/.ssh")
+    }
 }
 
 test "glob_match : **, *, ?, accolades et segments" {
@@ -2848,4 +3696,120 @@ test "tool_specs_for et tool_names_for : 18 outils par défaut, search+execute e
     assert cm_specs[1].description.contains("tools.fs.read")
     assert cm_specs[1].description.contains("console.log")
     assert tool_names_for(true) == ["search", "execute"]
+}
+
+test "ReadGuard glob_files : secrets, .git/.a1code et motifs explicites exclus" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.Fs.make_dir_all(".git/hooks")?
+        std.sys.Fs.make_dir_all(".git/info")?
+        std.sys.Fs.make_dir_all(".ssh")?
+        std.sys.Fs.make_dir_all(".a1code")?
+        std.sys.write_text("src/a.blood", "a")?
+        std.sys.write_text(".env", "TOKEN=x")?
+        std.sys.write_text(".env.local", "TOKEN=x")?
+        std.sys.write_text(".git/config", "secret")?
+        std.sys.write_text(".git/hooks/pre-commit", "hook")?
+        std.sys.write_text(".git/info/exclude", "x")?
+        std.sys.write_text(".git/commondir", "x")?
+        std.sys.write_text(".ssh/id_rsa", "key")?
+        std.sys.write_text("src/server.key", "key")?
+        std.sys.write_text("src/cert.pem", "pem")?
+        std.sys.write_text(".a1code/session.jsonl", "log")?
+        let (files, _) = glob_files(".", "**/*", true)?
+        assert files == ["src/a.blood"]
+        let (explicit, _) = glob_files(".", ".env", true)?
+        assert explicit.is_empty()
+        let (envs, _) = glob_files(".", "**/.env*", true)?
+        assert envs.is_empty()
+        let (gitroot, _) = glob_files(".git", "**/*", true)?
+        assert gitroot.is_empty()
+        let (hooks, _) = glob_files(".git/hooks", "**/*", true)?
+        assert hooks.is_empty()
+        let (a1root, _) = glob_files(".a1code", "**/*", true)?
+        assert a1root.is_empty()
+    }
+}
+
+test "ReadGuard grep_search : cibles et contenus sensibles exclus" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.Fs.make_dir_all(".git/hooks")?
+        std.sys.Fs.make_dir_all(".git/info")?
+        std.sys.Fs.make_dir_all(".ssh")?
+        std.sys.Fs.make_dir_all(".a1code")?
+        std.sys.write_text("src/a.blood", "aiguille\n")?
+        std.sys.write_text("src/server.key", "aiguille\n")?
+        std.sys.write_text("src/cert.pem", "aiguille\n")?
+        std.sys.write_text(".env", "aiguille\n")?
+        std.sys.write_text(".env.prod", "aiguille\n")?
+        std.sys.write_text(".git/config", "aiguille\n")?
+        std.sys.write_text(".git/hooks/pre-commit", "aiguille\n")?
+        std.sys.write_text(".git/info/exclude", "aiguille\n")?
+        std.sys.write_text(".git/commondir", "aiguille\n")?
+        std.sys.write_text(".ssh/config", "aiguille\n")?
+        std.sys.write_text(".a1code/session.jsonl", "aiguille\n")?
+        let (hits, _) = grep_search(".", "aiguille", "", true, 0u64)?
+        assert hits == ["src/a.blood:1:aiguille"]
+        let (h_env, _) = grep_search(".env", "aiguille", "", false, 0u64)?
+        assert h_env.is_empty()
+        let (h_env2, _) = grep_search(".env.prod", "aiguille", "", false, 0u64)?
+        assert h_env2.is_empty()
+        let (h_git, _) = grep_search(".git/config", "aiguille", "", false, 0u64)?
+        assert h_git.is_empty()
+        let (h_hook, _) = grep_search(".git/hooks/pre-commit", "aiguille", "", false, 0u64)?
+        assert h_hook.is_empty()
+        let (h_info, _) = grep_search(".git/info/exclude", "aiguille", "", false, 0u64)?
+        assert h_info.is_empty()
+        let (h_commondir, _) = grep_search(".git/commondir", "aiguille", "", false, 0u64)?
+        assert h_commondir.is_empty()
+        let (h_ssh, _) = grep_search(".ssh/config", "aiguille", "", false, 0u64)?
+        assert h_ssh.is_empty()
+        let (h_key, _) = grep_search("src/server.key", "aiguille", "", false, 0u64)?
+        assert h_key.is_empty()
+        let (h_pem, _) = grep_search("src/cert.pem", "aiguille", "", false, 0u64)?
+        assert h_pem.is_empty()
+        let (h_a1, _) = grep_search(".a1code/session.jsonl", "aiguille", "", false, 0u64)?
+        assert h_a1.is_empty()
+        let (h_gitdir, _) = grep_search(".git", "aiguille", "", false, 0u64)?
+        assert h_gitdir.is_empty()
+        let (h_hookdir, _) = grep_search(".git/hooks", "aiguille", "", false, 0u64)?
+        assert h_hookdir.is_empty()
+    }
+}
+
+test "ReadGuard symlinks : cible sûre suivie, cible sensible ou hors racine ignorée" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.write_text("src/a.blood", "aiguille\n")?
+        std.sys.write_text("src/.env", "aiguille\n")?
+        std.sys.write_text("/secret.txt", "aiguille\n")?
+        std.sys.Fs.symlink("a.blood", "src/ok_link.blood")?
+        std.sys.Fs.symlink(".env", "src/env_link.blood")?
+        std.sys.Fs.symlink("/secret.txt", "src/out_link.blood")?
+        let (files, _) = glob_files("src", "**/*", true)?
+        assert files.contains("src/ok_link.blood")
+        assert !files.contains("src/env_link.blood")
+        assert !files.contains("src/out_link.blood")
+        let (hits, _) = grep_search("src", "aiguille", "*.blood", false, 0u64)?
+        assert hits.len() == 2u64
+        assert hits.contains("src/a.blood:1:aiguille")
+        assert hits.contains("src/ok_link.blood:1:aiguille")
+        assert !hits.contains("src/env_link.blood:1:aiguille")
+        assert !hits.contains("src/out_link.blood:1:aiguille")
+    }
+}
+
+test "write_file chemin patch : diff unifié sur dossier applique atomiquement" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt", "avant\n")?
+        let diff: str = "--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-avant\n+apres\n"
+        let written = write_file(".", diff)?
+        assert written == diff.len()
+        assert std.sys.Fs.read_text("a.txt")? == "apres\n"
+        let secret: str = "--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n-a\n+b\n"
+        let denied: bool = try { let _ = write_file(".", secret)?; false } catch { std.sys.IoError { .. } => true }
+        assert denied
+        assert !std.sys.Fs.exists(".env")?
+    }
 }

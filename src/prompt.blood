@@ -159,6 +159,43 @@ priv fn push_section(move out: str, section: str) -> str {
     out
 }
 
+/// Bloc de contexte volatile du tour, tenu hors du préfixe système stable
+/// pour favoriser le cache de préfixe fournisseur : date, mode, tâches
+/// actives et delta git, chaque champ omis s'il est vide ; "" si tout est
+/// vide (aucune section ajoutée).
+priv fn volatile_context(date_iso: str, mode_label: str, active_tasks: Vec<str>, git_delta: str) -> str {
+    let date = date_iso.replace("\r", " ").replace("\n", " ").trim().clone()
+    let mode = mode_label.replace("\r", " ").replace("\n", " ").trim().clone()
+    let tasks: Vec<str> = []
+    for i in 0..active_tasks.len() {
+        let task = active_tasks[i].replace("\r", " ").replace("\n", " ").trim().clone()
+        if !task.is_empty() {
+            tasks.push(task)
+        }
+    }
+    let delta = git_delta.trim().clone()
+    if date.is_empty() && mode.is_empty() && tasks.is_empty() && delta.is_empty() {
+        return ""
+    }
+    let out: str = "## Contexte volatile"
+    if !date.is_empty() {
+        out.push("\nDate : ${date}")
+    }
+    if !mode.is_empty() {
+        out.push("\nMode : ${mode}")
+    }
+    if !tasks.is_empty() {
+        out.push("\nTâches actives :")
+        for i in 0..tasks.len() {
+            out.push("\n- ${tasks[i]}")
+        }
+    }
+    if !delta.is_empty() {
+        out.push("\nChangements git :\n${delta}")
+    }
+    out
+}
+
 /// Branche par défaut déduite des sorties brutes de `git for-each-ref`
 /// (PURE) : "main" si `refs/heads/main` ou `refs/remotes/origin/main`
 /// figure dans `refs_output`, sinon "master" pour les refs équivalentes,
@@ -265,9 +302,9 @@ priv fn format_environment(cwd: str, platform: str, git_context: str, workspace_
 // Exécute `argv` en borne fine via l'outil bash du harness (sans shell,
 // timeout CONTEXT_TIMEOUT_S, sous-processus assaini) ; rend (ok, stdout).
 // Toute erreur d'outil (programme absent, délai dépassé) vaut (false, "").
-priv fn run_command(argv: Vec<str>, cwd: str) -> (bool, str) needs { std.sys.Env, std.sys.Process } {
+priv fn run_command_with_env(argv: Vec<str>, cwd: str, extra_env: Vec<str>) -> (bool, str) needs { std.sys.Env, std.sys.Process } {
     let outcome: Option<a1code.tools.BashResult> = try {
-        .Some(a1code.tools.bash(argv, cwd, CONTEXT_TIMEOUT_S)?)
+        .Some(a1code.tools.bash_with_env(argv, cwd, CONTEXT_TIMEOUT_S, extra_env)?)
     } catch {
         std.sys.IoError { .. } => .None,
     }
@@ -277,31 +314,45 @@ priv fn run_command(argv: Vec<str>, cwd: str) -> (bool, str) needs { std.sys.Env
     }
 }
 
+priv fn run_command(argv: Vec<str>, cwd: str) -> (bool, str) needs { std.sys.Env, std.sys.Process } {
+    run_command_with_env(argv, cwd, [])
+}
+
 // Préfixe git des commandes de contexte : `-c core.fsmonitor=` neutralise
 // tout hook fsmonitor déclaré dans la config du dépôt inspecté (cette
-// collecte tourne avant tout prompt de confiance) ; `--no-optional-locks`
-// évite de prendre les verrous d'index d'un dépôt juste ouvert.
+// collecte tourne avant tout prompt de confiance), `-c
+// core.hooksPath=/dev/null` neutralise les hooks du dépôt et `-c
+// safe.bareRepository=explicit` refuse les dépôts nus implicites ;
+// `--no-optional-locks` évite de prendre les verrous d'index d'un dépôt
+// juste ouvert.
 priv fn git_argv(args: Vec<str>) -> Vec<str> {
-    let argv: Vec<str> = ["git", "-c", "core.fsmonitor=", "--no-optional-locks"]
+    let argv: Vec<str> = ["git", "-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null", "-c", "safe.bareRepository=explicit", "--no-optional-locks"]
     for i in 0..args.len() {
         argv.push(args[i].clone())
     }
     argv
 }
 
+// Exécute une commande git de contexte avec `GIT_ALLOW_PROTOCOL=none`
+// (aucun protocole de transport distant autorisé), en conservant le
+// filtrage d'environnement assaini des autres commandes.
+priv fn run_git(args: Vec<str>, cwd: str) -> (bool, str) needs { std.sys.Env, std.sys.Process } {
+    run_command_with_env(git_argv(args), cwd, ["GIT_ALLOW_PROTOCOL=none"])
+}
+
 // Bloc git de la session : branche courante, branche par défaut parmi les
 // quatre refs nommées, cinq derniers commits — lus dans `cwd`.
 priv fn git_context(cwd: str) -> str needs { std.sys.Env, std.sys.Process } {
-    let (branch_ok, branch_out) = run_command(git_argv(["branch", "--show-current"]), cwd)
+    let (branch_ok, branch_out) = run_git(["branch", "--show-current"], cwd)
     if !branch_ok {
         return format_git_context("", "", "", false)
     }
-    let (refs_ok, refs_out) = run_command(
-        git_argv(["for-each-ref", "--format=%(refname)", "refs/heads/main", "refs/remotes/origin/main", "refs/heads/master", "refs/remotes/origin/master"]),
+    let (refs_ok, refs_out) = run_git(
+        ["for-each-ref", "--format=%(refname)", "refs/heads/main", "refs/remotes/origin/main", "refs/heads/master", "refs/remotes/origin/master"],
         cwd,
     )
-    let (log_ok, log_out) = run_command(
-        git_argv(["log", "--oneline", "--no-decorate", "--no-show-signature", "-5"]),
+    let (log_ok, log_out) = run_git(
+        ["log", "--oneline", "--no-decorate", "--no-show-signature", "-5"],
         cwd,
     )
     let refs_text = if refs_ok { refs_out } else { "" }
@@ -661,10 +712,12 @@ priv fn agents_instructions_in(workspace: str) -> str needs { std.sys.Env, std.s
 /// Prompt système complet du tour, dans cet ordre : [[BASE_PROMPT]], la
 /// section environnement ([[environment_context]]), l'inventaire des outils
 /// ([[tools_prompt]]), les instructions AGENTS.md ([[agents_instructions]]),
-/// puis l'index des compétences (`a1code.skills.skills_prompt` sur
-/// `a1code.skills.load_skills`) — séparés par des sauts de ligne doubles.
-/// Toujours non vide : [[BASE_PROMPT]] garantit l'identité même sans
-/// projet, sans dépôt git ni compétences.
+/// l'index des compétences (`a1code.skills.skills_prompt` sur
+/// `a1code.skills.load_skills`), puis la mémoire persistante
+/// (`a1code.memory.memory_prompt` sur `a1code.memory.load_memories`) —
+/// séparés par des sauts de ligne doubles. Toujours non vide : [[BASE_PROMPT]]
+/// garantit l'identité même sans projet, sans dépôt git, sans compétences ni
+/// mémoire.
 pub fn system_prompt() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     system_prompt_in(".")
 }
@@ -687,6 +740,8 @@ pub fn system_prompt_in_mode(workspace: str, code_mode: bool) -> str needs { std
     out = push_section(move out, tools_prompt_for(code_mode))
     out = push_section(move out, agents_instructions_in(workspace))
     out = push_section(move out, a1code.skills.skills_prompt(a1code.skills.load_skills()))
+    out = push_section(move out, a1code.memory.memory_prompt(a1code.memory.load_memories()))
+    out = push_section(move out, a1code.next_steps.next_steps_section(true))
     out
 }
 
@@ -780,6 +835,22 @@ test "format_git_context : git indisponible réduit à une ligne" {
     assert format_git_context("dev\n", "refs/heads/main\n", "abc123 x\n", false) == "pas un dépôt git (ou git indisponible)"
     assert default_branch_from_refs("") == ""
     assert default_branch_from_refs("refs/heads/autre\nrefs/tags/v1\n") == ""
+}
+
+test "git_argv : fsmonitor, hooks et dépôts nus neutralisés, verrous optionnels coupés" {
+    let a = git_argv(["status", "--short"])
+    assert a == [
+        "git",
+        "-c",
+        "core.fsmonitor=",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "safe.bareRepository=explicit",
+        "--no-optional-locks",
+        "status",
+        "--short",
+    ]
 }
 
 test "format_environment : cwd, plateforme et git ; plateforme omise si vide" {
@@ -1117,9 +1188,50 @@ test "system_prompt : sans projet, dépôt ni skills, jamais vide et commence pa
         assert prompt.contains("## Outils disponibles")
         assert !prompt.contains("## Instructions\n")
         assert !prompt.contains("## Compétences disponibles")
+        assert !prompt.contains("## Mémoire persistante")
     }
 }
 
+test "system_prompt : injecte la mémoire persistante du projet après les skills" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all(".a1code/skills/demo")?
+        std.sys.write_text(".a1code/skills/demo/SKILL.md", "---\nname: demo\ndescription: Démo\n---\nCorps\n")?
+        std.sys.Fs.make_dir_all(".a1code/memory")?
+        std.sys.write_text(".a1code/memory/convention.md", "---\nname: Convention build\ndescription: Commandes du projet\nkind: project\n---\nLancer blood test avant commit.\n")?
+        let prompt = system_prompt()
+        assert prompt.contains("## Mémoire persistante")
+        assert prompt.contains("### Convention build (project)\nCommandes du projet\nLancer blood test avant commit.")
+        let skills_idx: Option<u64> = try { .Some(prompt.find("## Compétences disponibles")?) } catch { std.NotFound { .. } => .None }
+        let memory_idx: Option<u64> = try { .Some(prompt.find("## Mémoire persistante")?) } catch { std.NotFound { .. } => .None }
+        assert skills_idx.is_some()
+        assert memory_idx.is_some()
+        assert skills_idx.unwrap_or(999_999) < memory_idx.unwrap_or(999_999)
+    }
+}
+
+
+test "volatile_context : vide ou blanc => vide, aucune section" {
+    assert volatile_context("", "", [], "") == ""
+    assert volatile_context("  \n ", "\t", ["", "   "], "  ") == ""
+}
+
+test "volatile_context : date, mode, tâches filtrées et delta git dans l'ordre" {
+    let out = volatile_context("2026-12-30", "agent", ["Tâche A\nsuite", " ", "Tâche B"], "M src/a.blood")
+    assert out.starts_with("## Contexte volatile")
+    assert out.contains("\nDate : 2026-12-30")
+    assert out.contains("\nMode : agent")
+    assert out.contains("\nTâches actives :\n- Tâche A suite\n- Tâche B")
+    assert out.contains("\nChangements git :\nM src/a.blood")
+    let date_idx: u64 = try { out.find("Date : 2026-12-30")? } catch { std.NotFound { .. } => 999_999 }
+    let mode_idx: u64 = try { out.find("Mode : agent")? } catch { std.NotFound { .. } => 999_999 }
+    let tasks_idx: u64 = try { out.find("Tâches actives :")? } catch { std.NotFound { .. } => 999_999 }
+    let delta_idx: u64 = try { out.find("Changements git :")? } catch { std.NotFound { .. } => 999_999 }
+    assert date_idx < mode_idx
+    assert mode_idx < tasks_idx
+    assert tasks_idx < delta_idx
+    let minimal = volatile_context("", "plan", [], "")
+    assert minimal == "## Contexte volatile\nMode : plan"
+}
 
 test "tools_prompt_for et system_prompt_in_mode : mode par défaut inchangé, Code Mode compact" {
     let def_prompt = tools_prompt_for(false)
