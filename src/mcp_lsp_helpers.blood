@@ -1,0 +1,470 @@
+namespace a1code.mcp_lsp_helpers
+
+// Helpers purs pour l'exposition directe des outils MCP (`mcp__serveur__outil`),
+// la pagination MCP, la troncature UTF-8 et l'intégration LSP (détection de
+// serveur par extension, conversions de colonnes UTF-8/UTF-16 et diagnostics).
+
+/// Composant MCP canonique : uniquement `[A-Za-z0-9_-]`, sans `_` en tête ou
+/// en queue ni `__` interne (le séparateur `__` reste ainsi non ambigu).
+/// Tout autre caractère devient `_` puis les `_` consécutifs sont fusionnés.
+priv fn sanitize_mcp_component(raw: str) -> str {
+    let out: str = ""
+    let prev_underscore: bool = false
+    for c in raw.chars() {
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
+            out.push_scalar(c)
+            prev_underscore = false
+        } else if !out.is_empty() && !prev_underscore {
+            out.push("_")
+            prev_underscore = true
+        }
+    }
+    let n: u64 = out.len()
+    if n > 0u64 && out.byte(n - 1u64) == '_' {
+        out[0u64..n - 1u64].clone()
+    } else {
+        out
+    }
+}
+
+/// Nom d'outil MCP direct `mcp__<serveur>__<outil>`, composants assainis
+/// strictement en `[A-Za-z0-9_-]`. Rend `""` si un composant est vide après
+/// assainissement.
+pub fn mcp_tool_name(server: str, tool: str) -> str {
+    let s: str = sanitize_mcp_component(server)
+    let t: str = sanitize_mcp_component(tool)
+    if s.is_empty() || t.is_empty() {
+        return ""
+    }
+    "mcp__${s}__${t}"
+}
+
+/// Décompose un nom `mcp__<serveur>__<outil>` en `(serveur, outil)`.
+/// Refuse tout nom vide, non canonique, avec séparateurs supplémentaires ou
+/// caractères hors `[A-Za-z0-9_-]` : le round-trip avec [[mcp_tool_name]] est
+/// garanti pour toute valeur rendue par [[mcp_tool_name]].
+pub fn parse_mcp_tool_name(name: str) -> Option<(str, str)> {
+    if !name.starts_with("mcp__") {
+        return .None
+    }
+    let rest: str = name[5u64..name.len()].clone()
+    if rest.is_empty() {
+        return .None
+    }
+    let sep_opt: Option<u64> = try { .Some(rest.find("__")?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(pos) = sep_opt else {
+        return .None
+    }
+    if pos == 0u64 || pos + 2u64 >= rest.len() {
+        return .None
+    }
+    let server: str = rest[0u64..pos].clone()
+    let tool: str = rest[pos + 2u64..rest.len()].clone()
+    if mcp_tool_name(server, tool) != name {
+        return .None
+    }
+    .Some((server, tool))
+}
+
+/// Curseur de pagination MCP : `result.nextCursor` (chaîne non vide).
+/// Absent, `null`, vide ou JSON invalide => `None`.
+priv fn extract_next_cursor(json_text: str) -> Option<str> {
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(json_text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(root) = parsed_opt else {
+        return .None
+    }
+    if !root.is_object() {
+        return .None
+    }
+    let .Some(result_v) = root.get_view("result") else {
+        return .None
+    }
+    if !result_v.is_object() {
+        return .None
+    }
+    let .Some(cursor_v) = result_v.get_view("nextCursor") else {
+        return .None
+    }
+    if cursor_v.is_null() {
+        return .None
+    }
+    match cursor_v.as_str_view() {
+        .Some(s) => {
+            let owned: str = s.to_owned()
+            if owned.is_empty() {
+                .None
+            } else {
+                .Some(owned)
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Tronque un texte MCP à au plus `max_bytes` octets sur une frontière UTF-8
+/// valide, en réservant la place d'une mention `… [tronqué]` comprise dans le
+/// budget. `max_bytes == 0` => chaîne vide.
+pub fn truncate_mcp_text(text: str, max_bytes: u64) -> str {
+    if max_bytes == 0u64 {
+        return ""
+    }
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let marker: str = "\n… [tronqué]"
+    let marker_out: str = if marker.len() > max_bytes {
+        let cut_m: u64 = marker.floor_char_boundary(max_bytes)
+        marker[0u64..cut_m].clone()
+    } else {
+        marker.clone()
+    }
+    let budget: u64 = max_bytes - marker_out.len()
+    let cut: u64 = text.floor_char_boundary(budget)
+    let head: str = text[0u64..cut].clone()
+    std.text.concat(head, marker_out)
+}
+
+/// Commande LSP par défaut selon l'extension du fichier, ou `None` si
+/// l'extension n'est pas reconnue (insensible à la casse).
+pub fn detect_lsp_command(file_path: str) -> Option<Vec<str>> {
+    let low: str = std.text.lower(file_path)
+    if low.ends_with(".blood") {
+        .Some(["blood", "lsp"])
+    } else if low.ends_with(".rs") {
+        .Some(["rust-analyzer"])
+    } else if low.ends_with(".ts") || low.ends_with(".tsx") || low.ends_with(".js") || low.ends_with(".jsx") {
+        .Some(["typescript-language-server", "--stdio"])
+    } else if low.ends_with(".py") {
+        .Some(["pyright-langserver", "--stdio"])
+    } else if low.ends_with(".go") {
+        .Some(["gopls"])
+    } else if low.ends_with(".c") || low.ends_with(".cpp") || low.ends_with(".h") || low.ends_with(".hpp") {
+        .Some(["clangd"])
+    } else {
+        .None
+    }
+}
+
+/// Convertit une colonne en octets UTF-8 d'une ligne en colonnes UTF-16
+/// (unités de code : 1 pour tout scalaire BMP, 2 pour une paire de
+/// substitution hors BMP). Une position au milieu d'un caractère ou au-delà
+/// de la ligne est ramenée à la frontière valide la plus proche.
+priv fn utf8_to_utf16_col(line: str, byte_col: u64) -> u64 {
+    let clamped: u64 = if byte_col >= line.len() { line.len() } else { byte_col }
+    let target: u64 = line.floor_char_boundary(clamped)
+    let i: u64 = 0u64
+    let units: u64 = 0u64
+    while i < target {
+        let d = std.text.decode_char(line, i)
+        if i + d.len > target {
+            break
+        }
+        if d.c > 0xFFFFu32 {
+            units += 2u64
+        } else {
+            units += 1u64
+        }
+        i += d.len
+    }
+    units
+}
+
+/// Convertit une colonne UTF-16 d'une ligne en colonne en octets UTF-8.
+/// Une colonne au milieu d'une paire de substitution ou au-delà de la ligne
+/// est ramenée à la frontière de caractère valide la plus proche.
+priv fn utf16_to_utf8_col(line: str, utf16_col: u64) -> u64 {
+    let i: u64 = 0u64
+    let units: u64 = 0u64
+    while i < line.len() {
+        let d = std.text.decode_char(line, i)
+        let width: u64 = if d.c > 0xFFFFu32 { 2u64 } else { 1u64 }
+        if units + width > utf16_col {
+            break
+        }
+        units += width
+        i += d.len
+    }
+    i
+}
+
+@derive(Copy, std.Json)
+priv struct LspDiagPos {
+    line: Option<u64> = Option.None
+    character: Option<u64> = Option.None
+}
+
+@derive(Copy, std.Json)
+priv struct LspDiagRange {
+    start: Option<LspDiagPos> = Option.None
+}
+
+@derive(std.Json)
+priv struct LspDiagItem {
+    range: Option<LspDiagRange> = Option.None
+    severity: Option<u64> = Option.None
+    message: Option<str> = Option.None
+}
+
+@derive(std.Json)
+priv struct LspDiagParams {
+    diagnostics: Option<Vec<LspDiagItem>> = Option.None
+}
+
+@derive(std.Json)
+priv struct LspDiagMessage {
+    params: Option<LspDiagParams> = Option.None
+}
+
+priv fn lsp_severity_label(severity: u64) -> str {
+    if severity == 1u64 {
+        "error"
+    } else if severity == 2u64 {
+        "warning"
+    } else if severity == 4u64 {
+        "hint"
+    } else {
+        "info"
+    }
+}
+
+/// Formate les diagnostics d'une notification LSP `textDocument/publishDiagnostics`
+/// (`params.diagnostics`) en lignes compactes `ligne:col [sev] message`
+/// (ligne et colonne 1-based), dans la limite de `max_items` entrées.
+/// JSON invalide, absence de diagnostics ou `max_items == 0` => `""`.
+pub fn format_lsp_diagnostics(json_text: str, max_items: u64) -> str {
+    if max_items == 0u64 {
+        return ""
+    }
+    let decoded: Option<LspDiagMessage> = try {
+        .Some(std.json.decode<LspDiagMessage>(json_text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(msg) = decoded else {
+        return ""
+    }
+    let .Some(params) = msg.params else {
+        return ""
+    }
+    let .Some(diagnostics) = params.diagnostics else {
+        return ""
+    }
+    let lines: Vec<str> = []
+    let limit: u64 = if diagnostics.len() < max_items { diagnostics.len() } else { max_items }
+    for i in 0..limit {
+        let item: LspDiagItem = diagnostics[i].clone()
+        let (line_num, col_num) = match item.range {
+            .Some(r) => match r.start {
+                .Some(p) => ((p.line ?? 0u64) + 1u64, (p.character ?? 0u64) + 1u64),
+                .None => (1u64, 1u64),
+            },
+            .None => (1u64, 1u64),
+        }
+        let severity: u64 = item.severity ?? 3u64
+        let raw_msg: str = item.message ?? ""
+        let clean_msg: str = raw_msg.replace("\n", " ").replace("\r", " ").trim().clone()
+        lines.push("${line_num}:${col_num} [${lsp_severity_label(severity)}] ${clean_msg}")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Suivi simple des échecs consécutifs d'un serveur LSP : une fois
+/// `max_failures` atteint, les tentatives suivantes sont bloquées jusqu'à un
+/// succès qui remet le compteur à zéro.
+@derive(Copy, Eq, Show)
+pub struct LspCooldown {
+    max_failures: u64,
+    failures: u64
+}
+
+priv fn LspCooldown.new(max_failures: u64) -> LspCooldown {
+    LspCooldown {
+        max_failures: if max_failures == 0u64 { 1u64 } else { max_failures },
+        failures: 0u64
+    }
+}
+
+priv fn LspCooldown.record_failure(mut c: LspCooldown) {
+    c.failures += 1u64
+}
+
+priv fn LspCooldown.record_success(mut c: LspCooldown) {
+    c.failures = 0u64
+}
+
+priv fn LspCooldown.blocked(c: LspCooldown) -> bool {
+    c.failures >= c.max_failures
+}
+
+priv fn LspCooldown.failure_count(c: LspCooldown) -> u64 {
+    c.failures
+}
+
+test "mcp_tool_name et parse_mcp_tool_name : round-trip assaini strict" {
+    assert mcp_tool_name("srv", "echo") == "mcp__srv__echo"
+    let parsed = parse_mcp_tool_name("mcp__srv__echo")
+    assert parsed == .Some(("srv", "echo"))
+    let dirty_name = mcp_tool_name("mon serveur/1", "outil@v2")
+    assert dirty_name == "mcp__mon_serveur_1__outil_v2"
+    let parsed_dirty = parse_mcp_tool_name(dirty_name)
+    assert parsed_dirty == .Some(("mon_serveur_1", "outil_v2"))
+    let collapsed = mcp_tool_name("a__b_", "__c__d")
+    assert collapsed == "mcp__a_b__c_d"
+    assert parse_mcp_tool_name(collapsed) == .Some(("a_b", "c_d"))
+    let hyphen = mcp_tool_name("srv-1", "tool_x")
+    assert hyphen == "mcp__srv-1__tool_x"
+    assert parse_mcp_tool_name(hyphen) == .Some(("srv-1", "tool_x"))
+    assert mcp_tool_name("", "tool") == ""
+    assert mcp_tool_name("srv", "") == ""
+    assert mcp_tool_name("!!!", "tool") == ""
+}
+
+test "parse_mcp_tool_name refuse les noms ambigus, vides ou non canoniques" {
+    assert parse_mcp_tool_name("").is_none()
+    assert parse_mcp_tool_name("mcp__").is_none()
+    assert parse_mcp_tool_name("mcp____outil").is_none()
+    assert parse_mcp_tool_name("mcp__srv__").is_none()
+    assert parse_mcp_tool_name("mcp__srv").is_none()
+    assert parse_mcp_tool_name("mcp__a__b__c").is_none()
+    assert parse_mcp_tool_name("mcp__a___b").is_none()
+    assert parse_mcp_tool_name("mcp__a.b__c").is_none()
+    assert parse_mcp_tool_name("mcp__a__b.c").is_none()
+    assert parse_mcp_tool_name("srv__outil").is_none()
+    assert parse_mcp_tool_name("mcp__a_b__c-d").is_some()
+}
+
+test "extract_next_cursor : présent, absent, null, vide ou invalide" {
+    assert extract_next_cursor("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"page-2\"}}") == .Some("page-2")
+    assert extract_next_cursor("{\"result\":{\"nextCursor\":\"x\"}}") == .Some("x")
+    assert extract_next_cursor("{\"result\":{\"tools\":[]}}").is_none()
+    assert extract_next_cursor("{\"result\":{\"nextCursor\":null}}").is_none()
+    assert extract_next_cursor("{\"result\":{\"nextCursor\":\"\"}}").is_none()
+    assert extract_next_cursor("{\"result\":{\"nextCursor\":42}}").is_none()
+    assert extract_next_cursor("{\"result\":null}").is_none()
+    assert extract_next_cursor("[]").is_none()
+    assert extract_next_cursor("pas du json").is_none()
+}
+
+test "truncate_mcp_text : texte court, budget nul et frontière UTF-8" {
+    assert truncate_mcp_text("salut", 10u64) == "salut"
+    assert truncate_mcp_text("salut", 0u64) == ""
+    let long_ascii: str = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let cut_ascii: str = truncate_mcp_text(long_ascii, 24u64)
+    assert cut_ascii.len() <= 24u64
+    assert cut_ascii.starts_with("abcdefgh")
+    assert cut_ascii.contains("tronqué")
+    let accents: str = "éééééééééé"
+    let cut_accent: str = truncate_mcp_text(accents, 17u64)
+    assert cut_accent.len() <= 17u64
+    assert cut_accent.contains("tronqué")
+    let emojis: str = "😀😀😀😀😀"
+    let cut_emoji: str = truncate_mcp_text(emojis, 19u64)
+    assert cut_emoji.len() <= 19u64
+    assert cut_emoji.starts_with("😀")
+    assert cut_emoji.ends_with("tronqué]")
+    let cut_emoji_tiny: str = truncate_mcp_text(emojis, 12u64)
+    assert cut_emoji_tiny.len() <= 12u64
+    let tiny: str = truncate_mcp_text(long_ascii, 3u64)
+    assert tiny.len() <= 3u64
+    assert truncate_mcp_text("é😀", 3u64).len() <= 3u64
+}
+
+test "detect_lsp_command : mapping par extension et extensions inconnues" {
+    assert detect_lsp_command("src/main.blood") == .Some(["blood", "lsp"])
+    assert detect_lsp_command("src/lib.rs") == .Some(["rust-analyzer"])
+    assert detect_lsp_command("web/app.ts") == .Some(["typescript-language-server", "--stdio"])
+    assert detect_lsp_command("web/app.tsx") == .Some(["typescript-language-server", "--stdio"])
+    assert detect_lsp_command("web/app.js") == .Some(["typescript-language-server", "--stdio"])
+    assert detect_lsp_command("web/app.jsx") == .Some(["typescript-language-server", "--stdio"])
+    assert detect_lsp_command("scripts/run.py") == .Some(["pyright-langserver", "--stdio"])
+    assert detect_lsp_command("cmd/main.go") == .Some(["gopls"])
+    assert detect_lsp_command("src/a.c") == .Some(["clangd"])
+    assert detect_lsp_command("src/a.cpp") == .Some(["clangd"])
+    assert detect_lsp_command("src/a.h") == .Some(["clangd"])
+    assert detect_lsp_command("src/a.hpp") == .Some(["clangd"])
+    assert detect_lsp_command("README.md").is_none()
+    assert detect_lsp_command("Makefile").is_none()
+    assert detect_lsp_command("src/MAIN.BLOOD") == .Some(["blood", "lsp"])
+}
+
+test "conversions de colonnes UTF-8 vers UTF-16 et inverse (ASCII, é, emoji)" {
+    let ascii: str = "let x = 1"
+    assert utf8_to_utf16_col(ascii, 0u64) == 0u64
+    assert utf8_to_utf16_col(ascii, 4u64) == 4u64
+    assert utf8_to_utf16_col(ascii, 9u64) == 9u64
+    assert utf8_to_utf16_col(ascii, 999u64) == 9u64
+    assert utf16_to_utf8_col(ascii, 4u64) == 4u64
+    assert utf16_to_utf8_col(ascii, 999u64) == 9u64
+    let accent: str = "café"
+    assert accent.len() == 5u64
+    assert utf8_to_utf16_col(accent, 3u64) == 3u64
+    assert utf8_to_utf16_col(accent, 4u64) == 3u64
+    assert utf8_to_utf16_col(accent, 5u64) == 4u64
+    assert utf16_to_utf8_col(accent, 3u64) == 3u64
+    assert utf16_to_utf8_col(accent, 4u64) == 5u64
+    let emoji: str = "a😀b"
+    assert emoji.len() == 6u64
+    assert utf8_to_utf16_col(emoji, 0u64) == 0u64
+    assert utf8_to_utf16_col(emoji, 1u64) == 1u64
+    assert utf8_to_utf16_col(emoji, 5u64) == 3u64
+    assert utf8_to_utf16_col(emoji, 6u64) == 4u64
+    assert utf16_to_utf8_col(emoji, 0u64) == 0u64
+    assert utf16_to_utf8_col(emoji, 1u64) == 1u64
+    assert utf16_to_utf8_col(emoji, 2u64) == 1u64
+    assert utf16_to_utf8_col(emoji, 3u64) == 5u64
+    assert utf16_to_utf8_col(emoji, 4u64) == 6u64
+    let mix: str = "aé😀b~"
+    let boundaries: Vec<u64> = [0u64, 1u64, 3u64, 7u64, 8u64, 9u64]
+    for i in 0..boundaries.len() {
+        let b: u64 = boundaries[i]
+        let u: u64 = utf8_to_utf16_col(mix, b)
+        assert utf16_to_utf8_col(mix, u) == b
+    }
+}
+
+test "format_lsp_diagnostics : lignes compactes, sévérités et borne max_items" {
+    let payload: str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///a.blood\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":4}},\"severity\":1,\"message\":\"erreur A\"},{\"range\":{\"start\":{\"line\":2,\"character\":0}},\"severity\":2,\"message\":\"ligne1\\nligne2\"},{\"range\":{\"start\":{\"line\":9,\"character\":7}},\"severity\":4,\"message\":\"indice\"}]}}"
+    let all: str = format_lsp_diagnostics(payload, 10u64)
+    let lines = all.split("\n")
+    assert lines.len() == 3u64
+    assert lines[0] == "1:5 [error] erreur A"
+    assert lines[1] == "3:1 [warning] ligne1 ligne2"
+    assert lines[2] == "10:8 [hint] indice"
+    let bounded: str = format_lsp_diagnostics(payload, 2u64)
+    assert bounded.split("\n").len() == 2u64
+    assert bounded.starts_with("1:5 [error] erreur A\n3:1 [warning]")
+    assert format_lsp_diagnostics(payload, 0u64) == ""
+    assert format_lsp_diagnostics("{\"params\":{\"diagnostics\":[]}}", 5u64) == ""
+    assert format_lsp_diagnostics("{\"params\":{}}", 5u64) == ""
+    assert format_lsp_diagnostics("pas du json", 5u64) == ""
+    let default_sev: str = format_lsp_diagnostics("{\"params\":{\"diagnostics\":[{\"message\":\"simple\"}]}}", 5u64)
+    assert default_sev == "1:1 [info] simple"
+}
+
+test "LspCooldown : blocage après échecs consécutifs et remise à zéro" {
+    let c0 = LspCooldown.new(2u64)
+    assert !LspCooldown.blocked(c0)
+    assert LspCooldown.failure_count(c0) == 0u64
+    let c1 = c0
+    LspCooldown.record_failure(mut c1)
+    assert !LspCooldown.blocked(c1)
+    assert LspCooldown.failure_count(c1) == 1u64
+    let c2 = c1
+    LspCooldown.record_failure(mut c2)
+    assert LspCooldown.blocked(c2)
+    assert LspCooldown.failure_count(c2) == 2u64
+    let c3 = c2
+    LspCooldown.record_success(mut c3)
+    assert !LspCooldown.blocked(c3)
+    assert LspCooldown.failure_count(c3) == 0u64
+    let c4 = LspCooldown.new(0u64)
+    let c5 = c4
+    LspCooldown.record_failure(mut c5)
+    assert LspCooldown.blocked(c5)
+}

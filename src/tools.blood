@@ -1999,6 +1999,155 @@ priv struct StdioRpcResp {
     id: Option<u64> = Option.None
 }
 
+priv const MCP_MAX_RESPONSE_TEXT_BYTES: u64 = 16_000u64
+priv const MCP_MAX_RESPONSE_LINE_BYTES: u64 = 32_000u64
+
+/// Remplace (ou ajoute) un champ d'un objet JSON en conservant l'ordre clés
+/// et valeurs des autres champs. Rend l'objet inchangé s'il n'est pas un objet.
+priv fn rebuild_json_field(obj: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    if !obj.is_object() {
+        return obj.clone()
+    }
+    let owned: std.json.Value = obj.clone()
+    let .Object { keys, values } = move owned else {
+        return obj.clone()
+    }
+    let new_keys: buf<str> = std.buf.new()
+    let new_values: buf<std.json.Value> = std.buf.new()
+    let replaced: bool = false
+    for i in 0..keys.len() {
+        let k: str = keys.get(i).clone()
+        if k == key && !replaced {
+            new_keys.push(k)
+            new_values.push(value.clone())
+            replaced = true
+        } else {
+            let v: std.json.Value = values.get(i).clone()
+            new_keys.push(k)
+            new_values.push(move v)
+        }
+    }
+    if !replaced {
+        new_keys.push(key.clone())
+        new_values.push(value.clone())
+    }
+    .Object { keys: new_keys, values: new_values }
+}
+
+/// Normalise une requête MCP `tools/call` dont `params.name` porte un nom
+/// direct `mcp__serveur__outil` : le serveur ciblé ne reçoit que la partie
+/// outil après validation canonique ([[a1code.mcp_lsp_helpers.parse_mcp_tool_name]]).
+/// Toute trame non concernée ou invalide est rendue telle quelle.
+priv fn normalize_mcp_call_frame(frame: str) -> str {
+    if !frame.contains("\"method\":\"tools/call\"") || !frame.contains("mcp__") {
+        return frame.clone()
+    }
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(frame)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(root) = parsed_opt else {
+        return frame.clone()
+    }
+    if !root.is_object() {
+        return frame.clone()
+    }
+    let .Some(params_v) = root.get_view("params") else {
+        return frame.clone()
+    }
+    if !params_v.is_object() {
+        return frame.clone()
+    }
+    let .Some(name_v) = params_v.get_view("name") else {
+        return frame.clone()
+    }
+    let name_owned: str = match name_v.as_str_view() {
+        .Some(s) => s.to_owned(),
+        .None => return frame.clone(),
+    }
+    if !name_owned.starts_with("mcp__") {
+        return frame.clone()
+    }
+    let pair_opt: Option<(str, str)> = a1code.mcp_lsp_helpers.parse_mcp_tool_name(name_owned)
+    let .Some(pair) = pair_opt else {
+        return frame.clone()
+    }
+    let (_server, tool) = pair
+    let new_params: std.json.Value = rebuild_json_field(params_v.to_owned(), "name", std.json.Value.Str { value: tool })
+    let new_root: std.json.Value = rebuild_json_field(root, "params", new_params)
+    std.json.encode(new_root)
+}
+
+/// Borne les textes d'une réponse MCP `tools/call` (`result.content[].text`)
+/// à [[MCP_MAX_RESPONSE_TEXT_BYTES]] sur frontière UTF-8 ; les petites lignes
+/// ou les réponses d'une autre forme sont inchangées.
+priv fn bound_mcp_response_line(line: str) -> str {
+    if line.len() <= MCP_MAX_RESPONSE_LINE_BYTES {
+        return line.clone()
+    }
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(line)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(root) = parsed_opt else {
+        return line.clone()
+    }
+    if !root.is_object() {
+        return line.clone()
+    }
+    let .Some(result_v) = root.get_view("result") else {
+        return line.clone()
+    }
+    if !result_v.is_object() {
+        return line.clone()
+    }
+    let .Some(content_v) = result_v.get_view("content") else {
+        return line.clone()
+    }
+    if !content_v.is_array() {
+        return line.clone()
+    }
+    let items: std.json.Value = content_v.to_owned()
+    let new_items: buf<std.json.Value> = std.buf.new()
+    let changed: bool = false
+    for i in 0..items.len() {
+        let .Some(item_v) = items.at_view(i) else {
+            continue
+        }
+        let item_owned: std.json.Value = item_v.to_owned()
+        let .Some(text_v) = item_owned.get_view("text") else {
+            new_items.push(item_owned)
+            continue
+        }
+        let text_opt: Option<str> = match text_v.as_str_view() {
+            .Some(s) => .Some(s.to_owned()),
+            .None => .None,
+        }
+        match text_opt {
+            .Some(original) => {
+                let bounded: str = a1code.mcp_lsp_helpers.truncate_mcp_text(original, MCP_MAX_RESPONSE_TEXT_BYTES)
+                if bounded.len() != original.len() {
+                    changed = true
+                    let updated: std.json.Value = rebuild_json_field(item_owned, "text", std.json.Value.Str { value: bounded })
+                    new_items.push(updated)
+                } else {
+                    new_items.push(item_owned)
+                }
+            }
+            .None => new_items.push(item_owned),
+        }
+    }
+    if !changed {
+        return line.clone()
+    }
+    let new_content: std.json.Value = .List { items: new_items }
+    let new_result: std.json.Value = rebuild_json_field(result_v.to_owned(), "content", new_content)
+    let new_root: std.json.Value = rebuild_json_field(root, "result", new_result)
+    std.json.encode(new_root)
+}
+
 /// Début d'une session stdio interactive (MCP par tour) : spawn piped
 /// (stderr jeté, groupe propre), tampon de lignes vide. `None` si échec.
 pub fn stdio_begin(argv: Vec<str>) -> Option<(std.sys.IoChild, str)> needs { std.sys.Process, std.sys.Env } {
@@ -2028,8 +2177,9 @@ pub fn stdio_begin(argv: Vec<str>) -> Option<(std.sys.IoChild, str)> needs { std
 /// non terminé) est mis à jour en place. `None` si écriture/lecture échoue
 /// ou si rien ne vient (3 tranches vides d'1 s).
 pub fn stdio_rpc(mut child: std.sys.IoChild, mut buf: str, frame: str, id: u64) -> Option<str> {
+    let out_frame: str = normalize_mcp_call_frame(frame)
     let werr: Option<std.sys.IoError> = try {
-        child.write_all(std.bytes.of_str("${frame}\n"))?
+        child.write_all(std.bytes.of_str("${out_frame}\n"))?
         Option.None
     } catch {
         e => Option.Some(e),
@@ -2085,7 +2235,10 @@ pub fn stdio_rpc(mut child: std.sys.IoChild, mut buf: str, frame: str, id: u64) 
             }
         }
     }
-    found
+    match move found {
+        .Some(line_f) => .Some(bound_mcp_response_line(line_f)),
+        .None => .None,
+    }
 }
 
 /// Écriture seule sur une session stdio (notification sans réponse attendue).
@@ -2255,14 +2408,25 @@ priv fn stdio_framed_rpc(argv: Vec<str>, frames: Vec<str>) -> Option<Vec<str>> n
 }
 
 /// Démarre un serveur LSP persistant (stdio piped, env filtré, sans timeout de lancement).
+/// Un unique argument qui est un chemin de fichier reconnu est résolu via
+/// [[a1code.mcp_lsp_helpers.detect_lsp_command]] (ex. `src/main.blood` ->
+/// `["blood", "lsp"]`).
 pub fn lsp_begin(argv: Vec<str>) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Env } {
     if argv.is_empty() {
         return .None
     }
+    let resolved: Vec<str> = if argv.len() == 1u64 {
+        match a1code.mcp_lsp_helpers.detect_lsp_command(argv[0u64].clone()) {
+            .Some(detected) => detected,
+            .None => argv.clone(),
+        }
+    } else {
+        argv.clone()
+    }
     std.sys.Process.ignore_sigpipe()
-    let cmd: std.sys.Command = std.sys.command(argv[0].clone())
-    for i in 1..argv.len() {
-        std.sys.arg(mut cmd, argv[i].clone())
+    let cmd: std.sys.Command = std.sys.command(resolved[0u64].clone())
+    for i in 1..resolved.len() {
+        std.sys.arg(mut cmd, resolved[i].clone())
     }
     cmd.env = .Some(sanitized_env_entries())
     let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
@@ -2288,6 +2452,9 @@ pub fn lsp_send(mut child: std.sys.IoChild, frame: str) -> bool {
 /// Échange un message LSP encadré : écrit `frame` puis lit jusqu'à la réponse
 /// JSON-RPC d'`id` attendu (`wait_id`), en conservant les octets restants dans
 /// `buf`. Rend `(corps, buf_restant)`, ou `None` en cas d'échec.
+/// Cas particulier `wait_id == 0` : attend la prochaine notification
+/// `textDocument/publishDiagnostics` et rend ses diagnostics formatés par
+/// [[a1code.mcp_lsp_helpers.format_lsp_diagnostics]] (100 entrées max).
 pub fn lsp_exchange(mut child: std.sys.IoChild, move buf: std.bytes.Bytes, frame: str, wait_id: u64) -> Option<(str, std.bytes.Bytes)> {
     if !lsp_send(mut child, frame) {
         return .None
@@ -2327,7 +2494,12 @@ pub fn lsp_exchange(mut child: std.sys.IoChild, move buf: std.bytes.Bytes, frame
                                     },
                                     .None => .None,
                                 }
-                                if resp_id == .Some(wait_id) {
+                                if wait_id == 0u64 {
+                                    let formatted: str = a1code.mcp_lsp_helpers.format_lsp_diagnostics(body_f.clone(), 100u64)
+                                    if !formatted.is_empty() {
+                                        found = .Some(formatted.clone())
+                                    }
+                                } else if resp_id == .Some(wait_id) {
                                     found = .Some(body_f.clone())
                                 }
                             }
@@ -2889,6 +3061,27 @@ test "stdio_begin/rpc/end : deux appels sur la même session MCP" {
             .None => assert false,
         }
     }
+}
+
+test "stdio helpers MCP : nom direct normalisé et réponse texte bornée" {
+    let direct: str = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"mcp__srv__echo\",\"arguments\":{\"text\":\"x\"}}}"
+    let norm: str = normalize_mcp_call_frame(direct)
+    assert norm.contains("\"name\":\"echo\"")
+    assert !norm.contains("mcp__srv__echo")
+    let plain: str = "{\"id\":1,\"method\":\"initialize\",\"params\":{}}"
+    assert normalize_mcp_call_frame(plain) == plain
+    let ambiguous: str = "{\"method\":\"tools/call\",\"params\":{\"name\":\"mcp__a__b__c\"}}"
+    assert normalize_mcp_call_frame(ambiguous) == ambiguous
+    let big: str = ""
+    let i: u64 = 0u64
+    while i < 40_000u64 {
+        big.push("a")
+        i += 1u64
+    }
+    let resp: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"${big}\"}]}}"
+    let bounded: str = bound_mcp_response_line(resp)
+    assert bounded.len() < 20_000u64
+    assert bounded.contains("tronqué")
 }
 
 test "bash transmet un environnement assaini sans les clés API" {
