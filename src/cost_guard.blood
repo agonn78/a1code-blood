@@ -1,0 +1,237 @@
+namespace a1code.cost_guard
+
+// Politique PURE de plafond budgétaire interactif (micros-USD).
+// `limit_micros == 0` signifie « illimité ». `approved_extra_micros` est le
+// crédit supplémentaire accordé par l'utilisateur après un dépassement.
+
+/// Seuil d'avertissement (pourcentage du plafond effectif consommé).
+pub const WARN_PERCENT: u64 = 80u64
+
+/// Micros-USD par dollar (1 USD = 1 000 000 µUSD).
+pub const MICROS_PER_USD: u64 = 1_000_000u64
+
+@derive(Copy, Eq, Show)
+pub struct CostGuardState {
+    limit_micros: u64 = 0u64
+    spent_micros: u64 = 0u64
+    approved_extra_micros: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum CostDecision {
+    Allow
+    Warn { pct: u64 }
+    Prompt { over_micros: u64 }
+}
+
+/// Pourcentage entier `floor(amount * 100 / limit)`, sans débordement.
+/// `limit == 0` rend 0. Par construction `amount <= limit` donne `<= 100`.
+priv fn pct_of(amount: u64, limit: u64) -> u64 {
+    if limit == 0u64 {
+        return 0u64
+    }
+    let q: u64 = limit / 100u64
+    let r: u64 = limit % 100u64
+    let k: u64 = 100u64
+    while k > 0u64 {
+        let need: u64 = q * k + (r * k + 99u64) / 100u64
+        if amount >= need {
+            return k
+        }
+        k -= 1u64
+    }
+    0u64
+}
+
+/// Décide l'état budgétaire : `Allow` sous 80 % du plafond effectif,
+/// `Warn { pct }` entre 80 % et 100 % inclus, `Prompt { over_micros }` au-delà
+/// (montant à dépasser). Plafond nul ou absent => `Allow` (illimité).
+priv fn evaluate_cost(st: CostGuardState) -> CostDecision {
+    if st.limit_micros == 0u64 {
+        return .Allow
+    }
+    let effective: u64 = if st.approved_extra_micros > std.u64.MAX - st.limit_micros {
+        std.u64.MAX
+    } else {
+        st.limit_micros + st.approved_extra_micros
+    }
+    if effective == 0u64 {
+        return .Allow
+    }
+    if st.spent_micros > effective {
+        return .Prompt { over_micros: st.spent_micros - effective }
+    }
+    let pct: u64 = pct_of(st.spent_micros, effective)
+    if pct >= WARN_PERCENT {
+        return .Warn { pct }
+    }
+    .Allow
+}
+
+/// Ajoute `extra_micros` au crédit supplémentaire approuvé (sature à
+/// `u64.MAX` sans jamais déborder).
+priv fn grant_extra(move st: CostGuardState, extra_micros: u64) -> CostGuardState {
+    let current: u64 = st.approved_extra_micros
+    st.approved_extra_micros = if extra_micros > std.u64.MAX - current {
+        std.u64.MAX
+    } else {
+        current + extra_micros
+    }
+    st
+}
+
+/// Interprète l'argument d'une commande de plafond :
+/// - `off` (insensible à la casse) => `Ok(.None)` (illimité) ;
+/// - montant décimal positif en USD (`0`, `1.50`, `10`) => `Ok(.Some(micros))`,
+///   avec `0`/`0.0` également illimité (`Ok(.None)`) ;
+/// - au plus 6 décimales (précision micro-USD), sinon erreur ;
+/// - vide, signe, texte, format invalide ou débordement => `Err(message)`.
+priv fn parse_cost_limit_command(arg: str) -> Result<Option<u64>, str> {
+    let trimmed: str = arg.trim().clone()
+    if trimmed.is_empty() {
+        return Result<Option<u64>, str>.Err("montant vide (attendu : off, 0 ou 1.50)")
+    }
+    let low: str = std.text.lower(trimmed)
+    if low == "off" {
+        return Result<Option<u64>, str>.Ok(.None)
+    }
+    let dots: u64 = 0u64
+    let dot_pos: u64 = 0u64
+    for i in 0..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b == 46u8 {
+            if dots > 0u64 {
+                return Result<Option<u64>, str>.Err("montant invalide : un seul point décimal attendu")
+            }
+            dots += 1u64
+            dot_pos = i
+        } else if b < 48u8 || b > 57u8 {
+            return Result<Option<u64>, str>.Err("montant invalide : chiffres et point décimal uniquement (ex. 1.50, 0 ou off)")
+        }
+    }
+    let int_part: str = if dots == 0u64 {
+        trimmed.clone()
+    } else {
+        trimmed[0..dot_pos].clone()
+    }
+    let frac_part: str = if dots == 0u64 {
+        ""
+    } else {
+        trimmed[dot_pos + 1u64..trimmed.len()].clone()
+    }
+    if int_part.is_empty() {
+        return Result<Option<u64>, str>.Err("montant invalide : partie entière manquante")
+    }
+    if dots > 0u64 && frac_part.is_empty() {
+        return Result<Option<u64>, str>.Err("montant invalide : partie décimale manquante")
+    }
+    if frac_part.len() > 6u64 {
+        return Result<Option<u64>, str>.Err("montant invalide : au plus 6 décimales (micro-USD)")
+    }
+    let int_val: u64 = try {
+        std.num.parse_u64(int_part)?
+    } catch {
+        std.Malformed { .. } => return Result<Option<u64>, str>.Err("montant invalide : partie entière illisible"),
+        std.Overflow { .. } => return Result<Option<u64>, str>.Err("montant hors limites"),
+    }
+    if int_val > (std.u64.MAX - 999_999u64) / MICROS_PER_USD {
+        return Result<Option<u64>, str>.Err("montant hors limites")
+    }
+    let padded: str = frac_part.clone()
+    while padded.len() < 6u64 {
+        padded.push("0")
+    }
+    let frac_val: u64 = if padded.is_empty() {
+        0u64
+    } else {
+        try {
+            std.num.parse_u64(padded)?
+        } catch {
+            std.Malformed { .. } => return Result<Option<u64>, str>.Err("montant invalide : partie décimale illisible"),
+            std.Overflow { .. } => return Result<Option<u64>, str>.Err("montant hors limites"),
+        }
+    }
+    let micros: u64 = int_val * MICROS_PER_USD + frac_val
+    if micros == 0u64 {
+        return Result<Option<u64>, str>.Ok(.None)
+    }
+    Result<Option<u64>, str>.Ok(.Some(micros))
+}
+
+test "cost_guard : plafond nul = illimité, toujours Allow" {
+    let st0 = CostGuardState { limit_micros: 0u64, spent_micros: 0u64, approved_extra_micros: 0u64 }
+    assert evaluate_cost(st0) == .Allow
+    let st1 = CostGuardState { limit_micros: 0u64, spent_micros: 999_999_999u64, approved_extra_micros: 0u64 }
+    assert evaluate_cost(st1) == .Allow
+}
+
+test "cost_guard : seuils Allow, Warn (80..=100), Prompt au-delà" {
+    let st = CostGuardState { limit_micros: 10_000_000u64, spent_micros: 7_999_999u64, approved_extra_micros: 0u64 }
+    assert evaluate_cost(st) == .Allow
+    let at80 = CostGuardState { limit_micros: 10_000_000u64, spent_micros: 8_000_000u64, approved_extra_micros: 0u64 }
+    assert evaluate_cost(at80) == .Warn { pct: 80u64 }
+    let at95 = CostGuardState { limit_micros: 10_000_000u64, spent_micros: 9_500_000u64, approved_extra_micros: 0u64 }
+    assert evaluate_cost(at95) == .Warn { pct: 95u64 }
+    let at100 = CostGuardState { limit_micros: 10_000_000u64, spent_micros: 10_000_000u64, approved_extra_micros: 0u64 }
+    assert evaluate_cost(at100) == .Warn { pct: 100u64 }
+    let over = CostGuardState { limit_micros: 10_000_000u64, spent_micros: 10_000_001u64, approved_extra_micros: 0u64 }
+    assert evaluate_cost(over) == .Prompt { over_micros: 1u64 }
+    let far = CostGuardState { limit_micros: 10_000_000u64, spent_micros: 15_000_000u64, approved_extra_micros: 0u64 }
+    assert evaluate_cost(far) == .Prompt { over_micros: 5_000_000u64 }
+}
+
+test "cost_guard : pourcentage arrondi vers le bas sans débordement" {
+    let small = CostGuardState { limit_micros: 3u64, spent_micros: 2u64, approved_extra_micros: 0u64 }
+    assert evaluate_cost(small) == .Allow
+    let pct80 = CostGuardState { limit_micros: 3u64, spent_micros: 2u64, approved_extra_micros: 0u64 }
+    assert evaluate_cost(pct80) == .Allow
+    let st = CostGuardState { limit_micros: 1_000u64, spent_micros: 799u64, approved_extra_micros: 0u64 }
+    assert evaluate_cost(st) == .Allow
+    let st2 = CostGuardState { limit_micros: 1_000u64, spent_micros: 800u64, approved_extra_micros: 0u64 }
+    assert evaluate_cost(st2) == .Warn { pct: 80u64 }
+    let huge = CostGuardState { limit_micros: std.u64.MAX, spent_micros: std.u64.MAX, approved_extra_micros: 0u64 }
+    assert evaluate_cost(huge) == .Warn { pct: 100u64 }
+    let huge80 = CostGuardState { limit_micros: std.u64.MAX, spent_micros: std.u64.MAX - std.u64.MAX / 5u64, approved_extra_micros: 0u64 }
+    match evaluate_cost(huge80) {
+        .Warn { pct } => assert pct >= 80u64 && pct <= 100u64,
+        _ => assert false,
+    }
+}
+
+test "cost_guard : grant_extra augmente le plafond effectif et sature" {
+    let over = CostGuardState { limit_micros: 1_000_000u64, spent_micros: 2_000_000u64, approved_extra_micros: 0u64 }
+    assert evaluate_cost(over) == .Prompt { over_micros: 1_000_000u64 }
+    let granted = grant_extra(over, 1_000_000u64)
+    assert granted.approved_extra_micros == 1_000_000u64
+    assert evaluate_cost(granted) == .Warn { pct: 100u64 }
+    let granted2 = grant_extra(granted, 500_000u64)
+    assert evaluate_cost(granted2) == .Warn { pct: 80u64 }
+    let still_over = grant_extra(CostGuardState { limit_micros: 1_000_000u64, spent_micros: 3_000_000u64, approved_extra_micros: 0u64 }, 500_000u64)
+    assert evaluate_cost(still_over) == .Prompt { over_micros: 1_500_000u64 }
+    let sat = grant_extra(CostGuardState { limit_micros: 1u64, spent_micros: 0u64, approved_extra_micros: std.u64.MAX - 5u64 }, 100u64)
+    assert sat.approved_extra_micros == std.u64.MAX
+}
+
+test "cost_guard : parse_cost_limit_command off et zéro => illimité" {
+    assert parse_cost_limit_command("off") == Result<Option<u64>, str>.Ok(.None)
+    assert parse_cost_limit_command("  OFF  ") == Result<Option<u64>, str>.Ok(.None)
+    assert parse_cost_limit_command("0") == Result<Option<u64>, str>.Ok(.None)
+    assert parse_cost_limit_command("0.000000") == Result<Option<u64>, str>.Ok(.None)
+}
+
+test "cost_guard : parse_cost_limit_command montants décimaux en micros-USD" {
+    assert parse_cost_limit_command("1.50") == Result<Option<u64>, str>.Ok(.Some(1_500_000u64))
+    assert parse_cost_limit_command("10") == Result<Option<u64>, str>.Ok(.Some(10_000_000u64))
+    assert parse_cost_limit_command(" 2.5 ") == Result<Option<u64>, str>.Ok(.Some(2_500_000u64))
+    assert parse_cost_limit_command("0.000001") == Result<Option<u64>, str>.Ok(.Some(1u64))
+    assert parse_cost_limit_command("0.5") == Result<Option<u64>, str>.Ok(.Some(500_000u64))
+    assert parse_cost_limit_command("123.456789") == Result<Option<u64>, str>.Ok(.Some(123_456_789u64))
+}
+
+test "cost_guard : parse_cost_limit_command refuse les formats invalides" {
+    let bad = ["", "   ", "abc", "-1", "+1", "1.2.3", "1.", ".5", "0.1234567", "1,50", "1e3", "true", "1 000"]
+    for s in bad {
+        assert parse_cost_limit_command(s).is_err()
+    }
+    assert parse_cost_limit_command("999999999999999999999999").is_err()
+}

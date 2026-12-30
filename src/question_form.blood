@@ -1,0 +1,522 @@
+namespace a1code.question_form
+
+// Modèle PUR de formulaire structuré multi-questions (1 à 4 questions,
+// 2 à 4 options par question), avec choix unique ou multiple, note par
+// option, réponse libre « Autre » et étape de revue avant envoi.
+// Aucune E/S : l'UI ou le mode texte pilotent cet état.
+
+pub const MIN_QUESTIONS: u64 = 1u64
+pub const MAX_QUESTIONS: u64 = 4u64
+pub const MIN_OPTIONS: u64 = 2u64
+pub const MAX_OPTIONS: u64 = 4u64
+/// Préfixe des réponses libres « Autre » dans `FormState.answers`.
+pub const CUSTOM_PREFIX: str = "Autre : "
+/// Longueur maximale d'une réponse libre conservée (caractères, tronquée).
+pub const MAX_CUSTOM_CHARS: u64 = 500u64
+
+@derive(Eq, Show)
+pub struct FormOption {
+    label: str
+    description: str = ""
+    note: str = ""
+}
+
+@derive(Eq, Show)
+pub struct FormQuestion {
+    header: str
+    prompt: str
+    multi_select: bool = false
+    options: Vec<FormOption> = []
+}
+
+@derive(Eq, Show)
+pub struct FormState {
+    questions: Vec<FormQuestion> = []
+    answers: Vec<Vec<str>> = []
+    notes: Vec<str> = []
+    cursor_q: u64 = 0u64
+    reviewing: bool = false
+}
+
+/// Valide les bornes du formulaire : 1..=4 questions, 2..=4 options par
+/// question, prompt et libellés non vides, libellés distincts par question.
+priv fn validate_form(questions: Vec<FormQuestion>) -> Result<(), str> {
+    if questions.len() < MIN_QUESTIONS || questions.len() > MAX_QUESTIONS {
+        return Result<(), str>.Err("1 à 4 questions attendues")
+    }
+    for i in 0..questions.len() {
+        let q = questions[i].clone()
+        if q.prompt.trim().is_empty() {
+            return Result<(), str>.Err("question ${i + 1u64} : énoncé vide")
+        }
+        if q.options.len() < MIN_OPTIONS || q.options.len() > MAX_OPTIONS {
+            return Result<(), str>.Err("question ${i + 1u64} : 2 à 4 options attendues")
+        }
+        for j in 0..q.options.len() {
+            let label: str = q.options[j].label.trim().clone()
+            if label.is_empty() {
+                return Result<(), str>.Err("question ${i + 1u64} : libellé d'option vide")
+            }
+            for k in 0..j {
+                if q.options[k].label.trim() == label {
+                    return Result<(), str>.Err("question ${i + 1u64} : libellé d'option en double « ${label} »")
+                }
+            }
+        }
+    }
+    Result<(), str>.Ok(())
+}
+
+/// Tronque `text` à [[MAX_CUSTOM_CHARS]] caractères (frontière UTF-8 sûre).
+priv fn truncate_chars(text: str, max_chars: u64) -> str {
+    if max_chars == 0u64 {
+        return ""
+    }
+    let count: u64 = 0u64
+    let byte_end: u64 = 0u64
+    for c in text.chars() {
+        if count >= max_chars {
+            break
+        }
+        count += 1u64
+        byte_end += std.text.from_scalar(c).len()
+    }
+    if byte_end >= text.len() {
+        text.clone()
+    } else {
+        text[0..byte_end].clone()
+    }
+}
+
+/// Bascule l'option `opt` de la question `q` :
+/// - `multi_select = true` : ajoute/retire le libellé des réponses ;
+/// - `multi_select = false` : remplace le choix courant, ou le retire si
+///   l'option est déjà sélectionnée (les réponses « Autre » sont préservées).
+/// Index hors bornes : état inchangé. Les tableaux `answers`/`notes` sont
+/// étendus si nécessaire pour rester alignés sur `questions`.
+priv fn toggle_option(move st: FormState, q: u64, opt: u64) -> FormState {
+    if q >= st.questions.len() {
+        return st
+    }
+    let question = st.questions[q].clone()
+    if opt >= question.options.len() {
+        return st
+    }
+    let need: u64 = q + 1u64
+    if st.answers.len() < need {
+        st.answers.reserve(need - st.answers.len())
+        while st.answers.len() < need {
+            let empty: Vec<str> = []
+            st.answers.push(empty)
+        }
+    }
+    if st.notes.len() < need {
+        st.notes.reserve(need - st.notes.len())
+        while st.notes.len() < need {
+            st.notes.push("")
+        }
+    }
+    let label: str = question.options[opt].label.clone()
+    let current: Vec<str> = st.answers[q].clone()
+    let was_selected: bool = current.contains(label.clone())
+    let next: Vec<str> = []
+    if question.multi_select {
+        for a in current {
+            if a != label {
+                next.push(a.clone())
+            }
+        }
+        if !was_selected {
+            next.push(label)
+        }
+    } else {
+        for a in current {
+            if a.starts_with(CUSTOM_PREFIX) {
+                next.push(a.clone())
+            }
+        }
+        if !was_selected {
+            next.push(label)
+        }
+    }
+    st.answers[q] = next
+    st
+}
+
+/// Définit la réponse libre « Autre » de la question `q` (texte vide efface
+/// la réponse libre existante ; longueur bornée à [[MAX_CUSTOM_CHARS]]).
+/// Index hors bornes : état inchangé.
+priv fn set_custom_answer(move st: FormState, q: u64, text: str) -> FormState {
+    if q >= st.questions.len() {
+        return st
+    }
+    let need: u64 = q + 1u64
+    if st.answers.len() < need {
+        st.answers.reserve(need - st.answers.len())
+        while st.answers.len() < need {
+            let empty: Vec<str> = []
+            st.answers.push(empty)
+        }
+    }
+    if st.notes.len() < need {
+        st.notes.reserve(need - st.notes.len())
+        while st.notes.len() < need {
+            st.notes.push("")
+        }
+    }
+    let current: Vec<str> = st.answers[q].clone()
+    let next: Vec<str> = []
+    for a in current {
+        if !a.starts_with(CUSTOM_PREFIX) {
+            next.push(a.clone())
+        }
+    }
+    let trimmed: str = truncate_chars(text.trim(), MAX_CUSTOM_CHARS)
+    if !trimmed.is_empty() {
+        next.push("${CUSTOM_PREFIX}${trimmed}")
+    }
+    st.answers[q] = next
+    st
+}
+
+/// Avance à la question suivante ; après la dernière question, passe en
+/// revue (`reviewing = true`) sans perdre la dernière position. En revue,
+/// l'état reste en revue. Formulaire vide => directement en revue.
+priv fn advance_question(move st: FormState) -> FormState {
+    if st.reviewing {
+        return st
+    }
+    if st.questions.is_empty() {
+        st.cursor_q = 0u64
+        st.reviewing = true
+        return st
+    }
+    if st.cursor_q + 1u64 >= st.questions.len() {
+        st.cursor_q = st.questions.len() - 1u64
+        st.reviewing = true
+    } else {
+        st.cursor_q += 1u64
+    }
+    st
+}
+
+/// Résumé de revue lisible (questions numérotées, type de choix, réponses
+/// cochées et notes d'options associées, réponses « Autre », note de question
+/// et marqueur de revue avant envoi).
+priv fn format_summary(st: FormState) -> str {
+    if st.questions.is_empty() {
+        return "Aucune question."
+    }
+    let out: str = ""
+    for i in 0..st.questions.len() {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        let q = st.questions[i].clone()
+        let header: str = q.header.trim().clone()
+        if header.is_empty() {
+            out.push("${i + 1u64}. ${q.prompt}")
+        } else {
+            out.push("${i + 1u64}. ${header} — ${q.prompt}")
+        }
+        if q.multi_select {
+            out.push(" [choix multiples]")
+        } else {
+            out.push(" [choix unique]")
+        }
+        let ans: Vec<str> = if i < st.answers.len() {
+            st.answers[i].clone()
+        } else {
+            let empty: Vec<str> = []
+            empty
+        }
+        if ans.is_empty() {
+            out.push("\n   Réponse : (aucune)")
+        } else {
+            for a in ans {
+                let opt_note: str = ""
+                for j in 0..q.options.len() {
+                    if q.options[j].label == a {
+                        opt_note = q.options[j].note.clone()
+                        break
+                    }
+                }
+                if opt_note.is_empty() {
+                    out.push("\n   Réponse : ${a}")
+                } else {
+                    out.push("\n   Réponse : ${a} (${opt_note})")
+                }
+            }
+        }
+        if i < st.notes.len() {
+            let note: str = st.notes[i].trim().clone()
+            if !note.is_empty() {
+                out.push("\n   Note : ${note}")
+            }
+        }
+    }
+    if st.reviewing {
+        out.push("\n— Revue : prêt à envoyer —")
+    }
+    out
+}
+
+test "question_form : validate_form accepte les bornes 1..4 questions et 2..4 options" {
+    let two_opts: Vec<FormOption> = [
+        FormOption { label: "A", description: "", note: "" },
+        FormOption { label: "B", description: "", note: "" },
+    ]
+    let one_q: Vec<FormQuestion> = [FormQuestion { header: "H", prompt: "Q ?", multi_select: false, options: two_opts.clone() }]
+    assert validate_form(one_q).is_ok()
+    let four_opts: Vec<FormOption> = [
+        FormOption { label: "A", description: "", note: "" },
+        FormOption { label: "B", description: "", note: "" },
+        FormOption { label: "C", description: "", note: "" },
+        FormOption { label: "D", description: "", note: "" },
+    ]
+    let four_q: Vec<FormQuestion> = []
+    for i in 0..4u64 {
+        four_q.push(FormQuestion {
+            header: "H${i}",
+            prompt: "Q${i} ?",
+            multi_select: i % 2u64 == 0u64,
+            options: four_opts.clone(),
+        })
+    }
+    assert validate_form(four_q).is_ok()
+    // Bornes hors limites.
+    assert validate_form([]).is_err()
+    let five_q: Vec<FormQuestion> = []
+    for i in 0..5u64 {
+        five_q.push(four_q[0].clone())
+    }
+    assert validate_form(five_q).is_err()
+    let one_opt: Vec<FormQuestion> = [FormQuestion {
+        header: "H",
+        prompt: "Q ?",
+        multi_select: false,
+        options: {
+            let opts: Vec<FormOption> = [FormOption { label: "A", description: "", note: "" }]
+            opts
+        },
+    }]
+    assert validate_form(one_opt).is_err()
+    let five_opts: Vec<FormQuestion> = [FormQuestion {
+        header: "H",
+        prompt: "Q ?",
+        multi_select: false,
+        options: {
+            let opts: Vec<FormOption> = [
+                FormOption { label: "A", description: "", note: "" },
+                FormOption { label: "B", description: "", note: "" },
+                FormOption { label: "C", description: "", note: "" },
+                FormOption { label: "D", description: "", note: "" },
+                FormOption { label: "E", description: "", note: "" },
+            ]
+            opts
+        },
+    }]
+    assert validate_form(five_opts).is_err()
+    let empty_prompt: Vec<FormQuestion> = [FormQuestion { header: "H", prompt: "   ", multi_select: false, options: two_opts.clone() }]
+    assert validate_form(empty_prompt).is_err()
+    let empty_label: Vec<FormQuestion> = [FormQuestion {
+        header: "H",
+        prompt: "Q ?",
+        multi_select: false,
+        options: {
+            let opts: Vec<FormOption> = [
+                FormOption { label: "A", description: "", note: "" },
+                FormOption { label: " ", description: "", note: "" },
+            ]
+            opts
+        },
+    }]
+    assert validate_form(empty_label).is_err()
+    let dup_label: Vec<FormQuestion> = [FormQuestion {
+        header: "H",
+        prompt: "Q ?",
+        multi_select: false,
+        options: {
+            let opts: Vec<FormOption> = [
+                FormOption { label: "A", description: "", note: "" },
+                FormOption { label: "A", description: "", note: "" },
+            ]
+            opts
+        },
+    }]
+    assert validate_form(dup_label).is_err()
+}
+
+test "question_form : toggle_option choix unique remplace puis désélectionne" {
+    let q = FormQuestion {
+        header: "Langue",
+        prompt: "Quelle langue ?",
+        multi_select: false,
+        options: {
+            let opts: Vec<FormOption> = [
+                FormOption { label: "Rust", description: "systems", note: "stable" },
+                FormOption { label: "Blood", description: "store", note: "" },
+            ]
+            opts
+        },
+    }
+    let st = FormState { questions: [q], answers: [], notes: [], cursor_q: 0u64, reviewing: false }
+    let st1 = toggle_option(st, 0u64, 0u64)
+    assert st1.answers.len() == 1u64
+    assert st1.answers[0] == ["Rust"]
+    assert st1.notes.len() == 1u64
+    let st2 = toggle_option(st1, 0u64, 1u64)
+    assert st2.answers[0] == ["Blood"]
+    let st3 = toggle_option(st2, 0u64, 1u64)
+    assert st3.answers[0].is_empty()
+    // Index hors bornes : inchangé.
+    let st4 = toggle_option(st3.clone(), 5u64, 0u64)
+    assert st4.answers == st3.answers
+    let st5 = toggle_option(st3, 0u64, 9u64)
+    assert st5.answers[0].is_empty()
+}
+
+test "question_form : toggle_option choix multiple cumule, retire et garde Autre" {
+    let q = FormQuestion {
+        header: "Outils",
+        prompt: "Lesquels ?",
+        multi_select: true,
+        options: {
+            let opts: Vec<FormOption> = [
+                FormOption { label: "grep", description: "", note: "recherche" },
+                FormOption { label: "glob", description: "", note: "" },
+                FormOption { label: "bash", description: "", note: "shell" },
+            ]
+            opts
+        },
+    }
+    let st = FormState { questions: [q], answers: [], notes: [], cursor_q: 0u64, reviewing: false }
+    let st1 = toggle_option(st, 0u64, 0u64)
+    let st2 = toggle_option(st1, 0u64, 2u64)
+    assert st2.answers[0] == ["grep", "bash"]
+    let st3 = set_custom_answer(st2, 0u64, "  autre outil  ")
+    assert st3.answers[0] == ["grep", "bash", "Autre : autre outil"]
+    let st4 = toggle_option(st3, 0u64, 0u64)
+    assert st4.answers[0] == ["bash", "Autre : autre outil"]
+    let st5 = toggle_option(st4, 0u64, 2u64)
+    assert st5.answers[0] == ["Autre : autre outil"]
+}
+
+test "question_form : set_custom_answer trime, remplace et efface ; hors bornes inchangé" {
+    let q = FormQuestion {
+        header: "Précision",
+        prompt: "Autre ?",
+        multi_select: false,
+        options: {
+            let opts: Vec<FormOption> = [
+                FormOption { label: "Oui", description: "", note: "" },
+                FormOption { label: "Non", description: "", note: "" },
+            ]
+            opts
+        },
+    }
+    let st = FormState { questions: [q], answers: [], notes: [], cursor_q: 0u64, reviewing: false }
+    let st1 = set_custom_answer(st, 0u64, "  valeur perso  ")
+    assert st1.answers[0] == ["Autre : valeur perso"]
+    let st2 = set_custom_answer(st1, 0u64, "seconde valeur")
+    assert st2.answers[0] == ["Autre : seconde valeur"]
+    let st3 = set_custom_answer(st2, 0u64, "   ")
+    assert st3.answers[0].is_empty()
+    let st4 = set_custom_answer(st3.clone(), 3u64, "ignoré")
+    assert st4.answers == st3.answers
+    // Troncature bornée aux caractères.
+    let long: str = ""
+    for _ in 0..600u64 {
+        long.push("a")
+    }
+    let st5 = set_custom_answer(st3, 0u64, long)
+    assert st5.answers[0][0].len() == CUSTOM_PREFIX.len() + MAX_CUSTOM_CHARS
+}
+
+test "question_form : advance_question parcourt puis entre en revue" {
+    let q1 = FormQuestion {
+        header: "Un",
+        prompt: "P1 ?",
+        multi_select: false,
+        options: {
+            let opts: Vec<FormOption> = [
+                FormOption { label: "A", description: "", note: "" },
+                FormOption { label: "B", description: "", note: "" },
+            ]
+            opts
+        },
+    }
+    let q2 = FormQuestion {
+        header: "Deux",
+        prompt: "P2 ?",
+        multi_select: true,
+        options: {
+            let opts: Vec<FormOption> = [
+                FormOption { label: "C", description: "", note: "" },
+                FormOption { label: "D", description: "", note: "" },
+            ]
+            opts
+        },
+    }
+    let st = FormState { questions: [q1, q2], answers: [], notes: [], cursor_q: 0u64, reviewing: false }
+    let st1 = advance_question(st)
+    assert st1.cursor_q == 1u64
+    assert !st1.reviewing
+    let st2 = advance_question(st1)
+    assert st2.cursor_q == 1u64
+    assert st2.reviewing
+    let st3 = advance_question(st2)
+    assert st3.cursor_q == 1u64
+    assert st3.reviewing
+    let empty = FormState { questions: [], answers: [], notes: [], cursor_q: 0u64, reviewing: false }
+    let empty_r = advance_question(empty)
+    assert empty_r.reviewing
+}
+
+test "question_form : format_summary détaille questions, réponses, notes et revue" {
+    let q1 = FormQuestion {
+        header: "Langue",
+        prompt: "Choisir une langue",
+        multi_select: false,
+        options: {
+            let opts: Vec<FormOption> = [
+                FormOption { label: "Blood", description: "native", note: "recommandé" },
+                FormOption { label: "Rust", description: "", note: "" },
+            ]
+            opts
+        },
+    }
+    let q2 = FormQuestion {
+        header: "Outils",
+        prompt: "Outils à activer",
+        multi_select: true,
+        options: {
+            let opts: Vec<FormOption> = [
+                FormOption { label: "grep", description: "", note: "recherche" },
+                FormOption { label: "bash", description: "", note: "" },
+            ]
+            opts
+        },
+    }
+    let st = FormState { questions: [q1, q2], answers: [], notes: ["priorité shell", ""], cursor_q: 0u64, reviewing: false }
+    let empty_sum = format_summary(st.clone())
+    assert empty_sum.contains("1. Langue — Choisir une langue [choix unique]")
+    assert empty_sum.contains("Réponse : (aucune)")
+    assert empty_sum.contains("Note : priorité shell")
+    assert empty_sum.contains("2. Outils — Outils à activer [choix multiples]")
+    assert !empty_sum.contains("prêt à envoyer")
+    let st_ans = toggle_option(st, 0u64, 0u64)
+    let st_ans2 = toggle_option(st_ans, 1u64, 0u64)
+    let st_ans3 = toggle_option(st_ans2, 1u64, 1u64)
+    let st_ans4 = set_custom_answer(st_ans3, 1u64, "python")
+    let st_mid = advance_question(st_ans4)
+    let st_rev = advance_question(st_mid)
+    let sum = format_summary(st_rev)
+    assert sum.contains("Réponse : Blood (recommandé)")
+    assert sum.contains("Réponse : grep (recherche)")
+    assert sum.contains("Réponse : bash")
+    assert sum.contains("Réponse : Autre : python")
+    assert sum.contains("prêt à envoyer")
+    let empty_form = FormState { questions: [], answers: [], notes: [], cursor_q: 0u64, reviewing: false }
+    assert format_summary(empty_form) == "Aucune question."
+}
