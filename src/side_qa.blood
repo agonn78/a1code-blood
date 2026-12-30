@@ -1,0 +1,269 @@
+namespace a1code.side_qa
+
+/// Seuil de déclenchement de la compaction automatique, en pourcentage du
+/// budget de tokens du modèle.
+pub const FULL_AT: u64 = 85u64
+
+/// Nombre minimal de pas entre deux compactions automatiques (garde
+/// anti-rafale) : une compaction ne peut pas être suivie d'une autre avant
+/// ce nombre d'itérations.
+pub const RAPID_STEPS: u64 = 2u64
+
+/// Outils autorisés en mode question parallèle lecture seule (`/side`) :
+/// strictement l'allowlist de lecture, tout le reste (écriture, exécution,
+/// sous-agents, outils inconnus) est refusé par défaut.
+pub fn is_side_tool(tool_name: str) -> bool {
+    tool_name == "read_file"
+        || tool_name == "grep"
+        || tool_name == "glob"
+        || tool_name == "list_dir"
+        || tool_name == "web_search"
+        || tool_name == "web_fetch"
+}
+
+/// Copie bornée et indépendante de l'historique pour une question
+/// parallèle : conserve au plus les `max_messages` derniers messages, sans
+/// muter ni persister l'historique source. `max_messages == 0` rend une
+/// copie vide.
+pub fn snapshot_history(history: Vec<a1code.chat.ApiMessage>, max_messages: u64) -> Vec<a1code.chat.ApiMessage> {
+    let out: Vec<a1code.chat.ApiMessage> = []
+    if max_messages == 0u64 || history.is_empty() {
+        return out
+    }
+    let start: u64 = if history.len() > max_messages {
+        history.len() - max_messages
+    } else {
+        0u64
+    }
+    for i in start..history.len() {
+        out.push(history[i].clone())
+    }
+    out
+}
+
+/// État de session à conserver à travers une compaction : tâches de fond
+/// encore actives, todos en cours et résumé du plan courant.
+@derive(Eq, Show)
+pub struct CompactionState {
+    pub active_bg_tasks: Vec<str> = []
+    pub todos: Vec<str> = []
+    pub plan_summary: str = ""
+}
+
+priv fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if max_bytes == 0u64 {
+        return ""
+    }
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut: u64 = s.floor_char_boundary(max_bytes)
+    s[0..cut].clone()
+}
+
+/// Bloc d'état compact pour la compaction enrichie, borné à `max_bytes`
+/// octets (frontière UTF-8 respectée). Rend `""` quand il n'y a ni tâche de
+/// fond, ni todo, ni plan : les compactions sans état conservent alors
+/// exactement leur rendu historique.
+pub fn format_compaction_state(st: CompactionState, max_bytes: u64) -> str {
+    if max_bytes == 0u64 {
+        return ""
+    }
+    let lines: Vec<str> = []
+    if !st.active_bg_tasks.is_empty() {
+        lines.push("Tâches de fond actives :")
+        for i in 0..st.active_bg_tasks.len() {
+            lines.push("- ${st.active_bg_tasks[i]}")
+        }
+    }
+    if !st.todos.is_empty() {
+        lines.push("Tâches en cours :")
+        for i in 0..st.todos.len() {
+            lines.push("- ${st.todos[i]}")
+        }
+    }
+    let plan: str = st.plan_summary.trim().clone()
+    if !plan.is_empty() {
+        lines.push("Plan : ${plan}")
+    }
+    if lines.is_empty() {
+        return ""
+    }
+    let out: str = std.text.join(lines, "\n")
+    truncate_utf8(out, max_bytes)
+}
+
+/// `ceil(value * factor / 100)` sans débordement pour `factor <= 100`.
+priv fn ceil_mul_div_100(value: u64, factor: u64) -> u64 {
+    if factor == 0u64 || value == 0u64 {
+        return 0u64
+    }
+    let q: u64 = value / 100u64
+    let r: u64 = value % 100u64
+    let whole: u64 = q * factor
+    let rem: u64 = r * factor
+    let extra: u64 = rem / 100u64
+    let tail: u64 = if rem % 100u64 > 0u64 { 1u64 } else { 0u64 }
+    whole + extra + tail
+}
+
+/// Vrai si l'usage atteint `full_at_percent` % du contexte et si assez de pas
+/// se sont écoulés depuis la dernière compaction (au moins `min_steps`, avec
+/// un plancher [[RAPID_STEPS]] anti-rafale). Comparaison exacte et sans
+/// débordement, contexte nul refusé.
+pub fn should_compact_percent(used_tokens: u64, context_tokens: u64, full_at_percent: u64, steps_since_last: u64, min_steps: u64) -> bool {
+    if context_tokens == 0u64 {
+        return false
+    }
+    let whole: u64 = used_tokens / context_tokens
+    let rem: u64 = used_tokens % context_tokens
+    let threshold_whole: u64 = full_at_percent / 100u64
+    let threshold_rem: u64 = full_at_percent % 100u64
+    let reached: bool = if whole > threshold_whole {
+        true
+    } else if whole < threshold_whole {
+        false
+    } else {
+        rem >= ceil_mul_div_100(context_tokens, threshold_rem)
+    }
+    if !reached {
+        return false
+    }
+    let guard: u64 = if min_steps > RAPID_STEPS { min_steps } else { RAPID_STEPS }
+    steps_since_last >= guard
+}
+
+priv fn sample_message(role: str, content: str) -> a1code.chat.ApiMessage {
+    a1code.chat.ApiMessage { role: role.clone(), content: content.clone() }
+}
+
+test "side_qa: is_side_tool autorise uniquement les outils de lecture" {
+    assert is_side_tool("read_file")
+    assert is_side_tool("grep")
+    assert is_side_tool("glob")
+    assert is_side_tool("list_dir")
+    assert is_side_tool("web_search")
+    assert is_side_tool("web_fetch")
+    assert !is_side_tool("edit")
+    assert !is_side_tool("write_file")
+    assert !is_side_tool("bash")
+    assert !is_side_tool("task")
+    assert !is_side_tool("execute")
+    assert !is_side_tool("search")
+    assert !is_side_tool("")
+    assert !is_side_tool("READ_FILE")
+    assert !is_side_tool("read_file ")
+}
+
+test "side_qa: snapshot_history est borné, indépendant et sans mutation de la source" {
+    let history: Vec<a1code.chat.ApiMessage> = [
+        sample_message("user", "m1"),
+        sample_message("assistant", "m2"),
+        sample_message("user", "m3"),
+        sample_message("assistant", "m4"),
+        sample_message("user", "m5"),
+    ]
+    let snap = snapshot_history(history, 3u64)
+    assert snap.len() == 3u64
+    assert snap[0].content == "m3"
+    assert snap[1].content == "m4"
+    assert snap[2].content == "m5"
+    assert history.len() == 5u64
+    assert history[0].content == "m1"
+    // Indépendance : modifier la copie ne touche pas la source.
+    snap[0].content = "modifié"
+    snap[0].role = "tool"
+    assert history[2].content == "m3"
+    assert history[2].role == "user"
+    snap.push(sample_message("user", "ajout"))
+    assert snap.len() == 4u64
+    assert history.len() == 5u64
+    let whole = snapshot_history(history, 99u64)
+    assert whole.len() == 5u64
+    assert whole[0].content == "m1"
+    assert whole[4].content == "m5"
+    let empty = snapshot_history(history, 0u64)
+    assert empty.len() == 0u64
+    assert history.len() == 5u64
+    let none: Vec<a1code.chat.ApiMessage> = []
+    assert snapshot_history(none, 4u64).len() == 0u64
+}
+
+test "side_qa: snapshot_history clone aussi les appels d'outils imbriqués" {
+    let call = a1code.chat.tool_call("c1", "read_file", "{\"path\":\"a.txt\"}")
+    let history: Vec<a1code.chat.ApiMessage> = [
+        a1code.chat.assistant_tool_calls([call.clone()]),
+        a1code.chat.tool_result("c1", "A"),
+    ]
+    let snap = snapshot_history(history, 2u64)
+    assert snap.len() == 2u64
+    match snap[0].tool_calls.clone() {
+        .Some(calls) => {
+            assert calls.len() == 1u64
+            assert calls[0].function.name == "read_file"
+        }
+        .None => assert false,
+    }
+    let source = history[0].tool_calls.clone()
+    match source {
+        .Some(calls) => assert calls[0].function.arguments == "{\"path\":\"a.txt\"}",
+        .None => assert false,
+    }
+}
+
+test "side_qa: format_compaction_state compact, vide sans état et borné en octets" {
+    let empty = CompactionState { active_bg_tasks: [], todos: [], plan_summary: "" }
+    assert format_compaction_state(empty, 1024u64) == ""
+    let blank = CompactionState { active_bg_tasks: [], todos: [], plan_summary: "   " }
+    assert format_compaction_state(blank, 1024u64) == ""
+    let st = CompactionState {
+        active_bg_tasks: ["sa-1 · audit", "sa-2 · tests"],
+        todos: ["[ ] finir", "[x] lire"],
+        plan_summary: "livrer le lot",
+    }
+    let formatted = format_compaction_state(st, 1024u64)
+    assert formatted.contains("Tâches de fond actives :")
+    assert formatted.contains("- sa-1 · audit")
+    assert formatted.contains("- sa-2 · tests")
+    assert formatted.contains("Tâches en cours :")
+    assert formatted.contains("- [ ] finir")
+    assert formatted.contains("- [x] lire")
+    assert formatted.contains("Plan : livrer le lot")
+    assert format_compaction_state(st, 0u64) == ""
+    let small = format_compaction_state(st, 18u64)
+    assert small.len() <= 18u64
+    assert !small.is_empty()
+    let unicode = CompactionState { active_bg_tasks: [], todos: [], plan_summary: "éééééééééé" }
+    let bounded = format_compaction_state(unicode, 12u64)
+    assert bounded.len() <= 12u64
+    let valid: bool = try {
+        std.bytes.validate_utf8(std.bytes.of_str(bounded).view_of())?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+    assert valid
+    let only_bg = CompactionState { active_bg_tasks: ["t1"], todos: [], plan_summary: "" }
+    assert format_compaction_state(only_bg, 1024u64) == "Tâches de fond actives :\n- t1"
+}
+
+test "side_qa: should_compact_percent seuil 85 % et garde anti-rafale" {
+    assert FULL_AT == 85u64
+    assert RAPID_STEPS == 2u64
+    assert !should_compact_percent(84_999u64, 100_000u64, FULL_AT, 10u64, RAPID_STEPS)
+    assert should_compact_percent(85_000u64, 100_000u64, FULL_AT, 2u64, RAPID_STEPS)
+    assert !should_compact_percent(85_000u64, 100_000u64, FULL_AT, 1u64, RAPID_STEPS)
+    assert !should_compact_percent(85_000u64, 100_000u64, FULL_AT, 0u64, RAPID_STEPS)
+    assert should_compact_percent(85_000u64, 100_000u64, FULL_AT, 3u64, RAPID_STEPS)
+    assert !should_compact_percent(85_000u64, 100_000u64, FULL_AT, 3u64, 5u64)
+    assert should_compact_percent(85_000u64, 100_000u64, FULL_AT, 5u64, 5u64)
+    assert !should_compact_percent(0u64, 0u64, FULL_AT, 10u64, RAPID_STEPS)
+    assert !should_compact_percent(100_000u64, 0u64, FULL_AT, 10u64, RAPID_STEPS)
+    assert should_compact_percent(100_000u64, 100_000u64, 100u64, 2u64, 0u64)
+    assert should_compact_percent(150_000u64, 100_000u64, 150u64, 2u64, 0u64)
+    assert !should_compact_percent(149_999u64, 100_000u64, 150u64, 2u64, 0u64)
+    assert should_compact_percent(17u64, 20u64, 85u64, 2u64, 0u64)
+    assert !should_compact_percent(16u64, 20u64, 85u64, 2u64, 0u64)
+    assert should_compact_percent(std.u64.MAX, std.u64.MAX, FULL_AT, 2u64, 0u64)
+    assert should_compact_percent(std.u64.MAX, 1u64, FULL_AT, 2u64, 0u64)
+}

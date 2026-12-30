@@ -27,6 +27,10 @@ pub const XDG_CONFIG_HOME_ENV: str = "XDG_CONFIG_HOME"
 pub const HOME_ENV: str = "HOME"
 /// Dossier de skills du projet, relatif au répertoire courant.
 pub const PROJECT_SKILLS_DIR: str = ".a1code/skills"
+/// Dossier de skills conventionnel `.agents/skills`, ajouté s'il existe.
+pub const AGENTS_SKILLS_DIR: str = ".agents/skills"
+/// Plafond d'entrées de ressources listées pour un skill activé.
+pub const MAX_SKILL_RESOURCES: u64 = 16
 
 /// Un skill découvert : nom affiché, description d'aiguillage (frontmatter,
 /// "" si absente) et chemin complet du `SKILL.md` à lire avant application.
@@ -37,6 +41,16 @@ pub struct SkillInfo {
     path: str
 }
 
+/// Un skill activé : frontmatter, corps complet borné et ressources du dossier.
+@derive(Eq, Show)
+pub struct ActivatedSkill {
+    name: str
+    description: str
+    body: str
+    resources: Vec<str>
+    allowed_tools: Vec<str>
+}
+
 /// La valeur de `name` dans l'environnement, `None` si absente ou vide.
 priv fn env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
     let .Some(v) = std.sys.Env.var(name) else { return .None }
@@ -45,17 +59,21 @@ priv fn env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
 
 /// Les dossiers de skills cherchés, dédupliqués, dans l'ordre :
 /// `$A1CODE_SKILLS_DIR` si défini (un seul dossier, aucun autre cherché),
-/// sinon le projet `.a1code/skills` (relatif au répertoire courant) puis
-/// l'utilisateur — `$XDG_CONFIG_HOME/a1code/skills` si `XDG_CONFIG_HOME`
+/// sinon le projet `.a1code/skills` (relatif au répertoire courant), puis
+/// `.agents/skills` s'il existe, puis l'utilisateur — `$XDG_CONFIG_HOME/a1code/skills` si `XDG_CONFIG_HOME`
 /// est défini, sinon `$HOME/.config/a1code/skills`. Replis : une variable
 /// définie mais vide vaut une absence ; `HOME` absent (et `XDG_CONFIG_HOME`
 /// absent) => seul le dossier projet est rendu.
-pub fn skill_dirs() -> Vec<str> needs { std.sys.Env } {
+pub fn skill_dirs() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let direct = env_nonempty(SKILLS_DIR_ENV)
     if direct is .Some(p) {
         return [p]
     }
     let dirs: Vec<str> = [PROJECT_SKILLS_DIR.clone()]
+    let agents_present: bool = try { std.sys.Fs.exists(AGENTS_SKILLS_DIR)? } catch { std.sys.IoError { .. } => false }
+    if agents_present && !dirs.contains(AGENTS_SKILLS_DIR.clone()) {
+        dirs.push(AGENTS_SKILLS_DIR.clone())
+    }
     let xdg = env_nonempty(XDG_CONFIG_HOME_ENV)
     let user_dir: Option<str> = match xdg {
         .Some(dir) => .Some(std.path.join(dir, "a1code/skills")),
@@ -83,17 +101,31 @@ priv fn read_skill_text(path: str) -> Option<str> needs { std.sys.Fs } {
     text
 }
 
-/// Extrait `name` / `description` du frontmatter de `text`.
-/// Défauts : `name` = `fallback_name` (nom du dossier), `description` = "".
-/// Sans frontmatter (première ligne non `---`), tout reste au défaut.
-/// Les clés inconnues sont ignorées ; une valeur vide vaut le défaut pour
-/// `name`.
-priv fn parse_frontmatter(text: str, fallback_name: str) -> (str, str) {
+/// Découpe une liste `allowed-tools` (virgules et/ou espaces), nettoie et déduplique.
+priv fn parse_allowed_tools(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let normalized: str = raw.replace(",", " ")
+    for part in normalized.split(" ") {
+        let item: str = part.trim().clone()
+        if !item.is_empty() && !out.contains(item.clone()) {
+            out.push(item)
+        }
+    }
+    out
+}
+
+/// Extrait `name` / `description` / `allowed-tools` du frontmatter de `text`.
+/// Défauts : `name` = `fallback_name` (nom du dossier), `description` = "",
+/// `allowed-tools` = liste vide. Sans frontmatter (première ligne non `---`),
+/// tout reste au défaut. Les clés inconnues sont ignorées ; une valeur vide
+/// vaut le défaut pour `name`.
+priv fn parse_frontmatter(text: str, fallback_name: str) -> (str, str, Vec<str>) {
     let name: str = fallback_name.clone()
     let description: str = ""
+    let allowed_tools: Vec<str> = []
     let lines = text.lines()
     if lines.is_empty() || lines[0].trim() != "---" {
-        return (name, description)
+        return (name, description, allowed_tools)
     }
     for i in 1..lines.len() {
         let line = lines[i].clone()
@@ -110,9 +142,44 @@ priv fn parse_frontmatter(text: str, fallback_name: str) -> (str, str) {
             }
         } else if key == "description" {
             description = value.clone()
+        } else if key == "allowed-tools" {
+            allowed_tools = parse_allowed_tools(value.clone())
         }
     }
-    (name, description)
+    (name, description, allowed_tools)
+}
+
+/// Corps du document après le frontmatter fermé (ou texte entier sans frontmatter),
+/// borné à [[MAX_SKILL_FILE_BYTES]].
+priv fn extract_skill_body(text: str) -> str {
+    let lines = text.lines()
+    if lines.is_empty() || lines[0].trim() != "---" {
+        let n: u64 = if text.len() > MAX_SKILL_FILE_BYTES { MAX_SKILL_FILE_BYTES } else { text.len() }
+        return text[0..text.floor_char_boundary(n)].clone()
+    }
+    let closed: bool = false
+    let start_body: u64 = lines.len()
+    for i in 1..lines.len() {
+        if lines[i].trim() == "---" {
+            closed = true
+            start_body = i + 1u64
+            break
+        }
+    }
+    if !closed || start_body >= lines.len() {
+        return ""
+    }
+    let out: str = ""
+    let first: bool = true
+    for i in start_body..lines.len() {
+        if !first {
+            out.push("\n")
+        }
+        out.push(lines[i].clone())
+        first = false
+    }
+    let n: u64 = if out.len() > MAX_SKILL_FILE_BYTES { MAX_SKILL_FILE_BYTES } else { out.len() }
+    out[0..out.floor_char_boundary(n)].clone()
 }
 
 /// Découvre les skills des dossiers de [[skill_dirs]] : pour chaque
@@ -141,7 +208,7 @@ pub fn load_skills() -> Vec<SkillInfo> needs { std.sys.Env, std.sys.Fs } {
             let entry_name = entries[e].name.clone()
             let skill_path = std.path.join(std.path.join(dir, entry_name), "SKILL.md")
             let .Some(text) = read_skill_text(skill_path) else { continue }
-            let (name, description) = parse_frontmatter(text, entry_name)
+            let (name, description, _allowed_tools) = parse_frontmatter(text, entry_name)
             skills.push(SkillInfo { name, description, path: skill_path })
         }
     }
@@ -150,6 +217,55 @@ pub fn load_skills() -> Vec<SkillInfo> needs { std.sys.Env, std.sys.Fs } {
         skills = skills.slice(0, MAX_SKILLS)
     }
     skills
+}
+
+/// Liste les fichiers ressources du dossier d'un skill (hors `SKILL.md`,
+/// sans traversée `..`), triés et plafonnés à [[MAX_SKILL_RESOURCES]].
+priv fn list_skill_resources(skill_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(skill_path.clone())?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(dir) = parent_opt else { return [] }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(entries) = entries_opt else { return [] }
+    let out: Vec<str> = []
+    for e in entries {
+        if e.kind is std.sys.FileKind.Dir {
+            continue
+        }
+        let n: str = e.name.clone()
+        if n.is_empty() || n == "." || n == ".." || n == "SKILL.md" || n.contains("/") || n.contains("\\") || n.contains("..") {
+            continue
+        }
+        out.push(n)
+    }
+    out.sort()
+    if out.len() > MAX_SKILL_RESOURCES {
+        out = out.slice(0, MAX_SKILL_RESOURCES)
+    }
+    out
+}
+
+/// Active un skill découvert en lisant son `SKILL.md` complet borné à 32 Ko,
+/// son corps, ses ressources (≤ 16) et sa liste optionnelle `allowed-tools`.
+/// `None` si le skill n'existe pas dans `skills` ou si son fichier est illisible.
+pub fn activate_skill(name: str, skills: Vec<SkillInfo>) -> Option<ActivatedSkill> needs { std.sys.Fs } {
+    let found: Option<SkillInfo> = .None
+    for i in 0..skills.len() {
+        if skills[i].name == name {
+            found = .Some(skills[i].clone())
+            break
+        }
+    }
+    let .Some(skill) = found else { return .None }
+    let .Some(text) = read_skill_text(skill.path.clone()) else { return .None }
+    let (parsed_name, description, allowed_tools) = parse_frontmatter(text.clone(), skill.name.clone())
+    let body: str = extract_skill_body(text)
+    let resources: Vec<str> = list_skill_resources(skill.path.clone())
+    let final_name: str = if parsed_name.is_empty() { skill.name.clone() } else { parsed_name }
+    .Some(ActivatedSkill { name: final_name, description, body, resources, allowed_tools })
 }
 
 /// Mention de troncature ajoutee quand la liste ne tient pas dans la borne.
@@ -205,29 +321,37 @@ pub fn skills_prompt(skills: Vec<SkillInfo>) -> str {
 
 test "skill_dirs : projet puis utilisateur (~/.config), HOME absent => projet seul" {
     let env_map = std.sys.EnvMap.from([("HOME", "/home/u")])?
-    provide { std.sys.Env.Fixed(env_map) } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
         assert skill_dirs() == [".a1code/skills", "/home/u/.config/a1code/skills"]
     }
-    provide { std.sys.Env.Empty } {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
         assert skill_dirs() == [".a1code/skills"]
     }
 }
 
 test "skill_dirs : XDG_CONFIG_HOME prime sur HOME, vide vaut absent" {
     let env_map = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/xdg"), ("HOME", "/home/u")])?
-    provide { std.sys.Env.Fixed(env_map) } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
         assert skill_dirs() == [".a1code/skills", "/xdg/a1code/skills"]
     }
     let env_map2 = std.sys.EnvMap.from([("XDG_CONFIG_HOME", ""), ("HOME", "/home/u")])?
-    provide { std.sys.Env.Fixed(env_map2) } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map2) } {
         assert skill_dirs() == [".a1code/skills", "/home/u/.config/a1code/skills"]
     }
 }
 
 test "skill_dirs : A1CODE_SKILLS_DIR seul, prioritaire sur tout" {
     let env_map = std.sys.EnvMap.from([("A1CODE_SKILLS_DIR", "/custom/skills"), ("XDG_CONFIG_HOME", "/xdg"), ("HOME", "/home/u")])?
-    provide { std.sys.Env.Fixed(env_map) } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
         assert skill_dirs() == ["/custom/skills"]
+    }
+}
+
+test "skill_dirs : .agents/skills présent ajouté après .a1code/skills" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all(".agents/skills")?
+        assert skill_dirs() == [".a1code/skills", ".agents/skills", "/home/u/.config/a1code/skills"]
     }
 }
 
@@ -339,4 +463,55 @@ test "skills_prompt : tronquée proprement sous 4000 caractères avec mention" {
     assert !prompt.contains("- s15 : ")
     assert prompt.ends_with("… (liste tronquée)")
     assert !prompt.contains("\n\n")
+}
+
+
+test "load_skills : frontmatter allowed-tools séparé par virgules et espaces" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all(".a1code/skills/demo")?
+        std.sys.write_text(".a1code/skills/demo/SKILL.md", "---\nname: demo\ndescription: Démo\nallowed-tools: read_file, write_file  bash\n---\nCorps démo\n")?
+        let skills = load_skills()
+        assert skills.len() == 1
+        let .Some(act) = activate_skill("demo", skills) else { assert false; return }
+        assert act.name == "demo"
+        assert act.description == "Démo"
+        assert act.body == "Corps démo"
+        assert act.allowed_tools == ["read_file", "write_file", "bash"]
+    }
+}
+
+test "activate_skill : corps borné 32 Ko, ressources plafonnées à 16 et sans .." {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all(".a1code/skills/demo")?
+        let body: str = std.text.repeat("x", 30_000u64)
+        std.sys.write_text(".a1code/skills/demo/SKILL.md", "---\nname: demo\ndescription: gros corps\n---\n${body}")?
+        std.sys.write_text(".a1code/skills/demo/a_ref.md", "ref")?
+        let i: u64 = 0
+        while i < 20u64 {
+            std.sys.write_text(".a1code/skills/demo/r${i}.txt", "r")?
+            i += 1u64
+        }
+        let skills = load_skills()
+        let .Some(act) = activate_skill("demo", skills) else { assert false; return }
+        assert act.body.len() == 30_000u64
+        assert act.resources.len() == 16u64
+        assert act.resources.contains("a_ref.md")
+        assert !act.resources.contains("..")
+        assert !act.resources.contains("SKILL.md")
+        assert activate_skill("inconnu", load_skills()) is .None
+    }
+}
+
+test "activate_skill : sans frontmatter, body = texte entier et allowed_tools vide" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all(".a1code/skills/plain")?
+        std.sys.write_text(".a1code/skills/plain/SKILL.md", "# Plain\ncontenu")?
+        let skills = load_skills()
+        let .Some(act) = activate_skill("plain", skills) else { assert false; return }
+        assert act.name == "plain"
+        assert act.description == ""
+        assert act.body == "# Plain\ncontenu"
+        assert act.allowed_tools == []
+        assert act.resources == []
+    }
 }
