@@ -9,6 +9,10 @@ pub enum Msg {
     SubagentDone { outcome: a1code.agent.SubagentOutcome }
     SubagentProgress { id: str, description: str, agent: str, model: str, kind: str, text: str }
     Delta { text: str }
+    /// Outil annoncé par le flux SSE avant `ToolRequested` (index et nom).
+    ToolCallHint { index: u64, name: str }
+    /// Statut transitoire (nouvelle tentative, compaction…) pour la barre d'activité.
+    StatusHint { label: str }
     TurnEvent { event: a1code.events.Event }
     Thinking
     ThinkingDelta { text: str }
@@ -285,6 +289,10 @@ pub struct App {
     live_state: a1code.events.State
     /// Outils demandés et pas encore terminés dans le tour en cours (borné).
     live_pending: Vec<LiveTool>
+    /// Nom du dernier outil annoncé par le flux SSE avant `ToolRequested`.
+    live_tool_hint_name: str
+    /// Libellé de statut transitoire (retry, compaction…) pour la barre d'activité.
+    live_status_hint: str
     live_turn_gen: u64
     /// Nombre d'entrées de compaction dans `app.session.transcript` au
     /// lancement du tour : décale les indices de compaction du transcript live
@@ -448,6 +456,8 @@ pub fn new_app(move session: a1code.events.State, cfg: AppConfig) -> App {
         live_gen: 0u64,
         live_state: a1code.events.initial(),
         live_pending: [],
+        live_tool_hint_name: "",
+        live_status_hint: "",
         live_turn_gen: 0u64,
         live_compaction_base: init_live_base,
         pending_echo: "",
@@ -609,6 +619,8 @@ priv fn count_compaction_entries(transcript: Vec<str>) -> u64 {
 priv fn reset_live_turn(mut app: App) {
     app.live_state = a1code.events.initial()
     app.live_pending = []
+    app.live_tool_hint_name = ""
+    app.live_status_hint = ""
     app.live_turn_gen += 1u64
     app.live_compaction_base = count_compaction_entries(app.session.transcript.clone())
     app.cache_turn_rows = []
@@ -633,6 +645,7 @@ priv fn live_pending_add(mut app: App, move call_id: str, move tool: str, move a
         }
     }
     app.live_pending.push(LiveTool { call_id, tool, args_json })
+    app.live_turn_gen += 1u64
 }
 
 priv fn live_pending_remove(mut app: App, call_id: str) {
@@ -643,6 +656,7 @@ priv fn live_pending_remove(mut app: App, call_id: str) {
         }
     }
     app.live_pending = kept
+    app.live_turn_gen += 1u64
 }
 
 priv fn live_apply_event(mut app: App, move event: a1code.events.Event) {
@@ -1123,10 +1137,30 @@ priv fn thinking_insert_index(rows: Vec<RenderRow>) -> Option<u64> {
     }
 }
 
+/// Durée d'une frame du spinner braille (10 fps).
+priv const SPINNER_FRAME_NS: u64 = 100_000_000u64
+
+/// Glyphe braille du spinner pour l'instant `now_ns` (10 frames, 100 ms/frame).
+/// Pur : le dessin appelle ce helper pour ne jamais figer le loader en cache.
+priv fn spinner_glyph(now_ns: u64) -> str {
+    let frame: u64 = (now_ns / SPINNER_FRAME_NS) % 10u64
+    if frame == 0u64 { return "⠋" }
+    if frame == 1u64 { return "⠙" }
+    if frame == 2u64 { return "⠹" }
+    if frame == 3u64 { return "⠸" }
+    if frame == 4u64 { return "⠼" }
+    if frame == 5u64 { return "⠴" }
+    if frame == 6u64 { return "⠦" }
+    if frame == 7u64 { return "⠧" }
+    if frame == 8u64 { return "⠇" }
+    "⠏"
+}
+
 priv fn format_elapsed_ns(ns: u64) -> str {
     let s: u64 = ns / 1_000_000_000u64
     if s < 60u64 {
-        return "${s}s"
+        let tenths: u64 = (ns / 100_000_000u64) % 10u64
+        return "${s}.${tenths}s"
     }
     if s < 3600u64 {
         return "${s / 60u64}m ${s % 60u64}s"
@@ -2544,6 +2578,35 @@ priv fn tool_display_verb(tool: str) -> str {
     sanitize_display(slice_display_cells(tool.clone(), 24u64))
 }
 
+/// Libellé français clair de la barre d'activité pour un outil en cours.
+priv fn tool_activity_label(tool: str) -> str {
+    if tool == "read_file" {
+        return "Lecture en cours"
+    }
+    if tool == "grep" || tool == "glob" || tool == "search" || tool == "search_tool" || tool == "list_models" {
+        return "Recherche en cours"
+    }
+    if tool == "write_file" || tool == "edit" || tool == "patch_file" {
+        return "Écriture en cours"
+    }
+    if tool == "bash" {
+        return "Exécution en cours"
+    }
+    if tool == "task" {
+        return "Sous-agent en cours"
+    }
+    if tool == "execute" {
+        return "Code Mode en cours"
+    }
+    if tool == "ask_user_question" {
+        return "Question en attente"
+    }
+    if tool == "todo_write" {
+        return "Mise à jour des tâches"
+    }
+    "${tool_display_verb(tool)} en cours"
+}
+
 /// Cible affichée entre parenthèses dans l'en-tête d'une carte d'outil :
 /// résumé d'arguments de [[a1code.tui_style.tool_args_summary]] raccourci du
 /// cwd, assaini ; vide si aucun argument utile (`{}`, `[]`, vide).
@@ -2570,6 +2633,32 @@ priv fn tool_card_head_text(tool: str, args_json: str, display_cwd: str) -> str 
     } else {
         "${verb} (${target})"
     }
+}
+
+/// Libellé prioritaire de la ligne d'activité : outil pending (avec cible
+/// concise), sinon outil annoncé par le SSE, sinon statut transitoire, sinon
+/// raisonnement/travail génériques.
+priv fn activity_heading(app: App) -> str {
+    if !app.live_pending.is_empty() {
+        let last_idx: u64 = app.live_pending.len() - 1u64
+        let pt = app.live_pending[last_idx].clone()
+        let label: str = tool_activity_label(pt.tool)
+        let target: str = truncate_chars(tool_card_target(pt.tool, pt.args_json, app.display_cwd), 40u64)
+        if target.is_empty() {
+            return label
+        }
+        return "${label} (${target})"
+    }
+    if !app.live_tool_hint_name.is_empty() {
+        return "${tool_activity_label(app.live_tool_hint_name)}…"
+    }
+    if !app.live_status_hint.is_empty() {
+        return app.live_status_hint.clone()
+    }
+    if app.thinking {
+        return "Réfléchit"
+    }
+    "Travaille"
 }
 
 /// Nombre de lignes logiques d'un texte (un saut de ligne final n'ajoute
@@ -4882,6 +4971,14 @@ priv layer TuiDeltaSink(sink: std.sync.Sink<Msg>, waker: terminal.Waker): a1code
         let _ = sink.send(.ThinkingEnd)
         let _ = waker.wake()
     }
+    fn tool_call_started(index: u64, name: str) {
+        let _ = sink.try_send(.ToolCallHint { index: index, name: name.clone() })
+        let _ = waker.wake()
+    }
+    fn status(label: str) {
+        let _ = sink.try_send(.StatusHint { label: label.clone() })
+        let _ = waker.wake()
+    }
 }
 
 /// Diffuse les événements de tour de l'agent vers l'inbox UI (`Msg.TurnEvent`)
@@ -4918,6 +5015,12 @@ priv layer TuiSubagentDeltaSink(id: str): a1code.agent.DeltaSink needs { a1code.
     fn thinking_end() {
         a1code.agent.SubagentProgress.event(id.clone(), "thinking_end", "")
     }
+    fn tool_call_started(_index: u64, name: str) {
+        if !name.is_empty() {
+            a1code.agent.SubagentProgress.event(id.clone(), "tool_start", name.clone())
+        }
+    }
+    fn status(_label: str) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -6332,6 +6435,8 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<ApprovalEv
                 }
                 .ToolRequested { call_id, tool, args_json } => {
                     live_apply_event(mut app, event)
+                    app.live_tool_hint_name = ""
+                    app.live_status_hint = ""
                     live_pending_add(mut app, call_id, tool, args_json)
                     // Purge le JSON brut d'un pseudo-tool-call et les blancs
                     // parasites éventuellement streamés avant l'appel.
@@ -6344,6 +6449,8 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<ApprovalEv
                 }
                 .SubToolRequested { parent_call_id: _, call_id, tool, args_json } => {
                     live_apply_event(mut app, event)
+                    app.live_tool_hint_name = ""
+                    app.live_status_hint = ""
                     live_pending_add(mut app, call_id, tool, args_json)
                     app.live = ""
                     bump_live(mut app)
@@ -6370,11 +6477,22 @@ pub fn on_msg(mut app: App, move msg: Msg, answer_sink: std.sync.Sink<ApprovalEv
                 pause_thinking_at(mut app, std.sys.Clock.now())
             }
             app.thinking = false
+            app.live_status_hint = ""
             // Un séparateur `\n\n` sans prose live ne crée jamais de bloc vide.
             if text != "\n\n" || !app.live.is_empty() {
                 app.live.push(text)
                 bump_live(mut app)
             }
+            tui.Action.Redraw
+        }
+        .ToolCallHint { index: _, name } => {
+            if !name.is_empty() {
+                app.live_tool_hint_name = name
+            }
+            tui.Action.Redraw
+        }
+        .StatusHint { label } => {
+            app.live_status_hint = label
             tui.Action.Redraw
         }
         .Thinking => {
@@ -7679,7 +7797,7 @@ priv fn draw_code_diff_row(mut v: tui.View<Msg>, row: RenderRow, pal: tui.Theme,
     }
 }
 
-priv fn draw_render_row(mut v: tui.View<Msg>, row: RenderRow, pal: tui.Theme, term_w: u64) {
+priv fn draw_render_row(mut v: tui.View<Msg>, row: RenderRow, pal: tui.Theme, term_w: u64, now_ns: u64) {
     let soft = pal.accent.foreground
     let dim = pal.quiet.foreground
     let bright = pal.text.foreground
@@ -7749,9 +7867,10 @@ priv fn draw_render_row(mut v: tui.View<Msg>, row: RenderRow, pal: tui.Theme, te
             v.text_untrusted(row.text, .{ foreground: ui.tokens.PackedColor.hex(0xFF5F5F), wrap: false, width: .Fill })
         }
         .ToolPending => {
+            let glyph: str = spinner_glyph(now_ns)
             let clean: str = sanitize_display(row.text.clone())
             if term_w <= 2u64 {
-                v.text_untrusted(truncate_display("⠋ ${clean}", term_w), .{ foreground: dim, wrap: false, width: .Fill })
+                v.text_untrusted(truncate_display("${glyph} ${clean}", term_w), .{ foreground: dim, wrap: false, width: .Fill })
             } else {
                 let full: str = truncate_display(clean, term_w - 2u64)
                 let sep: Option<u64> = try { .Some(full.find(" (")?) } catch { std.NotFound { .. } => .None }
@@ -7764,7 +7883,7 @@ priv fn draw_render_row(mut v: tui.View<Msg>, row: RenderRow, pal: tui.Theme, te
                     .None => "",
                 }
                 v.rich(.{ wrap: false, width: .Fill }) { v =>
-                    v.span("⠋ ", tui.Style { foreground: soft })
+                    v.span("${glyph} ", tui.Style { foreground: soft })
                     v.span(verb, tui.Style { foreground: bright, bold: true })
                     if !target.is_empty() {
                         v.span(target, tui.Style { foreground: dim })
@@ -8083,7 +8202,7 @@ priv fn draw_approval(mut v: tui.View<Msg>, app: App, term_w: u64, pal: tui.Them
     }
     let card_rows: Vec<RenderRow> = approval_card_rows(app.pending_diff.clone(), app.pending_tool.clone(), app.pending_args.clone(), app.display_cwd.clone(), term_w, 8u64)
     for ci in 0..card_rows.len() {
-        draw_render_row(mut v, card_rows[ci].clone(), pal, term_w)
+        draw_render_row(mut v, card_rows[ci].clone(), pal, term_w, app.last_now_ns)
     }
     let opt_always: str = "2  Toujours (session : tout autoriser hors sensibles)"
     let opts: [str; 3] = ["1  Oui (une fois)", opt_always, "3  Non"]
@@ -8856,7 +8975,7 @@ priv fn draw_subagent_view(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme, t
                 }
                 v.text("", .{ wrap: false, width: .Fill })
                 for i in scroll..end {
-                    draw_render_row(mut v, rows[i].clone(), pal, term_w)
+                    draw_render_row(mut v, rows[i].clone(), pal, term_w, app.last_now_ns)
                 }
             }
         }
@@ -8866,7 +8985,8 @@ priv fn draw_subagent_view(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme, t
 
 pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
     app.last_now_ns = v.now()
-    // Le tick de `pkg/tui` (500 ms) marque le runtime dirty puis rappelle
+    let now_ns: u64 = app.last_now_ns
+    // Le tick de `pkg/tui` (100 ms) marque le runtime dirty puis rappelle
     // `draw_app` sans événement clavier/souris : l'expiration est donc
     // appliquée ici pour que la notice disparaisse au prochain tick.
     let _ = sync_notice_ttl(mut app, app.last_now_ns)
@@ -8954,10 +9074,8 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
     let home_total: u64 = hero_n + 2u64 + input_h + attach_h + 1u64 + footer_h
     let home_fit: bool = home_mode && home_total <= term_h
 
-    let now_ms = v.now() / 1_000_000u64
-    let dot = if (now_ms / 500u64) % 2u64 == 0u64 { "•" } else { " " }
-    let elapsed_ns = if app.turn_started_ns > 0u64 && v.now() > app.turn_started_ns { v.now() - app.turn_started_ns } else { 0u64 }
-    let spin_word: str = if app.thinking { "Réfléchit" } else { "Travaille" }
+    let elapsed_ns = if app.turn_started_ns > 0u64 && now_ns > app.turn_started_ns { now_ns - app.turn_started_ns } else { 0u64 }
+    let spin_word: str = activity_heading(app)
 
     // Accueil : hero + composer ancrés en haut, le reste de l'écran vide.
     if home_fit {
@@ -9147,22 +9265,22 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
                     if has_cache_insert {
                         if j < cache_insert {
                             if j < base_len {
-                                draw_render_row(mut v, app.cache_rows[j].clone(), pal, term_w)
+                                draw_render_row(mut v, app.cache_rows[j].clone(), pal, term_w, now_ns)
                             }
                         } else if j < cache_insert + settled_extra_len {
-                            draw_render_row(mut v, settled_thinking[j - cache_insert].clone(), pal, term_w)
+                            draw_render_row(mut v, settled_thinking[j - cache_insert].clone(), pal, term_w, now_ns)
                         } else {
                             let after: u64 = j - settled_extra_len
                             if after < base_len {
-                                draw_render_row(mut v, app.cache_rows[after].clone(), pal, term_w)
+                                draw_render_row(mut v, app.cache_rows[after].clone(), pal, term_w, now_ns)
                             } else {
-                                draw_render_row(mut v, extra_rows[after - base_len].clone(), pal, term_w)
+                                draw_render_row(mut v, extra_rows[after - base_len].clone(), pal, term_w, now_ns)
                             }
                         }
                     } else if j < base_len {
-                        draw_render_row(mut v, app.cache_rows[j].clone(), pal, term_w)
+                        draw_render_row(mut v, app.cache_rows[j].clone(), pal, term_w, now_ns)
                     } else {
-                        draw_render_row(mut v, extra_rows[j - base_len].clone(), pal, term_w)
+                        draw_render_row(mut v, extra_rows[j - base_len].clone(), pal, term_w, now_ns)
                     }
                 }
             }
@@ -9172,7 +9290,7 @@ pub fn draw_app(mut app: App, mut v: tui.View<Msg>, pal: tui.Theme) {
         if app.busy && !app.pending {
             v.text("", .{ wrap: false, width: .Fill })
             v.rich(.{ wrap: false, width: .Fill }) { v =>
-                v.span(dot, tui.Style { foreground: pal.danger.foreground, bold: true })
+                v.span(spinner_glyph(now_ns), tui.Style { foreground: pal.danger.foreground, bold: true })
                 v.span(" ${spin_word} (${format_elapsed_ns(elapsed_ns)})", tui.Style { foreground: pal.accent.foreground })
             }
         }
@@ -9195,9 +9313,9 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
     let launch_base: str = cfg.api_base.clone()
     let launch_code_mode: bool = cfg.code_mode
     let launch_key: str = api_key
-    // 500 ms (comme typ0 SPINNER_MS) : 4x moins de ticks CPU qu'avant.
-    // Les deltas SSE réveillent l'UI instantanément via `waker.wake()`.
-    let config = tui.RunConfig { title: "a1code", tick_ms: 500u64 }
+    // Rotation fluide du spinner braille (10 fps) ; les deltas SSE réveillent
+    // l'UI instantanément via `waker.wake()`.
+    let config = tui.RunConfig { title: "a1code", tick_ms: 100u64 }
     provide { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks = std.tasks.PoolTasks } {
         let inbox: std.sync.Channel<Msg> = std.sync.Channel.new<Msg>(256u64)
         let prompt_ch: std.sync.Channel<TurnRequest> = std.sync.Channel.new<TurnRequest>(4u64)
@@ -11630,7 +11748,7 @@ test "tui: SubagentProgress — suivi live borné, barre sous spinner (assainie)
     assert count_chars(app.subagents_live[0u64].live_tail) <= 300u64
     assert app.subagents_live[0u64].live_tail.ends_with("FIN")
     apply_subagent_progress(mut app, "sa1", "", "", "", "delta", " texte \x07contrôle")
-    let t = tui.TestApp.new<Msg>(80, 24)
+    let t = tui.TestApp.new<Msg>(100, 24)
     app.images = [a1code.image_input.ImageAttachment { mime: "image/png", data_base64: "aGk=", size_bytes: 2u64 }]
     t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
     assert t.contains("Travaille")
@@ -14035,7 +14153,7 @@ test "tui: live event — ToolRequested pendant un tour rend une ligne en cours 
         t2.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
         assert t2.contains("Lire (src/a.txt)")
         assert t2.contains("Lu 1 ligne (ctrl+o)")
-        assert !t2.contains("⠋")
+        assert !t2.contains("└ En cours…")
         // 3. Carte de diff pour un edit réussi.
         let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.ToolRequested { call_id: "c2", tool: "edit", args_json: "{\"path\":\"src/a.txt\"}" } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
         assert app.live_pending.len() == 1u64
@@ -14049,7 +14167,7 @@ test "tui: live event — ToolRequested pendant un tour rend une ligne en cours 
         t4.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
         assert t4.contains("Modifié (+1 −1) (ctrl+o)")
         assert t4.contains("╭─ Edit")
-        assert !t4.contains("⠋")
+        assert !t4.contains("└ En cours…")
         // 4. Échec visible (ligne erreur + marqueur ctrl+o).
         let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.ToolRequested { call_id: "c3", tool: "bash", args_json: "{\"argv\":[\"false\"]}" } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
         assert app.live_pending.len() == 1u64
@@ -14786,7 +14904,7 @@ test "tui: carte live — ToolPending 2 lignes puis transition vers carte termin
     t2.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
     assert t2.contains("● Lire (src/tui.blood)")
     assert t2.contains("└ Lu 2 lignes (ctrl+o)")
-    assert !t2.contains("⠋")
+    assert !t2.contains("└ En cours…")
     assert !t2.contains("En cours")
 }
 
@@ -14930,6 +15048,204 @@ test "tui: TuiEventSink — livraison fiable TurnEvent en rafale (> 32 événeme
         }
         assert ok_burst
         std.sync.Sink.release(move event_sink)
+        inbox.close()
+        let _ = std.sync.Channel.into_vec(move inbox)
+        terminal.WakeChannel.close(move wch)
+    }
+}
+
+test "tui: spinner_glyph — 10 frames braille distinctes, cycle de 100 ms" {
+    let expected: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    let seen: Vec<str> = []
+    for i in 0..10u64 {
+        let glyph = spinner_glyph(i * SPINNER_FRAME_NS)
+        assert glyph == expected[i]
+        assert spinner_glyph(i * SPINNER_FRAME_NS + 99_999_999u64) == glyph
+        if !seen.contains(glyph) {
+            seen.push(glyph)
+        }
+    }
+    assert seen.len() == 10u64
+    assert spinner_glyph(1_000_000_000u64) == "⠋"
+    assert spinner_glyph(1_234_567_890u64) == "⠹"
+}
+
+test "tui: tool_activity_label — libellés français clairs par outil" {
+    assert tool_activity_label("read_file") == "Lecture en cours"
+    assert tool_activity_label("grep") == "Recherche en cours"
+    assert tool_activity_label("glob") == "Recherche en cours"
+    assert tool_activity_label("search") == "Recherche en cours"
+    assert tool_activity_label("search_tool") == "Recherche en cours"
+    assert tool_activity_label("list_models") == "Recherche en cours"
+    assert tool_activity_label("write_file") == "Écriture en cours"
+    assert tool_activity_label("edit") == "Écriture en cours"
+    assert tool_activity_label("patch_file") == "Écriture en cours"
+    assert tool_activity_label("bash") == "Exécution en cours"
+    assert tool_activity_label("task") == "Sous-agent en cours"
+    assert tool_activity_label("execute") == "Code Mode en cours"
+    assert tool_activity_label("ask_user_question") == "Question en attente"
+    assert tool_activity_label("todo_write") == "Mise à jour des tâches"
+    assert tool_activity_label("list_dir") == "Dossier en cours"
+    assert tool_activity_label("") == "Outil en cours"
+}
+
+test "tui: format_elapsed_ns — dixièmes sous 60 s puis minutes et heures" {
+    assert format_elapsed_ns(0u64) == "0.0s"
+    assert format_elapsed_ns(1_200_000_000u64) == "1.2s"
+    assert format_elapsed_ns(59_990_000_000u64) == "59.9s"
+    assert format_elapsed_ns(60_000_000_000u64) == "1m 0s"
+    assert format_elapsed_ns(3_725_000_000_000u64) == "1h 02m"
+}
+
+test "tui: barre d'activité — priorités pending, outil SSE, statut, thinking, défaut" {
+    let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+    app.busy = true
+    assert activity_heading(app) == "Travaille"
+    app.thinking = true
+    assert activity_heading(app) == "Réfléchit"
+    app.live_status_hint = "nouvelle tentative 2/4…"
+    assert activity_heading(app) == "nouvelle tentative 2/4…"
+    app.live_tool_hint_name = "grep"
+    assert activity_heading(app) == "Recherche en cours…"
+    app.live_pending.push(LiveTool { call_id: "c1", tool: "read_file", args_json: "{\"path\":\"src/a.txt\"}" })
+    assert activity_heading(app) == "Lecture en cours (src/a.txt)"
+    app.live_pending.push(LiveTool { call_id: "c2", tool: "bash", args_json: "{\"argv\":[\"echo\",\"hi\"]}" })
+    assert activity_heading(app) == "Exécution en cours (echo hi)"
+    let t = tui.TestApp.new<Msg>(100, 30)
+    t.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+    assert t.contains("Exécution en cours (echo hi)")
+    assert t.contains(spinner_glyph(0u64))
+}
+
+test "tui: live_pending_add/remove incrémentent live_turn_gen" {
+    let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+    let g0: u64 = app.live_turn_gen
+    live_pending_add(mut app, "c1", "read_file", "{\"path\":\"a.txt\"}")
+    assert app.live_turn_gen == g0 + 1u64
+    assert app.live_pending.len() == 1u64
+    live_pending_add(mut app, "c1", "read_file", "{\"path\":\"a.txt\"}")
+    assert app.live_turn_gen == g0 + 1u64
+    assert app.live_pending.len() == 1u64
+    live_pending_remove(mut app, "c1")
+    assert app.live_turn_gen == g0 + 2u64
+    assert app.live_pending.is_empty()
+}
+
+test "tui: Msg.ToolCallHint/StatusHint — priorité et remise à zéro" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    let ans_ch: std.sync.Channel<ApprovalEvent> = std.sync.Channel.new<ApprovalEvent>(8u64)
+    let ans_sink = ans_ch.sink()
+    let prompt_ch: std.sync.Channel<TurnRequest> = std.sync.Channel.new<TurnRequest>(8u64)
+    let prompt_sink = prompt_ch.sink()
+    let credits_ch: std.sync.Channel<CreditsRequest> = std.sync.Channel.new<CreditsRequest>(4u64)
+    let credits_sink = credits_ch.sink()
+    let clip_ch: std.sync.Channel<ClipboardRequest> = std.sync.Channel.new<ClipboardRequest>(4u64)
+    let clip_sink = clip_ch.sink()
+    let clip_cancel: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let ctl_reg: std.sync.Shared<std.sync.Mutex<Vec<(str, bool)>>> = std.sync.Shared.new_mutex<Vec<(str, bool)>>([])
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map), std.sys.Stdio.Null, a1code.wire.CurlClient(["PATH=/usr/local/bin:/usr/bin:/bin"]), a1code.wire.CancelCell(std.sync.Shared.new_mutex<bool>(false)), std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Test, std.tasks.Tasks.Deterministic, TuiSubagentControl(ctl_reg) } {
+        let _made: bool = try { std.sys.Fs.make_dir_all(".a1code")?; true } catch { std.sys.IoError { .. } => false }
+        let app = new_app(empty_session(), AppConfig { model: "m-test", api_base: "http://localhost:11434/v1", api_key: "", configured: true })
+        sync_journal(mut app)
+        app.busy = true
+        app.pending_echo = "lis"
+        let act1 = on_msg(mut app, .ToolCallHint { index: 0u64, name: "grep" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert act1 == tui.Action.Redraw
+        assert app.live_tool_hint_name == "grep"
+        assert activity_heading(app) == "Recherche en cours…"
+        let _ = on_msg(mut app, .ToolCallHint { index: 1u64, name: "" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live_tool_hint_name == "grep"
+        let act2 = on_msg(mut app, .StatusHint { label: "nouvelle tentative 2/4…" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert act2 == tui.Action.Redraw
+        assert app.live_status_hint == "nouvelle tentative 2/4…"
+        assert activity_heading(app) == "Recherche en cours…"
+        let t_hint = tui.TestApp.new<Msg>(100, 30)
+        t_hint.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert t_hint.contains("Recherche en cours…")
+        app.live_tool_hint_name = ""
+        assert activity_heading(app) == "nouvelle tentative 2/4…"
+        let t_status = tui.TestApp.new<Msg>(100, 30)
+        t_status.draw { mut v => draw_app(mut app, mut v, theme_palette()) }
+        assert t_status.contains("nouvelle tentative 2/4…")
+        let _ = on_msg(mut app, .Delta { text: "bonjour" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live_status_hint == ""
+        assert activity_heading(app) == "Travaille"
+        // ToolRequested remet les deux à zéro et l'outil pending prime.
+        let _ = on_msg(mut app, .ToolCallHint { index: 0u64, name: "edit" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        let _ = on_msg(mut app, .StatusHint { label: "Compaction en cours…" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        let _ = on_msg(mut app, .TurnEvent { event: a1code.events.Event.ToolRequested { call_id: "c1", tool: "read_file", args_json: "{\"path\":\"a.txt\"}" } }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live_tool_hint_name == ""
+        assert app.live_status_hint == ""
+        assert activity_heading(app) == "Lecture en cours (a.txt)"
+        // TurnDone remet les deux à zéro.
+        let _ = on_msg(mut app, .ToolCallHint { index: 0u64, name: "bash" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        let _ = on_msg(mut app, .StatusHint { label: "x" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        let _ = on_msg(mut app, .TurnDone { session: empty_session(), emitted: [] }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live_tool_hint_name == ""
+        assert app.live_status_hint == ""
+        // TurnFailed remet les deux à zéro.
+        let _ = on_msg(mut app, .ToolCallHint { index: 0u64, name: "bash" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        let _ = on_msg(mut app, .StatusHint { label: "y" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        let _ = on_msg(mut app, .TurnFailed { session: empty_session(), detail: "boom" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live_tool_hint_name == ""
+        assert app.live_status_hint == ""
+        // BangDone remet les deux à zéro.
+        let _ = on_msg(mut app, .ToolCallHint { index: 0u64, name: "task" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        let _ = on_msg(mut app, .StatusHint { label: "z" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        let _ = on_msg(mut app, .BangDone { text: "echo hi" }, ans_sink, prompt_sink, credits_sink, clip_sink, clip_cancel)
+        assert app.live_tool_hint_name == ""
+        assert app.live_status_hint == ""
+    }
+    std.sync.Sink.release(move ans_sink)
+    drain_approval_channel(move ans_ch)
+    std.sync.Sink.release(move prompt_sink)
+    prompt_ch.close()
+    let _ = std.sync.Channel.into_vec(move prompt_ch)
+    std.sync.Sink.release(move credits_sink)
+    credits_ch.close()
+    let _ = std.sync.Channel.into_vec(move credits_ch)
+    std.sync.Sink.release(move clip_sink)
+    clip_ch.close()
+    let _ = std.sync.Channel.into_vec(move clip_ch)
+    std.sync.Shared.release_mutex<u64>(move clip_cancel)
+    std.sync.Shared.release_mutex<Vec<(str, bool)>>(move ctl_reg)
+}
+
+test "tui: TuiDeltaSink — ToolCallHint et StatusHint non bloquants" {
+    provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let inbox: std.sync.Channel<Msg> = std.sync.Channel.new<Msg>(8u64)
+        let wch: terminal.WakeChannel = terminal.WakeChannel.open()
+        let waker: terminal.Waker = wch.waker()
+        let delta_sink: std.sync.Sink<Msg> = inbox.sink()
+        provide { TuiDeltaSink(delta_sink, waker) } {
+            a1code.agent.DeltaSink.tool_call_started(2u64, "read_file")
+            a1code.agent.DeltaSink.status("nouvelle tentative 2/4…")
+        }
+        let got_tool: bool = false
+        let got_status: bool = false
+        for _i in 0..2u64 {
+            let got: Result<Msg, str> = try { .Ok(inbox.recv()?) } catch {
+                std.sync.ChannelClosed { .. } => .Err("closed"),
+            }
+            match move got {
+                .Ok(m) => {
+                    match move m {
+                        .ToolCallHint { index, name } => {
+                            assert index == 2u64 && name == "read_file"
+                            got_tool = true
+                        }
+                        .StatusHint { label } => {
+                            assert label == "nouvelle tentative 2/4…"
+                            got_status = true
+                        }
+                        _ => {}
+                    }
+                }
+                .Err(_) => break,
+            }
+        }
+        assert got_tool && got_status
+        std.sync.Sink.release(move delta_sink)
         inbox.close()
         let _ = std.sync.Channel.into_vec(move inbox)
         terminal.WakeChannel.close(move wch)
