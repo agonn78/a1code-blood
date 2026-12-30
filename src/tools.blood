@@ -137,10 +137,34 @@ pub fn nearest_line_hint(text: str, old: str) -> str {
     "ligne ${best_idx + 1u64} proche : ${shown}"
 }
 
+/// Point d'entrée outillage du patch unifié transactionnel : délègue à
+/// [[a1code.patch_file.apply_patch_atomic]] (validation complète en mémoire,
+/// policy, rollback atomique en cas d'échec d'écriture).
+pub fn apply_patch_file(diff: str, workspace: str) -> Result<Vec<str>, a1code.patch_file.PatchError> needs { std.sys.Fs } {
+    a1code.patch_file.apply_patch_atomic(diff, workspace)
+}
+
 /// Écrit `content` dans `path` (crée ou écrase le fichier) et retourne
-/// la longueur en octets de `content`. La création des dossiers parents
-/// n'est pas assurée en v1 : si un parent manque, l'`IoError` remonte.
+/// la longueur en octets de `content`. Si `path` est un dossier et que
+/// `content` est un diff unifié, applique le patch atomiquement dans ce
+/// dossier. La création des dossiers parents n'est pas assurée en v1 : si un
+/// parent manque, l'`IoError` remonte.
 pub fn write_file(path: str, content: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let is_patch: bool = content.starts_with("--- ") || content.starts_with("diff --git ")
+    if is_patch {
+        let is_dir: bool = try {
+            std.sys.Fs.lstat(path.clone())?.kind is std.sys.FileKind.Dir
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if is_dir {
+            let ws: str = if path.is_empty() { "." } else { path.clone() }
+            match apply_patch_file(content.clone(), ws) {
+                .Ok(_paths) => return content.len(),
+                .Err(e) => fail std.sys.IoError { kind: .Invalid, path: e.detail },
+            }
+        }
+    }
     std.sys.write_text(path, content)?
     content.len()
 }
@@ -704,11 +728,144 @@ priv fn join_rel(a: str, b: str) -> str {
     if a.is_empty() { b.clone() } else { "${a}/${b}" }
 }
 
+/// Vrai si `path` porte un composant réservé `.git` ou `.a1code`
+/// (comparaison insensible à la casse) ou tout motif sensible de la policy.
+priv fn read_guard_sensitive(path: str) -> bool {
+    if a1code.policy.is_sensitive(path) {
+        return true
+    }
+    let lower: str = std.text.lower(path)
+    for seg in lower.split("/") {
+        if seg == ".git" || seg == ".a1code" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolved_path_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.path.resolve(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// ReadGuard racine : refuse un chemin sensible, un lien symbolique racine
+/// (fail-closed) ou une racine relative qui sort du dossier courant après
+/// résolution ; retourne la racine canonique absolue sinon.
+priv fn read_guard_root(root: str) -> Option<str> needs { std.sys.Fs } {
+    if read_guard_sensitive(root) {
+        return .None
+    }
+    let meta_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(root)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(meta) = meta_opt else { return .None }
+    if meta.kind is std.sys.FileKind.Symlink {
+        return .None
+    }
+    let abs_opt: Option<str> = resolved_path_opt(root)
+    let .Some(abs) = abs_opt else { return .None }
+    if abs.is_empty() || read_guard_sensitive(abs.clone()) {
+        return .None
+    }
+    if !root.starts_with("/") {
+        let cwd_opt: Option<str> = resolved_path_opt(".")
+        let .Some(cwd) = cwd_opt else { return .None }
+        if !a1code.policy.is_inside_workspace(abs.clone(), cwd) {
+            return .None
+        }
+    }
+    .Some(abs)
+}
+
+priv fn scan_full_path(root: str, rel: str) -> str {
+    if root.is_empty() || root == "." {
+        rel.clone()
+    } else {
+        std.path.join(root, rel.clone())
+    }
+}
+
+/// Vérifie un lien symbolique rencontré sous `root_abs` : cible résolue dans
+/// la racine, non sensible, et fichier régulier ; sinon `None` (ignoré).
+priv fn read_guard_symlink_target(full: str, rel: str, root_abs: str) -> Option<str> needs { std.sys.Fs } {
+    if read_guard_sensitive(rel) {
+        return .None
+    }
+    let target_opt: Option<str> = resolved_path_opt(full)
+    let .Some(target) = target_opt else { return .None }
+    if target.is_empty() || read_guard_sensitive(target.clone()) {
+        return .None
+    }
+    if root_abs.is_empty() || !a1code.policy.is_inside_workspace(target.clone(), root_abs.clone()) {
+        return .None
+    }
+    let meta_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(target.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(meta) = meta_opt else { return .None }
+    if meta.kind is std.sys.FileKind.File {
+        .Some(target)
+    } else {
+        .None
+    }
+}
+
+/// ReadGuard d'une entrée de parcours : fichier régulier non sensible ou lien
+/// symbolique résolu sûr ; tout le reste est refusé (fail-closed).
+priv fn read_guard_entry_ok(root: str, rel: str, root_abs: str) -> bool needs { std.sys.Fs } {
+    if read_guard_sensitive(rel) {
+        return false
+    }
+    let full: str = scan_full_path(root, rel.clone())
+    if read_guard_sensitive(full.clone()) {
+        return false
+    }
+    let meta_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(full.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(meta) = meta_opt else { return false }
+    match meta.kind {
+        .File => true,
+        .Symlink => match read_guard_symlink_target(full, rel, root_abs) {
+            .Some(_) => true,
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn walk_include_match(include: str, rel: str) -> bool {
+    if include.is_empty() {
+        return true
+    }
+    if include.contains("/") {
+        return glob_match(include, rel)
+    }
+    let cut: u64 = 0u64
+    for k in 0..rel.len() {
+        if rel.byte(k) == '/' {
+            cut = k + 1u64
+        }
+    }
+    let last: str = rel[cut..rel.len()].clone()
+    glob_match(include, last)
+}
+
 /// Parcours récursif borné d'un dossier : collecte les chemins relatifs des
-/// fichiers (hors dossiers ignorés, `.git`, `node_modules`…). `include` vide
-/// = tous ; sinon motif glob testé sur le chemin relatif (ou basename si le
-/// motif ne contient pas de `/`).
-priv fn walk_files_rel(root: str, dir_rel: str, include: str, hidden: bool, depth: u64, mut out: Vec<str>, mut visited: u64, mut truncated: bool) needs { std.sys.Fs } {
+/// fichiers (hors dossiers ignorés, `.git`, `node_modules`, secrets
+/// ReadGuard et liens symboliques dangereux). `include` vide = tous ; sinon
+/// motif glob testé sur le chemin relatif (ou basename si le motif ne
+/// contient pas de `/`).
+priv fn walk_files_rel(root: str, root_abs: str, dir_rel: str, include: str, hidden: bool, depth: u64, mut out: Vec<str>, mut visited: u64, mut truncated: bool) needs { std.sys.Fs } {
     let dir_path: str = if dir_rel.is_empty() { root.clone() } else { std.path.join(root, dir_rel) }
     let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir_path)? } catch {
         std.sys.IoError { .. } => return,
@@ -722,10 +879,13 @@ priv fn walk_files_rel(root: str, dir_rel: str, include: str, hidden: bool, dept
             continue
         }
         let rel: str = join_rel(dir_rel, name.clone())
+        if read_guard_sensitive(rel) {
+            continue
+        }
         match e.kind {
             .Dir => {
-                if depth < MAX_WALK_DEPTH && !ignored_walk_dir(name.clone()) {
-                    walk_files_rel(root, rel, include, hidden, depth + 1u64, mut out, mut visited, mut truncated)
+                if depth < MAX_WALK_DEPTH && !ignored_walk_dir(name) {
+                    walk_files_rel(root, root_abs, rel, include, hidden, depth + 1u64, mut out, mut visited, mut truncated)
                 }
             }
             .File => {
@@ -734,22 +894,24 @@ priv fn walk_files_rel(root: str, dir_rel: str, include: str, hidden: bool, dept
                     truncated = true
                     return
                 }
-                let keep: bool = if include.is_empty() {
-                    true
-                } else if include.contains("/") {
-                    glob_match(include, rel.clone())
-                } else {
-                    let cut: u64 = 0u64
-                    for k in 0..rel.len() {
-                        if rel.byte(k) == '/' {
-                            cut = k + 1u64
+                if walk_include_match(include, rel.clone()) {
+                    out.push(rel)
+                }
+            }
+            .Symlink => {
+                let full: str = scan_full_path(root, rel.clone())
+                match read_guard_symlink_target(full, rel, root_abs) {
+                    .Some(_) => {
+                        visited += 1u64
+                        if visited > MAX_WALK_FILES {
+                            truncated = true
+                            return
+                        }
+                        if walk_include_match(include, rel.clone()) {
+                            out.push(rel)
                         }
                     }
-                    let last: str = rel[cut..rel.len()].clone()
-                    glob_match(include, last)
-                }
-                if keep {
-                    out.push(rel.clone())
+                    .None => {}
                 }
             }
             _ => {}
@@ -760,28 +922,40 @@ priv fn walk_files_rel(root: str, dir_rel: str, include: str, hidden: bool, dept
 /// Collecte les fichiers d'un dossier (triés) avec filtre `include` éventuel.
 pub fn collect_files(root: str, include: str, hidden: bool) -> (Vec<str>, bool) needs { std.sys.Fs } {
     let out: Vec<str> = []
-    let tr_flag: bool = false
+    let trunc_flag: bool = false
     let visited: u64 = 0u64
-    walk_files_rel(root, "", include.clone(), hidden, 0u64, mut out, mut visited, mut tr_flag)
+    let root_abs_opt: Option<str> = read_guard_root(root)
+    let .Some(root_abs) = root_abs_opt else {
+        return ([], false)
+    }
+    walk_files_rel(root, root_abs, "", include, hidden, 0u64, mut out, mut visited, mut trunc_flag)
     out.sort()
-    (out, tr_flag)
+    (out, trunc_flag)
 }
 
 /// Outil `glob` : chemins (relatifs à `root`, préfixés par `root` si différent
 /// de `.`) correspondant au motif, triés, bornés à [[MAX_GLOB_RESULTS]].
+/// ReadGuard : secrets, `.git`/`.a1code` et liens symboliques dangereux exclus.
 pub fn glob_files(root: str, pattern: str, hidden: bool) -> (Vec<str>, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     let rels: Vec<str> = []
-    let tr_flag: bool = false
+    let trunc_flag: bool = false
     let visited: u64 = 0u64
-    walk_files_rel(root.clone(), "", "", hidden, 0u64, mut rels, mut visited, mut tr_flag)
+    let root_abs_opt: Option<str> = read_guard_root(root)
+    let .Some(root_abs) = root_abs_opt else {
+        return ([], false)
+    }
+    walk_files_rel(root, root_abs.clone(), "", "", hidden, 0u64, mut rels, mut visited, mut trunc_flag)
     rels.sort()
     let out: Vec<str> = []
-    let truncated: bool = tr_flag
+    let truncated: bool = trunc_flag
     for rel in rels {
-        if a1code.policy.is_sensitive(rel.clone()) {
+        if read_guard_sensitive(rel) {
             continue
         }
-        if glob_match(pattern, rel.clone()) {
+        if !read_guard_entry_ok(root, rel, root_abs) {
+            continue
+        }
+        if glob_match(pattern, rel) {
             if out.len() >= MAX_GLOB_RESULTS {
                 truncated = true
                 break
@@ -848,25 +1022,43 @@ priv fn grep_text_into(path_display: str, text: str, needle: str, case_insensiti
 
 /// Recherche multi-fichiers (ou fichier unique) : `target` peut être un
 /// répertoire (parcours borné, filtre `include`, ignore les fichiers
-/// sensibles et binaires) ou un fichier. Retourne `(lignes, tronqué)`.
+/// sensibles et binaires) ou un fichier. ReadGuard : cible sensible, `.git`/
+/// `.a1code`, lien symbolique direct ou entrée dangereuse exclus. Retourne
+/// `(lignes, tronqué)`.
 pub fn grep_search(target: str, needle: str, include: str, case_insensitive: bool, context_lines: u64) -> (Vec<str>, bool) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let out: Vec<str> = []
-    let st = std.sys.Fs.lstat(target)?
+    if read_guard_sensitive(target.clone()) {
+        return (out, false)
+    }
+    let st = std.sys.Fs.lstat(target.clone())?
+    if st.kind is std.sys.FileKind.Symlink {
+        return (out, false)
+    }
     if st.kind is std.sys.FileKind.Dir {
+        let root_abs_opt: Option<str> = read_guard_root(target.clone())
+        let .Some(root_abs) = root_abs_opt else {
+            return (out, false)
+        }
         let files: Vec<str> = []
         let tr_flag: bool = false
         let visited: u64 = 0u64
-        walk_files_rel(target.clone(), "", include.clone(), false, 0u64, mut files, mut visited, mut tr_flag)
+        walk_files_rel(target.clone(), root_abs.clone(), "", include.clone(), false, 0u64, mut files, mut visited, mut tr_flag)
         files.sort()
         let truncated: bool = tr_flag
         for rel in files {
             if out.len() >= MAX_GREP_LINES {
                 return (out, true)
             }
-            if a1code.policy.is_sensitive(rel.clone()) {
+            if read_guard_sensitive(rel) {
+                continue
+            }
+            if !read_guard_entry_ok(target, rel, root_abs) {
                 continue
             }
             let full: str = std.path.join(target, rel.clone())
+            if read_guard_sensitive(full.clone()) {
+                continue
+            }
             let fst = try { std.sys.Fs.lstat(full.clone())? } catch {
                 std.sys.IoError { .. } => continue,
             }
@@ -885,7 +1077,19 @@ pub fn grep_search(target: str, needle: str, include: str, case_insensitive: boo
             }
         }
         (out, truncated)
-    } else {
+    } else if st.kind is std.sys.FileKind.File {
+        let abs_opt: Option<str> = resolved_path_opt(target.clone())
+        let .Some(abs) = abs_opt else { return (out, false) }
+        if read_guard_sensitive(abs.clone()) {
+            return (out, false)
+        }
+        if !target.starts_with("/") {
+            let cwd_opt: Option<str> = resolved_path_opt(".")
+            let .Some(cwd) = cwd_opt else { return (out, false) }
+            if !a1code.policy.is_inside_workspace(abs, cwd) {
+                return (out, false)
+            }
+        }
         let fst = try { std.sys.Fs.lstat(target.clone())? } catch {
             std.sys.IoError { .. } => return (out, false),
         }
@@ -895,6 +1099,8 @@ pub fn grep_search(target: str, needle: str, include: str, case_insensitive: boo
         let text = std.sys.Fs.read_text(target.clone())?
         let (_added, hit_trunc) = grep_text_into(target, text, needle, case_insensitive, context_lines, mut out, MAX_GREP_LINES)
         (out, hit_trunc)
+    } else {
+        (out, false)
     }
 }
 
@@ -3297,4 +3503,120 @@ test "tool_specs_for et tool_names_for : 18 outils par défaut, search+execute e
     assert cm_specs[1].description.contains("tools.fs.read")
     assert cm_specs[1].description.contains("console.log")
     assert tool_names_for(true) == ["search", "execute"]
+}
+
+test "ReadGuard glob_files : secrets, .git/.a1code et motifs explicites exclus" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.Fs.make_dir_all(".git/hooks")?
+        std.sys.Fs.make_dir_all(".git/info")?
+        std.sys.Fs.make_dir_all(".ssh")?
+        std.sys.Fs.make_dir_all(".a1code")?
+        std.sys.write_text("src/a.blood", "a")?
+        std.sys.write_text(".env", "TOKEN=x")?
+        std.sys.write_text(".env.local", "TOKEN=x")?
+        std.sys.write_text(".git/config", "secret")?
+        std.sys.write_text(".git/hooks/pre-commit", "hook")?
+        std.sys.write_text(".git/info/exclude", "x")?
+        std.sys.write_text(".git/commondir", "x")?
+        std.sys.write_text(".ssh/id_rsa", "key")?
+        std.sys.write_text("src/server.key", "key")?
+        std.sys.write_text("src/cert.pem", "pem")?
+        std.sys.write_text(".a1code/session.jsonl", "log")?
+        let (files, _) = glob_files(".", "**/*", true)?
+        assert files == ["src/a.blood"]
+        let (explicit, _) = glob_files(".", ".env", true)?
+        assert explicit.is_empty()
+        let (envs, _) = glob_files(".", "**/.env*", true)?
+        assert envs.is_empty()
+        let (gitroot, _) = glob_files(".git", "**/*", true)?
+        assert gitroot.is_empty()
+        let (hooks, _) = glob_files(".git/hooks", "**/*", true)?
+        assert hooks.is_empty()
+        let (a1root, _) = glob_files(".a1code", "**/*", true)?
+        assert a1root.is_empty()
+    }
+}
+
+test "ReadGuard grep_search : cibles et contenus sensibles exclus" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.Fs.make_dir_all(".git/hooks")?
+        std.sys.Fs.make_dir_all(".git/info")?
+        std.sys.Fs.make_dir_all(".ssh")?
+        std.sys.Fs.make_dir_all(".a1code")?
+        std.sys.write_text("src/a.blood", "aiguille\n")?
+        std.sys.write_text("src/server.key", "aiguille\n")?
+        std.sys.write_text("src/cert.pem", "aiguille\n")?
+        std.sys.write_text(".env", "aiguille\n")?
+        std.sys.write_text(".env.prod", "aiguille\n")?
+        std.sys.write_text(".git/config", "aiguille\n")?
+        std.sys.write_text(".git/hooks/pre-commit", "aiguille\n")?
+        std.sys.write_text(".git/info/exclude", "aiguille\n")?
+        std.sys.write_text(".git/commondir", "aiguille\n")?
+        std.sys.write_text(".ssh/config", "aiguille\n")?
+        std.sys.write_text(".a1code/session.jsonl", "aiguille\n")?
+        let (hits, _) = grep_search(".", "aiguille", "", true, 0u64)?
+        assert hits == ["src/a.blood:1:aiguille"]
+        let (h_env, _) = grep_search(".env", "aiguille", "", false, 0u64)?
+        assert h_env.is_empty()
+        let (h_env2, _) = grep_search(".env.prod", "aiguille", "", false, 0u64)?
+        assert h_env2.is_empty()
+        let (h_git, _) = grep_search(".git/config", "aiguille", "", false, 0u64)?
+        assert h_git.is_empty()
+        let (h_hook, _) = grep_search(".git/hooks/pre-commit", "aiguille", "", false, 0u64)?
+        assert h_hook.is_empty()
+        let (h_info, _) = grep_search(".git/info/exclude", "aiguille", "", false, 0u64)?
+        assert h_info.is_empty()
+        let (h_commondir, _) = grep_search(".git/commondir", "aiguille", "", false, 0u64)?
+        assert h_commondir.is_empty()
+        let (h_ssh, _) = grep_search(".ssh/config", "aiguille", "", false, 0u64)?
+        assert h_ssh.is_empty()
+        let (h_key, _) = grep_search("src/server.key", "aiguille", "", false, 0u64)?
+        assert h_key.is_empty()
+        let (h_pem, _) = grep_search("src/cert.pem", "aiguille", "", false, 0u64)?
+        assert h_pem.is_empty()
+        let (h_a1, _) = grep_search(".a1code/session.jsonl", "aiguille", "", false, 0u64)?
+        assert h_a1.is_empty()
+        let (h_gitdir, _) = grep_search(".git", "aiguille", "", false, 0u64)?
+        assert h_gitdir.is_empty()
+        let (h_hookdir, _) = grep_search(".git/hooks", "aiguille", "", false, 0u64)?
+        assert h_hookdir.is_empty()
+    }
+}
+
+test "ReadGuard symlinks : cible sûre suivie, cible sensible ou hors racine ignorée" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.write_text("src/a.blood", "aiguille\n")?
+        std.sys.write_text("src/.env", "aiguille\n")?
+        std.sys.write_text("/secret.txt", "aiguille\n")?
+        std.sys.Fs.symlink("a.blood", "src/ok_link.blood")?
+        std.sys.Fs.symlink(".env", "src/env_link.blood")?
+        std.sys.Fs.symlink("/secret.txt", "src/out_link.blood")?
+        let (files, _) = glob_files("src", "**/*", true)?
+        assert files.contains("src/ok_link.blood")
+        assert !files.contains("src/env_link.blood")
+        assert !files.contains("src/out_link.blood")
+        let (hits, _) = grep_search("src", "aiguille", "*.blood", false, 0u64)?
+        assert hits.len() == 2u64
+        assert hits.contains("src/a.blood:1:aiguille")
+        assert hits.contains("src/ok_link.blood:1:aiguille")
+        assert !hits.contains("src/env_link.blood:1:aiguille")
+        assert !hits.contains("src/out_link.blood:1:aiguille")
+    }
+}
+
+test "write_file chemin patch : diff unifié sur dossier applique atomiquement" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt", "avant\n")?
+        let diff: str = "--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-avant\n+apres\n"
+        let written = write_file(".", diff)?
+        assert written == diff.len()
+        assert std.sys.Fs.read_text("a.txt")? == "apres\n"
+        let secret: str = "--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n-a\n+b\n"
+        let denied: bool = try { let _ = write_file(".", secret)?; false } catch { std.sys.IoError { .. } => true }
+        assert denied
+        assert !std.sys.Fs.exists(".env")?
+    }
 }
