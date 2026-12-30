@@ -6,6 +6,10 @@ namespace a1code.wire
 
 pub service StubCtrl {
     fn on_post(path: str, status: u16, body: str)
+    /// Empile une réponse consommée par les prochains `open` (file FIFO)
+    /// avant de retomber sur la route `on_post` ; sert aux tests de retry
+    /// multi-réponses (1er flux en erreur, 2e flux nominal).
+    fn enqueue_post(path: str, status: u16, body: str)
     fn add_response_header(name: str, value: str)
     fn set_chunk_size(bytes: u64)
     fn set_read_timeout(enabled: bool)
@@ -27,6 +31,7 @@ priv struct StubState {
     priv route_body: str
     priv route_headers: Vec<Header>
     priv has_route: bool
+    priv queued: Vec<(str, u16, str)>
     priv chunk_size: u64
     priv read_timeout: bool
     priv recorded: Vec<ClientRequest>
@@ -36,7 +41,7 @@ priv struct StubState {
 }
 
 priv fn stub_state_new() -> StubState {
-    StubState { route_path: "", route_status: 200u16, route_body: "", route_headers: [], has_route: false, chunk_size: 0u64, read_timeout: false, recorded: [], bodies: [], next_slot: 0u32, open_count: 0u64 }
+    StubState { route_path: "", route_status: 200u16, route_body: "", route_headers: [], has_route: false, queued: [], chunk_size: 0u64, read_timeout: false, recorded: [], bodies: [], next_slot: 0u32, open_count: 0u64 }
 }
 
 priv fn stub_on_post(store: std.sync.Shared<std.sync.Mutex<StubState>>, path: str, status: u16, body: str) {
@@ -46,6 +51,12 @@ priv fn stub_on_post(store: std.sync.Shared<std.sync.Mutex<StubState>>, path: st
         st.route_body = body.clone()
         st.route_headers = []
         st.has_route = true
+    })
+}
+
+priv fn stub_enqueue_post(store: std.sync.Shared<std.sync.Mutex<StubState>>, path: str, status: u16, body: str) {
+    std.sync.Shared.with_mutex<StubState, ()>(store, |mut st: StubState| {
+        st.queued.push((path.clone(), status, body.clone()))
     })
 }
 
@@ -59,20 +70,39 @@ priv fn stub_open(store: std.sync.Shared<std.sync.Mutex<StubState>>, req: Client
     let path: str = url_path(req.url.clone())
     let res: Result<OpenedResponse, ClientError> = std.sync.Shared.with_mutex<StubState, Result<OpenedResponse, ClientError>>(store, |mut st: StubState| -> Result<OpenedResponse, ClientError> {
         st.recorded.push(req.clone())
-        if !st.has_route || st.route_path != path {
-            return .Err(ClientError.Request { url: req.url.clone(), kind: RequestError.Transport { detail: "aucune route stub pour ${path}" } })
+        let status: u16 = 200u16
+        let body: str = ""
+        let headers: Headers = Headers { items: [] }
+        let used_queue: bool = false
+        if st.queued.len() > 0u64 {
+            match st.queued.try_remove(0u64) {
+                .Some(entry) => {
+                    let (qpath, qstatus, qbody) = entry
+                    if qpath != path {
+                        return .Err(ClientError.Request { url: req.url.clone(), kind: RequestError.Transport { detail: "route stub en file pour ${qpath}, reçue ${path}" } })
+                    }
+                    status = qstatus
+                    body = qbody
+                    used_queue = true
+                }
+                .None => {}
+            }
         }
-        let status: u16 = st.route_status
-        let body: str = st.route_body.clone()
+        if !used_queue {
+            if !st.has_route || st.route_path != path {
+                return .Err(ClientError.Request { url: req.url.clone(), kind: RequestError.Transport { detail: "aucune route stub pour ${path}" } })
+            }
+            status = st.route_status
+            body = st.route_body.clone()
+            for i in 0..st.route_headers.len() {
+                let h: Header = st.route_headers[i].clone()
+                headers.add(h.name, h.value)
+            }
+        }
         let id: u32 = st.next_slot + 1u32
         st.next_slot = id
         st.bodies.push(StubBody { slot: id, gen: 1u32, data: std.bytes.of_str(body), pos: 0u64 })
         st.open_count += 1u64
-        let headers: Headers = Headers { items: [] }
-        for i in 0..st.route_headers.len() {
-            let h: Header = st.route_headers[i].clone()
-            headers.add(h.name, h.value)
-        }
         if headers.get("Content-Type").is_none() {
             headers.add("Content-Type", "text/event-stream")
         }
@@ -142,6 +172,10 @@ pub layer StubClient: Client, StubCtrl {
 
     fn on_post(path: str, status: u16, body: str) {
         stub_on_post(store, path, status, body)
+    }
+
+    fn enqueue_post(path: str, status: u16, body: str) {
+        stub_enqueue_post(store, path, status, body)
     }
 
     fn add_response_header(name: str, value: str) {
@@ -476,13 +510,13 @@ test "wire : CurlClient réel contre un serveur local (POST, SSE, 429, retry fla
         let resp_429 = a1code.model_http.execute_cancellable(a1code.wire.ClientRequest.post("${base}/429").with_json_body("{}"))?
         assert resp_429.status == 429u16
         assert a1code.wire.ClientResponse.retry_after_secs(resp_429) == .Some(2u64)
-        let (status_f, _, handle_f) = a1code.model_http.open_stream_with_retry("${base}/flaky", "{}", "sk-test")?
+        let (status_f, _, handle_f, _attempt_f) = a1code.model_http.open_stream_with_retry_from("${base}/flaky", "{}", "sk-test", 0u64)?
         a1code.wire.Client.close_body_quiet(move handle_f)
         assert status_f == 200u16
         let hits1 = a1code.wire.ClientResponse.text(a1code.model_http.execute_cancellable(a1code.wire.ClientRequest.post("${base}/hits").with_json_body("{}"))?)?
         assert hits1.contains("flaky=2")
         let drop_res: Result<u64, a1code.model.ModelError> = try {
-            let (_, _, h_d) = a1code.model_http.open_stream_with_retry("${base}/drop", "{}", "sk-test")?
+            let (_, _, h_d, _attempt_d) = a1code.model_http.open_stream_with_retry_from("${base}/drop", "{}", "sk-test", 0u64)?
             a1code.wire.Client.close_body_quiet(move h_d)
             Result<u64, a1code.model.ModelError>.Ok(1u64)
         } catch {

@@ -79,6 +79,8 @@ pub struct TurnRequest {
     effort: str = ""
     web_tools: bool = false
     code_mode: bool = false
+    allow_fallbacks: bool = true
+    fallback_models: Vec<str> = []
     compact_focus: Option<str> = Option.None
     bang: bool = false
     images: Vec<a1code.image_input.ImageAttachment> = []
@@ -348,6 +350,10 @@ pub struct App {
     web_tools: bool
     /// Code Mode A1 Runtime (`search` + `execute` uniquement).
     code_mode: bool
+    /// Routage de repli OpenRouter (`provider.allow_fallbacks`).
+    allow_fallbacks: bool
+    /// Modèles de secours OpenRouter (`models`), 3 max après le primaire.
+    fallback_models: Vec<str>
     model_spec: Option<a1code.model_http.ModelInfo>
     credits_label: str
     credits_generation: u64
@@ -397,6 +403,8 @@ pub struct AppConfig {
     configured: bool
     effort: str = ""
     code_mode: bool = false
+    allow_fallbacks: bool = true
+    fallback_models: Vec<str> = []
     model_spec: Option<a1code.model_http.ModelInfo> = Option.None
     show_thinking: bool = false
 }
@@ -484,6 +492,8 @@ pub fn new_app(move session: a1code.events.State, cfg: AppConfig) -> App {
         effort: cfg.effort.clone(),
         web_tools: false,
         code_mode: cfg.code_mode,
+        allow_fallbacks: cfg.allow_fallbacks,
+        fallback_models: cfg.fallback_models.clone(),
         model_spec: cfg.model_spec.clone(),
         credits_label: "",
         credits_generation: 0u64,
@@ -5063,7 +5073,8 @@ priv fn subagent_run_one_impl(req: a1code.agent.SubagentRequest, api_base: str, 
     let seed_prompt: u64 = child_s.tokens_prompt
     let seed_completion: u64 = child_s.tokens_completion
     let seed_cached: u64 = child_s.tokens_cached
-    let cfg_raw = a1code.config.Config { model: spec.id.clone(), api_base: api_base.clone(), session_id: req.id.clone(), effort: eff.clone(), web_tools: false }
+    let (fb_allow, fb_models) = a1code.config_file.resolve_fallback_routing()
+    let cfg_raw = a1code.config.Config { model: spec.id.clone(), api_base: api_base.clone(), session_id: req.id.clone(), effort: eff.clone(), web_tools: false, allow_fallbacks: fb_allow, fallback_models: fb_models }
     let cfg_child = a1code.model_http.config_with_spec(move cfg_raw)
     let max_turns: u64 = req.max_turns
     let mission: str = req.prompt.clone()
@@ -5426,7 +5437,7 @@ priv fn worker_loop(prompt_ch: std.sync.Channel<TurnRequest>, done_sink: std.syn
                     let poller = fork {
                         credits_poll_loop(std.sync.Shared.share(poll_stop), std.sync.Shared.share(poll_cancel), std.sync.Sink.share(done_sink), waker, poll_base, poll_key, poll_generation)
                     }
-                    let req_cfg = a1code.model_http.config_with_spec(a1code.config.Config { model: req.model.clone(), api_base: req.api_base.clone(), session_id: req.session.session_id.clone(), effort: req.effort.clone(), web_tools: req.web_tools, code_mode: req.code_mode })
+                    let req_cfg = a1code.model_http.config_with_spec(a1code.config.Config { model: req.model.clone(), api_base: req.api_base.clone(), session_id: req.session.session_id.clone(), effort: req.effort.clone(), web_tools: req.web_tools, code_mode: req.code_mode, allow_fallbacks: req.allow_fallbacks, fallback_models: req.fallback_models.clone() })
                     let outcome: a1code.agent.TurnRunOutcome = match req.compact_focus.clone() {
                         .Some(focus_w) => {
                             let cancel_compact: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.share(cancel_cell)
@@ -5486,7 +5497,7 @@ priv fn launch_prompt(mut app: App, text: str, prompt_sink: std.sync.Sink<TurnRe
     app.turn_started_ns = std.sys.Clock.now()
     app.notice = ""
     app.pending_was_compact = false
-    let req = TurnRequest { prompt: text.clone(), session: app.session.clone(), model: app.model.clone(), api_base: app.api_base.clone(), api_key: app.api_key.clone(), generation: app.turn_generation, credits_generation: app.credits_generation, effort: app.effort.clone(), web_tools: app.web_tools, code_mode: app.code_mode, bang, images: images.clone() }
+    let req = TurnRequest { prompt: text.clone(), session: app.session.clone(), model: app.model.clone(), api_base: app.api_base.clone(), api_key: app.api_key.clone(), generation: app.turn_generation, credits_generation: app.credits_generation, effort: app.effort.clone(), web_tools: app.web_tools, code_mode: app.code_mode, allow_fallbacks: app.allow_fallbacks, fallback_models: app.fallback_models.clone(), bang, images: images.clone() }
     match prompt_sink.send(req) {
         .Ok(_) => true,
         .Err(_) => {
@@ -5739,7 +5750,7 @@ priv fn dispatch_submit(mut app: App, move text: str, prompt_sink: std.sync.Sink
         app.turn_started_ns = std.sys.Clock.now()
         app.notice = "compaction en cours…"
         app.pending_was_compact = true
-        let req_c = TurnRequest { prompt: "", session: app.session.clone(), model: app.model.clone(), api_base: app.api_base.clone(), api_key: app.api_key.clone(), generation: app.turn_generation, credits_generation: app.credits_generation, effort: app.effort.clone(), code_mode: app.code_mode, compact_focus: .Some(focus_c) }
+        let req_c = TurnRequest { prompt: "", session: app.session.clone(), model: app.model.clone(), api_base: app.api_base.clone(), api_key: app.api_key.clone(), generation: app.turn_generation, credits_generation: app.credits_generation, effort: app.effort.clone(), code_mode: app.code_mode, allow_fallbacks: app.allow_fallbacks, fallback_models: app.fallback_models.clone(), compact_focus: .Some(focus_c) }
         match prompt_sink.send(req_c) {
             .Ok(_) => {}
             .Err(_) => {
@@ -9225,7 +9236,7 @@ pub fn run_loop(move cfg: a1code.config.Config, move api_key: str) -> u8 needs {
         let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
         let launch_configured: bool = a1code.auth.is_configured()
         let launch_spec = a1code.model_http.spec_for_runtime_from(launch_model.clone(), launch_base.clone())
-        let app = new_app(move session, AppConfig { model: launch_model, api_base: launch_base, api_key: launch_key, configured: launch_configured, code_mode: launch_code_mode, model_spec: launch_spec, show_thinking: a1code.config_file.load_show_thinking() })
+        let app = new_app(move session, AppConfig { model: launch_model, api_base: launch_base, api_key: launch_key, configured: launch_configured, code_mode: launch_code_mode, allow_fallbacks: cfg.allow_fallbacks, fallback_models: cfg.fallback_models.clone(), model_spec: launch_spec, show_thinking: a1code.config_file.load_show_thinking() })
         sync_journal(mut app)
         refresh_display_context(mut app)
         refresh_model_spec(mut app)

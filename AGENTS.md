@@ -9,7 +9,7 @@ invariants et le workflow de développement.
 ## État du dépôt
 
 - GitHub : `agonn78/a1code-blood` (le dossier local peut porter un autre nom).
-- Version courante : **0.1.5** (Blood 0.0.26, OpenRouter unique, **A1 Runtime** Lots 0–8 & **Code Mode** opt-in `code_mode` / `ask --code-mode`, streaming live des événements d'outils (`a1code.agent.EventSink`, `Msg.TurnEvent`, outils en cours) et des sous-outils `SubTool*` pendant la VM `execute` (`sub_tool_event_of`, `SubToolEventSink`, `bridge_call_live`, boucle post-VM en `emit` sans doublon), TUI épurée (accueil mini-scorpion corail 4 lignes, bordures `#555555`, footer sans pilules sur l'accueil, retrait des séparateurs `───` du transcript, cartes d'outils individuelles 2 lignes avec verbes français, résumés exacts, cartes diff, aperçu déplié borné, zones cliquables et plafond 20 cartes), compaction illimitée en tokens et repliable `▸ Compacté (xxx tokens IN / xx tokens out)` avec seuil 85 % et garde anti-rafale, prompt de compaction en 8 sections, sous-agents illimités (`subagent_max_turns = 0`, y compris `explore`) multi-lignes cliquables avec contexte indépendant et notification compacte 1 ligne `✓/✗ <nom> · terminé/échec`, mémoire persistante Markdown `memory.blood` (16 Ko), skills `.agents/skills` avec `activate_skill`, `allowed-tools`, mentions quotées et `@skill:<nom>`, rôles d'agents Markdown et verrous de fichiers, `next_steps` et `volatile_context`, snapshot `/side` lecture seule (`side_qa.blood`), formulaires multi-questions et plafond budgétaire interactif (`cost_guard.blood`, `cost_limit_usd`), `/effort` selon le modèle, images/presse-papiers (dimensions PNG/GIF/JPEG, redimensionnement, aperçu ANSI, collage clavier/souris), `/web`, outils `patch_file` transactionnel et `ReadGuard`, journal de modifications conflit-safe (`changes.blood`), MCP direct/LSP multi-serveurs, coloration syntaxique éditoriale (lexeur stateful, `CodeLang.Diff`, cellules terminal, palette canonique WCAG), rendu Mermaid ASCII et visionneuse de diff (`diff-view`, `render-diagram`), mode `ask --stream-json`, `a1code review`, `update --check`, repli des longs collages et recherche d'historique (`tui_input.blood`), durcissement `policy`/`secrets`/`bwrap`/`git` et résilience HTTP (`Retry-After-ms`, quota, `cache_control` éphémère, `StreamGuard`), suivi live et vue session lecture seule, wildcard de session « toujours » (`*`), `/thinking [on|off]` en temps réel jamais journalisé, gestion `X-Should-Retry`/`X-RateLimit-*` sur HTTP 429 OpenRouter, et padding global ; saut de ligne `Shift+Enter`/`Alt+Enter`/`Ctrl+J`/LF).
+- Version courante : **0.1.5** (Blood 0.0.26, OpenRouter unique, **A1 Runtime** Lots 0–8 & **Code Mode** opt-in `code_mode` / `ask --code-mode`, streaming live des événements d'outils (`a1code.agent.EventSink`, `Msg.TurnEvent`, outils en cours) et des sous-outils `SubTool*` pendant la VM `execute` (`sub_tool_event_of`, `SubToolEventSink`, `bridge_call_live`, boucle post-VM en `emit` sans doublon), TUI épurée (accueil mini-scorpion corail 4 lignes, bordures `#555555`, footer sans pilules sur l'accueil, retrait des séparateurs `───` du transcript, cartes d'outils individuelles 2 lignes avec verbes français, résumés exacts, cartes diff, aperçu déplié borné, zones cliquables et plafond 20 cartes), compaction illimitée en tokens et repliable `▸ Compacté (xxx tokens IN / xx tokens out)` avec seuil 85 % et garde anti-rafale, prompt de compaction en 8 sections, sous-agents illimités (`subagent_max_turns = 0`, y compris `explore`) multi-lignes cliquables avec contexte indépendant et notification compacte 1 ligne `✓/✗ <nom> · terminé/échec`, mémoire persistante Markdown `memory.blood` (16 Ko), skills `.agents/skills` avec `activate_skill`, `allowed-tools`, mentions quotées et `@skill:<nom>`, rôles d'agents Markdown et verrous de fichiers, `next_steps` et `volatile_context`, snapshot `/side` lecture seule (`side_qa.blood`), formulaires multi-questions et plafond budgétaire interactif (`cost_guard.blood`, `cost_limit_usd`), `/effort` selon le modèle, images/presse-papiers (dimensions PNG/GIF/JPEG, redimensionnement, aperçu ANSI, collage clavier/souris), `/web`, outils `patch_file` transactionnel et `ReadGuard`, journal de modifications conflit-safe (`changes.blood`), MCP direct/LSP multi-serveurs, coloration syntaxique éditoriale (lexeur stateful, `CodeLang.Diff`, cellules terminal, palette canonique WCAG), rendu Mermaid ASCII et visionneuse de diff (`diff-view`, `render-diagram`), mode `ask --stream-json`, `a1code review`, `update --check`, repli des longs collages et recherche d'historique (`tui_input.blood`), durcissement `policy`/`secrets`/`bwrap`/`git` et résilience HTTP (`Retry-After-ms`, quota, `cache_control` éphémère, retry SSE transitoire avant sortie, repli OpenRouter `allow_fallbacks`/`fallback_models`, contexte de reprise `reprend`), suivi live et vue session lecture seule, wildcard de session « toujours » (`*`), `/thinking [on|off]` en temps réel jamais journalisé, gestion `X-Should-Retry`/`X-RateLimit-*` sur HTTP 429 OpenRouter, et padding global ; saut de ligne `Shift+Enter`/`Alt+Enter`/`Ctrl+J`/LF).
 - Compilateur épinglé : **Blood 0.0.26** (voir § Installation).
 - Docs locaux NON versionnés (présents seulement sur la machine d'origine, dans
   `.gitignore`) : `DESIGN.md` (conception du harness), `PLAN.md`, `FEATURES.md`
@@ -79,7 +79,7 @@ policy.blood      Allow/Ask/Deny, motifs sensibles, profils Default/AutoEdit, r�
 prompt.blood      Prompt système : BASE + environnement (cwd, git durci) + outils + AGENTS.md + skills
 skills.blood      Découverte SKILL.md (projet + utilisateur), index injecté au prompt
 config.blood      Config runtime : modèle, base (défaut OpenRouter), session_id, effort
-config_file.blood Config persistante TOML via toml_mini (modèle/base/profil/sandbox/permissions) + resolve()
+config_file.blood Config persistante TOML via toml_mini (modèle/base/profil/sandbox/permissions/fallback routing) + resolve()
 toml_mini.blood   PUR : mini parseur TOML (remplace pkg/toml)
 auth.blood        Clé OpenRouter dans openrouter.key (0600 atomique) + A1CODE_API_KEY
 chat.blood        Type de message du protocole (ApiMessage + ToolCall)
@@ -157,8 +157,29 @@ Les tests remplacent ces services (`Scripted`, `MemFs`, `Env.Empty/Fixed`, `Stub
   héritée abandonnée au chargement (seule une `api_base` explicite sans marqueur
   legacy ou `A1CODE_API_BASE` est conservée) ; reconnecter OpenRouter via `/connect`
   (`openrouter.key`, `auth.toml` n'est plus lu). Les 429/503 sont retentés avec backoff +
-  `Retry-After` via `execute_with_retry`/`open_stream_with_retry` (`model_http`), sur le
-  transport `curl` (`wire.blood`, GET et POST). L'extracteur de tool-calls textuels
+  `Retry-After` via `execute_with_retry`/`open_stream_with_retry_from` (`model_http`), sur
+  le transport `curl` (`wire.blood`, GET et POST).
+  Retry SSE transitoire : `open_stream_with_retry_from` partage un budget de 4 tentatives
+  (`MAX_STREAM_RETRIES = 3`, compteur `stream_attempt` conservé dans `PullHttpStream`)
+  entre l'ouverture et la lecture du flux. Les erreurs SSE/gateway transitoires
+  (`502`/`provider_unavailable`, `503`/`504`/`500`/`408`/`425`/`429` hors quota) sont
+  retentées avant toute sortie texte/outil, gardées par le réel
+  `!acc.saw_text_delta && !acc.saw_tool_fragment` (le `StreamGuard` est supprimé) ;
+  annulation Échap respectée, message final invitant à « reprend » après épuisement,
+  `BadResponse` conservé après sortie partielle ou erreur fatale (`{"message":"boom"}`,
+  erreurs client/quota).
+  Contexte de reprise : `State.last_turn_finished` (`events.blood`, faux après
+  `UserPrompt`/outils, vrai sur `TurnFinished`/`SessionStarted`) ; dans `agent.blood`,
+  `is_resume_prompt`, `has_progress_since_last_user` et `apply_resume_context`
+  enrichissent uniquement les `messages` envoyés au modèle (jamais le journal) quand un
+  court mot de reprise (« reprend », « continue »…) suit un tour interrompu.
+  Fallback routing & fallback models OpenRouter : `allow_fallbacks: bool = true` et
+  `fallback_models: Vec<str> = []` (3 secours dédupliqués max, 4 modèles au total),
+  clés `config.toml` et env `A1CODE_ALLOW_FALLBACKS` / `A1CODE_FALLBACK_MODELS`
+  (priorité env > fichier > défauts). Émis uniquement sur la base globale exacte
+  `https://openrouter.ai/api/v1` via `"models":[primaire,...]` et
+  `"provider":{"allow_fallbacks":...}`, jamais `"fallbacks"`.
+  L'extracteur de tool-calls textuels
   (fence JSON, `<tool_call>`, `<tools>`, `<function/>`, JSON nu intégral) est un repli
   gardé par les noms de `tool_specs()` — ne pas l'élargir sans garde-fou équivalent.
   Images : `/image <chemin>` ou collage `Alt+V` / `/paste-image` (presse-papiers lu

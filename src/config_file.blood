@@ -190,6 +190,24 @@ priv fn load_next_steps() -> bool needs { std.sys.Env, std.sys.Fs } {
     a1code.toml_mini.get_bool(doc, "next_steps", true)
 }
 
+/// Repli automatique entre fournisseurs OpenRouter (`allow_fallbacks` dans
+/// `config.toml`, défaut `true`). Clé absente, type incorrect ou TOML
+/// invalide => `true`.
+pub fn load_allow_fallbacks() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(doc) = read_doc() else { return true }
+    a1code.toml_mini.get_bool(doc, "allow_fallbacks", true)
+}
+
+/// Modèles de secours OpenRouter (`fallback_models` dans `config.toml`,
+/// tableau de chaînes) : trim, entrées vides ignorées, doublons retirés dans
+/// l'ordre, plafonné à [[a1code.config.MAX_FALLBACK_MODELS]] (3) modèles de
+/// secours — soit 4 modèles au total avec le modèle primaire. Clé absente,
+/// type incorrect ou TOML invalide => liste vide.
+pub fn load_fallback_models() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(doc) = read_doc() else { return [] }
+    a1code.config.normalize_fallback_models(a1code.toml_mini.get_str_array(doc, "fallback_models"))
+}
+
 /// Configuration des sous-agents (`subagent_*` dans `config.toml`) :
 /// modèle OpenRouter par défaut, parallélisme borné, tours illimités par
 /// défaut (`max_turns = 0` = illimité) et liste blanche de modèles autorisés
@@ -644,7 +662,30 @@ pub fn resolve() -> (a1code.config.Config, str) needs { std.sys.Env, std.sys.Fs 
     }
     let key: str = a1code.auth.resolved_key()
     let code_mode: bool = load_code_mode()
-    (a1code.model_http.config_with_spec(a1code.config.Config { model, api_base, code_mode }), key)
+    let (allow_fallbacks, fallback_models) = resolve_fallback_routing()
+    (a1code.model_http.config_with_spec(a1code.config.Config { model, api_base, code_mode, allow_fallbacks, fallback_models }), key)
+}
+
+/// Fusion env > fichier > défauts pour le routage de repli OpenRouter :
+/// `allow_fallbacks` = `A1CODE_ALLOW_FALLBACKS` (si booléen reconnu) ??
+/// `allow_fallbacks` du fichier ?? `true` ; `fallback_models` =
+/// `A1CODE_FALLBACK_MODELS` (liste virgules non vide) ?? `fallback_models`
+/// du fichier ?? vide. Les deux listes sont normalisées (trim, vides et
+/// doublons ignorés, 3 secours max).
+pub fn resolve_fallback_routing() -> (bool, Vec<str>) needs { std.sys.Env, std.sys.Fs } {
+    let env_allow: Option<bool> = match env_nonempty(a1code.config.ALLOW_FALLBACKS_ENV) {
+        .Some(raw) => a1code.config.parse_env_bool(raw),
+        .None => .None,
+    }
+    let allow_fallbacks: bool = match env_allow {
+        .Some(v) => v,
+        .None => load_allow_fallbacks(),
+    }
+    let fallback_models: Vec<str> = match env_nonempty(a1code.config.FALLBACK_MODELS_ENV) {
+        .Some(raw) => a1code.config.parse_fallback_models(raw),
+        .None => load_fallback_models(),
+    }
+    (allow_fallbacks, fallback_models)
 }
 
 test "config_path : A1CODE_CONFIG (chemin complet) est prioritaire" {
@@ -1108,5 +1149,84 @@ test "save préserve cost_limit_usd et next_steps" {
         assert load_cost_limit_usd() == "2.5"
         assert !load_next_steps()
         assert a1code.config_file.load().model == "m2"
+    }
+}
+
+test "load_allow_fallbacks : défaut true, false explicite, type/TOML invalide => true" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        assert a1code.config_file.load_allow_fallbacks()
+        std.sys.write_text("/cfg/a1code/config.toml", "model = \"m\"\nallow_fallbacks = false\n")?
+        assert !a1code.config_file.load_allow_fallbacks()
+        std.sys.write_text("/cfg/a1code/config.toml", "allow_fallbacks = true\n")?
+        assert a1code.config_file.load_allow_fallbacks()
+        std.sys.write_text("/cfg/a1code/config.toml", "allow_fallbacks = \"false\"\n")?
+        assert a1code.config_file.load_allow_fallbacks()
+        std.sys.write_text("/cfg/a1code/config.toml", "allow_fallbacks = 0\n")?
+        assert a1code.config_file.load_allow_fallbacks()
+        std.sys.write_text("/cfg/a1code/config.toml", "allow_fallbacks = false\n[section\n")?
+        assert a1code.config_file.load_allow_fallbacks()
+    }
+}
+
+test "load_fallback_models : trim, vides/doublons ignorés, plafond 3 secours, défaut vide" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        assert a1code.config_file.load_fallback_models().is_empty()
+        std.sys.write_text("/cfg/a1code/config.toml", "fallback_models = [\"  fb1 \", \"\", \"fb2\", \"fb1\", \"   \", \"fb3\", \"fb4\"]\n")?
+        assert a1code.config_file.load_fallback_models() == ["fb1", "fb2", "fb3"]
+        std.sys.write_text("/cfg/a1code/config.toml", "fallback_models = \"fb1\"\n")?
+        assert a1code.config_file.load_fallback_models().is_empty()
+        std.sys.write_text("/cfg/a1code/config.toml", "fallback_models = [\"fb1\"\n")?
+        assert a1code.config_file.load_fallback_models().is_empty()
+    }
+}
+
+test "resolve : fallback routing env > fichier > défauts" {
+    let env_def = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/absent.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_def) } {
+        let (cfg, _key) = a1code.config_file.resolve()
+        assert cfg.allow_fallbacks
+        assert cfg.fallback_models.is_empty()
+    }
+    let env_file = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_file) } {
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        std.sys.write_text("/cfg/a1code/config.toml", "model = \"m\"\nallow_fallbacks = false\nfallback_models = [\" file1 \", \"file2\", \"file1\", \"file3\", \"file4\"]\n")?
+        let (cfg, _key) = a1code.config_file.resolve()
+        assert !cfg.allow_fallbacks
+        assert cfg.fallback_models == ["file1", "file2", "file3"]
+    }
+    let env_over = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml"), ("A1CODE_ALLOW_FALLBACKS", "YES"), ("A1CODE_FALLBACK_MODELS", " env1, ,env2 ,env1,env3,env4 ")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_over) } {
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        std.sys.write_text("/cfg/a1code/config.toml", "model = \"m\"\nallow_fallbacks = false\nfallback_models = [\"file1\"]\n")?
+        let (cfg, _key) = a1code.config_file.resolve()
+        assert cfg.allow_fallbacks
+        assert cfg.fallback_models == ["env1", "env2", "env3"]
+    }
+    let env_bad = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml"), ("A1CODE_ALLOW_FALLBACKS", "maybe")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_bad) } {
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        std.sys.write_text("/cfg/a1code/config.toml", "allow_fallbacks = false\nfallback_models = [\"file1\"]\n")?
+        let (cfg, _key) = a1code.config_file.resolve()
+        assert !cfg.allow_fallbacks
+        assert cfg.fallback_models == ["file1"]
+    }
+}
+
+test "save préserve allow_fallbacks et fallback_models" {
+    let env_map = std.sys.EnvMap.from([("A1CODE_CONFIG", "/cfg/a1code/config.toml")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/cfg/a1code")?
+        std.sys.write_text("/cfg/a1code/config.toml", "model = \"m\"\nallow_fallbacks = false\nfallback_models = [\"fb1\", \"fb2\"]\n")?
+        assert a1code.config_file.save(a1code.config_file.FileConfig { model: "m2", api_base: "http://h/v1" })
+        let raw = std.sys.Fs.read_text("/cfg/a1code/config.toml")?
+        assert raw.contains("allow_fallbacks = false")
+        assert raw.contains("fallback_models")
+        assert !a1code.config_file.load_allow_fallbacks()
+        assert a1code.config_file.load_fallback_models() == ["fb1", "fb2"]
     }
 }

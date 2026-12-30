@@ -536,10 +536,54 @@ priv fn apply_cache_control(messages_json: str, enabled: bool) -> str {
     rebuilt.encode()
 }
 
+/// Liste `models` OpenRouter `[primaire, ...secours]` : primaire en tête,
+/// secours trimés, entrées vides et doublons (y compris du primaire) ignorés,
+/// au plus [[a1code.config.MAX_FALLBACK_MODELS]] secours (4 modèles au total).
+/// Rend une liste vide si le primaire est vide ; l'appelant n'émet `models`
+/// que si au moins un secours valide reste.
+priv fn openrouter_models_list(cfg: a1code.config.Config) -> Vec<str> {
+    let out: Vec<str> = []
+    let primary: str = cfg.model.trim().clone()
+    if primary.is_empty() {
+        return out
+    }
+    out.push(primary)
+    for item in cfg.fallback_models {
+        let trimmed: str = item.trim().clone()
+        if trimmed.is_empty() || out.contains(trimmed.clone()) {
+            continue
+        }
+        if out.len() > a1code.config.MAX_FALLBACK_MODELS {
+            break
+        }
+        out.push(trimmed)
+    }
+    out
+}
+
 pub fn request_body_with_tools(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiMessage>, stream: bool, tools_json: str) -> str {
     let stream_flag: str = if stream { "true" } else { "false" }
     let body: str = "{\"model\":"
     body.push(std.json.encode(cfg.model))
+    // Routage de repli OpenRouter : uniquement sur la base globale exacte
+    // (même garde fail-closed que les web tools ; jamais `fallbacks`, qui est
+    // un champ différent, en même temps que `models`).
+    if web_tools_supported(cfg.api_base.clone()) {
+        let models: Vec<str> = openrouter_models_list(cfg.clone())
+        if models.len() > 1u64 {
+            body.push(",\"models\":[")
+            for i in 0..models.len() {
+                if i > 0u64 {
+                    body.push(",")
+                }
+                body.push(std.json.encode(models[i].clone()))
+            }
+            body.push("]")
+        }
+        body.push(",\"provider\":{\"allow_fallbacks\":")
+        body.push(if cfg.allow_fallbacks { "true" } else { "false" })
+        body.push("}")
+    }
     let max_out_chat: u64 = cfg_max_output(cfg.clone())
     let max_key: str = if cfg_use_max_completion_tokens(cfg.clone()) { "max_completion_tokens" } else { "max_tokens" }
     if max_out_chat > 0u64 {
@@ -1300,13 +1344,107 @@ priv fn delta_acc_apply_tool_frag(mut acc: DeltaAcc, frag: std.json.Value, posit
     acc.saw_tool_fragment = true
 }
 
+pub const MAX_STREAM_RETRIES: u64 = 3u64
+priv const TRANSIENT_STREAM_PREFIX: str = "erreur temporaire dans le flux : "
+
+/// Vrai si une erreur JSON rapportée dans un chunk SSE OpenRouter correspond à
+/// une panne transitoire côté passerelle/fournisseur (ex. HTTP 502
+/// `provider_unavailable`, 503, 504, 500, 408, 425, 429 hors quota).
+/// Fail-closed sur les erreurs client (400/401/402/403/404/413/422) et les
+/// erreurs fatales de quota/crédits. Pur.
+priv fn is_transient_stream_error(err: std.json.Value) -> bool {
+    if is_quota_error_body(std.bytes.of_str(err.encode())) {
+        return false
+    }
+    match err.get_view("code") {
+        .Some(raw) => match raw.as_u64() {
+            .Some(code) => {
+                if code == 400u64 || code == 401u64 || code == 402u64 || code == 403u64 || code == 404u64 || code == 413u64 || code == 422u64 {
+                    return false
+                }
+                if code == 408u64 || code == 425u64 || code == 429u64 || code == 500u64 || code == 502u64 || code == 503u64 || code == 504u64 {
+                    return true
+                }
+            }
+            .None => match raw.as_str_view() {
+                .Some(s) => {
+                    let low: str = std.text.lower(s.to_owned())
+                    if low == "400" || low == "401" || low == "402" || low == "403" || low == "404" || low == "413" || low == "422" {
+                        return false
+                    }
+                    if low == "408" || low == "425" || low == "429" || low == "500" || low == "502" || low == "503" || low == "504" || low == "provider_unavailable" || low == "server_error" || low == "overloaded" || low == "upstream_error" || low == "timeout" {
+                        return true
+                    }
+                }
+                .None => {}
+            },
+        },
+        .None => {}
+    }
+    match err.get_view("metadata") {
+        .Some(meta) if meta.is_object() => match meta.get_view("error_type") {
+            .Some(raw) => match raw.as_str_view() {
+                .Some(s) => {
+                    let low: str = std.text.lower(s.to_owned())
+                    if low == "provider_unavailable" || low == "server_error" || low == "overloaded" || low == "upstream_error" || low == "rate_limit_exceeded" || low == "timeout" {
+                        return true
+                    }
+                }
+                .None => {}
+            },
+            .None => {}
+        },
+        _ => {}
+    }
+    match err.get_view("type") {
+        .Some(raw) => match raw.as_str_view() {
+            .Some(s) => {
+                let low: str = std.text.lower(s.to_owned())
+                if low == "provider_unavailable" || low == "server_error" || low == "overloaded" || low == "upstream_error" || low == "api_error" || low == "timeout" {
+                    return true
+                }
+            }
+            .None => {}
+        },
+        .None => {}
+    }
+    false
+}
+
+priv fn is_transient_stream_detail(error: a1code.model.ModelError) -> bool {
+    match error {
+        a1code.model.ModelError.Unavailable { detail } => detail.starts_with(TRANSIENT_STREAM_PREFIX),
+        a1code.model.ModelError.BadResponse { .. } => false,
+    }
+}
+
+priv fn transient_stream_exhausted_error(move error: a1code.model.ModelError, attempts: u64) -> a1code.model.ModelError {
+    match error {
+        a1code.model.ModelError.Unavailable { detail } if detail.starts_with(TRANSIENT_STREAM_PREFIX) => {
+            let body: str = detail[TRANSIENT_STREAM_PREFIX.len()..detail.len()].clone()
+            a1code.model.ModelError.Unavailable { detail: "erreur temporaire du fournisseur après ${attempts} tentatives — avancement du tour conservé ; tapez « reprend » pour continuer : ${body}" }
+        }
+        other => other,
+    }
+}
+
 /// Applique un chunk déjà parsé (`choices[0].delta.content` / `.tool_calls[]`) à l'accumulateur.
 /// Un `choices` vide (chunk de consommation finale) est toléré et ignoré ; une erreur
-/// rapportée dans le flux (`error` non nul) est un `BadResponse` (`"error": null` ignoré).
+/// rapportée dans le flux (`error` non nul) est classée `Unavailable` transitoire si elle
+/// survient avant toute sortie visible/outil et correspond à une panne temporaire du
+/// fournisseur (502/503/504/500/408/425/429 hors quota, `provider_unavailable`, etc.),
+/// sinon `BadResponse` (`"error": null` ignoré).
 priv fn delta_acc_apply_value(mut acc: DeltaAcc, chunk: std.json.Value) fails { a1code.model.ModelError } {
     match chunk.get_view("error") {
         .Some(err) => if !err.is_null() {
-            fail a1code.model.ModelError.BadResponse { detail: "erreur rapportée dans le flux : ${truncate(err.encode(), 200)}" }
+            let encoded_err: str = truncate(err.encode(), 200)
+            if is_transient_stream_error(err) && !acc.saw_text_delta && !acc.saw_tool_fragment {
+                fail a1code.model.ModelError.Unavailable { detail: "${TRANSIENT_STREAM_PREFIX}${encoded_err}" }
+            }
+            if acc.saw_text_delta || acc.saw_tool_fragment {
+                fail a1code.model.ModelError.BadResponse { detail: "erreur en cours de flux (sortie partielle conservée) : ${encoded_err}" }
+            }
+            fail a1code.model.ModelError.BadResponse { detail: "erreur rapportée dans le flux : ${encoded_err}" }
         },
         .None => {}
     }
@@ -1562,26 +1700,6 @@ priv fn connect_probe_timeouts(attempt: u64) -> u64 {
 priv fn streaming_timeout_for_attempt(attempt: u64) -> a1code.wire.ClientTimeout {
     let base: a1code.wire.ClientTimeout = streaming_timeout()
     a1code.wire.ClientTimeout { connect_ms: connect_probe_timeouts(attempt), headers_ms: base.headers_ms, total_ms: base.total_ms, idle_ms: base.idle_ms }
-}
-
-/// Garde de début de flux : une fois qu'un premier chunk SSE non vide a été
-/// livré, aucune retentative implicite n'est plus permise (un rejeu
-/// dupliquerait le contenu déjà reçu).
-@derive(Eq, Show)
-pub struct StreamGuard {
-    priv begun: bool
-}
-
-priv fn stream_guard_new() -> StreamGuard {
-    StreamGuard { begun: false }
-}
-
-pub fn StreamGuard.mark_begun(mut g: StreamGuard) {
-    g.begun = true
-}
-
-pub fn StreamGuard.can_retry(g: StreamGuard) -> bool {
-    !g.begun
 }
 
 /// Raison d'un arrêt immédiat sur HTTP 429.
@@ -2079,9 +2197,8 @@ pub fn execute_with_retry(url: str, body: str, api_key: str) -> a1code.wire.Clie
 /// l'attente entre tentatives. Les mêmes arrêts immédiats (quota, repli
 /// unique HTTP 400 sans `reasoning`) s'appliquent avant tout début de flux,
 /// donc jamais après qu'un octet SSE a été livré au consommateur.
-pub fn open_stream_with_retry(url: str, body: str, api_key: str) -> (u16, a1code.wire.Headers, a1code.wire.BodyHandle) needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
-    let attempt: u64 = 0u64
-    let guard: StreamGuard = stream_guard_new()
+pub fn open_stream_with_retry_from(url: str, body: str, api_key: str, start_attempt: u64) -> (u16, a1code.wire.Headers, a1code.wire.BodyHandle, u64) needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
+    let attempt: u64 = start_attempt
     let current_body: str = body.clone()
     let reasoning_fallback_used: bool = false
     while true {
@@ -2096,7 +2213,7 @@ pub fn open_stream_with_retry(url: str, body: str, api_key: str) -> (u16, a1code
                 if a1code.agent.CancelToken.cancelled() || is_cancelled_error(err.clone()) {
                     fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
                 }
-                if attempt < 3u64 && guard.can_retry() && a1code.wire.is_retryable_error(err) {
+                if attempt < MAX_STREAM_RETRIES && a1code.wire.is_retryable_error(err) {
                     if sleep_cancellable(retry_delay_ms(Option.None, attempt)) {
                         fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
                     }
@@ -2108,7 +2225,7 @@ pub fn open_stream_with_retry(url: str, body: str, api_key: str) -> (u16, a1code
             .Ok(opened) => {
                 let (status, headers, handle): (u16, a1code.wire.Headers, a1code.wire.BodyHandle) = a1code.wire.OpenedResponse.into_parts(move opened)
                 if status >= 200u16 && status < 300u16 {
-                    return (status, headers, handle)
+                    return (status, headers, handle, attempt)
                 }
                 let excerpt: Vec<u8> = []
                 let excerpt_handle: a1code.wire.BodyHandle = handle
@@ -2156,7 +2273,7 @@ pub fn open_stream_with_retry(url: str, body: str, api_key: str) -> (u16, a1code
                             fail a1code.model.ModelError.Unavailable { detail: http_429_detail(detail, excerpt) }
                         }
                     }
-                } else if attempt < 3u64 && guard.can_retry() && a1code.wire.is_retryable_status(status) {
+                } else if attempt < MAX_STREAM_RETRIES && a1code.wire.is_retryable_status(status) {
                     let delay: u64 = match retry_after_ms_from_headers(headers.clone()) {
                         .Some(ms) => ms,
                         .None => retry_delay_ms(a1code.wire.retry_after_from_headers(headers.clone()), attempt),
@@ -2334,6 +2451,10 @@ pub struct PullHttpStream {
     priv pending: Vec<u8>
     priv done: bool
     priv timed_out: bool
+    priv retry_url: str = ""
+    priv retry_body: str = ""
+    priv retry_api_key: str = ""
+    priv stream_attempt: u64 = 0u64
 }
 
 /// État partagé des flux pull ouverts par un même `HttpModel` : les streams
@@ -2467,8 +2588,8 @@ priv fn pull_http_process_lines(move acc: DeltaAcc, move pending: Vec<u8>, body_
 /// fermé et `timed_out` marqué avant `.Cancelled` ; sur annulation par jeton,
 /// le handle reste ouvert (le jeton est consulté avant chaque lecture). Sur
 /// erreur de transport/parsing, le handle est fermé avant l'échec.
-pub fn pull_http_next_one(move stream: PullHttpStream) -> (PullHttpStream, a1code.model.PullChunk) needs { a1code.wire.Client, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
-    let PullHttpStream { id, handle, acc, pending, done, timed_out } = move stream
+pub fn pull_http_next_one(move stream: PullHttpStream) -> (PullHttpStream, a1code.model.PullChunk) needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
+    let PullHttpStream { id, handle, acc, pending, done, timed_out, retry_url, retry_body, retry_api_key, stream_attempt } = move stream
     loop {
         if !acc.queue.is_empty() {
             let removed: Option<PullQueued> = try { .Some(acc.queue.remove(0u64)?) } catch {
@@ -2477,31 +2598,31 @@ pub fn pull_http_next_one(move stream: PullHttpStream) -> (PullHttpStream, a1cod
             match removed {
                 .Some(entry) => match move entry {
                     PullQueued.Text { text } => {
-                        return (PullHttpStream { id, handle, acc, pending, done, timed_out }, .Text { text })
+                        return (PullHttpStream { id, handle, acc, pending, done, timed_out, retry_url, retry_body, retry_api_key, stream_attempt }, .Text { text })
                     }
                     PullQueued.Thinking => {
-                        return (PullHttpStream { id, handle, acc, pending, done, timed_out }, .Thinking)
+                        return (PullHttpStream { id, handle, acc, pending, done, timed_out, retry_url, retry_body, retry_api_key, stream_attempt }, .Thinking)
                     }
                     PullQueued.ThinkingText { text } => {
-                        return (PullHttpStream { id, handle, acc, pending, done, timed_out }, .ThinkingText { text })
+                        return (PullHttpStream { id, handle, acc, pending, done, timed_out, retry_url, retry_body, retry_api_key, stream_attempt }, .ThinkingText { text })
                     }
                     PullQueued.Usage => {
                         let usage_chunk: a1code.model.PullChunk = .Usage { prompt_tokens: acc.prompt_tokens, completion_tokens: acc.completion_tokens, cached_tokens: acc.cached_tokens }
-                        return (PullHttpStream { id, handle, acc, pending, done, timed_out }, usage_chunk)
+                        return (PullHttpStream { id, handle, acc, pending, done, timed_out, retry_url, retry_body, retry_api_key, stream_attempt }, usage_chunk)
                     }
                 },
                 .None => {}
             }
         }
         if done {
-            return (PullHttpStream { id, handle, acc, pending, done, timed_out }, .Done)
+            return (PullHttpStream { id, handle, acc, pending, done, timed_out, retry_url, retry_body, retry_api_key, stream_attempt }, .Done)
         }
         if timed_out {
             match move handle {
                 .Some(stale) => a1code.wire.Client.close_body_quiet(move stale),
                 .None => {}
             }
-            return (PullHttpStream { id, handle: .None, acc, pending, done, timed_out }, .Cancelled)
+            return (PullHttpStream { id, handle: .None, acc, pending, done, timed_out, retry_url, retry_body, retry_api_key, stream_attempt }, .Cancelled)
         }
         // Annulation consultée ICI, entre les lectures du transport : sans
         // cela, un flux qui ne produit que des commentaires/noise SSE (ou
@@ -2509,11 +2630,11 @@ pub fn pull_http_next_one(move stream: PullHttpStream) -> (PullHttpStream, a1cod
         // `next_chunk` indéfiniment malgré Échap. Le stream est rendu
         // intact (l'agent tranche via son propre jeton sur `.Cancelled`).
         if a1code.agent.CancelToken.cancelled() {
-            return (PullHttpStream { id, handle, acc, pending, done, timed_out }, .Cancelled)
+            return (PullHttpStream { id, handle, acc, pending, done, timed_out, retry_url, retry_body, retry_api_key, stream_attempt }, .Cancelled)
         }
         let h: a1code.wire.BodyHandle = match move handle {
             .Some(value) => value,
-            .None => return (PullHttpStream { id, handle: .None, acc, pending, done, timed_out: true }, .Cancelled),
+            .None => return (PullHttpStream { id, handle: .None, acc, pending, done, timed_out: true, retry_url, retry_body, retry_api_key, stream_attempt }, .Cancelled),
         }
         let read_res: Result<a1code.wire.ClientBodyChunk, a1code.wire.ClientError> = read_body_cancellable(mut h, 16384u64)
         let chunk: a1code.wire.ClientBodyChunk = match read_res {
@@ -2524,16 +2645,16 @@ pub fn pull_http_next_one(move stream: PullHttpStream) -> (PullHttpStream, a1cod
             .Err(error) => {
                 if a1code.agent.CancelToken.cancelled() {
                     handle = .Some(h)
-                    return (PullHttpStream { id, handle, acc, pending, done, timed_out }, .Cancelled)
+                    return (PullHttpStream { id, handle, acc, pending, done, timed_out, retry_url, retry_body, retry_api_key, stream_attempt }, .Cancelled)
                 }
                 match error {
                     a1code.wire.ClientError.Request { kind: a1code.wire.RequestError.Timeout { .. }, .. } => {
                         a1code.wire.Client.close_body_quiet(move h)
-                        return (PullHttpStream { id, handle: .None, acc, pending, done, timed_out: true }, .Cancelled)
+                        return (PullHttpStream { id, handle: .None, acc, pending, done, timed_out: true, retry_url, retry_body, retry_api_key, stream_attempt }, .Cancelled)
                     }
                     a1code.wire.ClientError.Request { kind: a1code.wire.RequestError.Cancelled, .. } => {
                         handle = .Some(h)
-                        return (PullHttpStream { id, handle, acc, pending, done, timed_out }, .Cancelled)
+                        return (PullHttpStream { id, handle, acc, pending, done, timed_out, retry_url, retry_body, retry_api_key, stream_attempt }, .Cancelled)
                     }
                     _ => {
                         a1code.wire.Client.close_body_quiet(move h)
@@ -2552,6 +2673,23 @@ pub fn pull_http_next_one(move stream: PullHttpStream) -> (PullHttpStream, a1cod
                     .Some(h_err) => a1code.wire.Client.close_body_quiet(move h_err),
                     .None => {}
                 }
+                if is_transient_stream_detail(error.clone()) {
+                    if !retry_url.is_empty() && stream_attempt < MAX_STREAM_RETRIES && !a1code.agent.CancelToken.cancelled() {
+                        if sleep_cancellable(retry_delay_ms(.None, stream_attempt)) {
+                            fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
+                        }
+                        let next_attempt: u64 = stream_attempt + 1u64
+                        let (_, _, new_handle, used_attempt) = open_stream_with_retry_from(retry_url, retry_body, retry_api_key, next_attempt)?
+                        handle = .Some(new_handle)
+                        acc = delta_acc_new()
+                        pending = []
+                        done = false
+                        timed_out = false
+                        stream_attempt = used_attempt
+                        continue
+                    }
+                    fail transient_stream_exhausted_error(move error, stream_attempt + 1u64)
+                }
                 fail error
             }
         }
@@ -2565,7 +2703,7 @@ pub fn pull_http_next_one(move stream: PullHttpStream) -> (PullHttpStream, a1cod
 /// coulisse), ferme le handle, puis assemble la réponse finale via
 /// [[delta_acc_finish]]. Sur annulation par timeout d'inactivité sans jeton
 /// levé, l'échec porte un détail explicite distinct de [[a1code.model.CANCELLED_DETAIL]].
-pub fn pull_http_finish_stream(move stream: PullHttpStream) -> a1code.model.Reply needs { a1code.wire.Client, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
+pub fn pull_http_finish_stream(move stream: PullHttpStream) -> a1code.model.Reply needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let current: PullHttpStream = stream
     loop {
         let (next_stream, chunk): (PullHttpStream, a1code.model.PullChunk) = pull_http_next_one(move current)?
@@ -2578,7 +2716,7 @@ pub fn pull_http_finish_stream(move stream: PullHttpStream) -> a1code.model.Repl
             .Cancelled => {
                 let was_timeout: bool = current.timed_out
                 let token_cancelled: bool = a1code.agent.CancelToken.cancelled()
-                let PullHttpStream { id: _, handle, acc: _, pending: _, done: _, timed_out: _ } = move current
+                let PullHttpStream { id: _, handle, acc: _, pending: _, done: _, timed_out: _, retry_url: _, retry_body: _, retry_api_key: _, stream_attempt: _ } = move current
                 close_optional_handle(move handle)
                 let detail: str = if was_timeout && !token_cancelled {
                     "délai d'inactivité SSE dépassé"
@@ -2590,7 +2728,7 @@ pub fn pull_http_finish_stream(move stream: PullHttpStream) -> a1code.model.Repl
             .Done => break,
         }
     }
-    let PullHttpStream { id: _, handle, acc, pending: _, done: _, timed_out: _ } = move current
+    let PullHttpStream { id: _, handle, acc, pending: _, done: _, timed_out: _, retry_url: _, retry_body: _, retry_api_key: _, stream_attempt: _ } = move current
     close_optional_handle(move handle)
     let (_chunks, reply) = delta_acc_finish(move acc)?
     reply
@@ -2602,10 +2740,10 @@ pub fn pull_http_state_new() -> PullHttpState {
 }
 
 /// Enregistre un nouveau flux `handle` (Chat Completions) et rend son id.
-pub fn pull_http_insert(mut st: PullHttpState, move handle: a1code.wire.BodyHandle) -> u64 {
+pub fn pull_http_insert(mut st: PullHttpState, move handle: a1code.wire.BodyHandle, move retry_url: str, move retry_body: str, move retry_api_key: str, stream_attempt: u64) -> u64 {
     let id: u64 = st.next_id + 1u64
     st.next_id = id
-    let stream: PullHttpStream = PullHttpStream { id, handle: .Some(handle), acc: delta_acc_new(), pending: [], done: false, timed_out: false }
+    let stream: PullHttpStream = PullHttpStream { id, handle: .Some(handle), acc: delta_acc_new(), pending: [], done: false, timed_out: false, retry_url, retry_body, retry_api_key, stream_attempt }
     st.streams.push_linear(move stream)
     id
 }
@@ -2617,7 +2755,7 @@ pub fn pull_http_put(mut st: PullHttpState, move stream: PullHttpStream) {
 
 /// Ferme le handle d'un flux retiré de l'état (annulation/`close`).
 pub fn pull_http_close_stream(move stream: PullHttpStream) needs { a1code.wire.Client } {
-    let PullHttpStream { id: _, handle, acc: _, pending: _, done: _, timed_out: _ } = move stream
+    let PullHttpStream { id: _, handle, acc: _, pending: _, done: _, timed_out: _, retry_url: _, retry_body: _, retry_api_key: _, stream_attempt: _ } = move stream
     close_optional_handle(move handle)
 }
 
@@ -2628,7 +2766,7 @@ pub fn pull_http_close_stream(move stream: PullHttpStream) needs { a1code.wire.C
 pub fn pull_http_state_drop(move st: std.sync.Mutex<PullHttpState>) needs { a1code.wire.Client } {
     let PullHttpState { streams, next_id: _ } = std.sync.Mutex.into_inner(move st)
     for stream in move streams {
-        let PullHttpStream { id: _, handle, acc: _, pending: _, done: _, timed_out: _ } = move stream
+        let PullHttpStream { id: _, handle, acc: _, pending: _, done: _, timed_out: _, retry_url: _, retry_body: _, retry_api_key: _, stream_attempt: _ } = move stream
         close_optional_handle(move handle)
     }
 }
@@ -2686,61 +2824,50 @@ pub fn chat_reply_once(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiM
     reply_from_text(text)?
 }
 
-/// Réponse streamée SSE Chat Completions : mêmes mappings d'erreur que
-/// [[reply_once]].
+/// Réponse streamée SSE Chat Completions : mêmes mappings d'erreur et
+/// retentatives transitoires (dont 502/`provider_unavailable` avant toute
+/// sortie) que le chemin pull [[PullHttpStream]].
 pub fn chat_reply_streaming(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiMessage>, api_key: str, tools_cached: str) -> (Vec<str>, a1code.model.Reply) needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
     require_model(cfg)?
+    let url: str = chat_url(cfg.api_base)
     let body: str = request_body_with_tools(cfg, messages, true, tools_cached)
-    let (_, _, handle): (u16, a1code.wire.Headers, a1code.wire.BodyHandle) = open_stream_with_retry(chat_url(cfg.api_base), body, api_key)?
-    defer a1code.wire.Client.close_body_quiet(move handle)
-    let acc: DeltaAcc = delta_acc_new()
-    let pending: Vec<u8> = []
+    let (_, _, handle, used_attempt): (u16, a1code.wire.Headers, a1code.wire.BodyHandle, u64) = open_stream_with_retry_from(url.clone(), body.clone(), api_key.clone(), 0u64)?
+    let stream: PullHttpStream = PullHttpStream {
+        id: 0u64,
+        handle: .Some(handle),
+        acc: delta_acc_new(),
+        pending: [],
+        done: false,
+        timed_out: false,
+        retry_url: url,
+        retry_body: body,
+        retry_api_key: api_key.clone(),
+        stream_attempt: used_attempt,
+    }
     let chunks: Vec<str> = []
-    let finished: bool = false
-    let guard: StreamGuard = stream_guard_new()
     loop {
-        if finished {
-            break
-        }
-        let read_res: Result<a1code.wire.ClientBodyChunk, a1code.wire.ClientError> = read_body_cancellable(mut handle, 16384u64)
-        let chunk: a1code.wire.ClientBodyChunk = match read_res {
-            .Ok(value) => value,
-            .Err(error) => {
-                if a1code.agent.CancelToken.cancelled() || is_cancelled_error(error.clone()) {
-                    fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
+        let (next_stream, chunk): (PullHttpStream, a1code.model.PullChunk) = pull_http_next_one(move stream)?
+        stream = next_stream
+        match chunk {
+            .Text { text } => chunks.push(text),
+            .Thinking => {}
+            .ThinkingText { .. } => {}
+            .Usage { .. } => {}
+            .Cancelled => {
+                let was_timeout: bool = stream.timed_out
+                let token_cancelled: bool = a1code.agent.CancelToken.cancelled()
+                pull_http_close_stream(move stream)
+                let detail: str = if was_timeout && !token_cancelled {
+                    "délai d'inactivité SSE dépassé"
+                } else {
+                    a1code.model.CANCELLED_DETAIL
                 }
-                match error {
-                    a1code.wire.ClientError.Request { kind: a1code.wire.RequestError.Timeout { .. }, .. } => {
-                        fail a1code.model.ModelError.Unavailable { detail: "délai d'inactivité SSE dépassé" }
-                    }
-                    _ => fail a1code.model.ModelError.Unavailable { detail: client_error_detail(error) },
-                }
+                fail a1code.model.ModelError.Unavailable { detail }
             }
-        }
-        let body_done: bool = chunk.done
-        if chunk.data.view_of().len() > 0u64 {
-            guard.mark_begun()
-        }
-        pending.push_bytes(chunk.data.view_of())
-        let processed: Result<(DeltaAcc, Vec<u8>, bool), a1code.model.ModelError> = pull_http_process_lines(move acc, move pending, body_done)
-        let (next_acc, next_pending, fin): (DeltaAcc, Vec<u8>, bool) = match processed {
-            .Ok(triple) => triple,
-            .Err(error) => fail error,
-        }
-        acc = next_acc
-        pending = next_pending
-        let drained: Vec<str> = delta_acc_drain_text_chunks(mut acc)
-        for piece in move drained {
-            chunks.push(piece)
-        }
-        if fin || body_done {
-            finished = true
+            .Done => break,
         }
     }
-    let (tail_chunks, reply) = delta_acc_finish(move acc)?
-    for piece in move tail_chunks {
-        chunks.push(piece)
-    }
+    let reply: a1code.model.Reply = pull_http_finish_stream(move stream)?
     (chunks, reply)
 }
 
@@ -3636,9 +3763,10 @@ pub layer a1code.model_http.HttpModel(move cfg: a1code.config.Config, api_key: s
     fn open(messages: Vec<a1code.chat.ApiMessage>) -> u64 fails { a1code.model.ModelError } {
         require_model(cfg)?
         let tools_cached: str = chat_tools_json_for(cfg.clone())
+        let url: str = chat_url(cfg.api_base)
         let body: str = request_body_with_tools(cfg, messages, true, tools_cached)
-        let (_, _, handle): (u16, a1code.wire.Headers, a1code.wire.BodyHandle) = open_stream_with_retry(chat_url(cfg.api_base), body, api_key)?
-        pull_http.with(|mut st: PullHttpState| -> u64 { pull_http_insert(mut st, move handle) })
+        let (_, _, handle, used_attempt): (u16, a1code.wire.Headers, a1code.wire.BodyHandle, u64) = open_stream_with_retry_from(url.clone(), body.clone(), api_key.clone(), 0u64)?
+        pull_http.with(|mut st: PullHttpState| -> u64 { pull_http_insert(mut st, move handle, move url, move body, api_key.clone(), used_attempt) })
     }
 
     fn next_chunk(id: u64) -> a1code.model.PullChunk fails { a1code.model.ModelError } {

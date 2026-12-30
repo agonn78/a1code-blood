@@ -4563,6 +4563,78 @@ priv fn apply_compaction_outcome(move state: a1code.events.State, summary: str, 
     (state, messages)
 }
 
+/// Vrai si `prompt` est une courte demande de reprise (« reprend »,
+/// « recommence », « continue », « retry », etc.) après ponctuation finale
+/// ignorée. Pur.
+priv fn is_resume_prompt(prompt: str) -> bool {
+    let trimmed: str = std.text.lower(prompt.trim().clone())
+    loop {
+        if trimmed.is_empty() {
+            return false
+        }
+        let last: u8 = trimmed.byte(trimmed.len() - 1u64)
+        if last == 46u8 || last == 33u8 || last == 63u8 || last == 32u8 || last == 9u8 {
+            trimmed = trimmed[0u64..trimmed.len() - 1u64].clone()
+            continue
+        }
+        break
+    }
+    trimmed == "reprend" || trimmed == "reprends" || trimmed == "reprenons" || trimmed == "recommence" || trimmed == "recommences" || trimmed == "continue" || trimmed == "continues" || trimmed == "continuons" || trimmed == "relance" || trimmed == "réessaie" || trimmed == "reessaie" || trimmed == "réessaye" || trimmed == "reessaye" || trimmed == "retry" || trimmed == "resume"
+}
+
+/// Vrai si l'historique contient déjà des progrès (appel/résultat d'outil ou
+/// réponse assistante non vide) depuis le précédent message utilisateur. Pur.
+priv fn has_progress_since_last_user(history: Vec<a1code.chat.ApiMessage>, skip_trailing_user: bool) -> bool {
+    if history.is_empty() {
+        return false
+    }
+    let idx: u64 = history.len()
+    if skip_trailing_user && history[idx - 1u64].role == "user" {
+        idx -= 1u64
+    }
+    while idx > 0u64 {
+        idx -= 1u64
+        let msg = history[idx].clone()
+        if msg.role == "user" {
+            return false
+        }
+        if msg.role == "tool" {
+            return true
+        }
+        if msg.role == "assistant" && (msg.tool_calls is .Some(_) || !msg.content.trim().is_empty()) {
+            return true
+        }
+    }
+    false
+}
+
+/// Quand le tour précédent s'est interrompu/échoué et que l'utilisateur envoie
+/// un court mot de reprise (« reprend », « recommence », « continue »…),
+/// enrichit uniquement le message envoyé au modèle (le journal garde le texte
+/// brut saisi) pour qu'il poursuive exactement là où il s'est arrêté au lieu
+/// de tout refaire depuis le début. Pur.
+priv fn apply_resume_context(move messages: Vec<a1code.chat.ApiMessage>, prompt: str, prev_turn_unfinished: bool) -> Vec<a1code.chat.ApiMessage> {
+    if !prev_turn_unfinished || !is_resume_prompt(prompt) || messages.is_empty() {
+        return messages
+    }
+    let has_progress: bool = has_progress_since_last_user(messages.clone(), true)
+    match messages.try_pop() {
+        .Some(last) => {
+            if last.role == "user" {
+                let prefix: str = if has_progress {
+                    "[reprise après erreur temporaire] La dernière requête modèle a été interrompue par une erreur réseau/fournisseur. Tout ce qui précède (lectures, appels d'outils et modifications déjà effectuées) est déjà acquis et enregistré. Ne recommence PAS depuis le début et ne refais pas les étapes déjà terminées : reprends exactement à l'étape suivante.\n\nMessage de l'utilisateur : "
+                } else {
+                    "[reprise après erreur temporaire] La dernière requête modèle a été interrompue par une erreur réseau/fournisseur avant toute réponse. Traite directement la demande précédente de l'utilisateur sans redemander de confirmation.\n\nMessage de l'utilisateur : "
+                }
+                last.content = "${prefix}${last.content}"
+            }
+            messages.push(move last)
+        }
+        .None => {}
+    }
+    messages
+}
+
 priv fn run_turn_core_outcome(move state: a1code.events.State, prompt: str, limits: Limits, move images: Vec<a1code.image_input.ImageAttachment>, mut procs: SessionProcs) -> TurnRunOutcome needs { a1code.model.StreamingPull, a1code.agent.Approvals, a1code.agent.Questions, a1code.agent.DeltaSink, a1code.agent.CancelToken, a1code.agent.SubagentRunner, a1code.agent.SubagentProgress, a1code.agent.ReadBatchRunner, a1code.agent.BashRunner, a1code.agent.EventSink, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     let emitted: Vec<a1code.events.Event> = []
     // Répertoire de travail de la session (`/cd`, projeté dans l'état) :
@@ -4575,6 +4647,7 @@ priv fn run_turn_core_outcome(move state: a1code.events.State, prompt: str, limi
     let policy_cfg = a1code.config_file.load_policy_config(workspace.clone())
     // Mentions `@fichier` : le texte développé est journalisé et envoyé.
     let expanded_prompt: str = expand_mentions(prompt, workspace)
+    let prev_turn_unfinished: bool = !state.last_turn_finished
     let image_note: str = if images.is_empty() { "" } else { " ${a1code.image_input.format_line(images)}" }
     state = emit_live(move state, .UserPrompt { text: expanded_prompt.clone(), image_note: image_note.clone() }, mut emitted)
     // Le message utilisateur courant porte les images en mémoire pour tout le
@@ -4597,6 +4670,7 @@ priv fn run_turn_core_outcome(move state: a1code.events.State, prompt: str, limi
         .Some(snapshot) => snapshot,
         .None => state.history.clone(),
     }
+    messages = apply_resume_context(move messages, expanded_prompt, prev_turn_unfinished)
     let skills_text: str = if !state.cached_system_prompt.is_empty() && state.cached_system_prompt_code_mode == code_mode {
         state.cached_system_prompt.clone()
     } else {
@@ -8993,4 +9067,74 @@ test "agent: hook allow ne contourne ni un Deny de policy ni un refus sandbox" {
         let (s, _) = run_turn(move a1code.events.initial(), "lance echo", default_limits())?
         assert transcript_has(s, "sandbox strict : bwrap introuvable")
     }
+}
+
+test "agent: is_resume_prompt reconnaît les courts mots de reprise, pas les phrases" {
+    assert is_resume_prompt("reprend")
+    assert is_resume_prompt("  Reprends ! ")
+    assert is_resume_prompt("continue.")
+    assert is_resume_prompt("recommence")
+    assert is_resume_prompt("Retry")
+    assert is_resume_prompt("réessaie")
+    assert !is_resume_prompt("")
+    assert !is_resume_prompt("   ")
+    assert !is_resume_prompt("bonjour")
+    assert !is_resume_prompt("reprends le fichier src/main.blood et corrige le bug")
+    assert !is_resume_prompt("continue à expliquer ce module en détail")
+}
+
+test "agent: has_progress_since_last_user détecte texte, tool_calls et résultats d'outil" {
+    let empty: Vec<a1code.chat.ApiMessage> = []
+    assert !has_progress_since_last_user(empty, true)
+    let only_user: Vec<a1code.chat.ApiMessage> = [a1code.chat.text("user", "q")]
+    assert !has_progress_since_last_user(only_user.clone(), true)
+    assert !has_progress_since_last_user(only_user, false)
+    let assistant_text: Vec<a1code.chat.ApiMessage> = [a1code.chat.text("user", "q"), a1code.chat.text("assistant", "ok")]
+    assert has_progress_since_last_user(assistant_text, true)
+    let empty_assistant: Vec<a1code.chat.ApiMessage> = [a1code.chat.text("user", "q"), a1code.chat.text("assistant", "  ")]
+    assert !has_progress_since_last_user(empty_assistant, true)
+    let with_tools: Vec<a1code.chat.ApiMessage> = [
+        a1code.chat.text("user", "lis"),
+        a1code.chat.assistant_tool_calls([a1code.chat.tool_call("c1", "read_file", "{}")]),
+        a1code.chat.tool_result("c1", "contenu"),
+        a1code.chat.text("user", "reprend"),
+    ]
+    assert has_progress_since_last_user(with_tools.clone(), true)
+    assert !has_progress_since_last_user(with_tools, false)
+    let tool_only: Vec<a1code.chat.ApiMessage> = [a1code.chat.tool_result("c1", "x")]
+    assert has_progress_since_last_user(tool_only, true)
+}
+
+test "agent: apply_resume_context enrichit le message avec progrès, sans progrès, et laisse intact sinon" {
+    let with_progress: Vec<a1code.chat.ApiMessage> = [
+        a1code.chat.text("user", "lis a.txt"),
+        a1code.chat.assistant_tool_calls([a1code.chat.tool_call("c1", "read_file", "{\"path\":\"a.txt\"}")]),
+        a1code.chat.tool_result("c1", "contenu"),
+        a1code.chat.text("user", "reprend"),
+    ]
+    let out = apply_resume_context(with_progress, "reprend", true)
+    assert out.len() == 4u64
+    assert out[3].role == "user"
+    assert out[3].content.contains("déjà acquis")
+    assert out[3].content.contains("reprends exactement")
+    assert out[3].content.ends_with("Message de l'utilisateur : reprend")
+    assert out[0].content == "lis a.txt"
+
+    let no_progress: Vec<a1code.chat.ApiMessage> = [
+        a1code.chat.text("user", "q"),
+        a1code.chat.text("user", "recommence"),
+    ]
+    let out2 = apply_resume_context(no_progress, "recommence", true)
+    assert out2[1].content.contains("avant toute réponse")
+    assert out2[1].content.contains("sans redemander de confirmation")
+    assert out2[1].content.ends_with("Message de l'utilisateur : recommence")
+
+    let finished: Vec<a1code.chat.ApiMessage> = [a1code.chat.text("user", "reprend")]
+    let out3 = apply_resume_context(finished, "reprend", false)
+    assert out3[0].content == "reprend"
+
+    let long_prompt: str = "Peux-tu reprendre le module et corriger les tests qui échouent ?"
+    let long_msg: Vec<a1code.chat.ApiMessage> = [a1code.chat.text("user", long_prompt.clone())]
+    let out4 = apply_resume_context(long_msg, long_prompt.clone(), true)
+    assert out4[0].content == long_prompt
 }
