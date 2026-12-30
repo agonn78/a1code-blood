@@ -1,0 +1,438 @@
+namespace a1code.changes
+
+// Journal de changements de fichiers adressé par hash : les contenus avant
+// et après sont conservés en clair sous `.a1code/changes/blobs/<hash>` et
+// chaque modification est ajoutée en JSONL à `.a1code/changes/log.jsonl`.
+// Aucune dépendance de compression : seuls le hash FNV-1a 64 bits et des
+// écritures atomiques suffisent.
+
+/// Taille maximale d'un contenu conservé dans un blob (10 Mio). Au-delà,
+/// l'entrée est journalisée mais marquée `restorable: false`.
+pub const MAX_BLOB_BYTES: u64 = 10_485_760
+
+pub const CHANGES_DIR: str = ".a1code/changes"
+pub const BLOBS_DIR: str = ".a1code/changes/blobs"
+pub const LOG_PATH: str = ".a1code/changes/log.jsonl"
+pub const UNDONE_PATH: str = ".a1code/undone.json"
+
+/// Une modification de fichier : `before_hash`/`after_hash` valent `None`
+/// pour un fichier absent (création ou suppression), `restorable` vaut
+/// `false` si un contenu dépasse [[MAX_BLOB_BYTES]].
+@derive(std.Json, Eq, Show)
+pub struct ChangeRecord {
+    path: str
+    before_hash: Option<str>
+    after_hash: Option<str>
+    restorable: bool
+    label: str
+}
+
+/// État redo persisté atomiquement dans `.a1code/undone.json` : les records
+/// de session retirés par un undo et la séquence d'ancrage.
+@derive(std.Json, Eq, Show)
+pub struct UndoneState {
+    records: Vec<a1code.events.Record> = []
+    anchor_seq: u64 = 0u64
+}
+
+/// Refus explicite d'une opération de changement : conflit avec le contenu
+/// présent sur disque, entrée non restaurable ou blob manquant.
+@derive(Eq, Show)
+pub enum ChangeError {
+    Conflict { path: str, expected: str, actual: str }
+    NotRestorable { path: str }
+    MissingBlob { hash: str }
+}
+
+/// Hash FNV-1a 64 bits déterministe du contenu UTF-8 de `text`, en 16
+/// caractères hexadécimaux minuscules. Pur.
+pub fn hash_text(text: str) -> str {
+    let hash: u64 = 14_695_981_039_346_656_037u64
+    let prime: u64 = 1_099_511_628_211u64
+    for i in 0..text.len() {
+        let b: u64 = text.byte(i).to_u64()
+        hash = hash ^ b
+        hash = std.u64.wrapping_mul(hash, prime)
+    }
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    for i in 0..16u64 {
+        let shift: u64 = (15u64 - i) * 4u64
+        let nib: u64 = (hash >> shift) & 15u64
+        out.push(digits[nib..nib + 1u64].clone())
+    }
+    out
+}
+
+priv fn blob_path(hash: str) -> str {
+    "${BLOBS_DIR}/${hash}"
+}
+
+priv fn hash_of(content: Option<str>) -> Option<str> {
+    match content {
+        .Some(text) => .Some(hash_text(text)),
+        .None => .None,
+    }
+}
+
+priv fn hash_label(value: Option<str>) -> str {
+    match value {
+        .Some(h) => h.clone(),
+        .None => "absent",
+    }
+}
+
+priv fn ensure_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent: Option<str> = try { .Some(std.path.parent(path)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    match parent {
+        .Some(p) => if !p.is_empty() {
+            std.sys.Fs.make_dir_all(p)?
+        },
+        .None => {},
+    }
+}
+
+priv fn ensure_blob(hash: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path: str = blob_path(hash)
+    if !std.sys.Fs.exists(path.clone())? {
+        std.sys.Fs.make_dir_all(BLOBS_DIR)?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+    }
+}
+
+priv fn append_log_entry(rec: ChangeRecord) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(CHANGES_DIR)?
+    let line: str = std.json.encode(rec)
+    let fd = std.sys.Fs.open(LOG_PATH, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str("${line}\n"))?
+}
+
+priv fn read_optional(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(path)? {
+        return .None
+    }
+    .Some(std.sys.Fs.read_text(path)?)
+}
+
+priv fn put_optional(path: str, content: Option<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match content {
+        .Some(text) => {
+            ensure_parent(path)?
+            std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+        }
+        .None => if std.sys.Fs.exists(path)? {
+            std.sys.Fs.remove(path)?
+        },
+    }
+}
+
+priv fn load_blob(hash: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ChangeError } {
+    let path: str = blob_path(hash)
+    if !std.sys.Fs.exists(path.clone())? {
+        fail ChangeError.MissingBlob { hash: hash.clone() }
+    }
+    std.sys.Fs.read_text(path)?
+}
+
+/// Enregistre une modification de `path` : hashes des contenus `before` et
+/// `after` (`None` = fichier absent), blobs conservés si les deux contenus
+/// tiennent dans [[MAX_BLOB_BYTES]], puis ligne ajoutée au journal. Retourne
+/// le record écrit.
+pub fn record_change(path: str, before: Option<str>, after: Option<str>, label: str) -> ChangeRecord needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before_hash: Option<str> = hash_of(before)
+    let after_hash: Option<str> = hash_of(after)
+    let before_too_large: bool = match before {
+        .Some(text) => text.len() > MAX_BLOB_BYTES,
+        .None => false,
+    }
+    let after_too_large: bool = match after {
+        .Some(text) => text.len() > MAX_BLOB_BYTES,
+        .None => false,
+    }
+    let restorable: bool = !before_too_large && !after_too_large
+    if restorable {
+        match before {
+            .Some(text) => ensure_blob(before_hash ?? "", text)?,
+            .None => {},
+        }
+        match after {
+            .Some(text) => ensure_blob(after_hash ?? "", text)?,
+            .None => {},
+        }
+    }
+    let rec = ChangeRecord {
+        path: path.clone(),
+        before_hash,
+        after_hash,
+        restorable,
+        label: label.clone(),
+    }
+    append_log_entry(rec.clone())?
+    rec
+}
+
+/// Annule `rec` : le fichier sur disque doit encore correspondre à
+/// `after_hash` (sinon `ChangeError.Conflict`, aucune écriture), puis le
+/// contenu `before` est restauré depuis son blob (ou le fichier supprimé).
+pub fn undo_change(rec: ChangeRecord) -> () needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ChangeError } {
+    if !rec.restorable {
+        fail ChangeError.NotRestorable { path: rec.path.clone() }
+    }
+    let current: Option<str> = read_optional(rec.path.clone())?
+    let current_hash: Option<str> = hash_of(current)
+    if current_hash != rec.after_hash {
+        fail ChangeError.Conflict {
+            path: rec.path.clone(),
+            expected: hash_label(rec.after_hash),
+            actual: hash_label(current_hash),
+        }
+    }
+    let before_content: Option<str> = match rec.before_hash {
+        .Some(h) => .Some(load_blob(h)?),
+        .None => .None,
+    }
+    put_optional(rec.path.clone(), before_content)?
+}
+
+/// Rétablit `rec` : le fichier sur disque doit encore correspondre à
+/// `before_hash` (sinon `ChangeError.Conflict`, aucune écriture), puis le
+/// contenu `after` est restauré depuis son blob (ou le fichier supprimé).
+pub fn redo_change(rec: ChangeRecord) -> () needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ChangeError } {
+    if !rec.restorable {
+        fail ChangeError.NotRestorable { path: rec.path.clone() }
+    }
+    let current: Option<str> = read_optional(rec.path.clone())?
+    let current_hash: Option<str> = hash_of(current)
+    if current_hash != rec.before_hash {
+        fail ChangeError.Conflict {
+            path: rec.path.clone(),
+            expected: hash_label(rec.before_hash),
+            actual: hash_label(current_hash),
+        }
+    }
+    let after_content: Option<str> = match rec.after_hash {
+        .Some(h) => .Some(load_blob(h)?),
+        .None => .None,
+    }
+    put_optional(rec.path.clone(), after_content)?
+}
+
+/// Écrit atomiquement l'état redo `state` dans `.a1code/undone.json`.
+pub fn save_undone(state: UndoneState) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_parent(UNDONE_PATH)?
+    let text: str = std.json.encode(state)
+    std.sys.Fs.write_atomic(UNDONE_PATH, std.bytes.of_str(text))?
+}
+
+/// Relit l'état redo ; `None` si le sidecar est absent, `std.Malformed` si
+/// son JSON est invalide.
+pub fn load_undone() -> Option<UndoneState> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(UNDONE_PATH)? {
+        return .None
+    }
+    let text: str = std.sys.Fs.read_text(UNDONE_PATH)?
+    let state: UndoneState = try { std.json.decode<UndoneState>(text)? } catch {
+        std.json.Bad { at, .. } => fail std.Malformed { at: at },
+    }
+    .Some(state)
+}
+
+/// Supprime le sidecar redo s'il existe (idempotent).
+pub fn clear_undone() -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(UNDONE_PATH)? {
+        std.sys.Fs.remove(UNDONE_PATH)?
+    }
+}
+
+test "hash_text : FNV-1a 64 bits déterministe, 16 hexadécimaux minuscules" {
+    assert hash_text("") == "cbf29ce484222325"
+    assert hash_text("a") == "af63dc4c8601ec8c"
+    assert hash_text("foobar") == "85944171f73967e8"
+    assert hash_text("hello") == "a430d84680aabd0b"
+    assert hash_text("café") == "48e8823acfa40d89"
+    assert hash_text("café") == hash_text("café")
+    assert hash_text("café") != hash_text("cafe")
+    assert hash_text("café").len() == 16u64
+    assert hash_text("👨‍👩‍👧") == hash_text("👨‍👩‍👧")
+    assert hash_text("👨‍👩‍👧") != hash_text("👨👩👧")
+}
+
+test "record_change écrit blobs et journal, puis undo/redo restaurent le contenu" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt", "v2")?
+        let rec = record_change("a.txt", .Some("v1"), .Some("v2"), "édition")?
+        assert rec.path == "a.txt"
+        assert rec.before_hash == .Some(hash_text("v1"))
+        assert rec.after_hash == .Some(hash_text("v2"))
+        assert rec.restorable
+        assert rec.label == "édition"
+        assert std.sys.Fs.read_text("${BLOBS_DIR}/${hash_text("v1")}")? == "v1"
+        assert std.sys.Fs.read_text("${BLOBS_DIR}/${hash_text("v2")}")? == "v2"
+        let log = std.sys.Fs.read_text(LOG_PATH)?
+        assert log.contains("\"path\":\"a.txt\"")
+        assert log.contains("\"label\":\"édition\"")
+        assert log.ends_with("\n")
+        undo_change(rec.clone())?
+        assert std.sys.Fs.read_text("a.txt")? == "v1"
+        redo_change(rec.clone())?
+        assert std.sys.Fs.read_text("a.txt")? == "v2"
+    }
+}
+
+test "undo/redo gèrent création et suppression de fichier" {
+    provide { std.sys.MemFs } {
+        let created = record_change("neuf.txt", .None, .Some("contenu"), "création")?
+        assert created.before_hash is .None
+        assert created.after_hash == .Some(hash_text("contenu"))
+        std.sys.write_text("neuf.txt", "contenu")?
+        undo_change(created.clone())?
+        assert !std.sys.Fs.exists("neuf.txt")?
+        redo_change(created.clone())?
+        assert std.sys.Fs.read_text("neuf.txt")? == "contenu"
+        let deleted = record_change("neuf.txt", .Some("contenu"), .None, "suppression")?
+        assert deleted.after_hash is .None
+        std.sys.Fs.remove("neuf.txt")?
+        undo_change(deleted.clone())?
+        assert std.sys.Fs.read_text("neuf.txt")? == "contenu"
+        redo_change(deleted)? 
+        assert !std.sys.Fs.exists("neuf.txt")?
+    }
+}
+
+test "undo_change refuse un conflit si le fichier ne correspond plus à after_hash" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt", "v2")?
+        let rec = record_change("a.txt", .Some("v1"), .Some("v2"), "édition")?
+        std.sys.write_text("a.txt", "v3 externe")?
+        let conflict = try {
+            undo_change(rec.clone())?
+            false
+        } catch {
+            ChangeError.Conflict { path, .. } => path == "a.txt",
+            ChangeError.NotRestorable { .. } => false,
+            ChangeError.MissingBlob { .. } => false,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert conflict
+        assert std.sys.Fs.read_text("a.txt")? == "v3 externe"
+    }
+}
+
+test "redo_change refuse un conflit si le fichier ne correspond plus à before_hash" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt", "v2")?
+        let rec = record_change("a.txt", .Some("v1"), .Some("v2"), "édition")?
+        undo_change(rec.clone())?
+        assert std.sys.Fs.read_text("a.txt")? == "v1"
+        std.sys.write_text("a.txt", "v1 modifié")?
+        let conflict = try {
+            redo_change(rec.clone())?
+            false
+        } catch {
+            ChangeError.Conflict { path, .. } => path == "a.txt",
+            ChangeError.NotRestorable { .. } => false,
+            ChangeError.MissingBlob { .. } => false,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert conflict
+        assert std.sys.Fs.read_text("a.txt")? == "v1 modifié"
+    }
+}
+
+test "undo_change refuse un fichier recréé quand after_hash diffère" {
+    provide { std.sys.MemFs } {
+        let rec = record_change("absent.txt", .Some("v0"), .None, "suppression")?
+        std.sys.write_text("absent.txt", "recréé")?
+        let conflict = try {
+            undo_change(rec)?
+            false
+        } catch {
+            ChangeError.Conflict { .. } => true,
+            ChangeError.NotRestorable { .. } => false,
+            ChangeError.MissingBlob { .. } => false,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert conflict
+        assert std.sys.Fs.read_text("absent.txt")? == "recréé"
+    }
+}
+
+test "contenu > 10 Mio : entrée marquée restorable false et undo/redo refusés" {
+    provide { std.sys.MemFs } {
+        let big: str = std.text.repeat("a", MAX_BLOB_BYTES + 1u64)
+        let rec = record_change("gros.bin", .Some(big.clone()), .Some("petit"), "trop gros")?
+        assert !rec.restorable
+        assert rec.before_hash == .Some(hash_text(big))
+        assert rec.after_hash == .Some(hash_text("petit"))
+        assert !std.sys.Fs.exists("${BLOBS_DIR}/${hash_text(big)}")?
+        let log = std.sys.Fs.read_text(LOG_PATH)?
+        assert log.contains("\"restorable\":false")
+        std.sys.write_text("gros.bin", "petit")?
+        let refused_undo = try {
+            undo_change(rec.clone())?
+            false
+        } catch {
+            ChangeError.NotRestorable { .. } => true,
+            ChangeError.Conflict { .. } => false,
+            ChangeError.MissingBlob { .. } => false,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert refused_undo
+        let refused_redo = try {
+            redo_change(rec)?
+            false
+        } catch {
+            ChangeError.NotRestorable { .. } => true,
+            ChangeError.Conflict { .. } => false,
+            ChangeError.MissingBlob { .. } => false,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert refused_redo
+        assert std.sys.Fs.read_text("gros.bin")? == "petit"
+    }
+}
+
+test "undone.json : round-trip atomique, lecture absente et clear idempotent" {
+    provide { std.sys.MemFs } {
+        assert load_undone()? is .None
+        clear_undone()?
+        let state = UndoneState {
+            records: [
+                a1code.events.Record { seq: 4u64, event: .UserPrompt { text: "bonjour" } },
+                a1code.events.Record { seq: 5u64, event: .AssistantText { text: "réponse" } },
+            ],
+            anchor_seq: 3u64,
+        }
+        save_undone(state.clone())?
+        assert std.sys.Fs.exists(UNDONE_PATH)?
+        let loaded = load_undone()?
+        assert loaded == .Some(state)
+        clear_undone()?
+        assert !std.sys.Fs.exists(UNDONE_PATH)?
+        assert load_undone()? is .None
+        clear_undone()?
+    }
+}
+
+test "load_undone échoue en Malformed sur un sidecar JSON invalide" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".a1code")?
+        std.sys.write_text(UNDONE_PATH, "pas du json")?
+        let malformed = try {
+            let _ = load_undone()?
+            false
+        } catch {
+            std.Malformed { .. } => true,
+            std.sys.IoError { .. } => false,
+        }
+        assert malformed
+    }
+}
