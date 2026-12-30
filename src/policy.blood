@@ -18,23 +18,95 @@ pub enum Decision {
     Deny { reason: str }
 }
 
+/// Retire les points et espaces finaux d'un segment de chemin pour la
+/// normalisation de sensibilité (style Windows/NTFS : `.env.`, `.env `,
+/// `.ssh.`), sans jamais toucher "." ni "..".
+priv fn trim_segment_tail(seg: str) -> str {
+    if seg == "." || seg == ".." {
+        return seg.clone()
+    }
+    let end: u64 = seg.len()
+    while end > 0u64 {
+        let b: u8 = seg.byte(end - 1u64)
+        if b == '.' || b == ' ' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if end == 0u64 {
+        seg[0u64..0u64].clone()
+    } else {
+        seg[0u64..end].clone()
+    }
+}
+
+/// Vrai si `seg` (déjà en minuscules) est un alias court NTFS-like d'un nom
+/// sensible (`git~1`, `env~1`, `ssh~1`, `aws~1` : préfixe alphabétique suivi
+/// de `~` puis uniquement de chiffres).
+priv fn is_sensitive_short_alias(seg: str) -> bool {
+    let tilde: u64 = seg.len()
+    for i in 0..seg.len() {
+        if seg.byte(i) == '~' {
+            tilde = i
+            break
+        }
+    }
+    if tilde == 0u64 || tilde + 1u64 >= seg.len() {
+        return false
+    }
+    let prefix: str = seg[0u64..tilde].clone()
+    let digits: str = seg[tilde + 1u64..seg.len()].clone()
+    if !is_all_digits(digits) {
+        return false
+    }
+    prefix == "git" || prefix == "env" || prefix == "ssh" || prefix == "aws"
+}
+
 /// Vrai si un segment du chemin (insensible à la casse) désigne un secret
 /// d'environnement ou un dossier SSH : ".env", ".envrc", ".ENV.local",
-/// ".ssh" comme segment entier — couvre "dir/.envrc", ".ENV", ".env/x".
+/// ".ssh" comme segment entier — couvre "dir/.envrc", ".ENV", ".env/x",
+/// y compris avec points/espaces finaux (`.env.`, `.env `, `.ssh.`) et
+/// alias courts NTFS-like (`ENV~1`, `SSH~1`).
 priv fn has_secret_segment(path: str) -> bool {
-    let lower: str = std.text.lower(path.clone())
-    for seg in lower.split("/") {
+    for raw in path.split("/") {
+        let seg: str = std.text.lower(trim_segment_tail(raw.clone()))
         if seg == ".ssh" || seg.starts_with(".env") {
+            return true
+        }
+        if is_sensitive_short_alias(seg) {
             return true
         }
     }
     false
 }
 
+/// Vrai si `path` cible un sous-chemin Git sensible (`.git/hooks`,
+/// `.git/config`, `.git/info`, `.git/commondir`), y compris via un alias
+/// court `GIT~1` ou des points/espaces finaux.
+priv fn has_protected_git_subpath(path: str) -> bool {
+    let prev_git: bool = false
+    for raw in path.split("/") {
+        let seg: str = std.text.lower(trim_segment_tail(raw.clone()))
+        if prev_git && (seg == "hooks" || seg == "config" || seg == "info" || seg == "commondir") {
+            return true
+        }
+        prev_git = seg == ".git" || is_sensitive_short_alias_for(seg, "git")
+    }
+    false
+}
+
+priv fn is_sensitive_short_alias_for(seg: str, prefix_wanted: str) -> bool {
+    if !is_sensitive_short_alias(seg.clone()) {
+        return false
+    }
+    seg.starts_with(prefix_wanted.clone()) && seg[prefix_wanted.len()..seg.len()].starts_with("~")
+}
+
 /// Motifs de chemins jamais manipulés sans demande explicite (secrets, clés, credentials).
 pub fn is_sensitive(path: str) -> bool {
-    let lower: str = std.text.lower(path)
-    lower.ends_with(".env")
+    let lower: str = std.text.lower(path.clone())
+    if lower.ends_with(".env")
         || lower.contains(".env.")
         || lower.ends_with(".key")
         || lower.ends_with(".pem")
@@ -44,7 +116,18 @@ pub fn is_sensitive(path: str) -> bool {
         || lower.contains("id_ed25519")
         || lower.contains("credentials")
         || lower.contains(".ssh/")
-        || has_secret_segment(path)
+        || has_secret_segment(path.clone())
+        || has_protected_git_subpath(path.clone())
+    {
+        return true
+    }
+    for raw in path.split("/") {
+        let seg: str = std.text.lower(trim_segment_tail(raw.clone()))
+        if seg.ends_with(".key") || seg.ends_with(".pem") || seg.ends_with(".p12") || seg.ends_with(".pfx") {
+            return true
+        }
+    }
+    false
 }
 
 /// Résout lexicalement les segments d'un chemin découpé sur '/' : les
@@ -200,26 +283,285 @@ pub fn permission_pattern_match(pattern: str, text: str) -> bool {
     text == pattern
 }
 
+/// Budget maximal de dépliage des wrappers `bash` (anti-contournement).
+priv const MAX_WRAPPER_DEPTH: u64 = 4u64
+
+/// Découpe une commande `bash` en mots simples (guillemets simples/doubles
+/// retirés, espaces/tabulations séparateurs). Utilisé uniquement pour le
+/// dépliage défensif des wrappers, jamais pour l'exécution.
+priv fn split_bash_words(line: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let in_token: bool = false
+    let quote: u8 = 0
+    for i in 0..line.len() {
+        let b: u8 = line.byte(i)
+        if quote == '\'' {
+            if b == '\'' {
+                quote = 0
+            } else {
+                cur.push_byte(b)
+            }
+        } else if quote == '"' {
+            if b == '"' {
+                quote = 0
+            } else {
+                cur.push_byte(b)
+            }
+        } else if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            if in_token {
+                tokens.push(std.text.from_utf8_lossy(cur.view_of()))
+                cur.clear()
+                in_token = false
+            }
+        } else if b == '\'' {
+            quote = '\''
+            in_token = true
+        } else if b == '"' {
+            quote = '"'
+            in_token = true
+        } else {
+            cur.push_byte(b)
+            in_token = true
+        }
+    }
+    if in_token {
+        tokens.push(std.text.from_utf8_lossy(cur.view_of()))
+    }
+    tokens
+}
+
+/// Nom de base en minuscules d'un mot de commande (`/usr/bin/env` -> `env`).
+priv fn bash_word_base(word: str) -> str {
+    let slash: u64 = word.len()
+    for i in 0..word.len() {
+        if word.byte(i) == '/' {
+            slash = i
+        }
+    }
+    if slash < word.len() {
+        std.text.lower(word[slash + 1u64..word.len()].clone())
+    } else {
+        std.text.lower(word.clone())
+    }
+}
+
+/// Saute les options d'un wrapper à partir de `start` ; les options listées
+/// dans `arg_opts` consomment l'argument suivant. S'arrête au premier mot qui
+/// ne commence pas par `-` (ou après `--`).
+priv fn skip_wrapper_options(words: Vec<str>, start: u64, arg_opts: Vec<str>) -> u64 {
+    let i: u64 = start
+    let stop: bool = false
+    while i < words.len() && !stop {
+        let w: str = words[i].clone()
+        if w == "--" {
+            i += 1u64
+            stop = true
+        } else if w.len() > 1u64 && w.starts_with("-") {
+            if arg_opts.contains(w.clone()) {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else {
+            stop = true
+        }
+    }
+    if i > words.len() {
+        words.len()
+    } else {
+        i
+    }
+}
+
+/// Position de la commande interne d'un wrapper plat (`env`, `sudo`,
+/// `timeout`...) dans `words` ; le booléen signale l'absence de commande.
+priv fn wrapper_inner_start(base: str, words: Vec<str>) -> (u64, bool) {
+    let i: u64 = 1u64
+    if base == "env" {
+        i = skip_wrapper_options(words.clone(), 1u64, ["-u", "--unset", "-C", "--chdir", "-S", "--split-string"])
+        let stop: bool = false
+        while i < words.len() && !stop {
+            let w: str = words[i].clone()
+            if w.contains("=") && !w.starts_with("-") {
+                i += 1u64
+            } else {
+                stop = true
+            }
+        }
+    } else if base == "command" {
+        i = skip_wrapper_options(words.clone(), 1u64, [])
+    } else if base == "builtin" {
+        i = if words.len() > 2u64 && words[1].clone() == "--" { 2u64 } else { 1u64 }
+    } else if base == "exec" {
+        i = skip_wrapper_options(words.clone(), 1u64, ["-a"])
+    } else if base == "nohup" {
+        i = skip_wrapper_options(words.clone(), 1u64, [])
+    } else if base == "nice" {
+        i = skip_wrapper_options(words.clone(), 1u64, ["-n", "--adjustment"])
+    } else if base == "stdbuf" {
+        i = skip_wrapper_options(words.clone(), 1u64, ["-i", "-o", "-e", "--input", "--output", "--error"])
+    } else if base == "timeout" {
+        i = skip_wrapper_options(words.clone(), 1u64, ["-s", "--signal", "-k", "--kill-after"])
+        if i < words.len() {
+            i += 1u64
+        }
+    } else if base == "sudo" {
+        i = skip_wrapper_options(words.clone(), 1u64, ["-u", "-g", "-h", "-p", "-C", "-D", "-r", "-t", "-T", "-U", "-R", "-a", "--user", "--group", "--host", "--prompt", "--close-from", "--chdir", "--role", "--type", "--command-timeout", "--other-user", "--chroot", "--login-class"])
+        let stop: bool = false
+        while i < words.len() && !stop {
+            let w: str = words[i].clone()
+            if w.contains("=") && !w.starts_with("-") {
+                i += 1u64
+            } else {
+                stop = true
+            }
+        }
+    } else if base == "xargs" {
+        i = skip_wrapper_options(words.clone(), 1u64, ["-a", "--arg-file", "-d", "--delimiter", "-E", "--eof", "-I", "--replace", "-L", "--max-lines", "-n", "--max-args", "-P", "--max-procs", "-s", "--max-chars", "--process-slot-var"])
+    }
+    (i, i >= words.len())
+}
+
+/// Extrait la commande interne d'un wrapper courant s'il y en a un en tête de
+/// `cmd` : retourne `(wrapper_reconnu, commande_interne, suspect)`. `suspect`
+/// est vrai pour un wrapper malformé (ex. `sh -c` sans argument).
+priv fn unwrap_bash_once(cmd: str) -> (bool, str, bool) {
+    let words: Vec<str> = split_bash_words(cmd.clone())
+    if words.is_empty() {
+        return (false, "", false)
+    }
+    let base: str = bash_word_base(words[0].clone())
+    if base == "sh" || base == "bash" || base == "dash" {
+        let i: u64 = 1u64
+        let has_c: bool = false
+        let stop: bool = false
+        while i < words.len() && !stop {
+            let w: str = words[i].clone()
+            if w == "--" {
+                i += 1u64
+                stop = true
+            } else if (w.starts_with("-") || w.starts_with("+")) && w.len() > 1u64 {
+                if w == "-o" || w == "+o" {
+                    i += 2u64
+                    continue
+                }
+                if !w.starts_with("--") {
+                    for j in 1..w.len() {
+                        if w.byte(j) == 'c' {
+                            has_c = true
+                        }
+                    }
+                }
+                i += 1u64
+                if has_c {
+                    stop = true
+                }
+            } else {
+                stop = true
+            }
+        }
+        if has_c {
+            if i < words.len() {
+                return (true, words[i].clone(), false)
+            }
+            return (true, "", true)
+        }
+        return (false, "", false)
+    }
+    if base == "env" || base == "command" || base == "builtin" || base == "exec"
+        || base == "nohup" || base == "nice" || base == "timeout" || base == "stdbuf"
+        || base == "sudo" || base == "xargs"
+    {
+        let (start, empty) = wrapper_inner_start(base.clone(), words.clone())
+        if empty || start >= words.len() {
+            return (true, "", true)
+        }
+        let inner: str = std.text.join(words.slice(start, words.len()), " ")
+        return (true, inner, false)
+    }
+    (false, "", false)
+}
+
+/// Sujets à tester pour les règles `deny`/`ask` d'un `bash` : le sujet brut
+/// puis chaque commande déroulée tant que le budget de profondeur le permet.
+/// Le booléen `suspect` signale un budget dépassé ou un wrapper malformé.
+priv fn bash_subject_variants(subject: str, max_depth: u64) -> (Vec<str>, bool) {
+    let out: Vec<str> = [subject.clone()]
+    let current: str = subject.clone()
+    let depth: u64 = 0u64
+    let suspicious: bool = false
+    let done: bool = false
+    while !done {
+        let (wrapped, inner, bad) = unwrap_bash_once(current.clone())
+        if !wrapped {
+            done = true
+        } else if bad {
+            suspicious = true
+            done = true
+        } else if depth >= max_depth {
+            suspicious = true
+            done = true
+        } else {
+            out.push(inner.clone())
+            current = inner
+            depth += 1u64
+        }
+    }
+    (out, suspicious)
+}
+
+priv fn rule_matches_any(pattern: str, variants: Vec<str>) -> bool {
+    for v in variants {
+        if permission_pattern_match(pattern, v) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_deny_rule_for(tool: str, rules: Vec<PermissionRule>) -> bool {
+    for r in rules {
+        if r.action == "deny" && (r.tool == "*" || r.tool == tool) {
+            return true
+        }
+    }
+    false
+}
+
 /// Décision centralisée avec profil + règles déclaratives (deny > ask >
 /// allow > défaut du profil > décision de base). Invariants absolus :
 /// - écriture sur chemin sensible => TOUJOURS Deny (aucune règle ne contourne) ;
 /// - lecture de chemin sensible => Ask sauf deny explicite ;
 /// - hors workspace => jamais Allow (forcé Ask) ;
-/// - une règle `allow` n'est honorée que dans le workspace.
+/// - une règle `allow` n'est honorée que dans le workspace ;
+/// - pour `bash`, les règles `deny`/`ask` s'appliquent au sujet brut ET à la
+///   commande déroulée des wrappers (`env`, `sudo`, `timeout`, `sh -c`...) ;
+///   budget dépassé avec règle deny `bash` => Ask fail-closed.
 pub fn decide_with_config(effect: Effect, tool: str, path: str, subject: str, workspace: str, cfg: PolicyConfig) -> Decision {
     if effect == .Write && is_sensitive(path) {
         return .Deny { reason: "écriture sur un chemin sensible refusée" }
     }
+    let subject_variants: Vec<str> = [subject.clone()]
+    let bash_suspect: bool = false
+    if tool == "bash" {
+        let (variants, suspicious) = bash_subject_variants(subject.clone(), MAX_WRAPPER_DEPTH)
+        subject_variants = variants
+        bash_suspect = suspicious
+    }
     for r in cfg.rules.clone() {
-        if (r.tool == "*" || r.tool == tool) && permission_pattern_match(r.pattern.clone(), subject) && r.action == "deny" {
+        if (r.tool == "*" || r.tool == tool) && rule_matches_any(r.pattern.clone(), subject_variants) && r.action == "deny" {
             return .Deny { reason: "règle de permission deny : ${tool} ${r.pattern}" }
         }
+    }
+    if tool == "bash" && bash_suspect && has_deny_rule_for(tool.clone(), cfg.rules.clone()) {
+        return .Ask
     }
     if effect == .Read && is_sensitive(path) {
         return .Ask
     }
     for r in cfg.rules.clone() {
-        if (r.tool == "*" || r.tool == tool) && permission_pattern_match(r.pattern.clone(), subject) && r.action == "ask" {
+        if (r.tool == "*" || r.tool == tool) && rule_matches_any(r.pattern.clone(), subject_variants) && r.action == "ask" {
             return .Ask
         }
     }
@@ -244,12 +586,22 @@ pub fn explicit_allow(effect: Effect, tool: str, path: str, subject: str, worksp
     if effect == .Write && is_sensitive(path) {
         return false
     }
+    let subject_variants: Vec<str> = [subject.clone()]
+    let bash_suspect: bool = false
+    if tool == "bash" {
+        let (variants, suspicious) = bash_subject_variants(subject.clone(), MAX_WRAPPER_DEPTH)
+        subject_variants = variants
+        bash_suspect = suspicious
+    }
     for r in cfg.rules.clone() {
-        if (r.tool == "*" || r.tool == tool) && permission_pattern_match(r.pattern.clone(), subject) {
+        if (r.tool == "*" || r.tool == tool) && rule_matches_any(r.pattern.clone(), subject_variants) {
             if r.action == "deny" || r.action == "ask" {
                 return false
             }
         }
+    }
+    if tool == "bash" && bash_suspect && has_deny_rule_for(tool.clone(), cfg.rules.clone()) {
+        return false
     }
     if effect == .Read && is_sensitive(path) {
         return false
@@ -798,6 +1150,50 @@ priv fn git_readonly_proof(argv: Vec<str>, cwd: str, workspace: str) -> bool {
     true
 }
 
+/// Options dangereuses refusées explicitement en tête de preuve lecture-seule
+/// (défense en profondeur, même si l'allowlist évolue) : exécution de
+/// commande externe (`grep --pre`, `find -exec...`), écriture de fichier
+/// (`sort -o`, `git --output`), configuration/injection Git (`git -c`,
+/// `--git-dir`, `--exec-path`...). `--no-ext-diff` et `--no-textconv`
+/// restent autorisés pour `git`.
+priv fn has_forbidden_readonly_option(prog: str, argv: Vec<str>) -> bool {
+    let is_git: bool = prog == "git"
+    for i in 1..argv.len() {
+        let a: str = argv[i].clone()
+        if prog == "grep" || prog == "rg" {
+            if a == "--pre" || a.starts_with("--pre=") || a == "--pre-glob" || a.starts_with("--pre-glob=") {
+                return true
+            }
+        } else if prog == "find" {
+            if a == "-exec" || a == "-execdir" || a == "-ok" || a == "-okdir"
+                || a == "-delete" || a == "-fls" || a == "-fprint"
+                || a == "-fprint0" || a == "-fprintf"
+            {
+                return true
+            }
+        } else if prog == "sort" {
+            if a == "-o" || a.starts_with("-o")
+                || a == "--output" || a.starts_with("--output=")
+                || a == "--compress-program" || a.starts_with("--compress-program=")
+            {
+                return true
+            }
+        } else if is_git {
+            if a == "-c" || a.starts_with("-c")
+                || a == "--output" || a.starts_with("--output=")
+                || a == "--ext-diff" || a == "--textconv"
+                || a == "--upload-pack" || a.starts_with("--upload-pack=")
+                || a == "--exec-path" || a.starts_with("--exec-path=")
+                || a == "--git-dir" || a.starts_with("--git-dir=")
+                || a == "--work-tree" || a.starts_with("--work-tree=")
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
 /// Prédicat pur unique de preuve lecture-seule d'un `bash` (argv direct,
 /// sans shell) : l'appelant passe le cwd RÉSOLU (même résolution qu'à
 /// l'exécution) et le workspace de la session. Fail-closed : tout doute
@@ -821,6 +1217,9 @@ pub fn bash_readonly_proof(argv: Vec<str>, cwd: str, workspace: str) -> bool {
         }
     }
     let prog: str = argv[0].clone()
+    if has_forbidden_readonly_option(prog.clone(), argv.clone()) {
+        return false
+    }
     if prog == "echo" {
         return true
     }
@@ -1016,6 +1415,121 @@ test "permissions : deny > allow, sensible toujours Deny, auto-edit borné au wo
     assert explicit_allow(.Write, "write_file", "a.blood", "a.blood", ".", cfg_auto.clone())
     assert !explicit_allow(.Read, "read_file", "a.blood", "a.blood", ".", cfg_auto.clone())
     assert decision_name(decide_with_config(.Read, "read_file", "a.blood", "a.blood", ".", cfg_allow)) == "allow"
+}
+
+test "chemins sensibles : points/espaces finaux, alias courts NTFS et sous-chemins git" {
+    assert is_sensitive(".env.")
+    assert is_sensitive(".env ")
+    assert is_sensitive("dir/.env. ")
+    assert is_sensitive(".SSH")
+    assert is_sensitive("dir/.ssh.")
+    assert is_sensitive("GIT~1")
+    assert is_sensitive("git~2/config")
+    assert is_sensitive("ENV~1")
+    assert is_sensitive("SSH~1")
+    assert is_sensitive("AWS~1")
+    assert is_sensitive(".git/hooks/pre-commit")
+    assert is_sensitive(".git/config")
+    assert is_sensitive(".git/info/exclude")
+    assert is_sensitive(".git/commondir")
+    assert !is_sensitive("src/events.blood")
+    assert !is_sensitive("README.md")
+    assert !is_sensitive(".")
+    assert !is_sensitive("..")
+    assert !is_sensitive(".git/HEAD")
+    assert decide(.Write, ".env.") is .Deny { .. }
+    assert decide(.Write, "GIT~1/config") is .Deny { .. }
+    assert decide(.Write, ".git/config") is .Deny { .. }
+    assert is_inside_workspace("a/../b", ".")
+    assert normalized_segments("a/../b") == ["b"]
+    assert normalized_segments("../secret") == ["..", "secret"]
+}
+
+test "bash_readonly_proof refuse explicitement les options dangereuses" {
+    assert !bash_readonly_proof(["grep", "--pre", "cat", "mot", "f.txt"], ".", ".")
+    assert !bash_readonly_proof(["grep", "--pre=cat", "mot", "f.txt"], ".", ".")
+    assert !bash_readonly_proof(["grep", "--pre-glob", "*.txt", "mot", "f.txt"], ".", ".")
+    assert !bash_readonly_proof(["grep", "--pre-glob=*.txt", "mot", "f.txt"], ".", ".")
+    assert !bash_readonly_proof(["rg", "--pre", "cat", "mot", "f.txt"], ".", ".")
+    assert !bash_readonly_proof(["rg", "--pre=cat", "mot", "f.txt"], ".", ".")
+    assert !bash_readonly_proof(["rg", "--pre-glob", "*.txt", "mot", "f.txt"], ".", ".")
+    assert !bash_readonly_proof(["rg", "--pre-glob=*.txt", "mot", "f.txt"], ".", ".")
+    assert !bash_readonly_proof(["find", "-exec", "rm", "{}", ";"], ".", ".")
+    assert !bash_readonly_proof(["find", ".", "-execdir", "rm", "{}", ";"], ".", ".")
+    assert !bash_readonly_proof(["find", ".", "-ok", "rm", "{}", ";"], ".", ".")
+    assert !bash_readonly_proof(["find", ".", "-okdir", "rm", "{}", ";"], ".", ".")
+    assert !bash_readonly_proof(["find", ".", "-delete"], ".", ".")
+    assert !bash_readonly_proof(["find", ".", "-fls", "out"], ".", ".")
+    assert !bash_readonly_proof(["find", ".", "-fprint", "out"], ".", ".")
+    assert !bash_readonly_proof(["find", ".", "-fprint0", "out"], ".", ".")
+    assert !bash_readonly_proof(["find", ".", "-fprintf", "out", "%p"], ".", ".")
+    assert !bash_readonly_proof(["sort", "-o", "out", "f"], ".", ".")
+    assert !bash_readonly_proof(["sort", "-oout", "f"], ".", ".")
+    assert !bash_readonly_proof(["sort", "--output", "out", "f"], ".", ".")
+    assert !bash_readonly_proof(["sort", "--output=out", "f"], ".", ".")
+    assert !bash_readonly_proof(["sort", "--compress-program", "sh", "f"], ".", ".")
+    assert !bash_readonly_proof(["sort", "--compress-program=sh", "f"], ".", ".")
+    assert !bash_readonly_proof(["git", "--output", "/tmp/x", "log"], ".", ".")
+    assert !bash_readonly_proof(["git", "--output=/tmp/x", "log"], ".", ".")
+    assert !bash_readonly_proof(["git", "log", "--output=/tmp/x"], ".", ".")
+    assert !bash_readonly_proof(["git", "log", "--ext-diff"], ".", ".")
+    assert !bash_readonly_proof(["git", "log", "--textconv"], ".", ".")
+    assert !bash_readonly_proof(["git", "--upload-pack", "sh", "log"], ".", ".")
+    assert !bash_readonly_proof(["git", "--upload-pack=sh", "log"], ".", ".")
+    assert !bash_readonly_proof(["git", "--exec-path", "log"], ".", ".")
+    assert !bash_readonly_proof(["git", "--exec-path=/tmp", "log"], ".", ".")
+    assert !bash_readonly_proof(["git", "--git-dir", "/tmp/g", "log"], ".", ".")
+    assert !bash_readonly_proof(["git", "--git-dir=/tmp/g", "log"], ".", ".")
+    assert !bash_readonly_proof(["git", "--work-tree", "/tmp/w", "log"], ".", ".")
+    assert !bash_readonly_proof(["git", "--work-tree=/tmp/w", "log"], ".", ".")
+    assert !bash_readonly_proof(["git", "-c", "core.pager=sh", "log"], ".", ".")
+    assert bash_readonly_proof(["git", "diff", "--no-ext-diff", "--no-textconv", "--", "src/x"], ".", ".")
+    assert bash_readonly_proof(["git", "show", "--no-ext-diff", "--no-textconv", "--", "src/x"], ".", ".")
+    assert bash_readonly_proof(["grep", "-n", "mot", "f.txt"], ".", ".")
+}
+
+test "bash : règles deny/ask appliquées aux commandes déroulées sous wrappers" {
+    let rules: Vec<PermissionRule> = [
+        PermissionRule { tool: "bash", pattern: "rm*", action: "deny" },
+        PermissionRule { tool: "bash", pattern: "curl*", action: "ask" },
+        PermissionRule { tool: "bash", pattern: "*", action: "allow" },
+    ]
+    let cfg = PolicyConfig { profile: .Default, rules }
+    assert decide_with_config(.Exec, "bash", ".", "rm -rf /", ".", cfg.clone()) is .Deny { .. }
+    assert decide_with_config(.Exec, "bash", ".", "env rm -rf /", ".", cfg.clone()) is .Deny { .. }
+    assert decide_with_config(.Exec, "bash", ".", "sudo rm x", ".", cfg.clone()) is .Deny { .. }
+    assert decide_with_config(.Exec, "bash", ".", "timeout 5 curl http://x", ".", cfg.clone()) == .Ask
+    assert decide_with_config(.Exec, "bash", ".", "sh -c \"curl http://x\"", ".", cfg.clone()) == .Ask
+    assert decide_with_config(.Exec, "bash", ".", "bash -c 'rm x'", ".", cfg.clone()) is .Deny { .. }
+    assert decide_with_config(.Exec, "bash", ".", "dash -c \"rm x\"", ".", cfg.clone()) is .Deny { .. }
+    assert decide_with_config(.Exec, "bash", ".", "xargs -n 1 rm", ".", cfg.clone()) is .Deny { .. }
+    assert decide_with_config(.Exec, "bash", ".", "env timeout 5 curl http://x", ".", cfg.clone()) == .Ask
+    assert decide_with_config(.Exec, "bash", ".", "nohup nice -n 10 rm x", ".", cfg.clone()) is .Deny { .. }
+    assert decide_with_config(.Exec, "bash", ".", "command rm x", ".", cfg.clone()) is .Deny { .. }
+    assert decide_with_config(.Exec, "bash", ".", "builtin rm x", ".", cfg.clone()) is .Deny { .. }
+    assert decide_with_config(.Exec, "bash", ".", "exec rm x", ".", cfg.clone()) is .Deny { .. }
+    assert decide_with_config(.Exec, "bash", ".", "stdbuf -oL rm x", ".", cfg.clone()) is .Deny { .. }
+    assert decide_with_config(.Exec, "bash", ".", "sudo -u root rm x", ".", cfg.clone()) is .Deny { .. }
+    assert !explicit_allow(.Exec, "bash", ".", "env rm -rf /", ".", cfg.clone())
+    assert explicit_allow(.Exec, "bash", ".", "ls -la", ".", cfg.clone())
+}
+
+test "bash : profondeur de wrappers dépassée fail-closed en Ask si deny bash" {
+    let rules: Vec<PermissionRule> = [
+        PermissionRule { tool: "bash", pattern: "rm*", action: "deny" },
+        PermissionRule { tool: "bash", pattern: "*", action: "allow" },
+    ]
+    let cfg = PolicyConfig { profile: .Default, rules }
+    let deep: str = "env env env env env rm -rf /"
+    assert decide_with_config(.Exec, "bash", ".", deep.clone(), ".", cfg.clone()) == .Ask
+    assert !explicit_allow(.Exec, "bash", ".", deep.clone(), ".", cfg.clone())
+    let cfg_no_deny = PolicyConfig { profile: .Default, rules: [PermissionRule { tool: "bash", pattern: "*", action: "allow" }] }
+    assert decide_with_config(.Exec, "bash", ".", deep, ".", cfg_no_deny) == .Allow
+    let cfg_direct = PolicyConfig { profile: .Default, rules: [
+        PermissionRule { tool: "bash", pattern: "env env*", action: "deny" },
+        PermissionRule { tool: "bash", pattern: "*", action: "allow" },
+    ] }
+    assert decide_with_config(.Exec, "bash", ".", "env env env env env rm -rf /", ".", cfg_direct) is .Deny { .. }
 }
 
 priv fn decision_name(d: Decision) -> str {
