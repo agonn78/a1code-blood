@@ -1,0 +1,419 @@
+namespace a1code.roles
+
+// Découverte et chargement des rôles d'agents (fichiers markdown
+// `.a1code/agents/*.md` du projet puis dossier utilisateur). Le frontmatter
+// YAML-like entre `---` décrit le rôle ; le corps markdown fournit les
+// instructions. Bornes : 32 Ko par fichier, 32 rôles, jamais d'échec global.
+
+/// Nombre maximal de rôles retenus après tri par nom.
+pub const MAX_ROLES: u64 = 32
+/// Taille maximale d'un fichier de rôle lu (32 Ko) : au-delà, il est ignoré.
+pub const MAX_ROLE_FILE_BYTES: u64 = 32_768
+/// Dossier des rôles du projet, relatif au répertoire courant.
+pub const PROJECT_ROLES_DIR: str = ".a1code/agents"
+/// Variable XDG du dossier de configuration utilisateur.
+pub const XDG_CONFIG_HOME_ENV: str = "XDG_CONFIG_HOME"
+/// Variable du répertoire personnel (repli du dossier utilisateur).
+pub const HOME_ENV: str = "HOME"
+
+/// Un rôle d'agent découvert : métadonnées du frontmatter, instructions
+/// markdown du corps et chemin du fichier source.
+@derive(Eq, Show)
+pub struct AgentRole {
+    name: str
+    description: str
+    model: str
+    effort: str
+    max_turns: u64
+    tools: Vec<str>
+    isolated: bool
+    instructions: str
+    path: str
+}
+
+/// Valeur de `name` dans l'environnement, `None` si absente ou vide.
+priv fn env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var(name) else { return .None }
+    if v.is_empty() { .None } else { .Some(v) }
+}
+
+/// Dossiers de rôles cherchés, dans l'ordre : le projet
+/// `.a1code/agents` puis l'utilisateur — `$XDG_CONFIG_HOME/a1code/agents`
+/// si défini, sinon `$HOME/.a1code/agents`. Une variable vide vaut absente ;
+/// sans XDG ni HOME, seul le dossier projet est rendu. Dédupliqué.
+priv fn role_dirs() -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = [PROJECT_ROLES_DIR.clone()]
+    let xdg = env_nonempty(XDG_CONFIG_HOME_ENV)
+    let user_dir: Option<str> = match xdg {
+        .Some(d) => .Some(std.path.join(d, "a1code/agents")),
+        .None => match env_nonempty(HOME_ENV) {
+            .Some(h) => .Some(std.path.join(h, ".a1code/agents")),
+            .None => .None,
+        },
+    }
+    if user_dir is .Some(u) && !dirs.contains(u.clone()) {
+        dirs.push(u)
+    }
+    dirs
+}
+
+/// Lit un fichier de rôle borné à [[MAX_ROLE_FILE_BYTES]], `None` sur toute
+/// erreur (absent, > 32 Ko, non régulier, illisible, UTF-8 invalide).
+priv fn read_role_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded(path, MAX_ROLE_FILE_BYTES)?
+        .Some(bytes.to_str()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    text
+}
+
+/// Nom de repli tiré du nom de fichier (`relecteur.md` => `relecteur`).
+priv fn role_name_from_file(file_name: str) -> str {
+    let parts = file_name.split("/")
+    let base: str = if parts.is_empty() { file_name.clone() } else { parts[parts.len() - 1u64].clone() }
+    if base.ends_with(".md") && base.len() > 3u64 {
+        base[0..base.len() - 3u64].clone()
+    } else {
+        base
+    }
+}
+
+/// Découpe une liste d'outils séparés par des virgules et/ou des espaces
+/// (crochets et guillemets englobants tolérés), dédupliquée dans l'ordre.
+priv fn parse_tools(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cleaned: str = raw.trim().clone().replace("[", "").replace("]", "").replace("\t", " ")
+    for part in cleaned.split(",") {
+        for token in part.split(" ") {
+            let t: str = token.trim().clone()
+            if t.is_empty() {
+                continue
+            }
+            let quoted: bool = t.len() >= 2u64 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'")))
+            let unquoted: str = if quoted { t[1u64..t.len() - 1u64].clone() } else { t.clone() }
+            if !unquoted.is_empty() && !out.contains(unquoted.clone()) {
+                out.push(unquoted)
+            }
+        }
+    }
+    out
+}
+
+/// Restreint les outils d'un rôle enfant à ceux du parent : `role_tools`
+/// vide => hérite de `parent_tools` ; sinon intersection stricte, dans
+/// l'ordre du parent, sans doublon. Un rôle enfant ne reçoit jamais un
+/// outil absent de `parent_tools`.
+pub fn narrow_tools(role_tools: Vec<str>, parent_tools: Vec<str>) -> Vec<str> {
+    if role_tools.is_empty() {
+        return parent_tools.clone()
+    }
+    let out: Vec<str> = []
+    for i in 0..parent_tools.len() {
+        let tool: str = parent_tools[i].clone()
+        if role_tools.contains(tool.clone()) && !out.contains(tool.clone()) {
+            out.push(tool)
+        }
+    }
+    out
+}
+
+/// Parse un fichier de rôle : frontmatter YAML-like entre `---` (`name`,
+/// `description`, `model`, `effort`, `max_turns`, `tools`, `isolated`) et
+/// corps markdown = `instructions`. Sans frontmatter, le nom vient de
+/// `fallback_name` et tout le texte sert d'instructions. Les outils sont
+/// normalisés/dédoublonnés via [[narrow_tools]].
+priv fn parse_role(text: str, fallback_name: str, path: str) -> AgentRole {
+    let name: str = fallback_name.clone()
+    let description: str = ""
+    let model: str = ""
+    let effort: str = ""
+    let max_turns: u64 = 0u64
+    let tools: Vec<str> = []
+    let isolated: bool = false
+    let instructions: str = ""
+    let lines = text.lines()
+    if lines.is_empty() || lines[0].trim() != "---" {
+        instructions = text.trim().clone()
+        let tools_norm = narrow_tools(tools.clone(), tools)
+        return AgentRole { name, description, model, effort, max_turns, tools: tools_norm, isolated, instructions, path: path.clone() }
+    }
+    let in_frontmatter: bool = true
+    let closed: bool = false
+    let body: Vec<str> = []
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        if in_frontmatter {
+            if line.trim() == "---" {
+                in_frontmatter = false
+                closed = true
+                continue
+            }
+            let colon: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound { .. } => .None }
+            let .Some(idx) = colon else { continue }
+            let key = line[0..idx].trim()
+            let value: str = line[idx + 1u64..].trim().clone()
+            if key == "name" {
+                if !value.is_empty() {
+                    name = value.clone()
+                }
+            } else if key == "description" {
+                description = value.clone()
+            } else if key == "model" {
+                model = value.clone()
+            } else if key == "effort" {
+                effort = value.clone()
+            } else if key == "max_turns" {
+                max_turns = try { std.num.parse_u64(value.clone())? } catch {
+                    std.Malformed { .. } => 0u64,
+                    std.Overflow { .. } => 0u64,
+                }
+            } else if key == "tools" {
+                let parsed = parse_tools(value.clone())
+                for j in 0..parsed.len() {
+                    let t = parsed[j].clone()
+                    if !tools.contains(t.clone()) {
+                        tools.push(t)
+                    }
+                }
+            } else if key == "isolated" {
+                let lowered: str = std.text.lower(value.clone())
+                isolated = lowered == "true" || lowered == "1" || lowered == "yes" || lowered == "on"
+            }
+        } else {
+            body.push(line)
+        }
+    }
+    if closed || body.len() > 0 {
+        instructions = std.text.join(body, "\n").trim().clone()
+    }
+    let tools_norm = narrow_tools(tools.clone(), tools)
+    AgentRole { name, description, model, effort, max_turns, tools: tools_norm, isolated, instructions, path: path.clone() }
+}
+
+/// Découvre les rôles des dossiers de [[role_dirs]] : chaque fichier `.md`
+/// lisible (<= 32 Ko) donne un [[AgentRole]]. Un rôle du projet masque un
+/// rôle utilisateur de même `name`. Toute erreur unitaire est ignorée ;
+/// résultat trié par `name` puis tronqué à [[MAX_ROLES]].
+pub fn load_roles() -> Vec<AgentRole> needs { std.sys.Env, std.sys.Fs } {
+    let roles: Vec<AgentRole> = []
+    let dirs = role_dirs()
+    for d in 0..dirs.len() {
+        let dir = dirs[d].clone()
+        let present: bool = try { std.sys.Fs.exists(dir.clone())? } catch { std.sys.IoError { .. } => false }
+        if !present {
+            continue
+        }
+        let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir.clone())?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(entries) = entries else { continue }
+        for e in 0..entries.len() {
+            if entries[e].kind == .Dir {
+                continue
+            }
+            let file_name = entries[e].name.clone()
+            if !file_name.ends_with(".md") {
+                continue
+            }
+            let role_path = std.path.join(dir, file_name.clone())
+            let .Some(text) = read_role_text(role_path.clone()) else { continue }
+            let role = parse_role(text, role_name_from_file(file_name), role_path)
+            let shadowed: bool = false
+            for i in 0..roles.len() {
+                if roles[i].name == role.name {
+                    shadowed = true
+                }
+            }
+            if !shadowed {
+                roles.push(role)
+            }
+        }
+    }
+    roles.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    if roles.len() > MAX_ROLES {
+        roles = roles.slice(0, MAX_ROLES)
+    }
+    roles
+}
+
+test "narrow_tools : role_tools vide => hérite de parent_tools" {
+    let parent: Vec<str> = ["read_file", "write_file", "bash"]
+    assert narrow_tools([], parent.clone()) == parent
+    assert narrow_tools([], []) == []
+}
+
+test "narrow_tools : intersection stricte dans l'ordre du parent" {
+    let parent: Vec<str> = ["read_file", "write_file", "bash", "grep"]
+    let role: Vec<str> = ["grep", "read_file", "exec_absent", "write_file"]
+    assert narrow_tools(role, parent.clone()) == ["read_file", "write_file", "grep"]
+    assert narrow_tools(["outil_interdit"], parent.clone()) == []
+    assert narrow_tools(["bash"], parent) == ["bash"]
+}
+
+test "narrow_tools : aucun outil du rôle absent du parent n'est transmis" {
+    let parent: Vec<str> = ["read_file"]
+    let out = narrow_tools(["read_file", "write_file", "bash"], parent)
+    assert out == ["read_file"]
+}
+
+test "role_dirs : projet puis utilisateur (XDG prime sur HOME, HOME repli, vide vaut absent)" {
+    let env_xdg = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/xdg"), ("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(env_xdg) } {
+        assert role_dirs() == [".a1code/agents", "/xdg/a1code/agents"]
+    }
+    let env_home = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(env_home) } {
+        assert role_dirs() == [".a1code/agents", "/home/u/.a1code/agents"]
+    }
+    let env_empty = std.sys.EnvMap.from([("XDG_CONFIG_HOME", ""), ("HOME", "")])?
+    provide { std.sys.Env.Fixed(env_empty) } {
+        assert role_dirs() == [".a1code/agents"]
+    }
+    provide { std.sys.Env.Empty } {
+        assert role_dirs() == [".a1code/agents"]
+    }
+}
+
+test "load_roles : découverte projet et utilisateur, frontmatter complet et instructions" {
+    let env_map = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/xdg")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all(".a1code/agents")?
+        std.sys.write_text(".a1code/agents/relecteur.md", "---\nname: relecteur\ndescription: Relit le code\nmodel: openai/gpt-5\neffort: high\nmax_turns: 12\ntools: read_file, grep write_file\nisolated: true\n---\n# Instructions\nRelis attentivement.\n")?
+        std.sys.Fs.make_dir_all("/xdg/a1code/agents")?
+        std.sys.write_text("/xdg/a1code/agents/aide.md", "---\nname: aide\ntools: [read_file, \"bash\"]\nisolated: false\n---\nAide simple.\n")?
+        let roles = load_roles()
+        assert roles.len() == 2u64
+        assert roles[0].name == "aide"
+        assert roles[0].description == ""
+        assert roles[0].model == ""
+        assert roles[0].effort == ""
+        assert roles[0].max_turns == 0u64
+        assert roles[0].tools == ["read_file", "bash"]
+        assert !roles[0].isolated
+        assert roles[0].instructions == "Aide simple."
+        assert roles[0].path == "/xdg/a1code/agents/aide.md"
+        assert roles[1].name == "relecteur"
+        assert roles[1].description == "Relit le code"
+        assert roles[1].model == "openai/gpt-5"
+        assert roles[1].effort == "high"
+        assert roles[1].max_turns == 12u64
+        assert roles[1].tools == ["read_file", "grep", "write_file"]
+        assert roles[1].isolated
+        assert roles[1].instructions == "# Instructions\nRelis attentivement."
+        assert roles[1].path == ".a1code/agents/relecteur.md"
+    }
+}
+
+test "load_roles : XDG_CONFIG_HOME prioritaire sur HOME" {
+    let env_map = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/xdg"), ("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/xdg/a1code/agents")?
+        std.sys.write_text("/xdg/a1code/agents/xdg.md", "---\nname: xdg\n---\n")?
+        std.sys.Fs.make_dir_all("/home/u/.a1code/agents")?
+        std.sys.write_text("/home/u/.a1code/agents/home.md", "---\nname: home\n---\n")?
+        let roles = load_roles()
+        assert roles.len() == 1u64
+        assert roles[0].name == "xdg"
+    }
+}
+
+test "load_roles : repli $HOME/.a1code/agents sans XDG" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all("/home/u/.a1code/agents")?
+        std.sys.write_text("/home/u/.a1code/agents/aide.md", "---\nname: aide\ndescription: depuis home\n---\ncorps\n")?
+        let roles = load_roles()
+        assert roles.len() == 1u64
+        assert roles[0].name == "aide"
+        assert roles[0].description == "depuis home"
+        assert roles[0].path == "/home/u/.a1code/agents/aide.md"
+    }
+}
+
+test "load_roles : sans frontmatter, nom du fichier et corps = instructions" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all(".a1code/agents")?
+        std.sys.write_text(".a1code/agents/brut.md", "# Simple\nFais ceci.\n")?
+        let roles = load_roles()
+        assert roles.len() == 1u64
+        assert roles[0].name == "brut"
+        assert roles[0].description == ""
+        assert roles[0].model == ""
+        assert roles[0].max_turns == 0u64
+        assert roles[0].tools == []
+        assert !roles[0].isolated
+        assert roles[0].instructions == "# Simple\nFais ceci."
+    }
+}
+
+test "load_roles : frontmatter partiel et max_turns invalide retombent sur défauts" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all(".a1code/agents")?
+        std.sys.write_text(".a1code/agents/partiel.md", "---\nname: partiel\ndescription: decrit\nmax_turns: abc\n---\n")?
+        let roles = load_roles()
+        assert roles.len() == 1u64
+        assert roles[0].name == "partiel"
+        assert roles[0].description == "decrit"
+        assert roles[0].model == ""
+        assert roles[0].max_turns == 0u64
+        assert roles[0].instructions == ""
+    }
+}
+
+test "load_roles : rôle projet prioritaire sur rôle utilisateur de même nom" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_map) } {
+        std.sys.Fs.make_dir_all(".a1code/agents")?
+        std.sys.write_text(".a1code/agents/commun.md", "---\nname: commun\ndescription: projet\n---\n")?
+        std.sys.Fs.make_dir_all("/home/u/.a1code/agents")?
+        std.sys.write_text("/home/u/.a1code/agents/commun.md", "---\nname: commun\ndescription: utilisateur\n---\n")?
+        let roles = load_roles()
+        assert roles.len() == 1u64
+        assert roles[0].description == "projet"
+        assert roles[0].path == ".a1code/agents/commun.md"
+    }
+}
+
+test "load_roles : fichier de plus de 32 Ko ignoré, fichiers non .md et dossiers ignorés" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all(".a1code/agents")?
+        std.sys.write_text(".a1code/agents/gros.md", "---\nname: gros\n---\n${std.text.repeat("x", 33_000)}")?
+        std.sys.write_text(".a1code/agents/petit.md", "---\nname: petit\ndescription: ok\n---\n")?
+        std.sys.write_text(".a1code/agents/notes.txt", "---\nname: txt\n---\n")?
+        std.sys.Fs.make_dir_all(".a1code/agents/sous.md")?
+        std.sys.write_text(".a1code/agents/sous.md/x.md", "---\nname: cache\n---\n")?
+        let roles = load_roles()
+        assert roles.len() == 1u64
+        assert roles[0].name == "petit"
+    }
+}
+
+test "load_roles : dossiers absents => liste vide" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        assert load_roles() == []
+    }
+}
+
+test "load_roles : trié par name et plafonné à 32 rôles" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all(".a1code/agents")?
+        let i: u64 = 0
+        while i < 33u64 {
+            let name: str = if i < 10u64 { "r0${i}" } else { "r${i}" }
+            std.sys.write_text(".a1code/agents/f${i}.md", "---\nname: ${name}\n---\n")?
+            i += 1u64
+        }
+        let roles = load_roles()
+        assert roles.len() == 32u64
+        assert roles[0].name == "r00"
+        assert roles[31].name == "r31"
+        let j: u64 = 0
+        while j + 1u64 < roles.len() {
+            assert std.text.cmp(roles[j].name, roles[j + 1u64].name) != .Greater
+            j += 1u64
+        }
+    }
+}
