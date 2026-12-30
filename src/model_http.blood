@@ -412,6 +412,130 @@ priv fn encode_messages_json(messages: Vec<a1code.chat.ApiMessage>) -> str {
     out
 }
 
+/// Rôle d'un message JSON déjà sérialisé (chaîne vide si absent ou non textuel).
+priv fn cache_message_role(message: view std.json.Value) -> str {
+    match message.get_view("role") {
+        .Some(role_v) => match role_v.as_str_view() {
+            .Some(role) => role.to_owned(),
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+/// Marqueur `"cache_control":{"type":"ephemeral"}` (objet JSON).
+priv fn cache_ephemeral_marker() -> std.json.Value {
+    let keys: buf<str> = std.buf.new()
+    keys.push("type")
+    let values: buf<std.json.Value> = std.buf.new()
+    values.push(std.json.Value.Str { value: "ephemeral" })
+    .Object { keys, values }
+}
+
+/// Bloc texte multipart d'un message texte annoté pour le cache de préfixe :
+/// `[{"type":"text","text":...,"cache_control":{"type":"ephemeral"}}]`.
+priv fn cache_text_block(text: str) -> std.json.Value {
+    let keys: buf<str> = std.buf.new()
+    keys.push("type")
+    keys.push("text")
+    keys.push("cache_control")
+    let values: buf<std.json.Value> = std.buf.new()
+    values.push(std.json.Value.Str { value: "text" })
+    values.push(std.json.Value.Str { value: text.clone() })
+    values.push(cache_ephemeral_marker())
+    let block: std.json.Value = .Object { keys, values }
+    let items: buf<std.json.Value> = std.buf.new()
+    items.push(move block)
+    .List { items }
+}
+
+/// Annote un message ciblé en conservant tous ses champs dans leur ordre :
+/// seul un `content` textuel devient un bloc texte porteur du marqueur. Un
+/// `content` déjà multipart (tableau), absent ou un message `assistant` reste
+/// strictement inchangé.
+priv fn cache_annotate_message(move message: std.json.Value, annotate: bool) -> std.json.Value {
+    if !annotate {
+        return move message
+    }
+    let role: str = cache_message_role(message)
+    if role != "system" && role != "user" && role != "tool" {
+        return move message
+    }
+    let text: Option<str> = match message.get_view("content") {
+        .Some(content) => match content.as_str_view() {
+            .Some(s) => .Some(s.to_owned()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let content_text: str = match text {
+        .Some(value) => value,
+        .None => return move message,
+    }
+    let block: std.json.Value = cache_text_block(content_text)
+    match move message {
+        .Object { keys, values } => {
+            let new_keys: buf<str> = std.buf.new()
+            let new_values: buf<std.json.Value> = std.buf.new()
+            let content_idx: Option<u64> = .None
+            for i in 0..keys.len() {
+                let key: str = keys.get(i).clone()
+                if key == "content" {
+                    content_idx = .Some(i)
+                }
+                new_keys.push(key)
+                new_values.push(values.get(i).clone())
+            }
+            match content_idx {
+                .Some(idx) => new_values.set(idx, move block),
+                .None => {}
+            }
+            .Object { keys: new_keys, values: new_values }
+        }
+        other => other,
+    }
+}
+
+/// Marqueurs `cache_control` pour le cache de préfixe fournisseur : quand
+/// `enabled` est vrai, le message `system` (s'il existe) et les deux derniers
+/// messages `user`/`tool` reçoivent `"cache_control":{"type":"ephemeral"}`
+/// dans un bloc texte multipart. Un `content` déjà multipart et les messages
+/// `assistant` ne sont jamais touchés ; désactivé, le JSON rendu est identique
+/// octet pour octet à l'entrée.
+priv fn apply_cache_control(messages_json: str, enabled: bool) -> str {
+    if !enabled {
+        return messages_json.clone()
+    }
+    let parsed: std.json.Value = try { std.json.Value.parse(messages_json)? } catch {
+        std.json.Bad { .. } => return messages_json.clone(),
+    }
+    let rebuilt: std.json.Value = match move parsed {
+        .List { items } => {
+            let n: u64 = items.len()
+            let picked: Vec<u64> = []
+            let cursor: u64 = n
+            while cursor > 0u64 && picked.len() < 2u64 {
+                cursor -= 1u64
+                let message: std.json.Value = items.get(cursor).clone()
+                let role: str = cache_message_role(message)
+                let candidate: bool = role == "user" || role == "tool"
+                if candidate {
+                    picked.push(cursor)
+                }
+            }
+            let out_items: buf<std.json.Value> = std.buf.new()
+            for i in 0..n {
+                let message: std.json.Value = items.get(i).clone()
+                let annotate: bool = picked.contains(i) || cache_message_role(message) == "system"
+                out_items.push(cache_annotate_message(move message, annotate))
+            }
+            .List { items: out_items }
+        }
+        other => other,
+    }
+    rebuilt.encode()
+}
+
 pub fn request_body_with_tools(cfg: a1code.config.Config, messages: Vec<a1code.chat.ApiMessage>, stream: bool, tools_json: str) -> str {
     let stream_flag: str = if stream { "true" } else { "false" }
     let body: str = "{\"model\":"
@@ -422,7 +546,7 @@ pub fn request_body_with_tools(cfg: a1code.config.Config, messages: Vec<a1code.c
         body.push(",\"${max_key}\":${max_out_chat}")
     }
     body.push(",\"stream\":${stream_flag},\"messages\":")
-    body.push(encode_messages_json(messages))
+    body.push(apply_cache_control(encode_messages_json(messages), cfg_supports_prompt_cache_key(cfg.clone())))
     append_prompt_cache_key(mut body, cfg)
     if !cfg.effort.is_empty() {
         body.push(",\"reasoning\":{\"effort\":")
@@ -1411,11 +1535,53 @@ priv fn delta_acc_apply_payload(mut acc: DeltaAcc, payload: str) -> bool fails {
     true
 }
 
+priv const STREAM_CONNECT_NOMINAL_MS: u64 = 10_000u64
+
 /// Délai d'inactivité des flux : 60 s (pauses de raisonnement légitimes) ;
 /// l'annulation Échap reste consultée entre chaque tranche de lecture et par
 /// le transport curl, sans attendre ce délai.
 pub fn streaming_timeout() -> a1code.wire.ClientTimeout {
-    a1code.wire.ClientTimeout { connect_ms: 10_000u64, headers_ms: 120_000u64, total_ms: 0u64, idle_ms: 60_000u64 }
+    a1code.wire.ClientTimeout { connect_ms: STREAM_CONNECT_NOMINAL_MS, headers_ms: 120_000u64, total_ms: 0u64, idle_ms: 60_000u64 }
+}
+
+/// Délai de connexion des tentatives d'ouverture de flux : sondes courtes
+/// (2 500 ms à la première tentative, 5 000 ms à la deuxième) pour échouer
+/// vite quand le réseau est bloqué, puis délai nominal.
+priv fn connect_probe_timeouts(attempt: u64) -> u64 {
+    if attempt == 0u64 {
+        2_500u64
+    } else if attempt == 1u64 {
+        5_000u64
+    } else {
+        STREAM_CONNECT_NOMINAL_MS
+    }
+}
+
+/// Timeout de flux pour une tentative donnée (seule la connexion est
+/// raccourcie ; les délais d'en-têtes et d'inactivité restent nominaux).
+priv fn streaming_timeout_for_attempt(attempt: u64) -> a1code.wire.ClientTimeout {
+    let base: a1code.wire.ClientTimeout = streaming_timeout()
+    a1code.wire.ClientTimeout { connect_ms: connect_probe_timeouts(attempt), headers_ms: base.headers_ms, total_ms: base.total_ms, idle_ms: base.idle_ms }
+}
+
+/// Garde de début de flux : une fois qu'un premier chunk SSE non vide a été
+/// livré, aucune retentative implicite n'est plus permise (un rejeu
+/// dupliquerait le contenu déjà reçu).
+@derive(Eq, Show)
+pub struct StreamGuard {
+    priv begun: bool
+}
+
+priv fn stream_guard_new() -> StreamGuard {
+    StreamGuard { begun: false }
+}
+
+pub fn StreamGuard.mark_begun(mut g: StreamGuard) {
+    g.begun = true
+}
+
+pub fn StreamGuard.can_retry(g: StreamGuard) -> bool {
+    !g.begun
 }
 
 /// Raison d'un arrêt immédiat sur HTTP 429.
@@ -1915,11 +2081,12 @@ pub fn execute_with_retry(url: str, body: str, api_key: str) -> a1code.wire.Clie
 /// donc jamais après qu'un octet SSE a été livré au consommateur.
 pub fn open_stream_with_retry(url: str, body: str, api_key: str) -> (u16, a1code.wire.Headers, a1code.wire.BodyHandle) needs { a1code.wire.Client, std.sys.Clock, a1code.agent.CancelToken, std.tasks.Tasks } fails { a1code.model.ModelError } {
     let attempt: u64 = 0u64
+    let guard: StreamGuard = stream_guard_new()
     let current_body: str = body.clone()
     let reasoning_fallback_used: bool = false
     while true {
         let req: a1code.wire.ClientRequest = try {
-            authed_post(url, api_key)?.with_header("Accept", "text/event-stream")?.with_json_body(current_body.clone()).with_timeout(streaming_timeout())
+            authed_post(url, api_key)?.with_header("Accept", "text/event-stream")?.with_json_body(current_body.clone()).with_timeout(streaming_timeout_for_attempt(attempt))
         } catch {
             e => fail a1code.model.ModelError.Unavailable { detail: invalid_header_detail(e) },
         }
@@ -1929,7 +2096,7 @@ pub fn open_stream_with_retry(url: str, body: str, api_key: str) -> (u16, a1code
                 if a1code.agent.CancelToken.cancelled() || is_cancelled_error(err.clone()) {
                     fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
                 }
-                if attempt < 3u64 && a1code.wire.is_retryable_error(err) {
+                if attempt < 3u64 && guard.can_retry() && a1code.wire.is_retryable_error(err) {
                     if sleep_cancellable(retry_delay_ms(Option.None, attempt)) {
                         fail a1code.model.ModelError.Unavailable { detail: a1code.model.CANCELLED_DETAIL }
                     }
@@ -1989,7 +2156,7 @@ pub fn open_stream_with_retry(url: str, body: str, api_key: str) -> (u16, a1code
                             fail a1code.model.ModelError.Unavailable { detail: http_429_detail(detail, excerpt) }
                         }
                     }
-                } else if attempt < 3u64 && a1code.wire.is_retryable_status(status) {
+                } else if attempt < 3u64 && guard.can_retry() && a1code.wire.is_retryable_status(status) {
                     let delay: u64 = match retry_after_ms_from_headers(headers.clone()) {
                         .Some(ms) => ms,
                         .None => retry_delay_ms(a1code.wire.retry_after_from_headers(headers.clone()), attempt),
@@ -2530,6 +2697,7 @@ pub fn chat_reply_streaming(cfg: a1code.config.Config, messages: Vec<a1code.chat
     let pending: Vec<u8> = []
     let chunks: Vec<str> = []
     let finished: bool = false
+    let guard: StreamGuard = stream_guard_new()
     loop {
         if finished {
             break
@@ -2550,6 +2718,9 @@ pub fn chat_reply_streaming(cfg: a1code.config.Config, messages: Vec<a1code.chat
             }
         }
         let body_done: bool = chunk.done
+        if chunk.data.view_of().len() > 0u64 {
+            guard.mark_begun()
+        }
         pending.push_bytes(chunk.data.view_of())
         let processed: Result<(DeltaAcc, Vec<u8>, bool), a1code.model.ModelError> = pull_http_process_lines(move acc, move pending, body_done)
         let (next_acc, next_pending, fin): (DeltaAcc, Vec<u8>, bool) = match processed {

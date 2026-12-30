@@ -194,6 +194,89 @@ test "le corps de requête porte tool_calls et tool_call_id, et un message user 
     assert !simple_body.contains("tool_call_id")
 }
 
+test "cache_control : désactivé laisse le JSON des messages strictement identique" {
+    let messages: Vec<a1code.chat.ApiMessage> = [
+        a1code.chat.ApiMessage { role: "system", content: "sys" },
+        a1code.chat.ApiMessage { role: "user", content: "question" },
+        a1code.chat.ApiMessage { role: "assistant", content: "réponse" },
+    ]
+    let json: str = encode_messages_json(messages.clone())
+    assert apply_cache_control(json.clone(), false) == json
+    let cfg = a1code.config.Config { model: "m", api_base: "http://x/v1" }
+    let body = request_body(cfg, messages, true)
+    assert !body.contains("cache_control")
+}
+
+test "cache_control : activé annote system et les 2 derniers user/tool, assistant et antérieurs inchangés" {
+    let messages: Vec<a1code.chat.ApiMessage> = [
+        a1code.chat.ApiMessage { role: "system", content: "sys" },
+        a1code.chat.ApiMessage { role: "user", content: "ancien" },
+        a1code.chat.ApiMessage { role: "assistant", content: "a1" },
+        a1code.chat.ApiMessage { role: "user", content: "récent" },
+        a1code.chat.ApiMessage { role: "assistant", content: "a2" },
+        a1code.chat.ApiMessage { role: "tool", content: "résultat", tool_call_id: Option.Some("call_1") },
+    ]
+    let json: str = encode_messages_json(messages.clone())
+    let annotated: str = apply_cache_control(json.clone(), true)
+    assert annotated.contains("\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"sys\",\"cache_control\":{\"type\":\"ephemeral\"}}]")
+    assert annotated.contains("\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"récent\",\"cache_control\":{\"type\":\"ephemeral\"}}]")
+    assert annotated.contains("\"role\":\"tool\",\"content\":[{\"type\":\"text\",\"text\":\"résultat\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"tool_call_id\":\"call_1\"")
+    assert annotated.contains("\"role\":\"user\",\"content\":\"ancien\"")
+    assert annotated.contains("\"role\":\"assistant\",\"content\":\"a1\"")
+    assert annotated.contains("\"role\":\"assistant\",\"content\":\"a2\"")
+    assert annotated.split("\"cache_control\"").len() == 4u64
+    let cfg = a1code.config.Config { model: "m", api_base: "http://x/v1", has_spec: true, supports_prompt_cache_key: true }
+    let body = request_body(cfg, messages, true)
+    assert body.contains("\"cache_control\":{\"type\":\"ephemeral\"}")
+}
+
+test "cache_control : activé ne touche jamais un content déjà multipart" {
+    let img = a1code.image_input.ImageAttachment { mime: "image/png", data_base64: "aGk=", size_bytes: 2u64 }
+    let messages: Vec<a1code.chat.ApiMessage> = [
+        a1code.chat.ApiMessage { role: "user", content: "avant" },
+        a1code.chat.ApiMessage { role: "user", content: "décris", images: [img] },
+    ]
+    let json: str = encode_messages_json(messages)
+    let annotated: str = apply_cache_control(json.clone(), true)
+    assert annotated.contains("\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"décris\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,aGk=\"}}]")
+    assert !annotated.contains("\"text\":\"décris\",\"cache_control\"")
+    assert annotated.contains("\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"avant\",\"cache_control\":{\"type\":\"ephemeral\"}}]")
+    assert annotated.split("\"cache_control\"").len() == 2u64
+}
+
+test "connect_probe_timeouts : 2 500 ms puis 5 000 ms puis délai nominal" {
+    assert connect_probe_timeouts(0u64) == 2_500u64
+    assert connect_probe_timeouts(1u64) == 5_000u64
+    assert connect_probe_timeouts(2u64) == streaming_timeout().connect_ms
+    assert connect_probe_timeouts(9u64) == 10_000u64
+}
+
+test "StreamGuard : can_retry vrai avant le premier chunk, faux après mark_begun" {
+    let guard: StreamGuard = stream_guard_new()
+    assert guard.can_retry()
+    let begun: StreamGuard = stream_guard_new()
+    begun.mark_begun()
+    assert !begun.can_retry()
+}
+
+test "HttpModel open : les deux premières tentatives utilisent les délais de connexion courts" {
+    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, std.sys.Clock.Test, a1code.agent.NeverCancelled, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
+        a1code.wire.StubCtrl.on_post("/v1/chat/completions", 429, "{\"error\":{\"message\":\"rate limit\"}}")
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
+        let res: Result<u64, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.open(messages)?) } catch { e => .Err(e) }
+        match res {
+            .Err(_) => {}
+            .Ok(_) => assert false,
+        }
+        let reqs = a1code.wire.StubCtrl.requests()
+        assert reqs.len() == 4u64
+        assert reqs[0u64].timeout.connect_ms == 2_500u64
+        assert reqs[1u64].timeout.connect_ms == 5_000u64
+        assert reqs[2u64].timeout.connect_ms == 10_000u64
+        assert reqs[3u64].timeout.connect_ms == 10_000u64
+    }
+}
+
 test "accumulateur SSE assemble trois deltas de texte en trois chunks et un texte concaténé" {
     let acc: DeltaAcc = delta_acc_new()
     delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}"))?
