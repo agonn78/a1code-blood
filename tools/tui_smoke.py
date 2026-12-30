@@ -2597,6 +2597,11 @@ def clickable_footer_scenario(root):
     try:
         if not wait_until(lambda: "crédits" in t.screen_text() and "cache" in t.screen_text(), 2.0, t):
             raise AssertionError("footer cliquable: footer initial absent")
+        # Les pilules du footer sont masquées sur l'accueil épuré : entrer en
+        # mode conversation avant de chercher et cliquer la pilule `?`.
+        t.send("salut\r")
+        if not wait_until(lambda: "texte-a-copier" in t.screen_text() and "crédits" in t.screen_text() and "cache" in t.screen_text(), 3.0, t):
+            raise AssertionError("footer cliquable: tour initial absent (%r)" % (t.screen_text(),))
         row_idx = None
         q_col = None
         for r in range(t.screen.rows):
