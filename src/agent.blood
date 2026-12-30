@@ -299,6 +299,12 @@ pub service DeltaSink {
     fn thinking();
     fn thinking_delta(text: str);
     fn thinking_end();
+    /// Signal transitoire : le modèle commence à émettre un appel d'outil en SSE
+    /// (nom non vide connu). Jamais journalisé.
+    fn tool_call_started(index: u64, name: str);
+    /// Signal transitoire de statut d'appel modèle (retry/backoff, compaction…).
+    /// Texte court prêt à afficher ; chaîne vide = effacer. Jamais journalisé.
+    fn status(label: str);
 }
 
 /// Puits de deltas qui ne fait rien (défaut des tests).
@@ -307,6 +313,8 @@ pub layer NullDeltaSink: DeltaSink {
     fn thinking() {}
     fn thinking_delta(_text: str) {}
     fn thinking_end() {}
+    fn tool_call_started(_index: u64, _name: str) {}
+    fn status(_label: str) {}
 }
 
 /// Diffusion en direct des événements du tour principal vers la TUI.
@@ -383,6 +391,12 @@ pub layer RecordingDeltaSink(recorded: view std.sync.Mutex<Vec<str>>): DeltaSink
     }
     fn thinking_end() {
         recorded.with(|mut v: Vec<str>| -> () { v.push("<<thinking_end>>") })
+    }
+    fn tool_call_started(index: u64, name: str) {
+        recorded.with(|mut v: Vec<str>| -> () { v.push("<<tool_call_started>>${index}:${name}") })
+    }
+    fn status(label: str) {
+        recorded.with(|mut v: Vec<str>| -> () { v.push("<<status>>${label}") })
     }
 }
 
@@ -2365,6 +2379,8 @@ Règles :
                 .Text { .. } => {}
                 .Thinking => {}
                 .ThinkingText { .. } => {}
+                .ToolCallStarted { .. } => {}
+                .Status { .. } => {}
                 .Usage { prompt_tokens, completion_tokens, .. } => {
                     if prompt_tokens > 0u64 {
                         tokens_in = prompt_tokens
@@ -2391,6 +2407,17 @@ Règles :
         .Ok(o) => o,
         .Err(_) => .Fallback { tokens_in: tokens_in, tokens_out: tokens_out },
     }
+}
+
+/// Variante live de [[summarize_with]] : signale la compaction au `DeltaSink`
+/// ambiant (statut transitoire effacé à la fin), utilisée par la compaction
+/// automatique du tour. [[manual_compact]] garde [[summarize_with]] inchangé
+/// (son `needs` n'inclut pas `DeltaSink` pour les appelants CLI/TUI).
+priv fn summarize_with_live(messages: Vec<a1code.chat.ApiMessage>, focus: str, todos_text: str) -> SummaryOutcome needs { a1code.model.StreamingPull, a1code.agent.CancelToken, a1code.agent.DeltaSink } {
+    a1code.agent.DeltaSink.status("Compaction en cours…")
+    let outcome: SummaryOutcome = summarize_with(messages, focus, todos_text)
+    a1code.agent.DeltaSink.status("")
+    outcome
 }
 
 priv fn summarize(messages: Vec<a1code.chat.ApiMessage>) -> SummaryOutcome needs { a1code.model.StreamingPull, a1code.agent.CancelToken } {
@@ -3375,6 +3402,38 @@ pub layer ScriptedSubagents(move outcomes: Vec<SubagentOutcome>, models_text: st
     }
 }
 
+/// Variante de test de [[ScriptedSubagents]] qui note le nombre d'événements
+/// live déjà diffusés à l'`EventSink` au début de chaque `run_one` (prouve
+/// l'émission au fil de l'eau des `SubagentFinished`/`ToolCompleted` d'un lot).
+priv layer ProbingSubagents(recorded: view std.sync.Mutex<Vec<a1code.events.Event>>, counts: view std.sync.Mutex<Vec<u64>>, move outcomes: Vec<SubagentOutcome>): SubagentRunner {
+    let state: std.sync.Mutex<ScriptedSubagentsState> = scripted_subagents_new(move outcomes, "")
+
+    fn run_one(req: SubagentRequest) -> SubagentOutcome fails { a1code.model.ModelError } {
+        let seen_n: u64 = recorded.with(|mut v: Vec<a1code.events.Event>| -> u64 { v.len() })
+        counts.with(|mut v: Vec<u64>| -> () { v.push(seen_n) })
+        let rid: str = req.id.clone()
+        let cid: str = req.call_id.clone()
+        let mdl: str = req.model.clone()
+        let resp = state.with(|mut st: ScriptedSubagentsState| -> Result<SubagentOutcome, a1code.model.ModelError> { scripted_subagents_pop(mut st, rid.clone(), cid.clone(), mdl.clone()) })
+        match resp {
+            .Ok(value) => value,
+            .Err(error) => fail error,
+        }
+    }
+
+    fn start_bg(req: SubagentRequest) -> SubagentOutcome fails { a1code.model.ModelError } {
+        running_subagent_outcome(req)
+    }
+
+    fn cancel(_id: str) -> bool {
+        false
+    }
+
+    fn list_models(_query: str, _provider: str, _limit: u64) -> str fails { a1code.model.ModelError } {
+        ""
+    }
+}
+
 /// Enregistre la requête complète d'un appel de runner dans un vecteur de
 /// traçabilité (double de test).
 priv fn record_subagent_request(recorded: view std.sync.Mutex<Vec<str>>, kind: str, req: SubagentRequest) {
@@ -4352,6 +4411,7 @@ priv fn fetch_stream(messages: Vec<a1code.chat.ApiMessage>) -> FetchOutcome need
     let buffered: Vec<str> = []
     let thinking_signaled: bool = false
     let thinking_ended: bool = false
+    let status_emitted: bool = false
     let usage_prompt: u64 = 0u64
     let usage_completion: u64 = 0u64
     let usage_cached: u64 = 0u64
@@ -4361,6 +4421,10 @@ priv fn fetch_stream(messages: Vec<a1code.chat.ApiMessage>) -> FetchOutcome need
             if thinking_signaled && !thinking_ended {
                 a1code.agent.DeltaSink.thinking_end()
                 thinking_ended = true
+            }
+            if status_emitted {
+                a1code.agent.DeltaSink.status("")
+                status_emitted = false
             }
             let _closed: Result<(), a1code.model.ModelError> = try { a1code.model.StreamingPull.close(stream_id)?; .Ok(()) } catch {
                 e => .Err(e),
@@ -4377,6 +4441,10 @@ priv fn fetch_stream(messages: Vec<a1code.chat.ApiMessage>) -> FetchOutcome need
                     a1code.agent.DeltaSink.thinking_end()
                     thinking_ended = true
                 }
+                if status_emitted {
+                    a1code.agent.DeltaSink.status("")
+                    status_emitted = false
+                }
                 return .Failed { error: err, buffered: buffered.clone() }
             }
         }
@@ -4392,6 +4460,10 @@ priv fn fetch_stream(messages: Vec<a1code.chat.ApiMessage>) -> FetchOutcome need
                     a1code.agent.DeltaSink.thinking_end()
                     thinking_ended = true
                 }
+                if status_emitted {
+                    a1code.agent.DeltaSink.status("")
+                    status_emitted = false
+                }
                 let _closed: Result<(), a1code.model.ModelError> = try { a1code.model.StreamingPull.close(stream_id)?; .Ok(()) } catch {
                     e => .Err(e),
                 }
@@ -4400,10 +4472,27 @@ priv fn fetch_stream(messages: Vec<a1code.chat.ApiMessage>) -> FetchOutcome need
                 }
                 return .Failed { error: a1code.model.ModelError.Unavailable { detail: "flux interrompu : délai d'inactivité du transport dépassé" }, buffered: buffered.clone() }
             }
+            .ToolCallStarted { index, name } => {
+                // Le modèle commence à écrire un appel d'outil : le chrono de
+                // raisonnement s'arrête dès ce signal et l'outil s'annonce.
+                if thinking_signaled && !thinking_ended {
+                    a1code.agent.DeltaSink.thinking_end()
+                    thinking_ended = true
+                }
+                a1code.agent.DeltaSink.tool_call_started(index, name)
+            }
+            .Status { label } => {
+                a1code.agent.DeltaSink.status(label.clone())
+                status_emitted = !label.is_empty()
+            }
             .Text { text } => {
                 if thinking_signaled && !thinking_ended {
                     a1code.agent.DeltaSink.thinking_end()
                     thinking_ended = true
+                }
+                if status_emitted {
+                    a1code.agent.DeltaSink.status("")
+                    status_emitted = false
                 }
                 a1code.agent.DeltaSink.delta(text.clone())
                 buffered.push(text)
@@ -4429,6 +4518,10 @@ priv fn fetch_stream(messages: Vec<a1code.chat.ApiMessage>) -> FetchOutcome need
     if thinking_signaled && !thinking_ended {
         a1code.agent.DeltaSink.thinking_end()
         thinking_ended = true
+    }
+    if status_emitted {
+        a1code.agent.DeltaSink.status("")
+        status_emitted = false
     }
     let finish_res: Result<a1code.model.Reply, a1code.model.ModelError> = try { .Ok(a1code.model.StreamingPull.finish(stream_id)?) } catch {
         e => .Err(e),
@@ -4738,7 +4831,7 @@ priv fn run_turn_core_outcome(move state: a1code.events.State, prompt: str, limi
                 prefix_n += 1u64
             }
             let compact_state_text: str = compaction_state_block(state, COMPACTION_STATE_MAX_BYTES)
-            match summarize_with(messages.clone(), "", compact_state_text) {
+            match summarize_with_live(messages.clone(), "", compact_state_text) {
                 .Summarized { summary, tokens_in, tokens_out } => {
                     let full_summary: str = "${summary}${seg_note}"
                     let (next_state, next_messages) = apply_compaction_outcome(move state, full_summary, tokens_in, tokens_out, system_prefix, mut emitted, images, expanded_prompt)
@@ -4834,9 +4927,10 @@ priv fn run_turn_core_outcome(move state: a1code.events.State, prompt: str, limi
                 if buffered.is_empty() {
                     state = emit_live(move state, .AssistantText { text }, mut emitted)
                 } else {
-                    for chunk in move buffered {
-                        state = emit_live(move state, .AssistantDelta { text: chunk }, mut emitted)
-                    }
+                    // Coalescence en un seul `AssistantDelta` (la projection
+                    // journal concatène déjà les deltas consécutifs).
+                    let joined_text: str = std.text.join(buffered, "")
+                    state = emit_live(move state, .AssistantDelta { text: joined_text }, mut emitted)
                 }
                 state = emit_live(move state, .TurnFinished { reason: "stop" }, mut emitted)
                 return .Done { state, emitted }
@@ -4861,9 +4955,7 @@ priv fn run_turn_core_outcome(move state: a1code.events.State, prompt: str, limi
                             }
                             .None => {}
                         }
-                        for chunk in move buffered {
-                            state = emit_live(move state, .AssistantDelta { text: chunk }, mut emitted)
-                        }
+                        state = emit_live(move state, .AssistantDelta { text: joined_prose.clone() }, mut emitted)
                         messages.push(a1code.chat.text("assistant", joined_prose))
                     }
                     a1code.agent.DeltaSink.delta("\n\n")
@@ -5063,9 +5155,44 @@ priv fn run_turn_core_outcome(move state: a1code.events.State, prompt: str, limi
                                     }
                                     match move run_res {
                                         .Ok(out_j) => {
+                                            // Événements émis au fil de l'eau, dès la fin
+                                            // de chaque `run_one` (progression live) ; le
+                                            // résumé journalisé reste réparti équitablement
+                                            // par la suite (fair_share_summaries).
+                                            let early_raw: str = format_subagent_outcome(out_j.clone())
+                                            let early_summary: str = truncate_to_budget_marker(early_raw, MAX_BATCH_SUMMARY_BYTES)
+                                            if out_j.status != "running" {
+                                                state = emit_live(move state, .SubagentFinished {
+                                                    id: out_j.id.clone(),
+                                                    call_id: out_j.call_id.clone(),
+                                                    ok: out_j.ok,
+                                                    summary: out_j.summary.clone(),
+                                                    files_modified: out_j.files_modified.clone(),
+                                                    prompt_tokens: out_j.prompt_tokens,
+                                                    completion_tokens: out_j.completion_tokens,
+                                                    cached_tokens: out_j.cached_tokens,
+                                                    cost_micros: out_j.cost_micros,
+                                                    duration_ms: out_j.duration_ms,
+                                                }, mut emitted)
+                                            }
+                                            state = emit_live(move state, .ToolCompleted { call_id: c_j.id.clone(), ok: out_j.ok, summary: early_summary }, mut emitted)
                                             runs.push(BatchTaskRun { call_id: c_j.id.clone(), req_id: req_id_j, has_req: true, outcome: .Some(out_j), error: .None })
                                         }
                                         .Err(msg_j) => {
+                                            let early_err: str = truncate_to_budget_marker(msg_j.clone(), MAX_BATCH_SUMMARY_BYTES)
+                                            state = emit_live(move state, .SubagentFinished {
+                                                id: req_id_j.clone(),
+                                                call_id: c_j.id.clone(),
+                                                ok: false,
+                                                summary: early_err.clone(),
+                                                files_modified: [],
+                                                prompt_tokens: 0u64,
+                                                completion_tokens: 0u64,
+                                                cached_tokens: 0u64,
+                                                cost_micros: 0u64,
+                                                duration_ms: 0u64,
+                                            }, mut emitted)
+                                            state = emit_live(move state, .ToolCompleted { call_id: c_j.id.clone(), ok: false, summary: early_err }, mut emitted)
                                             runs.push(BatchTaskRun { call_id: c_j.id.clone(), req_id: req_id_j, has_req: true, outcome: .None, error: .Some(msg_j) })
                                         }
                                     }
@@ -5073,22 +5200,21 @@ priv fn run_turn_core_outcome(move state: a1code.events.State, prompt: str, limi
                                 .None => {
                                     let msg_def2: str = "sous-agent non démarré"
                                     let msg_j2: str = (errors[j].clone() ?? msg_def2)
+                                    let early_err2: str = truncate_to_budget_marker(msg_j2.clone(), MAX_BATCH_SUMMARY_BYTES)
+                                    state = emit_live(move state, .ToolCompleted { call_id: c_j.id.clone(), ok: false, summary: early_err2 }, mut emitted)
                                     runs.push(BatchTaskRun { call_id: c_j.id.clone(), req_id: "", has_req: false, outcome: .None, error: .Some(msg_j2) })
                                 }
                             }
                         }
                         let raw_summaries: Vec<str> = []
-                        let raw_ok: Vec<bool> = []
                         for r0 in runs.clone() {
                             match r0.outcome.clone() {
                                 .Some(out_j) => {
                                     raw_summaries.push(format_subagent_outcome(out_j.clone()))
-                                    raw_ok.push(out_j.ok)
                                 }
                                 .None => {
                                     let msg_r0: str = (r0.error.clone() ?? "sous-agent non démarré")
                                     raw_summaries.push(msg_r0)
-                                    raw_ok.push(false)
                                 }
                             }
                         }
@@ -5096,45 +5222,7 @@ priv fn run_turn_core_outcome(move state: a1code.events.State, prompt: str, limi
                         for ri in 0..runs.len() {
                             let r = runs[ri].clone()
                             let summary_j: str = summaries[ri].clone()
-                            let ok_j: bool = raw_ok[ri]
-                            match r.outcome.clone() {
-                                .Some(out_j) => {
-                                    if out_j.status != "running" {
-                                        state = emit_live(move state, .SubagentFinished {
-                                            id: out_j.id.clone(),
-                                            call_id: out_j.call_id.clone(),
-                                            ok: out_j.ok,
-                                            summary: out_j.summary.clone(),
-                                            files_modified: out_j.files_modified.clone(),
-                                            prompt_tokens: out_j.prompt_tokens,
-                                            completion_tokens: out_j.completion_tokens,
-                                            cached_tokens: out_j.cached_tokens,
-                                            cost_micros: out_j.cost_micros,
-                                            duration_ms: out_j.duration_ms,
-                                        }, mut emitted)
-                                    }
-                                    state = emit_live(move state, .ToolCompleted { call_id: r.call_id.clone(), ok: ok_j, summary: summary_j.clone() }, mut emitted)
-                                    messages.push(a1code.chat.tool_result(r.call_id.clone(), summary_j))
-                                }
-                                .None => {
-                                    if r.has_req {
-                                        state = emit_live(move state, .SubagentFinished {
-                                            id: r.req_id.clone(),
-                                            call_id: r.call_id.clone(),
-                                            ok: false,
-                                            summary: summary_j.clone(),
-                                            files_modified: [],
-                                            prompt_tokens: 0u64,
-                                            completion_tokens: 0u64,
-                                            cached_tokens: 0u64,
-                                            cost_micros: 0u64,
-                                            duration_ms: 0u64,
-                                        }, mut emitted)
-                                    }
-                                    state = emit_live(move state, .ToolCompleted { call_id: r.call_id.clone(), ok: false, summary: summary_j.clone() }, mut emitted)
-                                    messages.push(a1code.chat.tool_result(r.call_id.clone(), summary_j))
-                                }
-                            }
+                            messages.push(a1code.chat.tool_result(r.call_id.clone(), summary_j))
                         }
                         chunk_start = chunk_end
                     }
@@ -5546,6 +5634,8 @@ priv fn chunked_pull_open(mut st: ChunkedState) -> Result<u64, a1code.model.Mode
 /// `<<THINKING_TEXT:...>>` devient `PullChunk.ThinkingText { text }`.
 priv const CHUNKED_THINKING_MARKER: str = "<<THINKING>>"
 priv const CHUNKED_THINKING_TEXT_PREFIX: str = "<<THINKING_TEXT:"
+priv const CHUNKED_TOOL_CALL_STARTED_PREFIX: str = "<<TOOL_CALL_STARTED:"
+priv const CHUNKED_STATUS_PREFIX: str = "<<STATUS:"
 
 priv fn chunked_pull_next(mut st: ChunkedState, id: u64) -> Result<a1code.model.PullChunk, a1code.model.ModelError> {
     let .Some(pull) = st.pulls.remove(id) else {
@@ -5560,6 +5650,14 @@ priv fn chunked_pull_next(mut st: ChunkedState, id: u64) -> Result<a1code.model.
             .Thinking
         } else if text.starts_with(CHUNKED_THINKING_TEXT_PREFIX) && text.ends_with(">>") {
             .ThinkingText { text: text[CHUNKED_THINKING_TEXT_PREFIX.len()..text.len() - 2u64].clone() }
+        } else if text.starts_with(CHUNKED_TOOL_CALL_STARTED_PREFIX) && text.ends_with(">>") {
+            let inner_t: str = text[CHUNKED_TOOL_CALL_STARTED_PREFIX.len()..text.len() - 2u64].clone()
+            let colon: u64 = try { inner_t.find(":")? } catch { std.NotFound { .. } => 0u64 }
+            let idx_t: u64 = try { std.num.parse_u64(inner_t[0..colon].clone())? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+            let name_t: str = if colon < inner_t.len() { inner_t[colon + 1u64..inner_t.len()].clone() } else { "" }
+            .ToolCallStarted { index: idx_t, name: name_t }
+        } else if text.starts_with(CHUNKED_STATUS_PREFIX) && text.ends_with(">>") {
+            .Status { label: text[CHUNKED_STATUS_PREFIX.len()..text.len() - 2u64].clone() }
         } else if text.starts_with("<<USAGE:") && text.ends_with(">>") {
             let inner: str = text[8..text.len() - 2u64].clone()
             let parts: Vec<str> = inner.split(",")
@@ -6915,6 +7013,8 @@ priv layer CancelRecordingDeltaSink(cell: view std.sync.Mutex<bool>, recorded: v
     fn thinking() {}
     fn thinking_delta(_text: str) {}
     fn thinking_end() {}
+    fn tool_call_started(_index: u64, _name: str) {}
+    fn status(_label: str) {}
 }
 
 test "agent: context_limits_from_spec (80 %) et défauts sans cache catalogue" {
@@ -7541,6 +7641,46 @@ test "agent: lot de 3 task multi-modèles — ordre, échec isolé, spawn/finish
         assert completed[2].contains("b.blood, c.blood")
         assert completed[2].contains("résultat trois")
     }
+}
+
+test "agent: lot de task émet SubagentFinished/ToolCompleted au fil de l'eau" {
+    let recorded: std.sync.Mutex<Vec<a1code.events.Event>> = std.sync.Mutex.new<Vec<a1code.events.Event>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move recorded) }
+    let counts: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new<Vec<u64>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move counts) }
+    let outcomes: Vec<SubagentOutcome> = [
+        SubagentOutcome { id: "", call_id: "", ok: true, status: "ok", model: "m1", summary: "un", files_modified: [], prompt_tokens: 0u64, completion_tokens: 0u64, cached_tokens: 0u64, cost_micros: 0u64 },
+        SubagentOutcome { id: "", call_id: "", ok: true, status: "ok", model: "m2", summary: "deux", files_modified: [], prompt_tokens: 0u64, completion_tokens: 0u64, cached_tokens: 0u64, cost_micros: 0u64 },
+        SubagentOutcome { id: "", call_id: "", ok: true, status: "ok", model: "m3", summary: "trois", files_modified: [], prompt_tokens: 0u64, completion_tokens: 0u64, cached_tokens: 0u64, cost_micros: 0u64 },
+    ]
+    let script: Vec<a1code.model.Reply> = [
+        .ToolCalls { calls: [
+            a1code.model.ToolCallReq { id: "c1", name: "task", args_json: "{\"prompt\":\"un\",\"description\":\"d1\",\"model\":\"m1\"}" },
+            a1code.model.ToolCallReq { id: "c2", name: "task", args_json: "{\"prompt\":\"deux\",\"description\":\"d2\",\"model\":\"m2\"}" },
+            a1code.model.ToolCallReq { id: "c3", name: "task", args_json: "{\"prompt\":\"trois\",\"description\":\"d3\",\"model\":\"m3\"}" },
+        ] },
+        .Text { text: "final parent" },
+    ]
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Live, a1code.model.Scripted(move script), a1code.agent.AlwaysApprove, a1code.agent.NoQuestions, a1code.agent.NullDeltaSink, a1code.agent.NeverCancelled, a1code.agent.SpilledBashRunner, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, a1code.agent.RecordingEventSink(recorded), ProbingSubagents(recorded, counts, move outcomes) } {
+        let procs = new_session_procs()
+        defer close_session_procs(move procs)
+        let outcome = provide { a1code.agent.ParallelReadBatch, a1code.agent.NullSubagentProgress } {
+            run_turn_core_outcome(move a1code.events.initial(), "lot", default_limits(), [], mut procs)
+        }
+        match move outcome {
+            .Done { state, emitted: _ } => {
+                assert transcript_has(state, "final parent")
+                assert state.subagents.len() == 3u64
+            }
+            .Failed { error: _, .. } => assert false,
+        }
+    }
+    let seen_counts: Vec<u64> = counts.with(|mut v: Vec<u64>| -> Vec<u64> { v.clone() })
+    assert seen_counts.len() == 3u64
+    // Entre deux `run_one`, deux événements live ont été émis :
+    // `SubagentFinished` + `ToolCompleted` du sous-agent précédent.
+    assert seen_counts[1] == seen_counts[0] + 2u64
+    assert seen_counts[2] == seen_counts[1] + 2u64
 }
 
 test "agent: task inline contexte indépendant — mission seule vers enfant, retour vers parent" {
@@ -8675,6 +8815,71 @@ test "agent: subagent_tool_label ne duplique pas bash/sh déjà préfixé" {
     assert l3 == "/bin/bash -lc pwd"
     let l4 = subagent_tool_label("read_file", "{\"path\":\"read_file x\"}")
     assert l4 == "read_file x"
+}
+
+test "agent: fetch_stream propage tool_call_started et status, et stoppe le thinking au premier tool call" {
+    let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move recorded) }
+    provide { ChunkedPull([[
+        "<<THINKING>>",
+        "<<THINKING_TEXT:je réfléchis>>",
+        "<<STATUS:nouvelle tentative 2/4…>>",
+        "<<TOOL_CALL_STARTED:0:read_file>>",
+        "<<STATUS:>>",
+    ]], [
+        .ToolCalls { calls: [a1code.model.ToolCallReq { id: "c1", name: "read_file", args_json: "{}" }] },
+    ]), RecordingDeltaSink(recorded), a1code.agent.NeverCancelled } {
+        match fetch_stream([]) {
+            .Reply { .. } => {}
+            _ => assert false,
+        }
+    }
+    let events: Vec<str> = recorded.with(|mut v: Vec<str>| -> Vec<str> { v.clone() })
+    assert events == [
+        "<<thinking>>",
+        "<<thinking_delta>>je réfléchis",
+        "<<status>>nouvelle tentative 2/4…",
+        "<<thinking_end>>",
+        "<<tool_call_started>>0:read_file",
+        "<<status>>",
+    ]
+}
+
+test "agent: fetch_stream efface le status au premier texte et à la sortie normale" {
+    let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move recorded) }
+    provide { ChunkedPull([["<<STATUS:retry 2/4…>>", "salut"]], [.Text { text: "salut" }]), RecordingDeltaSink(recorded), a1code.agent.NeverCancelled } {
+        match fetch_stream([]) {
+            .Reply { .. } => {}
+            _ => assert false,
+        }
+    }
+    let events: Vec<str> = recorded.with(|mut v: Vec<str>| -> Vec<str> { v.clone() })
+    assert events == ["<<status>>retry 2/4…", "<<status>>", "salut"]
+    let recorded2: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move recorded2) }
+    provide { ChunkedPull([["<<STATUS:compaction>>"]], [.Text { text: "ok" }]), RecordingDeltaSink(recorded2), a1code.agent.NeverCancelled } {
+        match fetch_stream([]) {
+            .Reply { .. } => {}
+            _ => assert false,
+        }
+    }
+    let events2: Vec<str> = recorded2.with(|mut v: Vec<str>| -> Vec<str> { v.clone() })
+    assert events2 == ["<<status>>compaction", "<<status>>"]
+}
+
+test "agent: summarize_with_live émet le statut de compaction puis l'efface" {
+    let recorded: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move recorded) }
+    provide { ChunkedPull([[]], [.Text { text: "résumé" }]), RecordingDeltaSink(recorded), a1code.agent.NeverCancelled } {
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
+        match summarize_with_live(messages, "", "") {
+            .Summarized { summary, .. } => assert summary == "résumé",
+            _ => assert false,
+        }
+    }
+    let events: Vec<str> = recorded.with(|mut v: Vec<str>| -> Vec<str> { v.clone() })
+    assert events == ["<<status>>Compaction en cours…", "<<status>>"]
 }
 
 test "agent: cycle thinking/thinking_end par fetch et ordre avant outil puis fetch suivant" {
