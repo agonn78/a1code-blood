@@ -442,8 +442,8 @@ pub layer SubToolEventSink(parent_call_id: str, max_result_bytes: u64): a1code.a
 /// annulation, quotas et anti-boucle sont fatals (`catchable: false`). Un
 /// `SubToolRecord` et les événements bruts sont toujours enregistrés pour
 /// les appels réellement parvenus au dispatcher (succès ou refus). `search`
-/// est direct (jamais dispatcher), validé/borné avant la branche et compté
-/// dans les quotas.
+/// est direct (jamais dispatcher), validé/borné avant la branche, compté
+/// dans les quotas et annoncé/clôturé en `SubTool*` sur la route live.
 priv fn bridge_call_with(parent_call_id: str, mut br: BridgeState, name: str, args_json: str) -> Result<str, a1code.runtime.JsError> needs { a1code.agent.EventSink, a1code.agent.Approvals, a1code.agent.CancelToken, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     if a1code.agent.CancelToken.cancelled() {
         return .Err(a1code.runtime.js_fatal(.Cancelled, "exécution annulée"))
@@ -493,7 +493,25 @@ priv fn bridge_call_with(parent_call_id: str, mut br: BridgeState, name: str, ar
         }
         br.subcalls_exec += 1u64
         br.subcalls_turn += 1u64
-        return .Ok(search_runtime_tools_limit(query, br.limits.max_subcall_result_bytes))
+        let search_cid: str = subcall_id(br.outer_call_id.clone(), br.subcalls_exec)
+        // Route live : annonce puis clôture du sous-appel `search` (même forme
+        // que les sous-appels passés par le dispatcher ; le sink non-live
+        // `NullEventSink` de [[bridge_call]] absorbe ces événements).
+        a1code.agent.EventSink.event(.SubToolRequested {
+            parent_call_id: parent_call_id.clone(),
+            call_id: search_cid.clone(),
+            tool: "search",
+            args_json: args_json.clone(),
+        })
+        let found: str = search_runtime_tools_limit(query, br.limits.max_subcall_result_bytes)
+        let found_summary: str = truncate_utf8_bytes(found.clone(), br.limits.max_subcall_result_bytes, SUBTOOL_TRUNCATED_MARKER)
+        a1code.agent.EventSink.event(.SubToolCompleted {
+            parent_call_id: parent_call_id.clone(),
+            call_id: search_cid,
+            ok: true,
+            summary: found_summary,
+        })
+        return .Ok(found)
     }
     let .Some(mapped) = mapped_opt else {
         return .Err(a1code.runtime.js_err(.PolicyDenied, "outil non autorisé dans A1 Runtime v1 : ${name}"))
@@ -676,9 +694,10 @@ pub layer BridgeJsHost(cell: view std.sync.Shared<std.sync.Mutex<BridgeState>>):
 pub layer BridgeJsHostLive(cell: view std.sync.Shared<std.sync.Mutex<BridgeState>>, parent_call_id: str): a1code.runtime.JsHost needs { a1code.agent.EventSink, a1code.agent.Approvals, a1code.agent.CancelToken, a1code.agent.BashRunner, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     fn call(name: str, args_json: str) -> Result<str, a1code.runtime.JsError> {
         std.sync.Shared.with_mutex<BridgeState, Result<str, a1code.runtime.JsError>>(cell, |mut br: BridgeState| -> Result<str, a1code.runtime.JsError> {
-            // `search` est direct et n'émet aucun événement SubTool* : le
-            // chemin sans sink suffit (et garde `bridge_call` câblé en prod).
-            if name == "search" {
+            // Outil hors allowlist (sauf `search` canonique) : rejet immédiat
+            // sans aucun événement `SubTool*`, le chemin non-live suffit et
+            // garde [[bridge_call]] câblé en production.
+            if name != "search" && map_js_tool_name(name.clone()).is_none() {
                 bridge_call(mut br, name, args_json)
             } else {
                 bridge_call_live(mut br, parent_call_id.clone(), name, args_json)

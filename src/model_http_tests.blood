@@ -290,6 +290,33 @@ test "accumulateur SSE assemble un tool_call en trois fragments indexés" {
     assert reply == a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] }
 }
 
+test "accumulateur SSE : ToolCallStarted émis une fois par slot, jamais par fragment d'arguments" {
+    let acc: DeltaAcc = delta_acc_new()
+    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}}]}}]}"))?
+    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\"}}]}}]}"))?
+    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"data.txt\\\"}\"}}]}}]}"))?
+    delta_acc_apply_value(mut acc, parse_fixture("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_2\",\"type\":\"function\",\"function\":{\"name\":\"grep\",\"arguments\":\"\"}}]}}]}"))?
+    let started: u64 = 0u64
+    let names: Vec<str> = []
+    for i in 0..acc.queue.len() {
+        match acc.queue[i].clone() {
+            PullQueued.ToolCallStarted { index, name } => {
+                started += 1u64
+                names.push("${index}:${name}")
+            }
+            _ => {}
+        }
+    }
+    assert started == 2u64
+    assert names == ["0:read_file", "1:grep"]
+    let (chunks, reply) = delta_acc_finish(move acc)?
+    assert chunks.is_empty()
+    assert reply == a1code.model.Reply.ToolCalls { calls: [
+        a1code.model.ToolCallReq { id: "call_1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" },
+        a1code.model.ToolCallReq { id: "call_2", name: "grep", args_json: "" },
+    ] }
+}
+
 test "accumulateur SSE traite les lignes, [DONE] et le JSON invalide" {
     let acc: DeltaAcc = delta_acc_new()
     assert delta_acc_apply_line(mut acc, "")?
@@ -421,6 +448,8 @@ test "HttpModel pull : reasoning/reasoning_content/reasoning_details rendus en T
                 .Cancelled => break,
                 .Thinking => {}
                 .ThinkingText { text } => seen_thinking.push(text)
+                .ToolCallStarted { .. } => {}
+                .Status { .. } => {}
                 .Text { text } => seen_text.push(text)
                 .Done => break,
             }
@@ -451,6 +480,8 @@ test "HttpModel pull : reasoning_content puis texte donne Thinking avant le text
                 .Cancelled => break,
                 .Thinking => thinking_count += 1u64,
                 .ThinkingText { .. } => {}
+                .ToolCallStarted { .. } => {}
+                .Status { .. } => {}
                 .Text { text } => {
                     assert text == "salut"
                     saw_text = true
@@ -731,6 +762,7 @@ test "HttpModel pull sur tool_calls : aucun chunk texte, finish assemble les fra
         a1code.wire.StubCtrl.set_chunk_size(5u64)
         let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "lis data.txt" }]
         let id: u64 = a1code.model.StreamingPull.open(messages)?
+        assert a1code.model.StreamingPull.next_chunk(id)? == .ToolCallStarted { index: 0u64, name: "read_file" }
         assert a1code.model.StreamingPull.next_chunk(id)? == .Done
         let reply = a1code.model.StreamingPull.finish(id)?
         assert reply == a1code.model.Reply.ToolCalls { calls: [a1code.model.ToolCallReq { id: "call_1", name: "read_file", args_json: "{\"path\":\"data.txt\"}" }] }
@@ -1875,6 +1907,8 @@ test "HttpModel : chat_reply_streaming et StreamingPull rendent les mêmes chunk
                 .Text { text } => pull_chunks.push(text),
                 .Thinking => {}
                 .ThinkingText { text } => pull_thinking.push(text),
+                .ToolCallStarted { .. } => {}
+                .Status { .. } => {}
                 .Usage { .. } => {}
                 .Cancelled => assert false,
                 .Done => break,
@@ -2176,11 +2210,32 @@ test "HttpModel streaming : 1er flux SSE en 502 provider_unavailable, 2e flux ok
         a1code.wire.StubCtrl.enqueue_post("/v1/chat/completions", 200, ok_sse)
         let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
         let id: u64 = a1code.model.StreamingPull.open(messages)?
+        assert a1code.model.StreamingPull.next_chunk(id)? == .Status { label: "nouvelle tentative 2/4…" }
         assert a1code.model.StreamingPull.next_chunk(id)? == .Text { text: "ok" }
         assert a1code.model.StreamingPull.next_chunk(id)? == .Done
         assert a1code.model.StreamingPull.finish(id)? == a1code.model.Reply.Text { text: "ok" }
         assert a1code.wire.StubCtrl.request_count() == 2u64
         assert std.sys.Clock.Test.reading() == 1_000_000_000u64
+        assert a1code.wire.StubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "HttpModel pull : deux retries SSE 502 successifs émettent un Status à chaque tentative" {
+    let err_sse: str = "data: {\"error\":{\"code\":502,\"message\":\"Model call failed: upstream returned 502\",\"metadata\":{\"error_type\":\"provider_unavailable\"}}}\n\n"
+    let ok_sse: str = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+    provide { std.tasks.Tasks.Deterministic, a1code.wire.StubClient, std.sys.Clock.Test, a1code.agent.NeverCancelled, a1code.model_http.HttpModel(a1code.config.Config { model: "test-model", api_base: "http://localhost:11434/v1" }, "test-key") } {
+        a1code.wire.StubCtrl.enqueue_post("/v1/chat/completions", 200, err_sse.clone())
+        a1code.wire.StubCtrl.enqueue_post("/v1/chat/completions", 200, err_sse)
+        a1code.wire.StubCtrl.enqueue_post("/v1/chat/completions", 200, ok_sse)
+        let messages: Vec<a1code.chat.ApiMessage> = [a1code.chat.ApiMessage { role: "user", content: "salut" }]
+        let id: u64 = a1code.model.StreamingPull.open(messages)?
+        assert a1code.model.StreamingPull.next_chunk(id)? == .Status { label: "nouvelle tentative 2/4…" }
+        assert a1code.model.StreamingPull.next_chunk(id)? == .Status { label: "nouvelle tentative 3/4…" }
+        assert a1code.model.StreamingPull.next_chunk(id)? == .Text { text: "ok" }
+        assert a1code.model.StreamingPull.next_chunk(id)? == .Done
+        assert a1code.model.StreamingPull.finish(id)? == a1code.model.Reply.Text { text: "ok" }
+        assert a1code.wire.StubCtrl.request_count() == 3u64
+        assert std.sys.Clock.Test.reading() == 3_000_000_000u64
         assert a1code.wire.StubCtrl.open_body_count() == 0u64
     }
 }

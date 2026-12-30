@@ -1099,6 +1099,8 @@ priv struct ToolCallAcc {
     priv id: str
     priv name: str
     priv args: str
+    /// `ToolCallStarted` déjà émis pour ce slot (au premier `name` non vide).
+    priv started_emitted: bool = false
 }
 
 /// Plafond mémoire d'un fragment de raisonnement rendu dans un flux (octets,
@@ -1116,6 +1118,8 @@ priv enum PullQueued {
     Text { text: str }
     Thinking
     ThinkingText { text: str }
+    ToolCallStarted { index: u64, name: str }
+    Status { label: str }
     Usage
 }
 
@@ -1294,7 +1298,7 @@ priv fn delta_acc_call_slot(mut acc: DeltaAcc, index: u64) -> u64 {
             return i
         }
     }
-    acc.calls.push(ToolCallAcc { index, id: "", name: "", args: "" })
+    acc.calls.push(ToolCallAcc { index, id: "", name: "", args: "", started_emitted: false })
     acc.calls.len() - 1u64
 }
 
@@ -1329,7 +1333,13 @@ priv fn delta_acc_apply_tool_frag(mut acc: DeltaAcc, frag: std.json.Value, posit
                 },
                 .None => {}
             }
-            acc.calls[slot].name = call_name
+            acc.calls[slot].name = call_name.clone()
+            // Première fois que le nom de ce slot est connue non vide : un seul
+            // signal transitoire (jamais rejoué sur les fragments d'arguments).
+            if !call_name.is_empty() && !acc.calls[slot].started_emitted {
+                acc.calls[slot].started_emitted = true
+                acc.queue.push(PullQueued.ToolCallStarted { index, name: call_name.clone() })
+            }
             // Append en place dans `args` pour éviter la copie O(N²) à chaque delta.
             match function.get_view("arguments") {
                 .Some(raw) => match raw.as_str_view() {
@@ -2373,7 +2383,7 @@ priv fn delta_acc_finish(move acc: DeltaAcc) -> (Vec<str>, a1code.model.Reply) f
             if call.id.is_empty() || call.name.is_empty() {
                 fail a1code.model.ModelError.BadResponse { detail: "tool_call incomplet dans le flux (index ${call.index}) : id ou nom manquant" }
             }
-            let ToolCallAcc { index: _, id, name, args } = move call
+            let ToolCallAcc { index: _, id, name, args, started_emitted: _ } = move call
             out.push(a1code.model.ToolCallReq { id, name, args_json: args })
         }
         return (chunks, a1code.model.Reply.ToolCalls { calls: out })
@@ -2606,6 +2616,12 @@ pub fn pull_http_next_one(move stream: PullHttpStream) -> (PullHttpStream, a1cod
                     PullQueued.ThinkingText { text } => {
                         return (PullHttpStream { id, handle, acc, pending, done, timed_out, retry_url, retry_body, retry_api_key, stream_attempt }, .ThinkingText { text })
                     }
+                    PullQueued.ToolCallStarted { index, name } => {
+                        return (PullHttpStream { id, handle, acc, pending, done, timed_out, retry_url, retry_body, retry_api_key, stream_attempt }, .ToolCallStarted { index, name })
+                    }
+                    PullQueued.Status { label } => {
+                        return (PullHttpStream { id, handle, acc, pending, done, timed_out, retry_url, retry_body, retry_api_key, stream_attempt }, .Status { label })
+                    }
                     PullQueued.Usage => {
                         let usage_chunk: a1code.model.PullChunk = .Usage { prompt_tokens: acc.prompt_tokens, completion_tokens: acc.completion_tokens, cached_tokens: acc.cached_tokens }
                         return (PullHttpStream { id, handle, acc, pending, done, timed_out, retry_url, retry_body, retry_api_key, stream_attempt }, usage_chunk)
@@ -2682,6 +2698,10 @@ pub fn pull_http_next_one(move stream: PullHttpStream) -> (PullHttpStream, a1cod
                         let (_, _, new_handle, used_attempt) = open_stream_with_retry_from(retry_url, retry_body, retry_api_key, next_attempt)?
                         handle = .Some(new_handle)
                         acc = delta_acc_new()
+                        // Statut transitoire du retry dans la file du nouveau
+                        // flux : remonté au prochain `next_chunk` sans état en plus.
+                        let retry_label: str = "nouvelle tentative ${next_attempt + 1u64}/${MAX_STREAM_RETRIES + 1u64}…"
+                        acc.queue.push(PullQueued.Status { label: retry_label })
                         pending = []
                         done = false
                         timed_out = false
@@ -2712,6 +2732,8 @@ pub fn pull_http_finish_stream(move stream: PullHttpStream) -> a1code.model.Repl
             .Text { .. } => {}
             .Thinking => {}
             .ThinkingText { .. } => {}
+            .ToolCallStarted { .. } => {}
+            .Status { .. } => {}
             .Usage { .. } => {}
             .Cancelled => {
                 let was_timeout: bool = current.timed_out
@@ -2852,6 +2874,8 @@ pub fn chat_reply_streaming(cfg: a1code.config.Config, messages: Vec<a1code.chat
             .Text { text } => chunks.push(text),
             .Thinking => {}
             .ThinkingText { .. } => {}
+            .ToolCallStarted { .. } => {}
+            .Status { .. } => {}
             .Usage { .. } => {}
             .Cancelled => {
                 let was_timeout: bool = stream.timed_out
