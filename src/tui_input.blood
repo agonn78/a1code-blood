@@ -635,6 +635,108 @@ pub fn insert_big_paste(move a: TextArea, paste: str) -> TextArea {
     a
 }
 
+/// Stockage pur des longs collages repliés : `entries[i]` est le texte
+/// original du jeton `[Pasted text #i+1 +M lignes]`.
+@derive(Eq, Show)
+priv struct PasteStore {
+    entries: Vec<str>
+}
+
+/// Stockage pur des brouillons mis de côté (pile LIFO).
+@derive(Eq, Show)
+priv struct DraftStash {
+    entries: Vec<str>
+}
+
+priv fn paste_token(index: u64, lines: u64) -> str {
+    "[Pasted text #${index} +${lines} lignes]"
+}
+
+priv fn count_lines(s: str) -> u64 {
+    let n: u64 = 1u64
+    for cp in s.chars() {
+        if cp == 10u32 {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Replie `raw_text` en jeton compact quand il dépasse l'un des seuils
+/// (`min_lines` lignes ou `min_bytes` octets) ; sinon le rend inchangé.
+/// Les jetons sont numérotés dans l'ordre d'insertion à partir de 1.
+priv fn fold_large_paste(move store: PasteStore, raw_text: str, min_lines: u64, min_bytes: u64) -> (PasteStore, str) {
+    let bytes: [u8] = raw_text
+    let lines: u64 = count_lines(raw_text)
+    if raw_text.is_empty() || (lines <= min_lines && bytes.len() <= min_bytes) {
+        return (store, raw_text.clone())
+    }
+    let n: u64 = store.entries.len() + 1u64
+    store.entries.push(raw_text.clone())
+    (store, paste_token(n, lines))
+}
+
+/// Restaure avant envoi chaque jeton exact présent dans `text` par son
+/// texte original ; un jeton édité ou inconnu reste littéral.
+priv fn expand_paste_tokens(store: PasteStore, text: str) -> str {
+    let out: str = text.clone()
+    for i in 0..store.entries.len() {
+        let entry: str = store.entries[i].clone()
+        let token: str = paste_token(i + 1u64, count_lines(entry))
+        out = out.replace(token, entry)
+    }
+    out
+}
+
+/// Met le brouillon courant de côté et rend le composer vidé. Un texte
+/// vide n'ajoute rien à la pile.
+priv fn stash_draft(move stash: DraftStash, current_text: str) -> (DraftStash, str) {
+    if !current_text.is_empty() {
+        stash.entries.push(current_text.clone())
+    }
+    (stash, "")
+}
+
+/// Rappelle le dernier brouillon mis de côté et met `current_text` à sa
+/// place s'il est non vide (échange sans perte). Pile vide : rend
+/// `current_text` inchangé.
+priv fn pop_stash(move stash: DraftStash, current_text: str) -> (DraftStash, str) {
+    if stash.entries.is_empty() {
+        return (stash, current_text.clone())
+    }
+    let last: u64 = stash.entries.len() - 1u64
+    let popped: str = stash.entries[last].clone()
+    stash.entries = stash.entries.slice(0u64, last)
+    if !current_text.is_empty() {
+        stash.entries.push(current_text.clone())
+    }
+    (stash, popped)
+}
+
+/// Recherche incrémentale dans l'historique : filtre par sous-chaîne
+/// insensible à la casse, parcourt du plus récent au plus ancien,
+/// déduplique et borne à `max_results` résultats.
+priv fn search_history(entries: Vec<str>, query: str, max_results: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if max_results == 0u64 {
+        return out
+    }
+    let needle: str = std.text.lower(query)
+    let i: u64 = entries.len()
+    while i > 0u64 && out.len() < max_results {
+        i = i - 1u64
+        let candidate: str = entries[i].clone()
+        if !candidate.is_empty() {
+            let lowered: str = std.text.lower(candidate)
+            let matched: bool = if needle.is_empty() { true } else { lowered.contains(needle) }
+            if matched && !out.contains(candidate) {
+                out.push(candidate)
+            }
+        }
+    }
+    out
+}
+
 /// Lignes logiques découpées en lignes visuelles de `width` caractères
 /// au plus (comptés en points de code — limite v1 documentée : pas de
 /// largeur double CJK ni de graphemes). `width = 0` rend les lignes
@@ -1941,4 +2043,86 @@ test "textarea: deux gros collages numérotés, placeholder édité reste litté
     assert a.lines[0u64] == "[Pasted text #1] et [Pasted text #2"
     assert text(a) == "premier gros bloc et [Pasted text #2"
     assert_invariants(a)
+}
+
+test "colle: texte court inchangé, jeton et ré-expansion selon seuils" {
+    let store: PasteStore = PasteStore { entries: [] }
+    let short: str = "deux\nlignes"
+    let (store, folded): (PasteStore, str) = fold_large_paste(move store, short.clone(), 12u64, 1024u64)
+    assert folded == short
+    assert store.entries.is_empty()
+    let (store, folded): (PasteStore, str) = fold_large_paste(move store, short, 12u64, 4u64)
+    assert folded == "[Pasted text #1 +2 lignes]"
+    assert store.entries.len() == 1u64
+    assert store.entries[0u64] == short
+    let huge: str = ""
+    for _i in 0..1100 {
+        huge.push("x")
+    }
+    let (store, folded): (PasteStore, str) = fold_large_paste(move store, huge, 12u64, 1024u64)
+    assert folded == "[Pasted text #2 +1 lignes]"
+    assert store.entries.len() == 2u64
+    assert expand_paste_tokens(store, "avant ${folded} apres") == "avant ${huge} apres"
+}
+
+test "colle: long texte replié puis ré-expansé, jeton édité reste littéral" {
+    let long: str = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nl14"
+    let store: PasteStore = PasteStore { entries: [] }
+    let (store, folded): (PasteStore, str) = fold_large_paste(move store, long, 12u64, 1024u64)
+    assert folded == "[Pasted text #1 +14 lignes]"
+    assert store.entries.len() == 1u64
+    assert expand_paste_tokens(store, "debut ${folded} fin") == "debut ${long} fin"
+    let (store, second): (PasteStore, str) = fold_large_paste(move store, "a\nb", 1u64, 1024u64)
+    assert second == "[Pasted text #2 +2 lignes]"
+    assert expand_paste_tokens(store, "${folded} puis ${second}") == "${long} puis a\nb"
+    assert expand_paste_tokens(store, "[Pasted text #1 +14 ligne]") == "[Pasted text #1 +14 ligne]"
+}
+
+test "stash: mise de côté, rappel, échange et cas vides sans perte" {
+    let stash: DraftStash = DraftStash { entries: [] }
+    let (stash, cur): (DraftStash, str) = stash_draft(move stash, "brouillon A")
+    assert cur == ""
+    assert stash.entries.len() == 1u64
+    let (stash, cur): (DraftStash, str) = pop_stash(move stash, "")
+    assert cur == "brouillon A"
+    assert stash.entries.is_empty()
+    let (stash, cur): (DraftStash, str) = stash_draft(move stash, "A")
+    let (stash, cur): (DraftStash, str) = pop_stash(move stash, "B")
+    assert cur == "A"
+    assert stash.entries.len() == 1u64
+    assert stash.entries[0u64] == "B"
+    let (stash, cur): (DraftStash, str) = pop_stash(move stash, "")
+    assert cur == "B"
+    assert stash.entries.is_empty()
+    let (stash, cur): (DraftStash, str) = pop_stash(move stash, "inchangé")
+    assert cur == "inchangé"
+    assert stash.entries.is_empty()
+    let (stash, cur): (DraftStash, str) = stash_draft(move stash, "")
+    assert cur == ""
+    assert stash.entries.is_empty()
+    let (stash, cur): (DraftStash, str) = stash_draft(move stash, "un")
+    let (stash, cur): (DraftStash, str) = stash_draft(move stash, "deux")
+    assert cur == ""
+    let (stash, cur): (DraftStash, str) = pop_stash(move stash, "")
+    assert cur == "deux"
+    assert stash.entries.len() == 1u64
+    let (stash, cur): (DraftStash, str) = pop_stash(move stash, "")
+    assert cur == "un"
+    assert stash.entries.is_empty()
+}
+
+test "historique: recherche incrémentale insensible à la casse, dédupliquée et bornée" {
+    let entries: Vec<str> = ["git status", "cargo test", "Git push", "git status", "grep TODO", "Git PUSH"]
+    let got: Vec<str> = search_history(entries, "git", 10u64)
+    assert got == ["Git PUSH", "git status", "Git push"]
+    let top2: Vec<str> = search_history(entries, "GIT", 2u64)
+    assert top2 == ["Git PUSH", "git status"]
+    let all: Vec<str> = search_history(entries, "", 100u64)
+    assert all == ["Git PUSH", "grep TODO", "git status", "Git push", "cargo test"]
+    let none: Vec<str> = search_history(entries, "absent", 10u64)
+    assert none.is_empty()
+    let zero: Vec<str> = search_history(entries, "git", 0u64)
+    assert zero.is_empty()
+    let limited: Vec<str> = search_history(entries, "push", 1u64)
+    assert limited == ["Git PUSH"]
 }
